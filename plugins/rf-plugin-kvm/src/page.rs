@@ -6,7 +6,7 @@
 //! - 账号之外的设备只需输入 IP。
 
 use rf_personal::lan_addresses;
-use rf_platform::{Os, Permission, PermissionState, PlatformBackend};
+use rf_platform::{FormFactor, Permission, PermissionState, PlatformBackend};
 use rf_plugin::{ActionId, Badge, DeviceKind, FieldId, Tile, Tone, View};
 
 use crate::{
@@ -31,6 +31,17 @@ pub(crate) const FORGET_GITHUB: ActionId = ActionId("kvm-forget-github");
 /// 设置：不再使用 Gitee 账号。
 pub(crate) const FORGET_GITEE: ActionId = ActionId("kvm-forget-gitee");
 
+/// 本机能否控制其他设备（需要全局捕获本机键鼠）。
+pub(crate) fn can_control() -> bool {
+    platform().info().capabilities.global_input_capture
+}
+
+/// 本机能否被其他设备控制（需要注入键鼠）。
+pub(crate) fn can_share() -> bool {
+    let c = platform().info().capabilities;
+    c.inject_pointer && c.inject_keyboard
+}
+
 impl KvmPlugin {
     /// 设备页。
     pub(crate) fn home(&self) -> View {
@@ -42,7 +53,7 @@ impl KvmPlugin {
         view = self.incoming_notice(view);
         let (view, connected) = self.outgoing(view);
         let mut view = self.devices(view);
-        if !connected && self.core.is_none() && self.connecting.is_none() {
+        if !connected && can_control() && self.core.is_none() && self.connecting.is_none() {
             view = self.other_device(view);
         }
         view
@@ -50,15 +61,17 @@ impl KvmPlugin {
 
     fn permission_notice(&self, view: View) -> View {
         let p = platform();
-        let info = p.info().capabilities;
-        if !info.global_input_capture || !info.inject_pointer {
-            return view.notice(
-                Tone::Neutral,
-                "这台设备暂不支持键鼠共享",
-                "目前只能在 macOS 上共享键鼠；本机仍可以使用终端等其他功能。",
-                None,
-                vec![],
-            );
+        if !can_control() && !can_share() {
+            let detail = match rf_platform::device_profile().form {
+                FormFactor::Headset => {
+                    "头显系统不允许应用捕获或注入全局键鼠。你可以在这里查看和管理自己的设备。"
+                }
+                FormFactor::Phone | FormFactor::Tablet => {
+                    "手机和平板系统不允许应用捕获或注入全局键鼠。你可以在这里查看和管理自己的设备。"
+                }
+                FormFactor::Computer => "这个系统的键鼠捕获与注入尚未实现，目前只有 macOS 支持。",
+            };
+            return view.notice(Tone::Neutral, "这台设备不能共享键鼠", detail, None, vec![]);
         }
         if p.permission(Permission::Accessibility) != PermissionState::Granted {
             return view.notice(
@@ -215,8 +228,14 @@ impl KvmPlugin {
         let ip = lan_addresses().into_iter().next().unwrap_or_default();
         let sharing = self.agent.listening().is_some();
         let me = self.personal.as_ref().map(|p| p.me());
+        let profile = rf_platform::device_profile();
         let mut tiles = vec![Tile {
-            kind: DeviceKind::guess(Os::current().name()),
+            kind: match profile.form {
+                FormFactor::Headset => DeviceKind::Headset,
+                FormFactor::Phone => DeviceKind::Phone,
+                FormFactor::Tablet => DeviceKind::Tablet,
+                FormFactor::Computer => DeviceKind::guess(&profile.os_label),
+            },
             title: me
                 .as_ref()
                 .map_or_else(|| "这台电脑".to_owned(), |m| m.name.clone()),
@@ -247,7 +266,7 @@ impl KvmPlugin {
             let this = connected_to.as_deref() == Some(d.fingerprint.as_str());
             let action = if this {
                 Some(("断开".to_owned(), DISCONNECT))
-            } else if shares && self.core.is_none() && self.connecting.is_none() {
+            } else if shares && can_control() && self.core.is_none() && self.connecting.is_none() {
                 Some(("控制".to_owned(), CONNECT_DEVICE[i]))
             } else {
                 None
@@ -305,12 +324,15 @@ impl KvmPlugin {
     /// 设置页中的一节。
     pub(crate) fn settings_section(&self) -> (String, View) {
         let sharing = self.agent.listening().is_some();
-        let mut view = View::new().toggle(
-            "允许其他设备连接这台电脑",
-            "你的设备直接连接；其他设备需要你在这里同意",
-            sharing,
-            TOGGLE_SHARE,
-        );
+        let mut view = View::new();
+        if can_share() {
+            view = view.toggle(
+                "允许其他设备连接这台电脑",
+                "你的设备直接连接；其他设备需要你在这里同意",
+                sharing,
+                TOGGLE_SHARE,
+            );
+        }
         let Some(personal) = &self.personal else {
             return ("键鼠共享".to_owned(), view);
         };

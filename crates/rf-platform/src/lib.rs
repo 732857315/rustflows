@@ -8,9 +8,9 @@
 //! 平台层是否已经实现，见 [`backend_implemented`]。
 
 pub use rf_platform_api::{
-    BackendCapabilities, BackendInfo, CaptureHandler, CaptureVerdict, CapturedInput, DisplayDesc,
-    InputCapture, InputInjector, Permission, PermissionState, PlatformBackend, PlatformError,
-    ScreenRect,
+    BackendCapabilities, BackendInfo, CaptureHandler, CaptureVerdict, CapturedInput, DeviceProfile,
+    DisplayDesc, FormFactor, InputCapture, InputInjector, Permission, PermissionState,
+    PlatformBackend, PlatformError, ScreenRect,
 };
 use rf_proto::{Capability, CapabilitySet};
 
@@ -165,6 +165,21 @@ pub fn backend_implemented() -> bool {
 
 pub fn backend_info() -> BackendInfo {
     backend::INFO
+}
+
+/// 运行时识别到的本机设备；后端无法识别时按编译目标给出默认值。
+pub fn device_profile() -> DeviceProfile {
+    platform_backend().device_profile().unwrap_or_else(|| {
+        let os = Os::current();
+        DeviceProfile {
+            os_label: os.name().to_owned(),
+            model: None,
+            form: match os {
+                Os::Android | Os::Ios => FormFactor::Phone,
+                _ => FormFactor::Computer,
+            },
+        }
+    })
 }
 
 pub fn platform_backend() -> impl PlatformBackend {

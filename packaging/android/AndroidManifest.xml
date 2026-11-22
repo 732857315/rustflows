@@ -2,7 +2,9 @@
 <!--
   RustFlows Android 外壳：系统自带的 NativeActivity 直接加载 librustflows.so，
   由 Rust 的 android_main 创建窗口并运行统一 UI，不包含任何 Java 代码。
-  minSdk / targetSdk / 版本号由 `cargo xtask dist android` 通过 aapt2 注入。
+  minSdk / targetSdk / 版本号由 `cargo xtask dist android|quest` 通过 aapt2 注入。
+  同一份清单用于手机和 Meta Quest（Horizon OS）：supportedDevices 与 <layout> 是 Horizon OS
+  的 2D 面板声明，手机上不起作用。
 -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="dev.rustflows">
@@ -11,10 +13,20 @@
         android:allowBackup="false"
         android:hasCode="false"
         android:label="RustFlows">
+        <!-- Horizon OS：支持的头显型号。 -->
+        <meta-data
+            android:name="com.oculus.supportedDevices"
+            android:value="quest2|questpro|quest3|quest3s" />
         <activity
             android:name="android.app.NativeActivity"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|density|uiMode"
             android:exported="true">
+            <!-- Horizon OS 面板的默认与最小尺寸；手机上用于自由窗口模式。 -->
+            <layout
+                android:defaultWidth="1024dp"
+                android:defaultHeight="640dp"
+                android:minWidth="360dp"
+                android:minHeight="400dp" />
             <meta-data
                 android:name="android.app.lib_name"
                 android:value="rustflows" />

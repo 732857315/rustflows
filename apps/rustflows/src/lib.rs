@@ -100,7 +100,12 @@ pub fn host() -> Result<Host, HostError> {
     }
     #[cfg(feature = "plugin-kvm")]
     {
-        let personal = rf_personal::Personal::open(&data_dir(), Os::current().name());
+        let profile = rf_platform::device_profile();
+        let personal = rf_personal::Personal::open(&data_dir(), &profile.os_label);
+        // 手机和头显的主机名没有意义，用型号作为设备名称（例如“Meta Quest 3”）。
+        if let (Os::Android | Os::Ios, Some(model)) = (Os::current(), &profile.model) {
+            personal.set_name(model);
+        }
         builder = builder.plugin(rf_plugin_kvm::plugin(data_dir(), Some(personal)));
     }
     #[cfg(feature = "plugin-terminal")]
@@ -190,6 +195,8 @@ pub struct BuildInfo {
     pub backend_implemented: bool,
     /// 平台后端是否已实现部分能力（例如键鼠捕获与注入）。
     pub backend_partial: bool,
+    /// 运行时识别到的设备，例如 “Meta Quest 3 · Meta Horizon OS”。
+    pub device: String,
 }
 
 /// 当前构建的信息。
@@ -205,6 +212,13 @@ pub fn build_info() -> BuildInfo {
         backend_implemented: rf_platform::backend_implemented(),
         backend_partial: rf_platform::backend_info().capabilities
             != rf_platform::BackendCapabilities::NONE,
+        device: {
+            let p = rf_platform::device_profile();
+            match p.model {
+                Some(model) => format!("{model} · {}", p.os_label),
+                None => p.os_label,
+            }
+        },
     }
 }
 
@@ -236,6 +250,7 @@ impl BuildInfo {
         };
         vec![
             ("目标平台", format!("{} ({})", self.os.name(), self.arch)),
+            ("设备", self.device.clone()),
             ("平台后端", format!("{}（{backend_state}）", self.backend)),
             ("已编译角色", join(&self.roles)),
             (
@@ -320,7 +335,8 @@ mod tests {
         assert_eq!(info.roles.contains(&Role::Agent), cfg!(feature = "agent"));
         assert_eq!(info.ui, cfg!(feature = "controller"));
         assert!(info.to_string().contains(info.os.name()));
-        assert_eq!(info.rows().len(), 7);
+        assert_eq!(info.rows().len(), 8);
+        assert!(info.rows().iter().any(|(k, v)| *k == "设备" && !v.is_empty()));
     }
 
     #[test]

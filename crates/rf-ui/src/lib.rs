@@ -71,7 +71,15 @@ pub fn run(host: Box<dyn UiHost>) -> Result<(), UiError> {
 }
 
 /// 把唤醒器交给宿主后运行事件循环。插件在任意线程调用唤醒器都会让界面尽快刷新。
-fn run_loop(event_loop: EventLoop<app::Wake>, mut host: Box<dyn UiHost>) -> Result<(), UiError> {
+fn run_loop(event_loop: EventLoop<app::Wake>, host: Box<dyn UiHost>) -> Result<(), UiError> {
+    run_loop_zoomed(event_loop, host, 1.0)
+}
+
+fn run_loop_zoomed(
+    event_loop: EventLoop<app::Wake>,
+    mut host: Box<dyn UiHost>,
+    zoom: f32,
+) -> Result<(), UiError> {
     let proxy = std::sync::Mutex::new(event_loop.create_proxy());
     host.set_waker(std::sync::Arc::new(move || {
         if let Ok(p) = proxy.lock() {
@@ -79,16 +87,18 @@ fn run_loop(event_loop: EventLoop<app::Wake>, mut host: Box<dyn UiHost>) -> Resu
         }
     }));
     let mut app = app::App::new(host);
+    app.zoom = zoom.clamp(0.5, 3.0);
     event_loop.run_app(&mut app)?;
     app.error.map_or(Ok(()), Err)
 }
 
 /// 在 Android 上运行界面。由 NativeActivity 的 `android_main` 调用。
+/// `zoom` 为额外放大倍数：头显（Meta Quest 等）用手柄射线或手势点击，需要更大的目标。
 #[cfg(target_os = "android")]
-pub fn run_android(android: AndroidApp, host: Box<dyn UiHost>) -> Result<(), UiError> {
+pub fn run_android(android: AndroidApp, host: Box<dyn UiHost>, zoom: f32) -> Result<(), UiError> {
     use winit::platform::android::EventLoopBuilderExtAndroid;
     let event_loop = EventLoop::<app::Wake>::with_user_event()
         .with_android_app(android)
         .build()?;
-    run_loop(event_loop, host)
+    run_loop_zoomed(event_loop, host, zoom)
 }

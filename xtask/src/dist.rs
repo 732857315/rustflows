@@ -27,6 +27,8 @@ const ANDROID_ABIS: &[(&str, &str)] = &[
     ("aarch64-linux-android", "arm64-v8a"),
     ("x86_64-linux-android", "x86_64"),
 ];
+/// Meta Quest 系列都是 arm64。
+const QUEST_ABIS: &[(&str, &str)] = &[("aarch64-linux-android", "arm64-v8a")];
 /// Linux 桌面产物要求的最低 glibc 版本。
 const LINUX_GLIBC: &str = "2.28";
 
@@ -230,7 +232,8 @@ pub(crate) fn dist(args: &[String]) -> ExitCode {
             "windows" => dist_windows(p),
             "linux" => dist_linux(p),
             "linux-headless" => dist_linux_headless(p),
-            "android" => dist_android(p),
+            "android" => dist_apk(p, ANDROID_ABIS, "android"),
+            "quest" => dist_apk(p, QUEST_ABIS, "quest"),
             "ios" => dist_ios(p),
             other => Err(format!("没有 {other} 的打包规则")),
         };
@@ -400,7 +403,9 @@ fn android_version_code() -> String {
         .to_string()
 }
 
-fn dist_android(p: &Platform) -> Res<Vec<PathBuf>> {
+/// 生成 APK。手机与 Meta Quest 使用同一份清单（Horizon OS 所需的声明对手机没有影响），
+/// Quest 版只包含 arm64-v8a。
+fn dist_apk(p: &Platform, abis: &[(&str, &str)], label: &str) -> Res<Vec<PathBuf>> {
     let sdk = env::var_os("ANDROID_HOME")
         .or_else(|| env::var_os("ANDROID_SDK_ROOT"))
         .map(PathBuf::from)
@@ -414,11 +419,11 @@ fn dist_android(p: &Platform) -> Res<Vec<PathBuf>> {
         android_jar.display()
     );
 
-    let work = work_dir("android");
+    let work = work_dir(label);
     fresh_dir(&work)?;
     let stage = work.join("stage");
 
-    for &(target, abi) in ANDROID_ABIS {
+    for &(target, abi) in abis {
         ensure_target(target)?;
         let mut cmd = cargo_release_lib(p, target, "cdylib");
         let var = format!(
@@ -429,6 +434,7 @@ fn dist_android(p: &Platform) -> Res<Vec<PathBuf>> {
             let linker = android_linker(target).ok_or("未找到 Android NDK 链接器")?;
             cmd.env(&var, linker);
         }
+        crate::android_c_toolchain(&mut cmd, target);
         exec(&mut cmd)?;
         copy(
             &release_dir(target).join("librustflows.so"),
@@ -471,7 +477,7 @@ fn dist_android(p: &Platform) -> Res<Vec<PathBuf>> {
         .arg(&aligned);
     exec(&mut zipalign)?;
 
-    let out = dist_dir().join(format!("rustflows-{VERSION}-android.apk"));
+    let out = dist_dir().join(format!("rustflows-{VERSION}-{label}.apk"));
     sign_apk(&build_tools, &aligned, &out)?;
     let mut verify = Command::new(sdk_script(&build_tools, "apksigner"));
     verify.arg("verify").arg(&out);

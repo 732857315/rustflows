@@ -1,6 +1,6 @@
 # RustFlows 最终产品架构说明
 
-RustFlows 是一个使用 Rust 实现的跨平台设备协作、远程控制与多计算机管理系统。macOS、Windows、Linux、Android 和 iOS 共用同一个程序，平台之间只有编译选项不同（§3.1）。它在统一帐号、权限和路由体系中提供：
+RustFlows 是一个使用 Rust 实现的跨平台设备协作、远程控制与多计算机管理系统。macOS、Windows、Linux、Android、iOS 以及 Meta Quest 等运行 Horizon OS 的头显共用同一个程序，平台之间只有编译选项不同（§3.1）。它在统一帐号、权限和路由体系中提供：
 
 - RustDesk 类远程桌面。
 - Deskflow 类软件 KVM。
@@ -135,8 +135,11 @@ rustflows/
 │   ├── rf-core/              # sans-IO 会话、授权、租约和状态机
 │   ├── rf-account/           # 帐号、管理员、设备、组、策略版本与撤销
 │   ├── rf-git-control/       # GitHub/Gitee/本地 Git 控制面适配
+│   ├── rf-git-provider/      # GitHub/Gitee API、本机 git/gh 登录复用与浏览器授权
+│   ├── rf-personal/          # 个人模式：同账号设备目录与免确认互信
 │   ├── rf-crypto-policy/     # INTL、CN、混合 profile 与抗降级策略
 │   ├── rf-net/               # QUIC、TLS、TCP 承载和连接抽象
+│   ├── rf-link/              # TLS 1.3 设备连接、指纹固定、验证码与优先级通道
 │   ├── rf-route/             # 候选、探测、测量、调度和路径迁移
 │   ├── rf-input/             # HID、键盘布局、按键账本和输入路由
 │   ├── rf-kvm/               # 全局捕获、桌面拓扑和越边状态机
@@ -175,7 +178,7 @@ rustflows/
 │   └── adr/
 ├── fuzz/
 ├── tests/
-├── packaging/                # Android Gradle 工程、iOS Xcode 工程等 App 外壳
+├── packaging/                # Android/Quest 清单、iOS 入口与 XcodeGen 模板等 App 外壳
 └── xtask/                    # 平台编译预设、交叉检查与不变量检查
 ```
 
@@ -189,7 +192,7 @@ rustflows/
 - **cargo feature**：决定包含哪些角色和功能插件。
 - **产物类型**：
   - 桌面为可执行文件；
-  - Android 为 `cdylib`（`librustflows.so`），由 App 外壳加载；
+  - Android 与 Meta Quest（Horizon OS）为 `cdylib`（`librustflows.so`），由 App 外壳加载；手机与头显使用同一份清单，运行时识别设备（§5.6）；
   - iOS 为 `staticlib`（`librustflows.a`），由 App 外壳链接。
 
   三者来自同一个 crate，移动端产物通过 `cargo rustc --crate-type` 生成，不另建 crate。
@@ -211,6 +214,7 @@ rustflows/
 | linux | x86_64-unknown-linux-gnu、aarch64-unknown-linux-gnu | controller、agent、server、cli、全部桌面插件 | 可执行文件 |
 | linux-headless | x86_64-unknown-linux-gnu、aarch64-unknown-linux-gnu | agent、server、cli、插件；无 UI 渲染依赖 | 可执行文件 |
 | android | aarch64-linux-android、x86_64-linux-android、armv7-linux-androideabi | controller、agent、插件（KVM 仅目标端） | cdylib |
+| quest | aarch64-linux-android | 与 android 相同；Horizon OS 由运行时识别 | cdylib |
 | ios | aarch64-apple-ios、aarch64-apple-ios-sim、x86_64-apple-ios | controller、agent、插件（不含 KVM） | staticlib |
 
 以下组合在编译期报错：
@@ -230,8 +234,8 @@ cargo xtask tools                       安装交叉链接工具（zig、cargo-z
 ```
 
 App 外壳只负责打包和调用库入口，不包含产品逻辑。外壳源码放在 `packaging/`：
-- Android：`AndroidManifest.xml` 与 `MainActivity.java`，不需要 Gradle；
-- iOS：SwiftUI 入口、C 头文件和 XcodeGen 工程描述。
+- Android / Meta Quest：只有 `AndroidManifest.xml`。系统自带的 NativeActivity 直接加载 `librustflows.so`，没有 Java 代码，不需要 Gradle；清单中的 `com.oculus.supportedDevices` 与 `<layout>`（默认 1024×640dp 面板）是 Horizon OS 的 2D 面板声明，手机上不起作用；
+- iOS：`main.m` 入口、C 头文件 `rustflows.h` 和 XcodeGen 工程模板 `project.yml.in`。
 
 签名、权限声明和 ReplayKit 广播扩展随对应平台功能加入。
 
@@ -243,7 +247,8 @@ App 外壳只负责打包和调用库入口，不包含产品逻辑。外壳源�
 | Windows | `rustflows-<版本>-windows-x86_64.exe` | Windows 主机用 MSVC；其他主机用 zig 链接 windows-gnu |
 | Linux 桌面 | `rustflows-<版本>-linux-x86_64`（glibc ≥ 2.28） | Linux x86_64 主机用系统链接器；其他主机用 zig |
 | Linux 无图形 | `rustflows-headless-<版本>-linux-x86_64-musl`（静态） | Rust 自带的 rust-lld，不需要外部工具 |
-| Android | `rustflows-<版本>-android.apk`（arm64-v8a、x86_64） | NDK clang；javac、d8、aapt2、zipalign、apksigner |
+| Android | `rustflows-<版本>-android.apk`（arm64-v8a、x86_64） | NDK clang（含依赖中的 C 代码）；aapt2、zipalign、apksigner |
+| Meta Quest | `rustflows-<版本>-quest.apk`（arm64-v8a） | 同 Android |
 | iOS | `ios/RustFlows.xcframework`（真机 arm64；模拟器 arm64 + x86_64）及外壳源码 | 静态库 + lipo |
 
 工具说明：
@@ -266,9 +271,14 @@ App 外壳只负责打包和调用库入口，不包含产品逻辑。外壳源�
 
 | 部分 | 状态 |
 |---|---|
-| rf-proto、rf-input、rf-core | 纯逻辑与测试已实现：分帧、能力、版本协商、HID、按键账本、输入路由、看门狗、会话状态机 |
-| rf-platform、rustflows、xtask | 单一程序、平台选择、编译预设、不变量检查、设备自检、移动端 C ABI / JNI 入口和全平台打包已实现 |
-| 其余 crate、全部 rf-sys-* 平台后端 | 尚未实现：采集、注入、编解码、网络、UI 都没有，控制端、被控端和服务器角色启动时报告“尚未实现” |
+| rf-proto、rf-input、rf-core、rf-kvm | 纯逻辑与测试已实现：分帧、能力、版本协商、HID、按键账本、输入路由、看门狗、会话状态机、多显示器拓扑与越边 |
+| rf-platform、rustflows、xtask | 单一程序、平台选择与运行时设备识别（含 Horizon OS）、编译预设、不变量检查、自检、移动端入口和全平台打包已实现 |
+| rf-plugin、rf-ui-core、rf-ui | 静态插件宿主与统一 UI（winit + wgpu + glyphon）已实现：侧栏/标签栏导航、设备卡片、通知、设置、终端网格、屏幕排列、深色模式、离屏截图 |
+| rf-link | TLS 1.3 设备连接、公钥指纹固定、首次连接的 6 位验证码（导出密钥 + 承诺交换）、带优先级的逻辑通道已实现 |
+| rf-git-provider、rf-personal | 个人模式已实现：复用本机 git/gh 登录，私有仓库设备目录，同账号设备免确认互控（§8.2.1）；未用真实 GitHub/Gitee 账号联调 |
+| 软件 KVM（rf-plugin-kvm、rf-sys-mac） | macOS 全局捕获与注入、多屏排列与吸附、按显示器注入已实现，经真实 TLS 与模拟平台的端到端测试；其他平台的捕获与注入尚未实现 |
+| SSH 终端（rf-plugin-terminal、rf-ssh、rf-terminal） | 桌面平台通过系统 OpenSSH 与 PTY 实现，已对真实 sshd 测试；移动端需要内置 SSH，尚未实现 |
+| 远程桌面、编解码、P2P/Relay、传输、音频、Windows/Linux/Android/iOS 平台后端 | 尚未实现 |
 | 全平台产物 | 2026-11-22 在 Intel Mac（macOS 15.8.1）上用 `cargo xtask dist` 生成了全部六类产物，验证情况见下表 |
 
 | 产物 | 验证方式 | 是否在目标系统上运行过 |
@@ -340,6 +350,7 @@ GPUI 仅可作为 `rf-ui` 的底层适配实现进行评估。若使用项目维
 | Linux Wayland | ScreenCast Portal、PipeWire | RemoteDesktop/InputCapture Portal、libei | VA-API、DMA-BUF、Vulkan/wgpu |
 | Linux X11 | XShm、XDamage | XTest、XInput2 | VA-API 或软件路径 |
 | Android | MediaProjection（每次会话由用户确认，需前台服务） | 注入：无障碍服务手势（`AccessibilityService.dispatchGesture`），不能注入物理键；捕获：应用内触摸、外接键盘与鼠标事件 | MediaCodec、AHardwareBuffer、Vulkan/GLES |
+| Meta Quest（Horizon OS） | MediaProjection：整个视野或单个面板 | 注入：系统不提供；捕获：面板内手柄射线与捏合（标准触摸/指针事件）、蓝牙键盘与鼠标 | MediaCodec、Vulkan；沉浸模式经 OpenXR |
 | iOS / iPadOS | ReplayKit 广播上传扩展（整屏共享，扩展进程内存受限） | 注入：系统不提供，只能被观看；捕获：UIKit 触摸、硬件键盘与指针事件 | VideoToolbox、CVPixelBuffer、IOSurface、Metal |
 
 各平台能承担的角色由操作系统决定（`rf-platform::OsLimits`）：
@@ -348,6 +359,7 @@ GPUI 仅可作为 `rf-ui` 的底层适配实现进行评估。若使用项目维
 |---|---|---|---|---|---|
 | macOS、Windows、Linux | 支持 | 支持（键盘与指针） | 源端与目标端 | 支持 | 支持 |
 | Android | 支持 | 观看 + 触摸手势 | 只作目标端（指针转手势） | 支持 | 不支持 |
+| Meta Quest（Horizon OS） | 支持（2D 面板与沉浸模式） | 只能被观看 | 不支持全局键鼠；远端屏幕作为虚拟显示器参与排列 | 支持 | 不支持 |
 | iOS / iPadOS | 支持 | 只能被观看 | 不支持 | 支持 | 不支持 |
 
 Android 和 iOS 的这些限制来自系统政策和公开资料，尚未在本项目中逐项验证。它们是操作系统约束，不是产品非目标。同一程序在移动平台上自动收窄被控端的能力上限，例如 iOS 被控端永远不能授予 `input`（`Os::agent_capability_ceiling`）。
@@ -387,6 +399,16 @@ Android 和 iOS 的这些限制来自系统政策和公开资料，尚未在本�
 3. DATAGRAM/RTP 类承载，包含分包、FEC、NACK、抖动缓冲和选择性重传。
 
 所有策略共享采集前跳帧、有界编码队列、解码后最新帧呈现和延迟导向码控。切换承载策略不修改设备认证或会话权限。
+
+### 5.6 头显（Meta Quest / Horizon OS）
+
+Horizon OS 基于 Android，Quest 与 Android 手机共用同一个安装包和同一个程序：
+
+- **识别**：`rf-sys-android` 读取系统属性（厂商 Oculus/Meta、型号 Quest 3 等），`rf-platform::device_profile()` 报告 “Meta Horizon OS” 与头显外形；设备目录中显示为头显，名称使用型号（例如 “Meta Quest 3”）。
+- **2D 面板模式**：应用作为普通 Android 应用运行在面板中（默认 1024×640dp，可调整大小），统一 UI 使用宽屏布局。手柄射线、手部捏合与鼠标以标准触摸/指针事件到达；B/Y 键为返回；输入框获得焦点时弹出系统键盘；蓝牙键盘与鼠标作用于有焦点的面板。控件整体放大 1.25 倍，接近 Meta 建议的 48dp 点击目标。
+- **能力边界**：系统不允许应用捕获或注入全局键鼠，因此头显不能作为软件 KVM 的源端或目标端，也不监听被控连接；被控时只能被观看（MediaProjection 可共享整个视野或单个面板）。这些是系统约束，界面会说明原因，不显示无法使用的操作。
+- **沉浸模式**：通过 OpenXR（Vulkan）把远程桌面的每个远端显示器渲染为空间中的独立虚拟屏幕，可以任意摆放和缩放，支持透视（passthrough）。虚拟屏幕与 §6.3 的统一桌面拓扑共用同一套排列模型：用户在头显中摆放的屏幕即是拓扑中的显示器，键盘与鼠标（蓝牙或经 KVM 转发）在虚拟屏幕之间越边移动。多个远端设备、多块显示器同时显示时遵循 §5.4 的宫格质量分级与解码会话上限。
+- **打包**：`cargo xtask dist quest` 生成只含 arm64-v8a 的 `rustflows-<版本>-quest.apk`；清单声明 `com.oculus.supportedDevices` 与面板尺寸。用 `adb install` 或 Meta 的 `metavr app install` 在开发者模式的设备上安装。
 
 ## 6. 软件 KVM 与输入系统
 

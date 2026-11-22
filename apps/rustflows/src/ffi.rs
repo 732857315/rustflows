@@ -14,7 +14,12 @@
 pub fn android_main(app: rf_ui::AndroidApp) {
     // NativeActivity 没有可显示错误的地方；装配或运行失败时结束 Activity。
     if let Ok(host) = crate::host() {
-        let _ = rf_ui::run_android(app, Box::new(host));
+        // 头显上用手柄射线或捏合点击：控件放大到接近 Meta 建议的 48dp 点击目标。
+        let zoom = match rf_platform::device_profile().form {
+            rf_platform::FormFactor::Headset => 1.25,
+            _ => 1.0,
+        };
+        let _ = rf_ui::run_android(app, Box::new(host), zoom);
     }
 }
 
