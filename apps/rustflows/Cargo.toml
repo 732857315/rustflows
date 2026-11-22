@@ -46,7 +46,7 @@ plugin-diagnostics = ["dep:rf-plugin-diagnostics"]
 # 远程桌面。
 plugin-desktop = ["dep:rf-plugin-desktop"]
 # 软件 KVM（不支持 iOS）。
-plugin-kvm = ["dep:rf-plugin-kvm"]
+plugin-kvm = ["dep:rf-plugin-kvm", "dep:rf-personal"]
 # SSH 终端。
 plugin-terminal = ["dep:rf-plugin-terminal"]
 # 剪贴板与文件。
@@ -64,6 +64,7 @@ rf-plugin-audio = { workspace = true, optional = true }
 rf-plugin-desktop = { workspace = true, optional = true }
 rf-plugin-diagnostics = { workspace = true, optional = true }
 rf-plugin-kvm = { workspace = true, optional = true }
+rf-personal = { workspace = true, optional = true }
 rf-plugin-terminal = { workspace = true, optional = true }
 rf-plugin-transfer = { workspace = true, optional = true }
 

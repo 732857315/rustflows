@@ -7,12 +7,12 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
-if-addrs.workspace = true
 prost.workspace = true
 rf-core.workspace = true
 rf-input.workspace = true
 rf-kvm.workspace = true
 rf-link.workspace = true
+rf-personal.workspace = true
 rf-platform.workspace = true
 rf-plugin.workspace = true
 rf-proto.workspace = true

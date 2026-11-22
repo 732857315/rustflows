@@ -19,8 +19,10 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::Duration;
 
 use rf_link::{Fingerprint, Identity, Link, LinkError};
+use rf_personal::{DeviceRecord, Personal, lan_addresses};
 use rf_platform::{CaptureVerdict, InputCapture, Os, Permission, PermissionState, PlatformBackend};
 use rf_plugin::{
     ActionId, Badge, Capability, CapabilitySet, FieldId, Manifest, Maturity, PageId, PageSpec,
@@ -71,6 +73,21 @@ pub const CONNECT: ActionId = ActionId("connect");
 pub const DISCONNECT: ActionId = ActionId("disconnect");
 /// 对方身份变化后，重新核对验证码连接。
 pub const REVERIFY: ActionId = ActionId("reverify");
+/// 允许 / 不允许我的其他设备直接控制本机。
+pub const TOGGLE_AUTO: ActionId = ActionId("auto-accept");
+/// 连接“我的设备”中的第 i 台。
+pub const CONNECT_DEVICE: [ActionId; 8] = [
+    ActionId("device-0"),
+    ActionId("device-1"),
+    ActionId("device-2"),
+    ActionId("device-3"),
+    ActionId("device-4"),
+    ActionId("device-5"),
+    ActionId("device-6"),
+    ActionId("device-7"),
+];
+/// 定期同步账号中的设备目录。
+const ACCOUNT_SYNC: Duration = Duration::from_secs(5 * 60);
 const MAX_FIELD: usize = 256;
 
 /// 控制期间检查本机显示器变化的间隔（毫秒）。
@@ -95,6 +112,12 @@ struct KvmPlugin {
     core: Option<Arc<Mutex<ControllerCore>>>,
     capture: Option<Box<dyn InputCapture>>,
     ctl_message: Option<String>,
+    /// 账号中的本人设备（同一 GitHub/Gitee 账号）。
+    personal: Option<Personal>,
+    /// 用户关闭了“允许其他设备连接本机”。
+    share_off: bool,
+    /// 启动后在第一次定时驱动时开始监听（此时界面已经设置好唤醒器）。
+    auto_share: bool,
 }
 
 /// 正在建立的连接。
@@ -120,9 +143,18 @@ fn normalize_addr(input: &str) -> Option<String> {
     Some(addr.to_owned())
 }
 
-/// 创建插件。设备身份保存在 `data_dir/identity` 下。
-pub fn plugin(data_dir: PathBuf) -> Box<dyn Plugin> {
+fn share_off_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("kvm").join("share-off")
+}
+
+/// 创建插件。设备身份保存在 `data_dir/identity` 下。`personal` 为本人设备目录：
+/// 同一 GitHub/Gitee 账号的设备之间不需要验证码或确认即可直接控制。
+pub fn plugin(data_dir: PathBuf, personal: Option<Personal>) -> Box<dyn Plugin> {
+    let share_off = share_off_path(&data_dir).exists();
     Box::new(KvmPlugin {
+        personal,
+        share_off,
+        auto_share: !share_off,
         data_dir: data_dir.clone(),
         identity: None,
         identity_error: None,
@@ -141,25 +173,38 @@ pub fn plugin(data_dir: PathBuf) -> Box<dyn Plugin> {
     })
 }
 
-/// 本机可供对方输入的地址：局域网私有地址优先，其次是其他可路由地址（例如组网 VPN）。
-/// 排除回环、链路本地和代理软件常用的 198.18.0.0/15 虚拟网卡地址。
-fn lan_ips() -> Vec<String> {
-    let mut v4: Vec<std::net::Ipv4Addr> = if_addrs::get_if_addrs()
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|i| match i.ip() {
-            std::net::IpAddr::V4(ip) => Some(ip),
-            std::net::IpAddr::V6(_) => None,
-        })
-        .filter(|ip| {
-            let o = ip.octets();
-            let proxy_tun = o[0] == 198 && (o[1] & 0xFE) == 18;
-            !(ip.is_loopback() || ip.is_link_local() || ip.is_unspecified() || proxy_tun)
-        })
-        .collect();
-    v4.sort_by_key(|ip| (!ip.is_private(), *ip));
-    v4.dedup();
-    v4.into_iter().take(3).map(|ip| ip.to_string()).collect()
+/// 本人的其他设备请求控制本机：本机允许时直接同意，不弹出确认。返回是否已直接同意。
+/// 对方还不在本机缓存的目录中时先同步一次（可能是刚登录的新设备），期间照常显示确认请求。
+fn accept_own_device(
+    agent: &mut Agent,
+    personal: &Personal,
+    platform: &dyn PlatformBackend,
+) -> bool {
+    let Some(fp) = agent
+        .conn
+        .as_ref()
+        .filter(|c| c.prompt.is_some())
+        .map(|c| c.peer_fingerprint())
+    else {
+        return false;
+    };
+    match personal.auto_accept(fp) {
+        Some(device) => {
+            if let Some(conn) = &mut agent.conn {
+                conn.trusted = Some(device.name);
+            }
+            // 不需要用户处理，不打断当前操作。
+            let _ = agent.take_attention();
+            agent.decide(true, platform);
+            true
+        }
+        None => {
+            if personal.same_account(fp).is_none() {
+                personal.sync_if_stale(Duration::from_secs(20));
+            }
+            false
+        }
+    }
 }
 
 fn platform() -> impl PlatformBackend {
@@ -236,6 +281,100 @@ impl KvmPlugin {
         }
     }
 
+    /// 开始允许其他设备连接本机。默认端口被占用时（例如同一台机器上的第二个实例）改用随机端口，
+    /// 端口通过账号设备目录告知本人的其他设备。
+    fn start_sharing(&mut self) {
+        let Some(id) = self.identity() else {
+            return;
+        };
+        self.agent.start(&id, self.waker.clone(), DEFAULT_PORT);
+        if self.agent.listening().is_none() {
+            self.agent.message = None;
+            self.agent.start(&id, self.waker.clone(), 0);
+        }
+        if let Some(addr) = self.agent.listening() {
+            if let Some(p) = &self.personal {
+                p.set_service("kvm", Some(addr.port()));
+            }
+            if self.share_off {
+                self.share_off = false;
+                let _ = std::fs::remove_file(share_off_path(&self.data_dir));
+            }
+        }
+    }
+
+    fn stop_sharing(&mut self) {
+        self.agent.stop();
+        if let Some(p) = &self.personal {
+            p.set_service("kvm", None);
+        }
+        self.share_off = true;
+        let path = share_off_path(&self.data_dir);
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::write(path, b"");
+    }
+
+    /// 我的其他设备中正在提供键鼠共享的。
+    fn my_devices(&self) -> Vec<DeviceRecord> {
+        self.personal
+            .as_ref()
+            .map(|p| p.view().devices)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|d| d.services.contains_key("kvm") && !d.addrs.is_empty())
+            .take(CONNECT_DEVICE.len())
+            .collect()
+    }
+
+    /// 连接我的某台设备：按账号中的公钥指纹核对身份，不需要验证码；依次尝试它的各个地址。
+    fn connect_device(&mut self, index: usize) {
+        if self.core.is_some() || self.connecting.is_some() {
+            return;
+        }
+        let Some(device) = self.my_devices().into_iter().nth(index) else {
+            return;
+        };
+        let (Some(identity), Ok(fp)) = (self.identity(), Fingerprint::parse(&device.fingerprint))
+        else {
+            return;
+        };
+        let port = device.services.get("kvm").copied().unwrap_or(DEFAULT_PORT);
+        let targets: Vec<String> = device
+            .addrs
+            .iter()
+            .filter_map(|a| normalize_addr(&format!("{a}:{port}")))
+            .collect();
+        let (tx, rx) = mpsc::channel();
+        let waker = self.waker.clone();
+        let spawned = thread::Builder::new()
+            .name("rf-kvm-connect".to_owned())
+            .spawn(move || {
+                let mut result = Err(LinkError::Closed);
+                for t in &targets {
+                    result = rf_link::connect(t, &identity, Some(fp), waker.clone());
+                    if result.is_ok() {
+                        break;
+                    }
+                }
+                let _ = tx.send(result);
+                if let Some(w) = waker {
+                    w();
+                }
+            });
+        match spawned {
+            Ok(_) => {
+                self.connecting = Some(Connecting {
+                    rx,
+                    addr: String::new(),
+                });
+                self.ctl_message = None;
+            }
+            Err(e) => self.ctl_message = Some(e.to_string()),
+        }
+    }
+
     /// 先停止全局捕获（不能持有控制端锁），再断开。
     fn disconnect(&mut self) {
         self.capture = None;
@@ -251,7 +390,7 @@ impl KvmPlugin {
         if let Some(pending) = &self.connecting {
             match pending.rx.try_recv() {
                 Ok(Ok(link)) => {
-                    self.session_addr = Some(pending.addr.clone());
+                    self.session_addr = Some(pending.addr.clone()).filter(|a| !a.is_empty());
                     self.connecting = None;
                     let local = local_screens(&platform());
                     let saved = load_layout(&layout_path(&self.data_dir, link.peer_fingerprint()));
@@ -269,6 +408,11 @@ impl KvmPlugin {
                         }
                         _ => self.ctl_message = Some("无法获取本机显示器".to_owned()),
                     }
+                }
+                Ok(Err(LinkError::FingerprintMismatch)) if pending.addr.is_empty() => {
+                    self.connecting = None;
+                    self.ctl_message =
+                        Some("该地址上现在是另一台设备，请等它的网络信息更新后再试".to_owned());
                 }
                 Ok(Err(LinkError::FingerprintMismatch)) => {
                     self.mismatch = Some(pending.addr.clone());
@@ -348,11 +492,63 @@ impl KvmPlugin {
         view
     }
 
+    /// 账号：使用本机已有的 GitHub/Gitee 登录识别本人的设备。
+    fn account_view(&self, mut view: View) -> View {
+        let Some(personal) = &self.personal else {
+            return view;
+        };
+        let v = personal.view();
+        if !v.enabled {
+            return view;
+        }
+        view = view.section("我的设备");
+        if v.accounts.is_empty() {
+            let text = if v.synced {
+                "本机没有登录 GitHub 或 Gitee。登录后（例如用 git 或 gh 登录），同一账号的设备之间可以直接控制，不需要验证码。"
+            } else {
+                "正在通过本机的 GitHub / Gitee 登录识别你的设备…"
+            };
+            view = view.summary(Badge::new("账号", Tone::Neutral), text);
+        } else {
+            let names: Vec<String> = v
+                .accounts
+                .iter()
+                .map(|a| format!("{} {}", a.provider.label(), a.login))
+                .collect();
+            view = view.summary(
+                Badge::new("账号", Tone::Positive),
+                format!("{}：同一账号的设备自动互相识别", names.join("、")),
+            );
+            let (state, label) = if v.auto_accept {
+                ("允许你的其他设备直接控制本机", "关闭")
+            } else {
+                ("你的其他设备控制本机前也需要你在这里同意", "改为直接允许")
+            };
+            view = view
+                .summary(
+                    Badge::new(
+                        if v.auto_accept {
+                            "已开启"
+                        } else {
+                            "已关闭"
+                        },
+                        Tone::Neutral,
+                    ),
+                    state,
+                )
+                .button(label, TOGGLE_AUTO, false);
+        }
+        if let Some(e) = &v.error {
+            view = view.summary(Badge::new("同步", Tone::Negative), e.clone());
+        }
+        view
+    }
+
     fn agent_view(&self, mut view: View) -> View {
         view = view.section("允许其他设备控制本机");
         match self.agent.listening() {
             Some(addr) => {
-                let ips = lan_ips();
+                let ips = lan_addresses();
                 let ip = match ips.as_slice() {
                     [] => "本机 IP".to_owned(),
                     [one] => one.clone(),
@@ -362,11 +558,18 @@ impl KvmPlugin {
                     DEFAULT_PORT => String::new(),
                     p => format!("，端口 {p}"),
                 };
+                let own = self.personal.as_ref().is_some_and(|p| {
+                    let v = p.view();
+                    v.enabled && v.auto_accept && !v.accounts.is_empty()
+                });
+                let rule = if own {
+                    "你的设备可以直接控制本机；其他设备需要你在这里核对验证码并同意。"
+                } else {
+                    "每个连接都需要你在这里核对验证码并同意。"
+                };
                 view = view.summary(
                     Badge::new("已开启", Tone::Positive),
-                    format!(
-                        "对方输入 {ip}{port} 即可连接。每个连接都需要你在这里核对验证码并同意。"
-                    ),
+                    format!("其他设备输入 {ip}{port} 即可连接。{rule}"),
                 );
                 if let Some(conn) = &self.agent.conn {
                     if conn.prompt.is_some() {
@@ -382,12 +585,15 @@ impl KvmPlugin {
                             .button("允许", ALLOW, true)
                             .button("拒绝", DENY, false);
                     } else if conn.active {
+                        let who = match &conn.trusted {
+                            Some(name) => format!("你的设备「{name}」"),
+                            None => conn.remote(),
+                        };
                         view = view
                             .summary(
                                 Badge::new("被控中", Tone::Accent),
                                 format!(
-                                    "{} 正在控制本机键鼠，已注入 {} 个事件。",
-                                    conn.remote(),
+                                    "{who} 正在控制本机键鼠，已注入 {} 个事件。",
                                     conn.injected
                                 ),
                             )
@@ -402,7 +608,7 @@ impl KvmPlugin {
                 view = view
                     .summary(
                         Badge::new("未开启", Tone::Neutral),
-                        "开启后，其他设备可以请求控制本机键鼠；每次请求都需要你在这里同意。",
+                        "开启后，你的其他设备可以直接控制本机；其他人的设备需要你在这里同意。",
                     )
                     .button("开启", START_SHARE, true);
             }
@@ -470,6 +676,15 @@ impl KvmPlugin {
                 view = view.summary(Badge::new("连接中", Tone::Neutral), "正在建立加密连接…");
             }
             None => {
+                for (i, d) in self.my_devices().iter().enumerate() {
+                    let addr = d.addrs.first().cloned().unwrap_or_default();
+                    view = view
+                        .summary(
+                            Badge::new(d.os.clone(), Tone::Accent),
+                            format!("{} · {addr}", d.name),
+                        )
+                        .button(format!("控制 {}", d.name), CONNECT_DEVICE[i], true);
+                }
                 view = view
                     .field(
                         ADDR,
@@ -478,7 +693,7 @@ impl KvmPlugin {
                         "对方的 IP，例如 192.168.1.20",
                         Some(CONNECT),
                     )
-                    .button("连接", CONNECT, true);
+                    .button("连接", CONNECT, self.my_devices().is_empty());
                 if let Some(addr) = &self.mismatch {
                     view = view
                         .summary(
@@ -520,12 +735,13 @@ impl Plugin for KvmPlugin {
 
     fn view(&mut self, _page: PageId) -> View {
         let mut view = View::new().text(
-            "一套键盘鼠标控制多台电脑：鼠标移出屏幕边缘即切换到另一台设备。连接经 TLS 1.3 加密；第一次连接时两边核对验证码，被控端每次都需要本机同意。",
+            "一套键盘鼠标控制多台电脑：鼠标移出屏幕边缘即切换到另一台设备。同一 GitHub/Gitee 账号的设备之间直接控制；其他设备只需输入 IP，第一次连接时核对验证码。",
         );
         if let (None, Some(e)) = (&self.identity, &self.identity_error) {
             return view.summary(Badge::new("身份错误", Tone::Negative), e.clone());
         }
         view = self.permission_note(view);
+        view = self.account_view(view);
         view = self.agent_view(view);
         self.controller_view(view)
     }
@@ -533,12 +749,13 @@ impl Plugin for KvmPlugin {
     fn act(&mut self, _page: PageId, action: ActionId) {
         let p = platform();
         match action {
-            START_SHARE => {
-                if let Some(id) = self.identity() {
-                    self.agent.start(&id, self.waker.clone(), DEFAULT_PORT);
+            START_SHARE => self.start_sharing(),
+            STOP_SHARE => self.stop_sharing(),
+            TOGGLE_AUTO => {
+                if let Some(p) = &self.personal {
+                    p.set_auto_accept(!p.view().auto_accept);
                 }
             }
-            STOP_SHARE => self.agent.stop(),
             ALLOW => {
                 if let Some(fp) = self.agent.conn.as_ref().map(|c| c.peer_fingerprint())
                     && let Err(e) = self.allowed.insert(fp)
@@ -552,7 +769,11 @@ impl Plugin for KvmPlugin {
             CONNECT => self.connect(false),
             REVERIFY => self.connect(true),
             DISCONNECT => self.disconnect(),
-            _ => {}
+            other => {
+                if let Some(i) = CONNECT_DEVICE.iter().position(|a| *a == other) {
+                    self.connect_device(i);
+                }
+            }
         }
     }
 
@@ -565,11 +786,23 @@ impl Plugin for KvmPlugin {
     }
 
     fn tick(&mut self, now_ms: u64) {
+        if std::mem::take(&mut self.auto_share) {
+            self.start_sharing();
+        }
+        if let Some(p) = &self.personal {
+            p.sync_if_stale(ACCOUNT_SYNC);
+        }
         self.agent.tick(&platform());
+        if let Some(p) = &self.personal {
+            accept_own_device(&mut self.agent, p, &platform());
+        }
         self.controller_tick(now_ms);
     }
 
     fn set_waker(&mut self, waker: Waker) {
+        if let Some(p) = &self.personal {
+            p.set_waker(waker.clone());
+        }
         self.waker = Some(waker);
     }
 
@@ -788,6 +1021,102 @@ mod tests {
 
     fn injected(mock: &Mock) -> Vec<Injected> {
         mock.injected.lock().unwrap().clone()
+    }
+
+    fn personal(
+        dir: &std::path::Path,
+        hub: &rf_personal::memory::MemoryHub,
+        logged_in: bool,
+    ) -> Personal {
+        let hub = hub.clone();
+        Personal::with_backend(
+            dir,
+            "macOS",
+            Box::new(move |p| {
+                (logged_in && p == rf_personal::AccountProvider::GitHub).then(|| "alice".to_owned())
+            }),
+            Box::new(move |_, token| hub.repo(token)),
+        )
+    }
+
+    fn synced(p: &Personal) {
+        p.sync();
+        std::thread::sleep(Duration::from_millis(30));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while p.view().busy && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn connect_to(agent: &Agent, dir: &std::path::Path, mock: &Mock) -> ControllerCore {
+        let id = Identity::load_or_create(&dir.join("identity")).unwrap();
+        let port = agent.listening().unwrap().port();
+        let link = rf_link::connect(&format!("127.0.0.1:{port}"), &id, None, None).unwrap();
+        ControllerCore::new(Arc::new(link), local_screens(mock), id.fingerprint(), None).unwrap()
+    }
+
+    /// 同一账号的设备直接获得控制权；账号外的设备仍需本机同意；本机可以关闭直接控制。
+    #[test]
+    fn own_devices_are_accepted_directly_and_others_still_asked() {
+        let base = std::env::temp_dir().join(format!("rf-kvm-own-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let hub = rf_personal::memory::MemoryHub::default();
+        let (da, db, dc) = (base.join("a"), base.join("b"), base.join("c"));
+        let a = personal(&da, &hub, true);
+        let b = personal(&db, &hub, true);
+        let _c = personal(&dc, &hub, false);
+        synced(&a);
+        synced(&b);
+        synced(&a);
+
+        let mock = Mock::default();
+        let mut agent = Agent::default();
+        let a_id = Identity::load_or_create(&da.join("identity")).unwrap();
+        agent.start(&a_id, None, 0);
+
+        // 本人的设备：没有确认请求，直接进入控制。
+        let mut core = connect_to(&agent, &db, &mock);
+        assert!(pump(&mut agent, &mut core, &mock, |a, _| a
+            .conn
+            .as_ref()
+            .is_some_and(|c| c.prompt.is_some())));
+        assert!(accept_own_device(&mut agent, &a, &mock));
+        assert!(!agent.take_attention(), "直接允许时不应打断用户");
+        assert!(
+            pump(&mut agent, &mut core, &mock, |_, c| c.active),
+            "本人设备应直接获得控制"
+        );
+        assert_eq!(
+            agent.conn.as_ref().and_then(|c| c.trusted.clone()),
+            Some(b.me().name)
+        );
+        core.disconnect(&mock);
+        assert!(pump(&mut agent, &mut core, &mock, |a, _| a.conn.is_none()));
+
+        // 账号外的设备：仍然需要确认。
+        let mut stranger = connect_to(&agent, &dc, &mock);
+        assert!(pump(&mut agent, &mut stranger, &mock, |a, _| a
+            .conn
+            .as_ref()
+            .is_some_and(|c| c.prompt.is_some())));
+        assert!(!accept_own_device(&mut agent, &a, &mock));
+        assert!(agent.conn.as_ref().is_some_and(|c| c.prompt.is_some()));
+        assert!(!stranger.active);
+        agent.decide(false, &mock);
+        assert!(pump(&mut agent, &mut stranger, &mock, |a, _| a
+            .conn
+            .is_none()));
+
+        // 本机关闭直接控制后，本人的设备也需要确认。
+        a.set_auto_accept(false);
+        let mut core = connect_to(&agent, &db, &mock);
+        assert!(pump(&mut agent, &mut core, &mock, |a, _| a
+            .conn
+            .as_ref()
+            .is_some_and(|c| c.prompt.is_some())));
+        assert!(!accept_own_device(&mut agent, &a, &mock));
+        agent.stop();
+        let _ = std::fs::remove_dir_all(base);
     }
 
     /// 被控端与控制端经真实的 TLS 连接通信，平台层为模拟对象。

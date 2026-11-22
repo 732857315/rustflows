@@ -12,6 +12,7 @@ publish = false
 # 外部依赖：固定到小版本，Cargo.lock 提交进仓库（README §15）。
 bytes = "1.12"
 if-addrs = "0.15"
+base64 = "0.23"
 gethostname = "1.1"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
@@ -51,6 +52,8 @@ rf-ui-core = { path = "crates/rf-ui-core" }
 rf-ui = { path = "crates/rf-ui" }
 rf-plugin = { path = "crates/rf-plugin" }
 rf-link = { path = "crates/rf-link" }
+rf-git-provider = { path = "crates/rf-git-provider" }
+rf-personal = { path = "crates/rf-personal" }
 
 # 插件：由 rustflows 的 plugin-* feature 选择。
 rf-plugin-audio = { path = "plugins/rf-plugin-audio" }

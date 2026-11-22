@@ -100,7 +100,8 @@ pub fn host() -> Result<Host, HostError> {
     }
     #[cfg(feature = "plugin-kvm")]
     {
-        builder = builder.plugin(rf_plugin_kvm::plugin(data_dir()));
+        let personal = rf_personal::Personal::open(&data_dir(), Os::current().name());
+        builder = builder.plugin(rf_plugin_kvm::plugin(data_dir(), Some(personal)));
     }
     #[cfg(feature = "plugin-terminal")]
     {

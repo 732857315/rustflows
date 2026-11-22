@@ -54,6 +54,8 @@ pub(crate) struct AgentConn {
     pub(crate) prompt: Option<CapabilitySet>,
     pub(crate) active: bool,
     pub(crate) injected: u64,
+    /// 对方是本账号的设备时为它的名称（已直接允许）。
+    pub(crate) trusted: Option<String>,
     /// 承载断开的原因，用于提示。
     lost: Option<String>,
     /// 本机全部显示器，会话激活后告知控制端，变化时再次告知。
@@ -247,6 +249,7 @@ impl Agent {
                     prompt: None,
                     active: false,
                     injected: 0,
+                    trusted: None,
                     lost: None,
                     displays: Vec::new(),
                     displays_polled: Instant::now(),
