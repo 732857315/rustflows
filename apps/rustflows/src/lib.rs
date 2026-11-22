@@ -2,13 +2,17 @@
 //!
 //! 所有平台共用这一个程序：
 //!
-//! - 控制端、被控端、服务器、命令行入口和 UI 实现是 cargo feature，
+//! - 控制端、被控端、服务器、命令行入口和各功能插件都是 cargo feature，
 //!   各平台的预设组合由 `cargo xtask` 维护；
+//! - 产品功能以插件形式接入（`rf-plugin`），本 crate 负责按 feature 装配插件宿主；
 //! - 平台后端由编译目标自动选择（`rf-platform`）；
 //! - 桌面平台产出可执行文件，Android 产出 cdylib，iOS 产出 staticlib，
 //!   都来自同一个 crate。
 //!
 //! 操作系统不允许的组合在编译期直接报错，而不是运行时才发现。
+
+#[cfg(all(feature = "plugin-kvm", target_os = "ios"))]
+compile_error!("软件 KVM 插件不能用于 iOS：系统不允许全局捕获与注入输入");
 
 #[cfg(all(feature = "server", any(target_os = "android", target_os = "ios")))]
 compile_error!("server 角色不能用于移动平台：移动系统不允许常驻后台服务");
@@ -17,22 +21,107 @@ compile_error!("server 角色不能用于移动平台：移动系统不允许常
 compile_error!("cli 入口不能用于移动平台：移动平台由 App 外壳调用库入口");
 
 #[cfg(all(
-    feature = "controller",
-    not(any(feature = "ui-gpui", feature = "ui-native"))
+    not(feature = "controller"),
+    any(target_os = "android", target_os = "ios")
 ))]
-compile_error!("controller 需要至少一个 UI 实现：ui-gpui 或 ui-native");
+compile_error!("移动平台需要 controller：App 的入口就是统一 UI");
 
 #[cfg(not(any(feature = "controller", feature = "agent", feature = "server")))]
 compile_error!("至少需要启用一个角色：controller、agent 或 server");
 
+#[cfg(any(target_os = "android", target_os = "ios"))]
 pub mod ffi;
-mod selftest;
+#[cfg(feature = "controller")]
+mod ui;
 
 use std::fmt;
 
 use rf_platform::{AgentInput, Os};
 
-pub use selftest::{Check, SelfTestReport, run_selftest};
+pub use rf_plugin::{CommandOutcome, CommandSpec, Host, HostError, Manifest, Maturity};
+#[cfg(feature = "controller")]
+pub use ui::{Snapshot, SnapshotOptions, UiError, ui_snapshot};
+
+/// 程序自身的子命令，插件不能占用。
+pub const RESERVED_COMMANDS: &[&str] = &[
+    "controller",
+    "agent",
+    "server",
+    "info",
+    "snapshot",
+    "help",
+    "--help",
+    "-h",
+    "--version",
+    "-V",
+];
+
+/// 程序数据目录（设备身份等）。可用环境变量 `RUSTFLOWS_DATA_DIR` 指定，
+/// 便于在同一台机器上以不同身份运行多个实例做测试。
+pub fn data_dir() -> std::path::PathBuf {
+    use std::path::PathBuf;
+    if let Some(dir) = std::env::var_os("RUSTFLOWS_DATA_DIR") {
+        return PathBuf::from(dir);
+    }
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    match Os::current() {
+        Os::MacOs | Os::Ios => home
+            .map(|h| h.join("Library/Application Support/RustFlows"))
+            .unwrap_or_else(|| PathBuf::from("RustFlows")),
+        Os::Windows => std::env::var_os("APPDATA")
+            .map(|a| PathBuf::from(a).join("RustFlows"))
+            .unwrap_or_else(|| PathBuf::from("RustFlows")),
+        Os::Linux | Os::Android => std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .or_else(|| home.map(|h| h.join(".config")))
+            .map(|c| c.join("rustflows"))
+            .unwrap_or_else(|| PathBuf::from("rustflows")),
+    }
+}
+
+/// 按编译选项装配插件宿主。
+pub fn host() -> Result<Host, HostError> {
+    let info = build_info()
+        .rows()
+        .into_iter()
+        .map(|(label, value)| (label.to_owned(), value))
+        .collect();
+    #[allow(unused_mut)]
+    let mut builder = Host::builder(
+        "RustFlows",
+        format!("{} · {}", env!("CARGO_PKG_VERSION"), Os::current().name()),
+        Os::current(),
+    )
+    .info(info)
+    .reserved_commands(RESERVED_COMMANDS);
+    #[cfg(feature = "plugin-desktop")]
+    {
+        builder = builder.plugin(rf_plugin_desktop::plugin());
+    }
+    #[cfg(feature = "plugin-kvm")]
+    {
+        builder = builder.plugin(rf_plugin_kvm::plugin(data_dir()));
+    }
+    #[cfg(feature = "plugin-terminal")]
+    {
+        builder = builder.plugin(rf_plugin_terminal::plugin());
+    }
+    #[cfg(feature = "plugin-transfer")]
+    {
+        builder = builder.plugin(rf_plugin_transfer::plugin());
+    }
+    #[cfg(feature = "plugin-audio")]
+    {
+        builder = builder.plugin(rf_plugin_audio::plugin());
+    }
+    #[cfg(feature = "plugin-diagnostics")]
+    {
+        builder = builder.plugin(rf_plugin_diagnostics::plugin());
+    }
+    let mut host = builder.build()?;
+    host.start()?;
+    Ok(host)
+}
 
 /// 程序角色。同一台设备可以同时运行多个角色，被控端始终是独立进程。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,8 +179,8 @@ pub struct BuildInfo {
     pub arch: &'static str,
     /// 已编译的角色。
     pub roles: Vec<Role>,
-    /// 已编译的 UI 实现。
-    pub ui: Vec<&'static str>,
+    /// 是否包含统一 UI。
+    pub ui: bool,
     /// 是否包含命令行入口。
     pub cli: bool,
     /// 平台后端名称。
@@ -102,19 +191,12 @@ pub struct BuildInfo {
 
 /// 当前构建的信息。
 pub fn build_info() -> BuildInfo {
-    let mut ui = Vec::new();
-    if cfg!(feature = "ui-gpui") {
-        ui.push("gpui");
-    }
-    if cfg!(feature = "ui-native") {
-        ui.push("native");
-    }
     BuildInfo {
         version: env!("CARGO_PKG_VERSION"),
         os: Os::current(),
         arch: std::env::consts::ARCH,
         roles: Role::ALL.into_iter().filter(|r| r.compiled()).collect(),
-        ui,
+        ui: cfg!(feature = "controller"),
         cli: cfg!(feature = "cli"),
         backend: rf_platform::backend_name(),
         backend_implemented: rf_platform::backend_implemented(),
@@ -132,37 +214,61 @@ fn join<T: fmt::Display>(items: &[T]) -> String {
         .join(", ")
 }
 
-impl fmt::Display for BuildInfo {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl BuildInfo {
+    /// 键值形式的构建信息。命令行 `info` 与界面“概览”页共用。
+    pub fn rows(&self) -> Vec<(&'static str, String)> {
         let limits = self.os.limits();
         let agent_input = match limits.agent_input {
             AgentInput::KeyboardAndPointer => "键盘和指针",
             AgentInput::GesturesOnly => "仅触摸手势（无障碍接口）",
             AgentInput::None => "系统不允许注入，只能被观看",
         };
-        let yes_no = |b: bool| if b { "是" } else { "否" };
-        writeln!(f, "RustFlows {}", self.version)?;
-        writeln!(f, "目标平台        {} ({})", self.os.name(), self.arch)?;
-        writeln!(
-            f,
-            "平台后端        {}（{}）",
-            self.backend,
-            if self.backend_implemented {
-                "已实现"
-            } else {
-                "未实现"
-            }
-        )?;
-        writeln!(f, "已编译角色      {}", join(&self.roles))?;
-        writeln!(f, "UI 实现         {}", join(&self.ui))?;
-        writeln!(f, "命令行入口      {}", yes_no(self.cli))?;
-        writeln!(f, "被控端输入      {agent_input}")?;
-        write!(f, "全局键鼠捕获    {}", yes_no(limits.global_input_capture))
+        let yes_no = |b: bool| if b { "是" } else { "否" }.to_owned();
+        let backend_state = if self.backend_implemented {
+            "已实现"
+        } else {
+            "未实现"
+        };
+        vec![
+            ("目标平台", format!("{} ({})", self.os.name(), self.arch)),
+            ("平台后端", format!("{}（{backend_state}）", self.backend)),
+            ("已编译角色", join(&self.roles)),
+            (
+                "界面",
+                if self.ui {
+                    "统一 UI（rf-ui：winit + wgpu）".to_owned()
+                } else {
+                    "无".to_owned()
+                },
+            ),
+            ("命令行入口", yes_no(self.cli)),
+            ("被控端输入", agent_input.to_owned()),
+            ("全局键鼠捕获", yes_no(limits.global_input_capture)),
+        ]
+    }
+}
+
+impl fmt::Display for BuildInfo {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "RustFlows {}", self.version)?;
+        for (label, value) in self.rows() {
+            // 按显示宽度对齐：中文字符占 2 列。
+            let shown: usize = label
+                .chars()
+                .map(|c| if c.is_ascii() { 1 } else { 2 })
+                .sum();
+            write!(
+                f,
+                "\n{label}{}{value}",
+                " ".repeat(16usize.saturating_sub(shown))
+            )?;
+        }
+        Ok(())
     }
 }
 
 /// 启动角色失败。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum RunError {
     /// 本构建未包含该角色。
     #[error("此构建未包含 {0} 角色，请换用包含它的编译配置")]
@@ -170,14 +276,24 @@ pub enum RunError {
     /// 角色尚未实现。
     #[error("{0} 角色尚未实现")]
     NotImplemented(Role),
+    /// 界面运行失败。
+    #[error("界面运行失败：{0}")]
+    Ui(String),
+    /// 插件装配失败。
+    #[error("插件装配失败：{0}")]
+    Host(#[from] HostError),
 }
 
-/// 启动一个角色。桌面平台由 `main` 调用，移动平台由 App 外壳通过 FFI 调用。
+/// 启动一个角色。桌面平台由 `main` 调用；移动平台的入口见 `ffi`。
 pub fn run(role: Role) -> Result<(), RunError> {
     if !role.compiled() {
         return Err(RunError::NotCompiled(role));
     }
-    Err(RunError::NotImplemented(role))
+    match role {
+        #[cfg(feature = "controller")]
+        Role::Controller => ui::launch(),
+        _ => Err(RunError::NotImplemented(role)),
+    }
 }
 
 #[cfg(test)]
@@ -197,13 +313,29 @@ mod tests {
         let info = build_info();
         assert_eq!(info.os, Os::current());
         assert_eq!(info.roles.contains(&Role::Agent), cfg!(feature = "agent"));
-        assert_eq!(info.ui.contains(&"gpui"), cfg!(feature = "ui-gpui"));
+        assert_eq!(info.ui, cfg!(feature = "controller"));
         assert!(info.to_string().contains(info.os.name()));
+        assert_eq!(info.rows().len(), 7);
     }
 
     #[test]
+    fn host_assembles_compiled_plugins() {
+        let host = host().unwrap();
+        let ids: Vec<_> = host.manifests().map(|m| m.id).collect();
+        assert_eq!(
+            ids.contains(&"rustflows.diagnostics"),
+            cfg!(feature = "plugin-diagnostics")
+        );
+        assert_eq!(ids.contains(&"rustflows.kvm"), cfg!(feature = "plugin-kvm"));
+        for c in host.commands() {
+            assert!(!RESERVED_COMMANDS.contains(&c.name));
+        }
+    }
+
+    /// 控制端会打开窗口，不在单元测试里启动；其余角色如实报告状态。
+    #[test]
     fn run_reports_honestly() {
-        for r in Role::ALL {
+        for r in [Role::Agent, Role::Server] {
             let expected = if r.compiled() {
                 RunError::NotImplemented(r)
             } else {

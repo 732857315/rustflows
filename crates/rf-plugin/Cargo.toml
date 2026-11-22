@@ -1,0 +1,17 @@
+[package]
+name = "rf-plugin"
+description = "插件接口与插件宿主：功能以插件形式接入同一程序"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+# 插件接口不依赖任何 UI 框架、IO 运行时或平台 FFI。
+[dependencies]
+rf-platform.workspace = true
+rf-proto.workspace = true
+rf-ui-core.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

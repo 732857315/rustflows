@@ -1,8 +1,5 @@
 /*
- * RustFlows C ABI（iOS App 外壳使用）。实现见 apps/rustflows/src/ffi.rs。
- *
- * 所有返回的字符串均为 UTF-8，以 NUL 结尾，必须用 rustflows_string_free 释放；
- * 失败时返回 NULL。
+ * RustFlows iOS 入口（C ABI）。实现见 apps/rustflows/src/ffi.rs。
  */
 #ifndef RUSTFLOWS_H
 #define RUSTFLOWS_H
@@ -11,14 +8,8 @@
 extern "C" {
 #endif
 
-/* 构建信息：平台、架构、已编译角色、平台能力。 */
-char *rustflows_info(void);
-
-/* 在本设备上运行协议核心自检并返回报告。 */
-char *rustflows_selftest(void);
-
-/* 释放上述函数返回的字符串。NULL 被忽略。 */
-void rustflows_string_free(char *s);
+/* 启动统一 UI：创建窗口并运行 UIKit 事件循环。必须在主线程调用，不返回。 */
+void rustflows_ios_main(void);
 
 #ifdef __cplusplus
 }

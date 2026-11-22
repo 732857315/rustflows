@@ -1,3 +1,10 @@
-//! 全局捕获、桌面拓扑和越边状态机
-//!
-//! 职责与边界见 README §6.3。本 crate 尚未实现。
+mod engine;
+mod topology;
+
+pub use engine::{ActiveTarget, CrossingPolicy, KvmEngine, KvmOutput, LocalAction};
+pub use rf_input::DisplayId;
+pub use rf_proto::DeviceId;
+pub use topology::{
+    Crossing, DesktopTopology, DisplayInfo, DisplayScale, Edge, EdgeOutcome, Epoch, GeometryError,
+    LogicalPoint, LogicalRect, NormalizedPoint, Rotation, TopologyEpochs, TopologyError,
+};

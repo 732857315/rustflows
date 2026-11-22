@@ -33,6 +33,18 @@ pub struct Hello {
     /// 请求的能力位图（见 `CapabilitySet`）。
     #[prost(uint64, tag = "4")]
     pub requested_capabilities: u64,
+    /// 控制端本地会话标识。
+    #[prost(uint64, tag = "5")]
+    pub session_id: u64,
+    /// 控制端共享 DeviceId 的原始字节。
+    #[prost(bytes = "vec", tag = "6")]
+    pub controller_device: Vec<u8>,
+    /// 可选帐号标识；空表示纯本地配对。
+    #[prost(bytes = "vec", tag = "7")]
+    pub account: Vec<u8>,
+    /// 不可变密码 profile 标识，按本地偏好排序。
+    #[prost(string, repeated, tag = "8")]
+    pub crypto_profiles: Vec<String>,
 }
 
 /// 被控端对 Hello 的回复：协商结果。之后进入同意等待。
@@ -44,6 +56,12 @@ pub struct HelloReply {
     /// 双方都支持的特性。
     #[prost(string, repeated, tag = "2")]
     pub accepted_features: Vec<String>,
+    /// 被控端共享 DeviceId 的原始字节。
+    #[prost(bytes = "vec", tag = "3")]
+    pub agent_device: Vec<u8>,
+    /// 从 Hello.crypto_profiles 中选择的标准 profile。
+    #[prost(string, tag = "4")]
+    pub selected_crypto_profile: String,
 }
 
 /// 被控端用户同意后实际授予的能力。只有收到这条消息后会话才激活。
@@ -125,7 +143,7 @@ pub struct InputReset {
 #[derive(Clone, PartialEq, Eq, Message)]
 pub struct ControlMessage {
     /// 消息体。
-    #[prost(oneof = "control_message::Body", tags = "1, 2, 3, 4, 5")]
+    #[prost(oneof = "control_message::Body", tags = "1, 2, 3, 4, 5, 6, 7")]
     pub body: Option<control_message::Body>,
 }
 
@@ -151,6 +169,12 @@ pub mod control_message {
         /// 见 [`super::InputReset`]。
         #[prost(message, tag = "5")]
         InputReset(super::InputReset),
+        /// 多设备、多显示器拓扑更新。
+        #[prost(message, tag = "6")]
+        Topology(super::super::media::TopologyUpdate),
+        /// 帐号、设备注册、策略和撤销消息。
+        #[prost(message, tag = "7")]
+        Account(super::super::account::AccountMessage),
     }
 }
 

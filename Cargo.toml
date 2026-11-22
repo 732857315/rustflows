@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/*", "apps/*", "xtask"]
+members = ["crates/*", "plugins/*", "apps/*", "xtask"]
 
 [workspace.package]
 version = "0.0.0"
@@ -11,13 +11,36 @@ publish = false
 [workspace.dependencies]
 # 外部依赖：固定到小版本，Cargo.lock 提交进仓库（README §15）。
 bytes = "1.12"
+if-addrs = "0.15"
+gethostname = "1.1"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+ureq = { version = "3.5.2", default-features = false, features = ["rustls"] }
 prost = { version = "0.14.6", default-features = false, features = ["derive", "std"] }
 thiserror = "2.0.21"
+sha2 = "0.10.9"
+unicode-segmentation = "1.13"
+unicode-width = "0.2.3"
 
 # 项目内部 crate
 rf-proto = { path = "crates/rf-proto" }
 rf-core = { path = "crates/rf-core" }
 rf-input = { path = "crates/rf-input" }
+rf-account = { path = "crates/rf-account" }
+rf-git-control = { path = "crates/rf-git-control" }
+rf-crypto-policy = { path = "crates/rf-crypto-policy" }
+rf-net = { path = "crates/rf-net" }
+rf-route = { path = "crates/rf-route" }
+rf-kvm = { path = "crates/rf-kvm" }
+rf-capture = { path = "crates/rf-capture" }
+rf-codec = { path = "crates/rf-codec" }
+rf-media = { path = "crates/rf-media" }
+rf-render = { path = "crates/rf-render" }
+rf-terminal = { path = "crates/rf-terminal" }
+rf-ssh = { path = "crates/rf-ssh" }
+rf-transfer = { path = "crates/rf-transfer" }
+rf-testkit = { path = "crates/rf-testkit" }
+rf-platform-api = { path = "crates/rf-platform-api" }
 rf-platform = { path = "crates/rf-platform" }
 rf-sys-mac = { path = "crates/rf-sys-mac" }
 rf-sys-win = { path = "crates/rf-sys-win" }
@@ -25,8 +48,34 @@ rf-sys-linux = { path = "crates/rf-sys-linux" }
 rf-sys-android = { path = "crates/rf-sys-android" }
 rf-sys-ios = { path = "crates/rf-sys-ios" }
 rf-ui-core = { path = "crates/rf-ui-core" }
-rf-ui-gpui = { path = "crates/rf-ui-gpui" }
-rf-ui-native = { path = "crates/rf-ui-native" }
+rf-ui = { path = "crates/rf-ui" }
+rf-plugin = { path = "crates/rf-plugin" }
+rf-link = { path = "crates/rf-link" }
+
+# 插件：由 rustflows 的 plugin-* feature 选择。
+rf-plugin-audio = { path = "plugins/rf-plugin-audio" }
+rf-plugin-desktop = { path = "plugins/rf-plugin-desktop" }
+rf-plugin-diagnostics = { path = "plugins/rf-plugin-diagnostics" }
+rf-plugin-kvm = { path = "plugins/rf-plugin-kvm" }
+rf-plugin-terminal = { path = "plugins/rf-plugin-terminal" }
+rf-plugin-transfer = { path = "plugins/rf-plugin-transfer" }
+
+# 统一 UI：窗口与输入、GPU 渲染、文字排版。
+winit = "0.30.13"
+wgpu = "30.0.2"
+glyphon = "0.12.0"
+pollster = "1.0.3"
+png = "0.18.1"
+
+# SSH 终端：系统 OpenSSH 运行在伪终端中（桌面平台）。
+portable-pty = "0.9.0"
+
+# 设备间加密连接：TLS 1.3（ring 密码库）、自签名设备证书、公钥指纹固定。
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std"] }
+rustls-webpki = { version = "0.103.17", default-features = false, features = ["alloc", "ring"] }
+rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "ring"] }
+# 画面压缩（纯 Rust LZ4）。
+lz4_flex = { version = "0.14.2", default-features = false, features = ["std", "safe-encode", "safe-decode"] }
 
 [profile.release]
 lto = "thin"

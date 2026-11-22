@@ -7,6 +7,9 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+rf-input.workspace = true
+rf-proto.workspace = true
+thiserror.workspace = true
 
 [lints]
 workspace = true

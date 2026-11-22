@@ -1,0 +1,28 @@
+# XcodeGen 工程描述（由 `cargo xtask dist ios` 生成 project.yml）。
+# 在装有完整 Xcode 的 Mac 上，于 dist/ios 目录运行 `xcodegen generate`，
+# 再用 Xcode 打开 RustFlows.xcodeproj 构建、签名和运行。
+name: RustFlows
+options:
+  bundleIdPrefix: dev.rustflows
+  deploymentTarget:
+    iOS: "15.0"
+targets:
+  RustFlows:
+    type: application
+    platform: iOS
+    sources:
+      - main.m
+      - rustflows.h
+    dependencies:
+      - framework: RustFlows.xcframework
+        embed: false
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.rustflows
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_CFBundleDisplayName: RustFlows
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        MARKETING_VERSION: "@VERSION@"
+        CURRENT_PROJECT_VERSION: "1"
+        # Rust 静态库依赖的系统库与框架（来自 rustc --print native-static-libs）。
+        OTHER_LDFLAGS: "@LDFLAGS@"

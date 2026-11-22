@@ -7,15 +7,22 @@
 //!
 //! 本 crate 不做任何 IO，不依赖 Tokio、QUIC 或 UI 类型。
 
+pub mod account;
 pub mod capability;
 pub mod channel;
 pub mod codec;
+pub mod data;
 pub mod frame;
+pub mod identity;
+pub mod media;
 pub mod msg;
+pub mod route;
+pub mod terminal;
 pub mod version;
 
 pub use capability::{Capability, CapabilitySet, UnknownCapabilityBits};
 pub use channel::ChannelKind;
 pub use codec::{ProtoError, decode_message, encode_message};
 pub use frame::{FrameDecoder, FrameError, encode_frame};
+pub use identity::{AccountId, AdminKeyId, AdministratorId, DeviceId, GroupId, IdentityError};
 pub use version::{LocalFeature, LocalProtocol, Negotiated, NegotiationError};

@@ -1,3 +1,20 @@
-//! 剪贴板、文件和传输授权
-//!
-//! 职责与边界见 README §1、§10.2。本 crate 尚未实现。
+mod clipboard;
+mod error;
+mod file;
+mod path;
+mod storage;
+
+pub use clipboard::{
+    ClipboardFormat, ClipboardItem, ClipboardLimits, ClipboardMetadata, ClipboardPayload,
+    Sensitivity,
+};
+pub use error::{TransferDirection, TransferDomain, TransferError, authorize};
+pub use file::{
+    ChunkDescriptor, ChunkOutcome, FileDescriptor, FileTransfer, Sha256Digest, TransferId,
+    TransferLimits, TransferResume, TransferState,
+};
+pub use path::{
+    DestinationPath, PathError, RelativePath, SymlinkPolicy, validate_destination,
+    validate_relative_path,
+};
+pub use storage::{ChunkStorage, MemoryChunkStore, StorageFault};

@@ -8,6 +8,7 @@ publish.workspace = true
 
 [dependencies]
 rf-proto.workspace = true
+rf-platform-api.workspace = true
 
 # 平台后端由编译目标自动选择，不需要 feature。
 [target.'cfg(target_os = "macos")'.dependencies]

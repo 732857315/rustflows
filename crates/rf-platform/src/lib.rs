@@ -7,6 +7,11 @@
 //! 向其他 App 注入输入。这些限制来自公开资料，尚未在本项目中逐项验证。
 //! 平台层是否已经实现，见 [`backend_implemented`]。
 
+pub use rf_platform_api::{
+    BackendCapabilities, BackendInfo, CaptureHandler, CaptureVerdict, CapturedInput, DisplayDesc,
+    InputCapture, InputInjector, Permission, PermissionState, PlatformBackend, PlatformError,
+    ScreenRect,
+};
 use rf_proto::{Capability, CapabilitySet};
 
 #[cfg(target_os = "macos")]
@@ -150,12 +155,24 @@ impl Os {
 
 /// 当前平台后端的名称。
 pub fn backend_name() -> &'static str {
-    backend::NAME
+    backend::INFO.name
 }
 
 /// 当前平台后端是否已实现。
 pub fn backend_implemented() -> bool {
-    backend::IMPLEMENTED
+    backend::INFO.implemented
+}
+
+pub fn backend_info() -> BackendInfo {
+    backend::INFO
+}
+
+pub fn platform_backend() -> impl PlatformBackend {
+    backend::Backend
+}
+
+pub fn permission(permission: Permission) -> PermissionState {
+    platform_backend().permission(permission)
 }
 
 #[cfg(test)]
@@ -196,6 +213,15 @@ mod tests {
     #[test]
     fn current_backend_is_selected() {
         assert!(backend_name().starts_with("rf-sys-"));
+        assert_eq!(backend_info().name, backend_name());
+        assert_eq!(backend_implemented(), backend_info().implemented);
         assert!(!Os::current().name().is_empty());
+        // 完全没有接入任何能力的后端不应声称有权限。
+        if backend_info().capabilities == rf_platform_api::BackendCapabilities::NONE {
+            assert_eq!(
+                permission(Permission::ScreenCapture),
+                PermissionState::Unsupported
+            );
+        }
     }
 }

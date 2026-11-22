@@ -90,6 +90,7 @@ impl Negotiated {
         HelloReply {
             minor: self.minor,
             accepted_features: self.features.iter().cloned().collect(),
+            ..HelloReply::default()
         }
     }
 }
@@ -177,6 +178,7 @@ impl LocalProtocol {
             minor: self.minor,
             features: self.offers(),
             requested_capabilities: requested.to_wire(),
+            ..Hello::default()
         }
     }
 
@@ -371,6 +373,7 @@ mod tests {
         let bad = HelloReply {
             minor: 1,
             accepted_features: vec!["zzz".into()],
+            ..HelloReply::default()
         };
         assert_eq!(
             ctl.verify_reply(&bad),
@@ -379,6 +382,7 @@ mod tests {
         let bad = HelloReply {
             minor: 2,
             accepted_features: vec![],
+            ..HelloReply::default()
         };
         assert!(matches!(
             ctl.verify_reply(&bad),
@@ -392,6 +396,7 @@ mod tests {
         let reply = HelloReply {
             minor: 0,
             accepted_features: vec![],
+            ..HelloReply::default()
         };
         assert_eq!(
             ctl.verify_reply(&reply),

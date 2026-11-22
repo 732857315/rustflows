@@ -6,8 +6,8 @@
 //! | Windows | x86_64 可执行文件 | Windows 主机用 MSVC；其他主机用 zig 链接 windows-gnu |
 //! | Linux 桌面 | x86_64 可执行文件（glibc ≥ 2.28） | Linux x86_64 主机用系统链接器；其他主机用 zig |
 //! | Linux 无图形 | x86_64 静态可执行文件（musl） | Rust 自带的 rust-lld |
-//! | Android | APK（arm64-v8a、x86_64） | NDK clang；javac + d8 + aapt2 + zipalign + apksigner |
-//! | iOS | XCFramework（真机 arm64、模拟器 arm64 + x86_64）与 App 外壳源码 | 静态库 + lipo |
+//! | Android | APK（arm64-v8a、x86_64），NativeActivity 直接运行统一 UI | NDK clang；aapt2 + zipalign + apksigner |
+//! | iOS | XCFramework（真机 arm64、模拟器 arm64 + x86_64）与 App 外壳（main.m + XcodeGen 工程） | 静态库 + lipo |
 
 use std::env;
 use std::fs;
@@ -254,7 +254,7 @@ pub(crate) fn dist(args: &[String]) -> ExitCode {
             "  {:<52} {:>8.1} KiB  {}",
             rel.display(),
             size as f64 / 1024.0,
-            kind.trim()
+            kind.lines().next().unwrap_or_default().trim()
         );
     }
     for (title, e) in &failures {
@@ -391,23 +391,6 @@ fn java_tool(name: &str) -> PathBuf {
     }
 }
 
-fn files_with_ext(dir: &Path, ext: &str) -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    let Ok(entries) = fs::read_dir(dir) else {
-        return out;
-    };
-    for e in entries.filter_map(Result::ok) {
-        let path = e.path();
-        if path.is_dir() {
-            out.extend(files_with_ext(&path, ext));
-        } else if path.extension().is_some_and(|x| x == ext) {
-            out.push(path);
-        }
-    }
-    out.sort();
-    out
-}
-
 /// `a.b.c` → a·10⁶ + b·10³ + c，至少为 1。
 fn android_version_code() -> String {
     let n = version_numbers(VERSION).unwrap_or_default();
@@ -453,35 +436,8 @@ fn dist_android(p: &Platform) -> Res<Vec<PathBuf>> {
         )?;
     }
 
+    // NativeActivity 由系统提供，APK 中不包含任何 Java/dex 代码（manifest 声明 hasCode=false）。
     let packaging = workspace_root().join("packaging").join("android");
-    let classes = work.join("classes");
-    io("创建 classes 目录", fs::create_dir_all(&classes))?;
-    let mut javac = Command::new(java_tool("javac"));
-    javac
-        .args([
-            "-source",
-            "8",
-            "-target",
-            "8",
-            "-Xlint:-options",
-            "-encoding",
-            "UTF-8",
-        ])
-        .arg("-bootclasspath")
-        .arg(&android_jar)
-        .arg("-d")
-        .arg(&classes)
-        .args(files_with_ext(&packaging.join("java"), "java"));
-    exec(&mut javac)?;
-
-    let mut d8 = Command::new(sdk_script(&build_tools, "d8"));
-    d8.args(["--release", "--min-api", &api, "--lib"])
-        .arg(&android_jar)
-        .arg("--output")
-        .arg(&stage)
-        .args(files_with_ext(&classes, "class"));
-    exec(&mut d8)?;
-
     let base = work.join("base.apk");
     let mut aapt2 = Command::new(sdk_exe(&build_tools, "aapt2"));
     aapt2
@@ -506,13 +462,6 @@ fn dist_android(p: &Platform) -> Res<Vec<PathBuf>> {
         .arg(&base)
         .arg("lib");
     exec(&mut zip_libs)?;
-    let mut zip_dex = Command::new("zip");
-    zip_dex
-        .current_dir(&stage)
-        .arg("-q")
-        .arg(&base)
-        .arg("classes.dex");
-    exec(&mut zip_dex)?;
 
     let aligned = work.join("aligned.apk");
     let mut zipalign = Command::new(sdk_exe(&build_tools, "zipalign"));
@@ -616,10 +565,34 @@ fn dist_ios(p: &Platform) -> Res<Vec<PathBuf>> {
     if !host_is("macos") {
         return Err("iOS 产物需要在 macOS 主机上生成（lipo）".to_owned());
     }
+    // rustc 只在实际编译时输出 native-static-libs，因此写到 target/ 下的固定文件，
+    // 构建结果未变时沿用上次的记录。
+    let libs_file = workspace_root()
+        .join("target")
+        .join("dist-native-libs")
+        .join("aarch64-apple-ios.txt");
+    io(
+        "创建 dist-native-libs",
+        fs::create_dir_all(libs_file.parent().unwrap_or(&libs_file)),
+    )?;
     for &t in p.targets {
         ensure_target(t)?;
-        exec(&mut cargo_release_lib(p, t, "staticlib"))?;
+        let mut cmd = cargo_release_lib(p, t, "staticlib");
+        if t == "aarch64-apple-ios" {
+            cmd.arg("--").arg(format!(
+                "--print=native-static-libs={}",
+                libs_file.display()
+            ));
+        }
+        exec(&mut cmd)?;
     }
+    let ldflags = io(
+        "读取 native-static-libs（可执行 cargo clean -p rustflows 后重试）",
+        fs::read_to_string(&libs_file),
+    )?
+    .split_whitespace()
+    .collect::<Vec<_>>()
+    .join(" ");
     let work = work_dir("ios");
     fresh_dir(&work)?;
     let sim = work.join("librustflows.a");
@@ -650,10 +623,19 @@ fn dist_ios(p: &Platform) -> Res<Vec<PathBuf>> {
     let mut lint = Command::new("plutil");
     lint.arg("-lint").arg(&plist);
     exec(&mut lint)?;
-    for f in ["RustFlowsApp.swift", "project.yml", "rustflows.h"] {
+    for f in ["main.m", "rustflows.h"] {
         copy(&packaging.join(f), &ios.join(f))?;
         produced.push(ios.join(f));
     }
+    let template = io(
+        "读取 project.yml.in",
+        fs::read_to_string(packaging.join("project.yml.in")),
+    )?;
+    let project = template
+        .replace("@VERSION@", VERSION)
+        .replace("@LDFLAGS@", &ldflags);
+    write(&ios.join("project.yml"), &project)?;
+    produced.push(ios.join("project.yml"));
     Ok(produced)
 }
 

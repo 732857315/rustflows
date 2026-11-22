@@ -147,20 +147,26 @@ rustflows/
 │   ├── rf-terminal/          # VT 网格、转义解析和有界滚动缓冲区
 │   ├── rf-ssh/               # OpenSSH/PTY 或经过审查的 SSH 实现
 │   ├── rf-transfer/          # 剪贴板、文件和传输授权
+│   ├── rf-platform-api/      # 后端能力、权限和生命周期的轻量公共类型
 │   ├── rf-platform/          # 按编译目标选择 rf-sys-* 后端，操作系统能力边界
 │   ├── rf-sys-win/           # Windows FFI 与平台能力
 │   ├── rf-sys-mac/           # macOS FFI 与平台能力
 │   ├── rf-sys-linux/         # Linux FFI 与平台能力
 │   ├── rf-sys-android/       # Android JNI/NDK 与平台能力
 │   ├── rf-sys-ios/           # iOS FFI 与平台能力
-│   ├── rf-ui-core/           # 与 UI 框架无关的 ViewModel
-│   ├── rf-ui-gpui/           # 项目维护的 GPUI 下游适配
-│   ├── rf-ui-native/         # 自研原生 UI 实现
+│   ├── rf-ui-core/           # 与渲染器无关的页面、操作和导航模型
+│   ├── rf-ui/                # 统一 winit + wgpu + glyphon UI
+│   ├── rf-plugin/            # 插件清单、页面/命令路由与生命周期
 │   └── rf-testkit/           # 协议、网络、终端、帐号和媒体测试工具
 ├── apps/
 │   └── rustflows/            # 唯一程序：控制端、被控端、服务器、命令行按 feature 组合
-├── third_party/
-│   └── gpui/                 # 固定上游、补丁序列、NOTICE 与许可证
+├── plugins/                  # 静态装配的产品功能插件
+│   ├── rf-plugin-desktop/
+│   ├── rf-plugin-kvm/
+│   ├── rf-plugin-terminal/
+│   ├── rf-plugin-transfer/
+│   ├── rf-plugin-audio/
+│   └── rf-plugin-diagnostics/
 ├── docs/
 │   ├── protocol/
 │   ├── threat-model/
@@ -173,14 +179,14 @@ rustflows/
 └── xtask/                    # 平台编译预设、交叉检查与不变量检查
 ```
 
-纯逻辑 crate 禁止 unsafe。平台 unsafe 集中于 `rf-sys-*`，并维护所有权、线程、回调和生命周期说明。产品业务代码不进入 GPUI fork，也不直接依赖 GitHub/Gitee API 类型。
+纯逻辑 crate 禁止 unsafe。平台 unsafe 集中于 `rf-sys-*`，并维护所有权、线程、回调和生命周期说明。唯一例外是 `apps/rustflows/src/ffi.rs`：移动端 App 外壳调用的 C ABI 与 JNI 入口需要 `#[unsafe(no_mangle)]`，该模块只做字符串跨边界转换。产品业务代码不进入 UI 渲染层或插件宿主，也不直接依赖 GitHub/Gitee API 类型。
 
 ### 3.1 单一程序与编译配置
 
 所有平台共用同一个 `rustflows` 程序（`apps/rustflows`）。平台之间只有三类编译选项不同：
 
 - **目标三元组**：决定操作系统和架构。`rf-platform` 按目标自动选择 `rf-sys-*` 后端，上层代码不写平台判断。
-- **cargo feature**：决定包含哪些角色和 UI 实现。
+- **cargo feature**：决定包含哪些角色和功能插件。
 - **产物类型**：
   - 桌面为可执行文件；
   - Android 为 `cdylib`（`librustflows.so`），由 App 外壳加载；
@@ -190,8 +196,8 @@ rustflows/
 
 | feature | 内容 |
 |---|---|
-| `controller` | 控制端：远程桌面、宫格、KVM 源端、SSH 终端；需要至少一个 UI 实现 |
-| `ui-gpui` / `ui-native` | UI 实现，可以同时启用 |
+| `controller` | 控制端：统一 UI、远程桌面、宫格、KVM 源端、SSH 终端 |
+| `plugin-desktop` 等 | 静态装配桌面、KVM、终端、传输、音频和诊断插件 |
 | `agent` | 被控端，以独立进程运行（`rustflows agent`） |
 | `server` | Rendezvous 与 Relay |
 | `cli` | 命令行入口与管理子命令，仅桌面 |
@@ -200,12 +206,12 @@ rustflows/
 
 | 预设 | 目标三元组 | feature | 产物 |
 |---|---|---|---|
-| macos | aarch64-apple-darwin、x86_64-apple-darwin | controller、ui-gpui、agent、cli | 可执行文件 |
-| windows | x86_64-pc-windows-msvc、aarch64-pc-windows-msvc | controller、ui-gpui、agent、cli | 可执行文件 |
-| linux | x86_64-unknown-linux-gnu、aarch64-unknown-linux-gnu | controller、ui-gpui、agent、server、cli | 可执行文件 |
-| linux-headless | x86_64-unknown-linux-gnu、aarch64-unknown-linux-gnu | agent、server、cli | 可执行文件 |
-| android | aarch64-linux-android、x86_64-linux-android、armv7-linux-androideabi | controller、ui-native、agent | cdylib |
-| ios | aarch64-apple-ios、aarch64-apple-ios-sim、x86_64-apple-ios | controller、ui-native、agent | staticlib |
+| macos | aarch64-apple-darwin、x86_64-apple-darwin | controller、agent、cli、全部桌面插件 | 可执行文件 |
+| windows | x86_64-pc-windows-msvc、aarch64-pc-windows-msvc | controller、agent、cli、全部桌面插件 | 可执行文件 |
+| linux | x86_64-unknown-linux-gnu、aarch64-unknown-linux-gnu | controller、agent、server、cli、全部桌面插件 | 可执行文件 |
+| linux-headless | x86_64-unknown-linux-gnu、aarch64-unknown-linux-gnu | agent、server、cli、插件；无 UI 渲染依赖 | 可执行文件 |
+| android | aarch64-linux-android、x86_64-linux-android、armv7-linux-androideabi | controller、agent、插件（KVM 仅目标端） | cdylib |
+| ios | aarch64-apple-ios、aarch64-apple-ios-sim、x86_64-apple-ios | controller、agent、插件（不含 KVM） | staticlib |
 
 以下组合在编译期报错：
 - 移动平台启用 `server` 或 `cli`；
@@ -219,29 +225,73 @@ cargo xtask matrix                      列出预设
 cargo xtask check [平台...] --install   按预设对各平台做编译检查
 cargo xtask build <平台> [--release]    产出该平台的可执行文件或库
 cargo xtask invariants                  检查架构不变量
+cargo xtask dist [平台...]              生成各平台的发布产物到 dist/
+cargo xtask tools                       安装交叉链接工具（zig、cargo-zigbuild）
 ```
 
-App 外壳只负责打包和调用库入口，不包含产品逻辑。外壳包括：Android 的 Gradle 工程与 Manifest，iOS 的 Xcode 工程、Info.plist、签名、权限声明和 ReplayKit 广播扩展。
+App 外壳只负责打包和调用库入口，不包含产品逻辑。外壳源码放在 `packaging/`：
+- Android：`AndroidManifest.xml` 与 `MainActivity.java`，不需要 Gradle；
+- iOS：SwiftUI 入口、C 头文件和 XcodeGen 工程描述。
 
-### 3.2 实现状态
+签名、权限声明和 ReplayKit 广播扩展随对应平台功能加入。
+
+`cargo xtask dist` 的产物和链接方式：
+
+| 平台 | 产物 | 链接方式 |
+|---|---|---|
+| macOS | `rustflows-<版本>-macos-universal`（arm64 + x86_64） | 系统链接器 + lipo |
+| Windows | `rustflows-<版本>-windows-x86_64.exe` | Windows 主机用 MSVC；其他主机用 zig 链接 windows-gnu |
+| Linux 桌面 | `rustflows-<版本>-linux-x86_64`（glibc ≥ 2.28） | Linux x86_64 主机用系统链接器；其他主机用 zig |
+| Linux 无图形 | `rustflows-headless-<版本>-linux-x86_64-musl`（静态） | Rust 自带的 rust-lld，不需要外部工具 |
+| Android | `rustflows-<版本>-android.apk`（arm64-v8a、x86_64） | NDK clang；javac、d8、aapt2、zipalign、apksigner |
+| iOS | `ios/RustFlows.xcframework`（真机 arm64；模拟器 arm64 + x86_64）及外壳源码 | 静态库 + lipo |
+
+工具说明：
+- zig 与 cargo-zigbuild 按固定版本安装在 `target/tools/`，zig 安装包会校验官方 SHA-256。
+- APK 默认用 Android SDK 的调试密钥签名。设置 `RUSTFLOWS_ANDROID_KEYSTORE`、`RUSTFLOWS_ANDROID_KEY_ALIAS` 和 `RUSTFLOWS_ANDROID_KEYSTORE_PASS` 后改用指定密钥，口令通过环境变量传递，不出现在命令行参数中。
+- `dist/SHA256SUMS` 记录所有产物的校验和。
+- 每个产物都包含 `info`（构建信息）和 `selftest`（协议核心自检）。桌面端是命令行子命令；移动端由外壳显示在界面上。
+
+### 3.2 模块化插件与统一 UI
+
+- `rf-plugin` 定义 `Plugin`、`Manifest`、`HostBuilder` 和 `Host`。插件通过清单声明稳定 ID、能力、成熟度和支持平台。
+- 插件页面使用 `PageId` 和 `PageSpec`，按钮使用 `ActionId`，命令行使用 `CommandSpec`；宿主统一检查插件、页面和命令冲突，并拒绝不支持当前操作系统的插件。
+- 页面只描述文本、徽章、卡片和操作，不直接持有 winit/wgpu 类型。`rf-ui-core` 负责导航与操作归属，`rf-ui` 统一负责窗口、输入、布局、文字、GPU 绘制和离屏截图。
+- 插件具有 `start/tick/stop` 生命周期。宿主按注册顺序启动，定期驱动 tick，停止时逆序释放；任一插件启动失败会逆序回滚已启动插件。
+- 所有产品插件都是 workspace 中的普通 crate，通过 cargo feature 静态编译，不加载未经认证的动态库。
+- 桌面、KVM、终端、传输和音频插件在核心逻辑可用但未完成真实平台/网络端到端接入时保持 `NotImplemented`，不能因单元测试通过就标记整个产品域为 `Ready`。
+- 诊断插件提供真实页面和 `selftest` 命令，所有编译预设显式选择应包含的插件；headless 构建只包含声明式 UI 数据模型，不链接 winit、wgpu 或 glyphon。
+
+### 3.3 实现状态
 
 | 部分 | 状态 |
 |---|---|
 | rf-proto、rf-input、rf-core | 纯逻辑与测试已实现：分帧、能力、版本协商、HID、按键账本、输入路由、看门狗、会话状态机 |
-| rf-platform、rustflows、xtask | 单一程序骨架、平台选择、编译预设和不变量检查已实现 |
-| 其余 crate、全部 rf-sys-* 平台后端 | 尚未实现 |
-| 跨平台构建 | 在 Intel Mac 上，六个预设的主目标 `cargo check` 全部通过；实际产出过 macOS x86_64 可执行文件、iOS arm64 静态库和 Android arm64 动态库（NDK 28.2，API 26）。未在任何真机上运行 |
+| rf-platform、rustflows、xtask | 单一程序、平台选择、编译预设、不变量检查、设备自检、移动端 C ABI / JNI 入口和全平台打包已实现 |
+| 其余 crate、全部 rf-sys-* 平台后端 | 尚未实现：采集、注入、编解码、网络、UI 都没有，控制端、被控端和服务器角色启动时报告“尚未实现” |
+| 全平台产物 | 2026-11-22 在 Intel Mac（macOS 15.8.1）上用 `cargo xtask dist` 生成了全部六类产物，验证情况见下表 |
+
+| 产物 | 验证方式 | 是否在目标系统上运行过 |
+|---|---|---|
+| macOS 通用二进制 | 本机运行 `info`、`selftest`，7/7 通过 | x86_64 是；arm64 否 |
+| Windows exe | PE32+ 控制台程序；只导入 KERNEL32、ntdll 和 Windows 10 起自带的 UCRT | 否 |
+| Linux glibc | 依赖 libc、libpthread、libdl，所需 glibc 最高 2.28 | 否 |
+| Linux musl | static-pie，无动态依赖 | 否 |
+| Android APK | minSdk 26、targetSdk 35；v2/v3 签名验证通过；两个 ABI 都导出 JNI 符号，LOAD 段 16 KiB 对齐 | 否（本机无设备和模拟器） |
+| iOS XCFramework | 切片架构正确、导出 C ABI；同一 C ABI 在 macOS 上用 C 程序链接调用通过 | 否；本机没有 Xcode，Swift 外壳未编译 |
 
 ## 4. UI、视频与终端呈现
 
-### 4.1 UI 内核
+### 4.1 统一 UI 内核
 
-最终产品同时定义两个可替换实现：
+最终产品使用一个统一的 UI 数据与渲染模型：
 
-- `rf-ui-gpui`：基于官方 GPUI 固定 commit 的项目下游分支，保留窗口、布局、文本、DPI、多窗口、IME 和可访问性，加入远程视频与终端所需扩展。
-- `rf-ui-native`：项目自有的原生窗口、控件和渲染实现，与 GPUI 使用同一 ViewModel、VideoPresenter 和 TerminalPresenter。
+- `rf-ui-core`：页面、卡片、操作、焦点归属和导航，不依赖具体图形框架。
+- `rf-ui`：统一窗口、输入、文本、DPI、视频/终端表面和 GPU 渲染。
+- `rf-plugin`：向统一 UI 提供功能页面和命令，不创建互相割裂的产品界面。
+- `rf-render`、`rf-terminal`：分别提供与 UI 框架无关的视频呈现和终端网格。
 
-GPUI 采用类似 `opencv-mobile` 的维护方式：官方上游为基线，第三方分支只提供候选补丁，本地改动有编号、目的、维护预算和 rebase 测试。裁剪不能破坏中文输入、Unicode、焦点、DPI、可访问性和测试能力。
+GPUI 仅可作为 `rf-ui` 的底层适配实现进行评估。若使用项目维护的 GPUI 下游分支，必须采用固定上游 commit、显式补丁、NOTICE、许可证和 rebase 测试，并完整支持统一 ViewModel、VideoPresenter 和 TerminalPresenter；不另建一套功能不同的 UI。裁剪不能破坏中文输入、Unicode、焦点、DPI、可访问性和测试能力。
 
 ### 4.2 视频呈现
 

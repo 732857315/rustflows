@@ -1,0 +1,13 @@
+[package]
+name = "rf-plugin-audio"
+description = "远程音频插件"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+rf-plugin.workspace = true
+
+[lints]
+workspace = true

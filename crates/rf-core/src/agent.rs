@@ -34,6 +34,7 @@ pub struct AgentConfig {
     pub consent_timeout_ms: u64,
     /// 输入看门狗时限。必须明显大于控制端心跳间隔。
     pub watchdog_timeout_ms: u64,
+    pub capability_ceiling: CapabilitySet,
 }
 
 impl Default for AgentConfig {
@@ -43,6 +44,7 @@ impl Default for AgentConfig {
             hello_timeout_ms: 10_000,
             consent_timeout_ms: 30_000,
             watchdog_timeout_ms: 1_000,
+            capability_ceiling: Capability::ALL.into_iter().collect(),
         }
     }
 }
@@ -68,6 +70,7 @@ pub enum ConsentErrorKind {
     NotAwaitingConsent,
     /// 授予的能力超出请求。
     GrantExceedsRequest,
+    GrantExceedsCeiling,
     /// 授予 input 但没有租约。
     InputWithoutLease,
     /// 附带了租约但没有授予 input。
@@ -326,6 +329,8 @@ impl AgentSession {
         let wants_input = granted.contains(Capability::Input);
         let problem = if !granted.is_subset_of(requested) {
             Some(ConsentErrorKind::GrantExceedsRequest)
+        } else if !granted.is_subset_of(self.config.capability_ceiling) {
+            Some(ConsentErrorKind::GrantExceedsCeiling)
         } else if wants_input && input_lease.is_none() {
             Some(ConsentErrorKind::InputWithoutLease)
         } else if !wants_input && input_lease.is_some() {

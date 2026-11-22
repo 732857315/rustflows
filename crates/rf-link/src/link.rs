@@ -1,0 +1,677 @@
+//! 连接：握手、帧格式与读写线程。
+//!
+//! 帧格式（在 TLS 之内）：`通道号 u8 || 长度 u32（大端）|| 载荷`，长度按通道上限检查。
+//! 控制与输入走高优先级队列，视频等大流量走低优先级队列；低优先级队列很短，
+//! 发送方应在编码前查看 [`Link::bulk_backlog`]，积压时跳过这一帧（README §5.5）。
+
+use std::collections::VecDeque;
+use std::io::{self, Read, Write};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::thread;
+use std::time::Duration;
+
+use rf_proto::ChannelKind;
+use rustls::client::Resumption;
+use rustls::pki_types::ServerName;
+use rustls::server::NoServerSessionStorage;
+use rustls::{ClientConfig, ClientConnection, Connection, ServerConfig, ServerConnection};
+use sha2::{Digest, Sha256};
+
+use crate::LinkError;
+use crate::identity::{DEVICE_NAME, Fingerprint, Identity};
+use crate::verify::{AnyClient, ServerVerifier, provider};
+
+/// 有新数据或连接关闭时调用，可以从任意线程调用。
+pub type Waker = Arc<dyn Fn() + Send + Sync>;
+
+const HEADER: usize = 5;
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_HIGH_FRAMES: usize = 4096;
+const MAX_BULK_FRAMES: usize = 4;
+
+fn kind_code(kind: ChannelKind) -> u8 {
+    ChannelKind::ALL
+        .iter()
+        .position(|k| *k == kind)
+        .unwrap_or(0) as u8
+}
+
+fn kind_from(code: u8) -> Option<ChannelKind> {
+    ChannelKind::ALL.get(usize::from(code)).copied()
+}
+
+fn is_bulk(kind: ChannelKind) -> bool {
+    matches!(
+        kind,
+        ChannelKind::Video | ChannelKind::Audio | ChannelKind::File
+    )
+}
+
+/// 连接事件。
+#[derive(Debug)]
+pub enum LinkEvent {
+    /// 收到一帧。
+    Frame {
+        /// 通道。
+        kind: ChannelKind,
+        /// 载荷。
+        payload: Vec<u8>,
+    },
+    /// 连接已关闭，附原因。
+    Closed(String),
+}
+
+#[derive(Default)]
+struct Outbox {
+    high: VecDeque<(ChannelKind, Vec<u8>)>,
+    bulk: VecDeque<(ChannelKind, Vec<u8>)>,
+}
+
+struct Shared {
+    conn: Mutex<Connection>,
+    outbox: Mutex<Outbox>,
+    ready: Condvar,
+    closed: AtomicBool,
+    tls_pending: AtomicBool,
+}
+
+impl Shared {
+    fn conn(&self) -> Result<MutexGuard<'_, Connection>, String> {
+        self.conn.lock().map_err(|_| "内部锁失效".to_owned())
+    }
+
+    fn close(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        self.ready.notify_all();
+    }
+}
+
+/// 一条已认证的加密连接。
+pub struct Link {
+    shared: Arc<Shared>,
+    /// 放在互斥锁中，使 `Link` 可以在线程间共享。
+    inbound: Mutex<Receiver<LinkEvent>>,
+    tcp: TcpStream,
+    peer: Fingerprint,
+    remote: SocketAddr,
+    code: u32,
+}
+
+impl std::fmt::Debug for Link {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Link")
+            .field("peer", &self.peer)
+            .field("remote", &self.remote)
+            .finish_non_exhaustive()
+    }
+}
+
+fn tls_error(e: &io::Error) -> LinkError {
+    let text = e.to_string();
+    if text.contains("ApplicationVerificationFailure") {
+        LinkError::FingerprintMismatch
+    } else {
+        LinkError::Tls(text)
+    }
+}
+
+fn handshake(conn: &mut Connection, tcp: &mut TcpStream) -> Result<(), LinkError> {
+    tcp.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
+    tcp.set_write_timeout(Some(HANDSHAKE_TIMEOUT))?;
+    while conn.is_handshaking() {
+        conn.complete_io(tcp).map_err(|e| tls_error(&e))?;
+    }
+    while conn.wants_write() {
+        conn.write_tls(tcp)?;
+    }
+    tcp.set_read_timeout(None)?;
+    tcp.set_write_timeout(Some(Duration::from_secs(30)))?;
+    Ok(())
+}
+
+fn peer_fingerprint(
+    certs: Option<&[rustls::pki_types::CertificateDer<'static>]>,
+) -> Result<Fingerprint, LinkError> {
+    let cert = certs
+        .and_then(|c| c.first())
+        .ok_or_else(|| LinkError::Tls("对方没有出示证书".to_owned()))?;
+    Fingerprint::of_certificate(cert)
+}
+
+/// 连接到被控端。
+///
+/// 给定 `expected` 时只接受该公钥指纹的设备（已知设备）；为 `None` 时用于首次连接：
+/// 接受任何能证明持有私钥的设备，调用方必须让用户核对 [`Link::verification_code`]
+/// 与对方屏幕上显示的一致，之后可以记住 [`Link::peer_fingerprint`]。
+pub fn connect(
+    addr: &str,
+    identity: &Identity,
+    expected: Option<Fingerprint>,
+    waker: Option<Waker>,
+) -> Result<Link, LinkError> {
+    let mut last = None;
+    let mut tcp = None;
+    for a in addr.to_socket_addrs()? {
+        match TcpStream::connect_timeout(&a, CONNECT_TIMEOUT) {
+            Ok(s) => {
+                tcp = Some(s);
+                break;
+            }
+            Err(e) => last = Some(e),
+        }
+    }
+    let mut tcp = match (tcp, last) {
+        (Some(t), _) => t,
+        (None, Some(e)) => return Err(e.into()),
+        (None, None) => return Err(LinkError::Tls("地址无法解析".to_owned())),
+    };
+    tcp.set_nodelay(true)?;
+    let provider = provider();
+    let algorithms = provider.signature_verification_algorithms;
+    let mut config = ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|e| LinkError::Tls(e.to_string()))?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(ServerVerifier {
+            expected,
+            algorithms,
+        }))
+        .with_client_auth_cert(vec![identity.cert.clone()], identity.key_der())
+        .map_err(|e| LinkError::Tls(e.to_string()))?;
+    config.resumption = Resumption::disabled();
+    config.enable_early_data = false;
+    let name = ServerName::try_from(DEVICE_NAME)
+        .map_err(|e| LinkError::Tls(e.to_string()))?
+        .to_owned();
+    let mut client =
+        ClientConnection::new(Arc::new(config), name).map_err(|e| LinkError::Tls(e.to_string()))?;
+    client.set_buffer_limit(None);
+    let mut conn = Connection::Client(client);
+    handshake(&mut conn, &mut tcp)?;
+    let peer = peer_fingerprint(conn.peer_certificates())?;
+    if expected.is_some_and(|e| e != peer) {
+        return Err(LinkError::FingerprintMismatch);
+    }
+    let code = exchange_code(&mut conn, &mut tcp, Role::Initiator)?;
+    Link::start(conn, tcp, peer, code, waker)
+}
+
+/// 被控端监听器。
+pub struct Listener {
+    tcp: TcpListener,
+    config: Arc<ServerConfig>,
+}
+
+impl std::fmt::Debug for Listener {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Listener")
+            .field("addr", &self.tcp.local_addr().ok())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Listener {
+    /// 在 `addr` 上监听。
+    pub fn bind(addr: SocketAddr, identity: &Identity) -> Result<Self, LinkError> {
+        let provider = provider();
+        let algorithms = provider.signature_verification_algorithms;
+        let mut config = ServerConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .map_err(|e| LinkError::Tls(e.to_string()))?
+            .with_client_cert_verifier(Arc::new(AnyClient { algorithms }))
+            .with_single_cert(vec![identity.cert.clone()], identity.key_der())
+            .map_err(|e| LinkError::Tls(e.to_string()))?;
+        config.session_storage = Arc::new(NoServerSessionStorage {});
+        config.send_tls13_tickets = 0;
+        config.max_early_data_size = 0;
+        Ok(Self {
+            tcp: TcpListener::bind(addr)?,
+            config: Arc::new(config),
+        })
+    }
+
+    /// 实际监听地址。
+    pub fn local_addr(&self) -> Result<SocketAddr, LinkError> {
+        Ok(self.tcp.local_addr()?)
+    }
+
+    /// 接受一个连接并完成握手。对方指纹见 [`Link::peer_fingerprint`]，是否信任由调用方决定。
+    pub fn accept(&self, waker: Option<Waker>) -> Result<Link, LinkError> {
+        let (mut tcp, _) = self.tcp.accept()?;
+        tcp.set_nodelay(true)?;
+        let mut server = ServerConnection::new(self.config.clone())
+            .map_err(|e| LinkError::Tls(e.to_string()))?;
+        server.set_buffer_limit(None);
+        let mut conn = Connection::Server(server);
+        handshake(&mut conn, &mut tcp)?;
+        let peer = peer_fingerprint(conn.peer_certificates())?;
+        let code = exchange_code(&mut conn, &mut tcp, Role::Responder)?;
+        Link::start(conn, tcp, peer, code, waker)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Role {
+    Initiator,
+    Responder,
+}
+
+const CODE_LABEL: &[u8] = b"EXPORTER-RustFlows-verification-code";
+const NONCE: usize = 32;
+
+fn commit(nonce: &[u8; NONCE]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"rustflows/code-commit/v1");
+    h.update(nonce);
+    h.finalize().into()
+}
+
+/// 握手后交换验证码（数值比对，类似蓝牙的 Numeric Comparison）：
+///
+/// 1. 被连接方先发送随机数 Nr 的承诺 H(Nr)；
+/// 2. 连接方发送随机数 Ni；
+/// 3. 被连接方公开 Nr，连接方核对承诺；
+/// 4. 验证码 = H(TLS 导出密钥 ‖ Ni ‖ Nr) 取 6 位十进制。
+///
+/// 导出密钥把验证码绑定到这条 TLS 会话（含双方证书）；承诺让中间人在两条会话里都只有
+/// 一次机会碰撞，无法离线反复尝试，因此 6 位数字足以发现中间人（概率 10⁻⁶）。
+fn exchange_code(conn: &mut Connection, tcp: &mut TcpStream, role: Role) -> Result<u32, LinkError> {
+    tcp.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
+    let mut mine = [0u8; NONCE];
+    provider()
+        .secure_random
+        .fill(&mut mine)
+        .map_err(|_| LinkError::Tls("无法生成随机数".to_owned()))?;
+    let (ni, nr) = match role {
+        Role::Responder => {
+            send_plain(conn, tcp, &commit(&mine))?;
+            let ni = recv_plain::<NONCE>(conn, tcp)?;
+            send_plain(conn, tcp, &mine)?;
+            (ni, mine)
+        }
+        Role::Initiator => {
+            let promised = recv_plain::<32>(conn, tcp)?;
+            send_plain(conn, tcp, &mine)?;
+            let nr = recv_plain::<NONCE>(conn, tcp)?;
+            if commit(&nr) != promised {
+                return Err(LinkError::Tls("验证码交换失败：对方承诺不符".to_owned()));
+            }
+            (mine, nr)
+        }
+    };
+    tcp.set_read_timeout(None)?;
+    let exported = conn
+        .export_keying_material([0u8; 32], CODE_LABEL, None)
+        .map_err(|e| LinkError::Tls(e.to_string()))?;
+    let mut h = Sha256::new();
+    h.update(b"rustflows/code/v1");
+    h.update(exported);
+    h.update(ni);
+    h.update(nr);
+    let digest: [u8; 32] = h.finalize().into();
+    let value = u64::from_be_bytes([
+        digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
+    ]);
+    Ok((value % 1_000_000) as u32)
+}
+
+fn send_plain(conn: &mut Connection, tcp: &mut TcpStream, data: &[u8]) -> Result<(), LinkError> {
+    conn.writer().write_all(data)?;
+    while conn.wants_write() {
+        conn.write_tls(tcp)?;
+    }
+    Ok(())
+}
+
+fn recv_plain<const N: usize>(
+    conn: &mut Connection,
+    tcp: &mut TcpStream,
+) -> Result<[u8; N], LinkError> {
+    let mut out = [0u8; N];
+    let mut got = 0;
+    while got < N {
+        match conn.reader().read(&mut out[got..]) {
+            Ok(0) => return Err(LinkError::Closed),
+            Ok(n) => {
+                got += n;
+                continue;
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+            Err(e) => return Err(e.into()),
+        }
+        if conn.read_tls(tcp)? == 0 {
+            return Err(LinkError::Closed);
+        }
+        conn.process_new_packets()
+            .map_err(|e| LinkError::Tls(e.to_string()))?;
+        while conn.wants_write() {
+            conn.write_tls(tcp)?;
+        }
+    }
+    Ok(out)
+}
+
+/// 增量帧解析。
+#[derive(Default)]
+struct FrameParser {
+    buf: Vec<u8>,
+}
+
+impl FrameParser {
+    fn push(&mut self, data: &[u8]) {
+        self.buf.extend_from_slice(data);
+    }
+
+    fn next(&mut self) -> Result<Option<(ChannelKind, Vec<u8>)>, String> {
+        if self.buf.len() < HEADER {
+            return Ok(None);
+        }
+        let kind = kind_from(self.buf[0]).ok_or("未知通道")?;
+        let len = u32::from_be_bytes([self.buf[1], self.buf[2], self.buf[3], self.buf[4]]) as usize;
+        if len > kind.max_frame_len() as usize {
+            return Err(format!("{kind:?} 帧长度 {len} 超过上限"));
+        }
+        if self.buf.len() < HEADER + len {
+            return Ok(None);
+        }
+        let payload = self.buf[HEADER..HEADER + len].to_vec();
+        self.buf.drain(..HEADER + len);
+        Ok(Some((kind, payload)))
+    }
+}
+
+/// 把收到的 TLS 字节交给 rustls，取出明文。返回（对方是否已正常关闭，是否有待发送的 TLS 数据）。
+fn ingest(shared: &Shared, mut input: &[u8], plain: &mut Vec<u8>) -> Result<(bool, bool), String> {
+    let mut conn = shared.conn()?;
+    let mut scratch = [0u8; 16 * 1024];
+    while !input.is_empty() {
+        conn.read_tls(&mut input)
+            .map_err(|e| format!("TLS 读取失败：{e}"))?;
+        conn.process_new_packets()
+            .map_err(|e| format!("TLS 错误：{e}"))?;
+        loop {
+            match conn.reader().read(&mut scratch) {
+                Ok(0) => return Ok((true, conn.wants_write())),
+                Ok(n) => plain.extend_from_slice(&scratch[..n]),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) => return Err(format!("TLS 读取失败：{e}")),
+            }
+        }
+    }
+    Ok((false, conn.wants_write()))
+}
+
+fn reader_loop(
+    shared: Arc<Shared>,
+    mut tcp: TcpStream,
+    tx: Sender<LinkEvent>,
+    waker: Option<Waker>,
+) {
+    let wake = |w: &Option<Waker>| {
+        if let Some(w) = w {
+            w();
+        }
+    };
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut parser = FrameParser::default();
+    // 握手和验证码交换期间可能已有明文缓存在 TLS 状态中，先取出。
+    let mut early = Vec::new();
+    if let Ok(mut conn) = shared.conn() {
+        let mut scratch = [0u8; 16 * 1024];
+        while let Ok(n @ 1..) = conn.reader().read(&mut scratch) {
+            early.extend_from_slice(&scratch[..n]);
+        }
+    }
+    parser.push(&early);
+    let reason = 'outer: loop {
+        let mut delivered = false;
+        loop {
+            match parser.next() {
+                Ok(Some((kind, payload))) => {
+                    if tx.send(LinkEvent::Frame { kind, payload }).is_err() {
+                        break 'outer "连接已丢弃".to_owned();
+                    }
+                    delivered = true;
+                }
+                Ok(None) => break,
+                Err(e) => break 'outer e,
+            }
+        }
+        if delivered {
+            wake(&waker);
+        }
+        let n = match tcp.read(&mut buf) {
+            Ok(0) => break "对方关闭了连接".to_owned(),
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                if shared.closed.load(Ordering::SeqCst) {
+                    break "连接已关闭".to_owned();
+                }
+                break format!("读取失败：{e}");
+            }
+        };
+        let mut plain = Vec::new();
+        let (peer_closed, wants_write) = match ingest(&shared, &buf[..n], &mut plain) {
+            Ok(r) => r,
+            Err(e) => break e,
+        };
+        if wants_write {
+            // 在发送队列的锁内置位，避免写线程检查后、等待前错过这次唤醒。
+            if let Ok(_outbox) = shared.outbox.lock() {
+                shared.tls_pending.store(true, Ordering::SeqCst);
+            }
+            shared.ready.notify_all();
+        }
+        parser.push(&plain);
+        if peer_closed {
+            // 先把已收到的完整帧交出去，再报告关闭。
+            while let Ok(Some((kind, payload))) = parser.next() {
+                let _ = tx.send(LinkEvent::Frame { kind, payload });
+            }
+            break "对方关闭了连接".to_owned();
+        }
+    };
+    shared.close();
+    let _ = tcp.shutdown(Shutdown::Both);
+    let _ = tx.send(LinkEvent::Closed(reason));
+    wake(&waker);
+}
+
+fn writer_loop(shared: Arc<Shared>, mut tcp: TcpStream) {
+    loop {
+        let item = {
+            let Ok(mut outbox) = shared.outbox.lock() else {
+                return;
+            };
+            loop {
+                if shared.closed.load(Ordering::SeqCst) {
+                    return;
+                }
+                if let Some(f) = outbox.high.pop_front().or_else(|| outbox.bulk.pop_front()) {
+                    break Some(f);
+                }
+                if shared.tls_pending.swap(false, Ordering::SeqCst) {
+                    break None;
+                }
+                outbox = match shared.ready.wait(outbox) {
+                    Ok(g) => g,
+                    Err(_) => return,
+                };
+            }
+        };
+        // 在锁内只做加密，网络写出放在锁外，避免大帧发送期间阻塞读线程处理对方的输入。
+        let mut wire = Vec::new();
+        {
+            let Ok(mut conn) = shared.conn() else {
+                return;
+            };
+            if let Some((kind, payload)) = item {
+                let mut header = [0u8; HEADER];
+                header[0] = kind_code(kind);
+                header[1..].copy_from_slice(&(payload.len() as u32).to_be_bytes());
+                if conn.writer().write_all(&header).is_err()
+                    || conn.writer().write_all(&payload).is_err()
+                {
+                    drop(conn);
+                    fail_writer(&shared, &tcp);
+                    return;
+                }
+            }
+            while conn.wants_write() {
+                if conn.write_tls(&mut wire).is_err() {
+                    drop(conn);
+                    fail_writer(&shared, &tcp);
+                    return;
+                }
+            }
+        }
+        if tcp.write_all(&wire).is_err() {
+            fail_writer(&shared, &tcp);
+            return;
+        }
+    }
+}
+
+/// 写出失败：标记关闭并断开 TCP，让本端读线程和对方都立即看到连接结束，
+/// 不会留下一端以为还连着的半死连接。
+fn fail_writer(shared: &Shared, tcp: &TcpStream) {
+    shared.close();
+    let _ = tcp.shutdown(Shutdown::Both);
+}
+
+impl Link {
+    fn start(
+        conn: Connection,
+        tcp: TcpStream,
+        peer: Fingerprint,
+        code: u32,
+        waker: Option<Waker>,
+    ) -> Result<Self, LinkError> {
+        let remote = tcp.peer_addr()?;
+        let shared = Arc::new(Shared {
+            conn: Mutex::new(conn),
+            outbox: Mutex::new(Outbox::default()),
+            ready: Condvar::new(),
+            closed: AtomicBool::new(false),
+            tls_pending: AtomicBool::new(false),
+        });
+        let (tx, rx) = mpsc::channel();
+        let read_tcp = tcp.try_clone()?;
+        let write_tcp = tcp.try_clone()?;
+        let s = shared.clone();
+        thread::Builder::new()
+            .name("rf-link-read".to_owned())
+            .spawn(move || reader_loop(s, read_tcp, tx, waker))?;
+        let s = shared.clone();
+        thread::Builder::new()
+            .name("rf-link-write".to_owned())
+            .spawn(move || writer_loop(s, write_tcp))?;
+        Ok(Self {
+            shared,
+            inbound: Mutex::new(rx),
+            tcp,
+            peer,
+            remote,
+            code,
+        })
+    }
+
+    /// 本连接的 6 位验证码，形如 `482 913`。双方显示的验证码相同说明中间没有其他人。
+    pub fn verification_code(&self) -> String {
+        format!("{:03} {:03}", self.code / 1000, self.code % 1000)
+    }
+
+    /// 对方的公钥指纹。
+    pub fn peer_fingerprint(&self) -> Fingerprint {
+        self.peer
+    }
+
+    /// 对方地址。
+    pub fn remote_addr(&self) -> SocketAddr {
+        self.remote
+    }
+
+    /// 是否已关闭。
+    pub fn is_closed(&self) -> bool {
+        self.shared.closed.load(Ordering::SeqCst)
+    }
+
+    /// 发送一帧。控制与输入优先；视频等大流量队列满时返回 [`LinkError::Busy`]。
+    pub fn send(&self, kind: ChannelKind, payload: Vec<u8>) -> Result<(), LinkError> {
+        if payload.len() > kind.max_frame_len() as usize {
+            return Err(LinkError::TooLarge {
+                kind,
+                len: payload.len(),
+            });
+        }
+        if self.is_closed() {
+            return Err(LinkError::Closed);
+        }
+        let mut outbox = self.shared.outbox.lock().map_err(|_| LinkError::Closed)?;
+        if is_bulk(kind) {
+            if outbox.bulk.len() >= MAX_BULK_FRAMES {
+                return Err(LinkError::Busy);
+            }
+            outbox.bulk.push_back((kind, payload));
+        } else {
+            if outbox.high.len() >= MAX_HIGH_FRAMES {
+                return Err(LinkError::Busy);
+            }
+            outbox.high.push_back((kind, payload));
+        }
+        drop(outbox);
+        self.shared.ready.notify_all();
+        Ok(())
+    }
+
+    /// 尚未发出的大流量帧数。发送视频前检查，积压时跳过本帧。
+    pub fn bulk_backlog(&self) -> usize {
+        self.shared
+            .outbox
+            .lock()
+            .map(|o| o.bulk.len())
+            .unwrap_or(usize::MAX)
+    }
+
+    /// 取出一个已到达的事件。
+    pub fn try_recv(&self) -> Option<LinkEvent> {
+        self.inbound.lock().ok()?.try_recv().ok()
+    }
+
+    /// 等待事件，最多 `timeout`。
+    pub fn recv_timeout(&self, timeout: Duration) -> Option<LinkEvent> {
+        self.inbound.lock().ok()?.recv_timeout(timeout).ok()
+    }
+
+    /// 关闭连接：尽量发送 TLS close_notify，然后断开。
+    pub fn close(&self) {
+        if self.shared.closed.swap(true, Ordering::SeqCst) {
+            // 已由读写线程标记关闭：仍确保 TCP 断开。
+            let _ = self.tcp.shutdown(Shutdown::Both);
+            return;
+        }
+        if let Ok(mut conn) = self.shared.conn.lock() {
+            conn.send_close_notify();
+            let mut wire = Vec::new();
+            while conn.wants_write() {
+                if conn.write_tls(&mut wire).is_err() {
+                    break;
+                }
+            }
+            let _ = (&self.tcp).write_all(&wire);
+        }
+        self.shared.ready.notify_all();
+        let _ = self.tcp.shutdown(Shutdown::Both);
+    }
+}
+
+impl Drop for Link {
+    fn drop(&mut self) {
+        self.close();
+    }
+}

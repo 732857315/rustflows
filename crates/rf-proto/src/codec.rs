@@ -66,6 +66,7 @@ mod tests {
         let msg = ControlMessage::new(control_message::Body::HelloReply(crate::msg::HelloReply {
             minor: 0,
             accepted_features: vec!["x".repeat(8 * 1024)],
+            ..crate::msg::HelloReply::default()
         }));
         let mut wire = BytesMut::new();
         assert!(matches!(
@@ -88,5 +89,68 @@ mod tests {
     fn empty_frame_decodes_to_empty_body() {
         let msg: InputMessage = decode_message(Bytes::new()).unwrap();
         assert!(msg.body.is_none());
+    }
+
+    #[test]
+    fn every_logical_channel_roundtrips_its_envelope() {
+        fn roundtrip<M: Message + Default + PartialEq + std::fmt::Debug>(
+            message: M,
+            channel: ChannelKind,
+        ) {
+            let mut wire = BytesMut::new();
+            encode_message(&message, channel, &mut wire).unwrap();
+            let mut decoder = FrameDecoder::for_channel(channel);
+            decoder.push(&wire).unwrap();
+            let decoded: M = decode_message(decoder.next_frame().unwrap().unwrap()).unwrap();
+            assert_eq!(decoded, message);
+        }
+
+        roundtrip(
+            ControlMessage::close(CloseReason::Normal),
+            ChannelKind::Control,
+        );
+        roundtrip(InputMessage::default(), ChannelKind::Input);
+        roundtrip(
+            crate::media::VideoMessage {
+                body: Some(crate::media::video_message::Body::EndOfStream(true)),
+            },
+            ChannelKind::Video,
+        );
+        roundtrip(
+            crate::terminal::TerminalMessage {
+                body: Some(crate::terminal::terminal_message::Body::Close(true)),
+            },
+            ChannelKind::Terminal,
+        );
+        roundtrip(
+            crate::media::AudioMessage {
+                body: Some(crate::media::audio_message::Body::Muted(true)),
+            },
+            ChannelKind::Audio,
+        );
+        roundtrip(
+            crate::data::DataMessage {
+                body: Some(crate::data::data_message::Body::Cursor(
+                    crate::data::CursorUpdate::default(),
+                )),
+            },
+            ChannelKind::Data,
+        );
+        roundtrip(
+            crate::data::FileMessage {
+                body: Some(crate::data::file_message::Body::Cancel(
+                    crate::data::TransferCancel::default(),
+                )),
+            },
+            ChannelKind::File,
+        );
+        roundtrip(
+            crate::route::RendezvousMessage {
+                body: Some(crate::route::rendezvous_message::Body::Select(
+                    crate::route::PathSelect::default(),
+                )),
+            },
+            ChannelKind::Rendezvous,
+        );
     }
 }

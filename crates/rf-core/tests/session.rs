@@ -5,7 +5,6 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use bytes::BytesMut;
 use rf_core::{
     AgentConfig, AgentOutput, AgentSession, ConsentDecision, ConsentErrorKind, ControllerConfig,
     ControllerOutput, ControllerSession, LeaseArbiter, SendInputError, SessionId, event_to_wire,
@@ -14,10 +13,8 @@ use rf_input::{HeldSet, HidUsage, InputEvent};
 use rf_proto::msg::{
     CloseReason, Heartbeat, InputMessage, InputResetReason, input_message::Body as Input,
 };
-use rf_proto::{
-    Capability, CapabilitySet, ChannelKind, FrameDecoder, LocalFeature, LocalProtocol,
-    decode_message, encode_message,
-};
+use rf_proto::{Capability, CapabilitySet, ChannelKind, LocalFeature, LocalProtocol};
+use rf_testkit::MessageWire;
 
 const A: HidUsage = HidUsage::A;
 const B: HidUsage = HidUsage::V;
@@ -32,37 +29,14 @@ fn view_input() -> CapabilitySet {
     view().with(Capability::Input)
 }
 
-/// 一个方向上的一条逻辑通道：编码 → 字节 → 分帧解码 → protobuf 解码。
-struct Wire {
-    kind: ChannelKind,
-    dec: FrameDecoder,
-}
-
-impl Wire {
-    fn new(kind: ChannelKind) -> Self {
-        Self {
-            kind,
-            dec: FrameDecoder::for_channel(kind),
-        }
-    }
-
-    fn carry<M: prost::Message + Default>(&mut self, msg: &M) -> M {
-        let mut buf = BytesMut::new();
-        encode_message(msg, self.kind, &mut buf).unwrap();
-        self.dec.push(&buf).unwrap();
-        let frame = self.dec.next_frame().unwrap().expect("one full frame");
-        decode_message(frame).unwrap()
-    }
-}
-
 struct Harness {
     now: u64,
     arbiter: LeaseArbiter,
     agent: AgentSession,
     ctl: ControllerSession,
-    c2a_control: Wire,
-    c2a_input: Wire,
-    a2c_control: Wire,
+    c2a_control: MessageWire,
+    c2a_input: MessageWire,
+    a2c_control: MessageWire,
     /// 为 true 时，控制端发出的 I 通道消息被截留在 `captured`，不送达被控端。
     stall_input: bool,
     captured: Vec<InputMessage>,
@@ -83,9 +57,9 @@ impl Harness {
             arbiter: LeaseArbiter::new(),
             agent: AgentSession::new(SessionId(1), agent_cfg, 0),
             ctl: ControllerSession::new(ctl_cfg, 0),
-            c2a_control: Wire::new(ChannelKind::Control),
-            c2a_input: Wire::new(ChannelKind::Input),
-            a2c_control: Wire::new(ChannelKind::Control),
+            c2a_control: MessageWire::new(ChannelKind::Control),
+            c2a_input: MessageWire::new(ChannelKind::Input),
+            a2c_control: MessageWire::new(ChannelKind::Control),
             stall_input: false,
             captured: Vec::new(),
             injected: Vec::new(),
@@ -113,11 +87,11 @@ impl Harness {
                 progressed = true;
                 match o {
                     ControllerOutput::SendControl(m) => {
-                        let m = self.c2a_control.carry(&m);
+                        let m = self.c2a_control.carry(&m).unwrap();
                         self.agent.handle_control(self.now, m);
                     }
                     ControllerOutput::SendInput(m) => {
-                        let m = self.c2a_input.carry(&m);
+                        let m = self.c2a_input.carry(&m).unwrap();
                         if self.stall_input {
                             self.captured.push(m);
                         } else {
@@ -136,7 +110,7 @@ impl Harness {
                 progressed = true;
                 match o {
                     AgentOutput::SendControl(m) => {
-                        let m = self.a2c_control.carry(&m);
+                        let m = self.a2c_control.carry(&m).unwrap();
                         self.ctl.handle_control(self.now, m);
                     }
                     AgentOutput::PromptConsent { requested } => self.prompts.push(requested),
@@ -581,4 +555,27 @@ fn closed_session_ignores_everything() {
     assert!(h.injected.is_empty());
     assert_eq!(h.agent.poll_timeout(), None);
     assert_eq!(h.ctl.poll_timeout(), None);
+}
+
+#[test]
+fn platform_capability_ceiling_is_enforced_at_consent() {
+    let agent = AgentConfig {
+        capability_ceiling: view(),
+        ..AgentConfig::default()
+    };
+    let mut h = Harness::new(ControllerConfig::default(), agent);
+    let lease = h.arbiter.try_acquire(SessionId(1)).unwrap();
+    let error = h
+        .agent
+        .consent(
+            h.now,
+            ConsentDecision::Accept {
+                granted: view_input(),
+                input_lease: Some(lease),
+            },
+        )
+        .unwrap_err();
+    assert_eq!(error.kind, ConsentErrorKind::GrantExceedsCeiling);
+    assert!(h.arbiter.release(error.lease.expect("lease returned")));
+    assert_eq!(h.agent_activated, None);
 }

@@ -1,0 +1,457 @@
+//! 控制端：全局捕获本机键鼠，按统一桌面拓扑判断越边，把输入经加密连接发给被控端。
+//!
+//! - 统一桌面由本机全部屏幕和对方全部屏幕组成，对方屏幕的位置由用户在排列视图中拖动决定；
+//! - 光标在本机时，本机多屏之间的移动由系统完成，引擎只跟随真实光标；光标被推到没有本机
+//!   邻居的边缘时补上被挡住的位移，越过与对方屏幕相邻的边即冻结本机光标并转发全部键鼠；
+//! - 从对方屏幕移回、按退出热键或连接断开时，把本机光标放回对应位置并恢复本机输入；
+//! - 切换和断开时，在对方按住的键和按钮全部释放（rf-input 路由器与 rf-core 账本保证）。
+
+use std::sync::Arc;
+use std::time::Instant;
+
+use rf_core::{ControllerConfig, ControllerOutput, ControllerSession};
+use rf_input::{EscapeHotkey, HidUsage, InputEvent, MouseButton};
+use rf_kvm::{
+    ActiveTarget, CrossingPolicy, DesktopTopology, DeviceId, DisplayId, DisplayInfo, DisplayScale,
+    KvmEngine, KvmOutput, LocalAction, LogicalPoint, LogicalRect, Rotation,
+};
+use rf_link::{ChannelKind, Fingerprint, Link, LinkEvent};
+use rf_platform::{CaptureVerdict, CapturedInput, PlatformBackend};
+use rf_plugin::ArrangeView;
+use rf_proto::msg::{CloseReason, control_message::Body as Control};
+use rf_proto::{Capability, CapabilitySet};
+
+use crate::layout::{Arrangement, Screen};
+use crate::wire;
+
+/// 拓扑中对方屏幕编号的起点；本机屏幕从 1 开始编号。
+const REMOTE_BASE: u32 = 1 << 16;
+
+/// 由公钥指纹派生设备标识（取前 16 字节）。
+pub(crate) fn device_id(fp: Fingerprint) -> Option<DeviceId> {
+    DeviceId::from_slice(&fp.as_bytes()[..16]).ok()
+}
+
+fn rect(s: &Screen) -> Option<LogicalRect> {
+    LogicalRect::new(
+        i32::try_from(s.x.round() as i64).ok()?,
+        i32::try_from(s.y.round() as i64).ok()?,
+        (s.w.round() as u32).max(1),
+        (s.h.round() as u32).max(1),
+    )
+    .ok()
+}
+
+fn build_engine(
+    local_dev: DeviceId,
+    remote_dev: DeviceId,
+    local: &[Screen],
+    remote: &[Screen],
+) -> Option<KvmEngine> {
+    let mut displays = Vec::with_capacity(local.len() + remote.len());
+    for (i, s) in local.iter().enumerate() {
+        let id = DisplayId(u32::try_from(i).ok()? + 1);
+        displays.push(DisplayInfo::new(
+            id,
+            local_dev,
+            rect(s)?,
+            DisplayScale::NORMAL,
+            Rotation::None,
+        ));
+    }
+    for (j, s) in remote.iter().enumerate() {
+        let id = DisplayId(REMOTE_BASE + u32::try_from(j).ok()?);
+        displays.push(DisplayInfo::new(
+            id,
+            remote_dev,
+            rect(s)?,
+            DisplayScale::NORMAL,
+            Rotation::None,
+        ));
+    }
+    let topology = DesktopTopology::with_displays(displays).ok()?;
+    let escape = EscapeHotkey::new([HidUsage::LEFT_CTRL, HidUsage::LEFT_ALT], HidUsage::ESCAPE);
+    Some(KvmEngine::new(
+        local_dev,
+        topology,
+        Some(escape),
+        CrossingPolicy::immediate(),
+    ))
+}
+
+/// 控制端核心状态。被全局捕获线程和界面线程共享（在互斥锁内）。
+pub(crate) struct ControllerCore {
+    link: Arc<Link>,
+    session: ControllerSession,
+    engine: KvmEngine,
+    local_dev: DeviceId,
+    remote_dev: DeviceId,
+    local: Vec<Screen>,
+    /// 收到对方屏幕后才有排列。
+    arrangement: Option<Arrangement>,
+    /// 上次保存的对方位置，收到对方屏幕时使用。
+    saved_offset: Option<(f64, f64)>,
+    /// 控制对方期间排列发生了变化，回到本机后再重建拓扑。
+    stale: bool,
+    start: Instant,
+    frozen: bool,
+    pub(crate) active: bool,
+    pub(crate) awaiting_consent: bool,
+    pub(crate) closed: Option<String>,
+    pub(crate) forwarded: u64,
+    pub(crate) layout_error: Option<String>,
+    /// 承载断开的原因，用于提示。
+    lost: Option<String>,
+}
+
+impl ControllerCore {
+    pub(crate) fn new(
+        link: Arc<Link>,
+        local: Vec<Screen>,
+        local_fp: Fingerprint,
+        saved_offset: Option<(f64, f64)>,
+    ) -> Option<Self> {
+        let local_dev = device_id(local_fp)?;
+        let remote_dev = device_id(link.peer_fingerprint())?;
+        if local.is_empty() {
+            return None;
+        }
+        let engine = build_engine(local_dev, remote_dev, &local, &[])?;
+        let session = ControllerSession::new(
+            ControllerConfig {
+                requested: CapabilitySet::EMPTY.with(Capability::Input),
+                ..ControllerConfig::default()
+            },
+            0,
+        );
+        let mut core = Self {
+            link,
+            session,
+            engine,
+            local_dev,
+            remote_dev,
+            local,
+            arrangement: None,
+            saved_offset,
+            stale: false,
+            start: Instant::now(),
+            frozen: false,
+            active: false,
+            awaiting_consent: false,
+            closed: None,
+            forwarded: 0,
+            layout_error: None,
+            lost: None,
+        };
+        core.pump();
+        Some(core)
+    }
+
+    fn now(&self) -> u64 {
+        self.start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64
+    }
+
+    /// 当前是否在控制对方。
+    pub(crate) fn remote_active(&self) -> bool {
+        !self.engine.target().is_local()
+    }
+
+    fn pump(&mut self) {
+        while let Some(out) = self.session.poll_output() {
+            match out {
+                ControllerOutput::SendControl(m) => wire::send_control(&self.link, &m),
+                ControllerOutput::SendInput(m) => wire::send_input(&self.link, &m),
+                ControllerOutput::AwaitingConsent => self.awaiting_consent = true,
+                ControllerOutput::Activated { granted, .. } => {
+                    self.awaiting_consent = false;
+                    self.active = granted.contains(Capability::Input);
+                    if !self.active {
+                        self.closed = Some("对方没有授予键鼠控制权限".to_owned());
+                    }
+                }
+                ControllerOutput::InputReset { .. } => {}
+                ControllerOutput::Closed { reason } => {
+                    self.active = false;
+                    self.awaiting_consent = false;
+                    self.closed = Some(match &self.lost {
+                        Some(detail) if reason == CloseReason::TransportLost => {
+                            format!("连接中断：{detail}")
+                        }
+                        _ => close_text(reason),
+                    });
+                }
+            }
+        }
+    }
+
+    /// 按当前排列重建越边拓扑。控制对方期间推迟到回到本机。
+    fn rebuild(&mut self) {
+        if self.remote_active() {
+            self.stale = true;
+            return;
+        }
+        self.stale = false;
+        let remote = self
+            .arrangement
+            .as_ref()
+            .map(Arrangement::placed_remote)
+            .unwrap_or_default();
+        match build_engine(self.local_dev, self.remote_dev, &self.local, &remote) {
+            Some(engine) => {
+                self.engine = engine;
+                self.layout_error = None;
+            }
+            None => self.layout_error = Some("屏幕排列无效，请重新拖动对方屏幕".to_owned()),
+        }
+    }
+
+    /// 对方屏幕的排列（收到对方屏幕信息之前为 None）。
+    #[cfg(test)]
+    pub(crate) fn arrangement(&self) -> Option<&Arrangement> {
+        self.arrangement.as_ref()
+    }
+
+    /// 排列视图。
+    pub(crate) fn arrange_view(&self) -> Option<ArrangeView> {
+        self.arrangement.as_ref().map(Arrangement::view)
+    }
+
+    /// 拖动对方屏幕组（不吸附，不改变越边拓扑）。
+    pub(crate) fn drag(&mut self, dx: f64, dy: f64) {
+        if let Some(a) = &mut self.arrangement {
+            a.drag(dx, dy);
+        }
+    }
+
+    /// 松手：吸附到最近的合法位置并应用。返回新的位置，供保存。
+    pub(crate) fn drop_arrangement(&mut self) -> Option<(f64, f64)> {
+        let offset = {
+            let a = self.arrangement.as_mut()?;
+            a.snap();
+            a.offset
+        };
+        self.rebuild();
+        Some(offset)
+    }
+
+    /// 本机屏幕变化（接入或移除显示器、调整排列）。
+    pub(crate) fn set_local(&mut self, local: Vec<Screen>) {
+        if local.is_empty() || local == self.local {
+            return;
+        }
+        self.local = local.clone();
+        if let Some(a) = &mut self.arrangement {
+            a.local = local;
+            a.snap();
+        }
+        self.rebuild();
+    }
+
+    fn set_remote(&mut self, remote: Vec<Screen>) {
+        let offset = self
+            .arrangement
+            .as_ref()
+            .map(|a| a.offset)
+            .or(self.saved_offset);
+        self.arrangement = Some(Arrangement::with_offset(self.local.clone(), remote, offset));
+        self.rebuild();
+    }
+
+    /// 处理连接上的事件。
+    pub(crate) fn on_link(&mut self, event: LinkEvent, platform: &dyn PlatformBackend) {
+        let now = self.now();
+        match event {
+            LinkEvent::Frame {
+                kind: ChannelKind::Control,
+                payload,
+            } => {
+                if let Some(msg) = wire::decode_control(&payload) {
+                    let is_close = matches!(msg.body, Some(Control::Close(_)));
+                    self.session.handle_control(now, msg);
+                    if is_close {
+                        self.return_local(platform);
+                    }
+                }
+            }
+            LinkEvent::Frame {
+                kind: ChannelKind::Data,
+                payload,
+            } => {
+                if let Some(remote) = wire::decode_displays(&payload)
+                    && self.arrangement.as_ref().is_none_or(|a| a.remote != remote)
+                {
+                    if self.remote_active() {
+                        // 对方屏幕变化时先回到本机，避免指针落在已不存在的屏幕上。
+                        self.return_local(platform);
+                    }
+                    self.set_remote(remote);
+                }
+            }
+            LinkEvent::Frame { .. } => {}
+            LinkEvent::Closed(reason) => {
+                self.lost = Some(reason);
+                self.return_local(platform);
+                self.session.transport_lost();
+            }
+        }
+        self.pump();
+    }
+
+    /// 定期驱动：心跳与超时。
+    pub(crate) fn tick(&mut self) {
+        let now = self.now();
+        self.session.handle_timeout(now);
+        self.pump();
+    }
+
+    fn on_local(&self, x: f64, y: f64) -> bool {
+        self.local.iter().any(|s| s.contains(x, y))
+    }
+
+    /// 全局捕获回调。
+    pub(crate) fn on_input(
+        &mut self,
+        input: CapturedInput,
+        platform: &dyn PlatformBackend,
+    ) -> CaptureVerdict {
+        if !self.active {
+            return CaptureVerdict::Pass;
+        }
+        let was_remote = self.remote_active();
+        let now = self.now();
+        let out = match input {
+            CapturedInput::PointerMove { x, y, dx, dy } => {
+                if was_remote {
+                    self.engine.pointer_input(dx, dy, now)
+                } else {
+                    // 跟随系统光标；只有光标顶在没有本机邻居的边缘时，才补上被挡住的位移判断越边。
+                    let point = LogicalPoint::new(x.floor() as i64, y.floor() as i64);
+                    self.engine.sync_local_pointer(point);
+                    let bx = if dx != 0 && !self.on_local(x + f64::from(dx.signum()), y) {
+                        dx
+                    } else {
+                        0
+                    };
+                    let by = if dy != 0 && !self.on_local(x, y + f64::from(dy.signum())) {
+                        dy
+                    } else {
+                        0
+                    };
+                    if bx != 0 || by != 0 {
+                        self.engine.pointer_input(bx, by, now)
+                    } else {
+                        KvmOutput::default()
+                    }
+                }
+            }
+            CapturedInput::Button { button, pressed } => {
+                match MouseButton::from_wire(u32::from(button)) {
+                    Ok(b) => self.engine.button(b, pressed),
+                    Err(_) => KvmOutput::default(),
+                }
+            }
+            CapturedInput::Wheel { dx, dy } => self.engine.wheel(dx, dy),
+            CapturedInput::Key { usage, pressed } => match HidUsage::new(usage) {
+                Ok(u) => self.engine.key(u, pressed),
+                Err(_) => KvmOutput::default(),
+            },
+        };
+        self.apply(out, platform);
+        if was_remote || self.remote_active() {
+            CaptureVerdict::Swallow
+        } else {
+            CaptureVerdict::Pass
+        }
+    }
+
+    /// 把拓扑中的对方屏幕编号换回对方系统的显示器编号。
+    fn remote_display(&self, id: DisplayId) -> Option<u32> {
+        let index = usize::try_from(id.0.checked_sub(REMOTE_BASE)?).ok()?;
+        Some(self.arrangement.as_ref()?.remote.get(index)?.id)
+    }
+
+    fn apply(&mut self, out: KvmOutput, platform: &dyn PlatformBackend) {
+        let now = self.now();
+        for (device, event) in out.forwarded() {
+            if device != self.remote_dev {
+                continue;
+            }
+            let event = match event {
+                InputEvent::PointerAbsolute { display, x, y } => match self.remote_display(display)
+                {
+                    Some(id) => InputEvent::PointerAbsolute {
+                        display: DisplayId(id),
+                        x,
+                        y,
+                    },
+                    None => continue,
+                },
+                other => other,
+            };
+            if self.session.send_input(now, event).is_ok() {
+                self.forwarded += 1;
+            }
+        }
+        for action in &out.local {
+            let LocalAction::WarpPointer { display, x, y } = *action;
+            let index = usize::try_from(display.0)
+                .ok()
+                .and_then(|i| i.checked_sub(1));
+            if let Some(s) = index.and_then(|i| self.local.get(i)) {
+                let px = s.x + f64::from(x) / 65535.0 * (s.w - 1.0);
+                let py = s.y + f64::from(y) / 65535.0 * (s.h - 1.0);
+                let _ = platform.warp_pointer(px, py);
+            }
+        }
+        match out.switched {
+            Some(ActiveTarget::Remote(_)) if !self.frozen => {
+                self.frozen = platform.freeze_pointer(true).is_ok();
+            }
+            Some(ActiveTarget::Local) => {
+                if self.frozen {
+                    let _ = platform.freeze_pointer(false);
+                    self.frozen = false;
+                }
+                if self.stale {
+                    self.rebuild();
+                }
+            }
+            _ => {}
+        }
+        self.pump();
+    }
+
+    /// 回到本机：释放对方按住的键，恢复本机光标。
+    pub(crate) fn return_local(&mut self, platform: &dyn PlatformBackend) {
+        let out = self.engine.force_local();
+        self.apply(out, platform);
+        if self.frozen {
+            let _ = platform.freeze_pointer(false);
+            self.frozen = false;
+        }
+    }
+
+    /// 主动断开。
+    pub(crate) fn disconnect(&mut self, platform: &dyn PlatformBackend) {
+        self.return_local(platform);
+        self.session.close(CloseReason::LocalDisconnect);
+        self.pump();
+        self.link.close();
+        self.active = false;
+        self.closed.get_or_insert_with(|| "已断开".to_owned());
+    }
+
+    pub(crate) fn link(&self) -> &Link {
+        &self.link
+    }
+}
+
+pub(crate) fn close_text(reason: CloseReason) -> String {
+    match reason {
+        CloseReason::ConsentDenied => "对方拒绝了请求".to_owned(),
+        CloseReason::ConsentTimeout => "对方没有在时限内回应".to_owned(),
+        CloseReason::LocalDisconnect | CloseReason::Normal => "连接已结束".to_owned(),
+        CloseReason::TransportLost => "连接中断".to_owned(),
+        other => format!("连接已关闭（{other:?}）"),
+    }
+}

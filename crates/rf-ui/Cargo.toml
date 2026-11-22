@@ -1,0 +1,22 @@
+[package]
+name = "rf-ui"
+description = "统一 UI：所有平台共用的窗口、输入、GPU 渲染与控件"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+glyphon.workspace = true
+png.workspace = true
+pollster.workspace = true
+rf-ui-core.workspace = true
+thiserror.workspace = true
+wgpu.workspace = true
+winit.workspace = true
+
+[target.'cfg(target_os = "android")'.dependencies]
+winit = { workspace = true, features = ["android-native-activity"] }
+
+[lints]
+workspace = true
