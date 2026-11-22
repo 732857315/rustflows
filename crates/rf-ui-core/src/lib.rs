@@ -155,6 +155,80 @@ pub struct PageSpec {
     pub title: String,
     /// 导航顺序，小的在前。
     pub order: i32,
+    /// 导航中的图标。
+    pub icon: PageIcon,
+}
+
+/// 导航图标。界面用简单图形绘制，不依赖图标字体。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum PageIcon {
+    /// 设备。
+    Devices,
+    /// 终端。
+    Terminal,
+    /// 远程桌面。
+    Desktop,
+    /// 文件。
+    Files,
+    /// 设置。
+    Settings,
+    /// 其他。
+    #[default]
+    Generic,
+}
+
+/// 设备外形，用于设备卡片中的图形。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DeviceKind {
+    /// 笔记本电脑。
+    Laptop,
+    /// 台式机。
+    Desktop,
+    /// 手机。
+    Phone,
+    /// 平板。
+    Tablet,
+    /// 头戴设备。
+    Headset,
+    /// 服务器。
+    Server,
+}
+
+impl DeviceKind {
+    /// 按系统名称猜测外形。
+    pub fn guess(os: &str) -> Self {
+        let os = os.to_ascii_lowercase();
+        if os.contains("horizon") || os.contains("quest") || os.contains("vision") {
+            DeviceKind::Headset
+        } else if os.contains("ipad") {
+            DeviceKind::Tablet
+        } else if os.contains("android") || os.contains("ios") {
+            DeviceKind::Phone
+        } else if os.contains("mac") {
+            DeviceKind::Laptop
+        } else {
+            DeviceKind::Desktop
+        }
+    }
+}
+
+/// 设备卡片。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Tile {
+    /// 外形。
+    pub kind: DeviceKind,
+    /// 名称。
+    pub title: String,
+    /// 次要信息（系统、地址等）。
+    pub detail: String,
+    /// 在线状态；未知时为 None（不显示状态点）。
+    pub online: Option<bool>,
+    /// 右上角的标记。
+    pub badge: Option<Badge>,
+    /// 主要操作。
+    pub action: Option<(String, ActionId)>,
+    /// 突出显示（例如正在控制的设备）。
+    pub highlight: bool,
 }
 
 /// 标记的语气，决定配色。
@@ -274,6 +348,34 @@ pub enum Block {
         submit: Option<ActionId>,
         /// 内容是否保密（令牌、密码）：界面只显示圆点。
         secret: bool,
+        /// 紧贴输入框右侧的按钮文字，点击等同回车。
+        button: Option<String>,
+    },
+    /// 设备卡片网格。
+    Tiles(Vec<Tile>),
+    /// 设置行：标题、说明和右侧开关。点击开关触发 `action`。
+    Toggle {
+        /// 标题。
+        label: String,
+        /// 说明。
+        detail: String,
+        /// 当前是否开启。
+        on: bool,
+        /// 切换操作。
+        action: ActionId,
+    },
+    /// 醒目的通知卡片：需要处理的请求、正在进行的连接或错误。
+    Notice {
+        /// 语气。
+        tone: Tone,
+        /// 标题。
+        title: String,
+        /// 说明。
+        detail: String,
+        /// 大号显示的代码（例如验证码）。
+        code: Option<String>,
+        /// 按钮：文字、操作、是否主要按钮。
+        actions: Vec<(String, ActionId, bool)>,
     },
     /// 终端。界面把可用空间换算成行列数，通过 [`UiHost::terminal_resize`] 告知插件；
     /// 获得焦点时键盘输入通过 [`UiHost::key_input`] 送给插件。每页最多一个。
@@ -374,6 +476,75 @@ impl View {
             placeholder: placeholder.into(),
             submit,
             secret: false,
+            button: None,
+        });
+        self
+    }
+
+    /// 追加输入框，右侧紧贴一个按钮（点击等同回车，触发 `submit`）。
+    #[must_use]
+    pub fn field_button(
+        mut self,
+        id: FieldId,
+        label: impl Into<String>,
+        value: impl Into<String>,
+        placeholder: impl Into<String>,
+        button: impl Into<String>,
+        submit: ActionId,
+    ) -> Self {
+        self.blocks.push(Block::Field {
+            id,
+            label: label.into(),
+            value: value.into(),
+            placeholder: placeholder.into(),
+            submit: Some(submit),
+            secret: false,
+            button: Some(button.into()),
+        });
+        self
+    }
+
+    /// 追加设备卡片网格。
+    #[must_use]
+    pub fn tiles(mut self, tiles: Vec<Tile>) -> Self {
+        self.blocks.push(Block::Tiles(tiles));
+        self
+    }
+
+    /// 追加带开关的设置行。
+    #[must_use]
+    pub fn toggle(
+        mut self,
+        label: impl Into<String>,
+        detail: impl Into<String>,
+        on: bool,
+        action: ActionId,
+    ) -> Self {
+        self.blocks.push(Block::Toggle {
+            label: label.into(),
+            detail: detail.into(),
+            on,
+            action,
+        });
+        self
+    }
+
+    /// 追加通知卡片。
+    #[must_use]
+    pub fn notice(
+        mut self,
+        tone: Tone,
+        title: impl Into<String>,
+        detail: impl Into<String>,
+        code: Option<String>,
+        actions: Vec<(String, ActionId, bool)>,
+    ) -> Self {
+        self.blocks.push(Block::Notice {
+            tone,
+            title: title.into(),
+            detail: detail.into(),
+            code,
+            actions,
         });
         self
     }
@@ -395,6 +566,7 @@ impl View {
             placeholder: placeholder.into(),
             submit,
             secret: true,
+            button: None,
         });
         self
     }
@@ -415,21 +587,36 @@ impl View {
 
     /// 页面中所有可用按钮的操作。
     pub fn actions(&self) -> Vec<ActionId> {
-        self.blocks
-            .iter()
-            .filter_map(|b| match b {
+        let mut out = Vec::new();
+        for b in &self.blocks {
+            match b {
                 Block::Button {
                     action,
                     enabled: true,
                     ..
-                } => Some(*action),
+                }
+                | Block::Toggle { action, .. } => out.push(*action),
                 Block::Empty {
                     button: Some((_, Some(action))),
                     ..
-                } => Some(*action),
-                _ => None,
-            })
-            .collect()
+                } => out.push(*action),
+                Block::Field {
+                    submit: Some(action),
+                    button: Some(_),
+                    ..
+                } => out.push(*action),
+                Block::Notice { actions, .. } => out.extend(actions.iter().map(|(_, a, _)| *a)),
+                Block::Tiles(tiles) => {
+                    out.extend(
+                        tiles
+                            .iter()
+                            .filter_map(|t| t.action.as_ref().map(|(_, a)| *a)),
+                    );
+                }
+                _ => {}
+            }
+        }
+        out
     }
 }
 
@@ -546,11 +733,13 @@ mod tests {
                     id: A,
                     title: "甲".into(),
                     order: 0,
+                    icon: PageIcon::Generic,
                 },
                 PageSpec {
                     id: B,
                     title: "乙".into(),
                     order: 1,
+                    icon: PageIcon::Generic,
                 },
             ]
         }

@@ -287,6 +287,53 @@ enum Outcome {
     Skipped(&'static str),
 }
 
+/// 检查某个目标的命令。依赖中有 C 代码（ring），交叉检查需要该目标的 C 编译器：
+/// - Linux 与（非 Windows 主机上的）Windows 用 zig（cargo-zigbuild），Windows 改查 windows-gnu，
+///   与 `dist` 一致；
+/// - Android 用 NDK 的 clang 与 llvm-ar。
+fn check_command(target: &'static str) -> (Command, &'static str) {
+    let native = target.contains(env::consts::OS)
+        || (env::consts::OS == "macos" && target.contains("apple"))
+        || (env::consts::OS == "linux"
+            && target.contains("linux-gnu")
+            && target.starts_with(env::consts::ARCH));
+    if target.contains("android") {
+        let mut cmd = cargo();
+        if let Some(clang) = android_linker(target) {
+            let key = target.replace('-', "_");
+            if let Some(dir) = clang.parent() {
+                cmd.env(
+                    format!("AR_{key}"),
+                    dir.join(if cfg!(windows) {
+                        "llvm-ar.exe"
+                    } else {
+                        "llvm-ar"
+                    }),
+                );
+            }
+            cmd.env(format!("CC_{key}"), clang);
+        }
+        return (cmd, target);
+    }
+    let zig_target = if target == "x86_64-pc-windows-msvc" && env::consts::OS != "windows" {
+        "x86_64-pc-windows-gnu"
+    } else {
+        target
+    };
+    if (target.contains("linux") || target.contains("windows")) && !native && tools::ensure() {
+        let mut paths = vec![tools::zig_dir()];
+        paths.extend(env::split_paths(&env::var_os("PATH").unwrap_or_default()));
+        let mut cmd = Command::new(tools::zigbuild_bin());
+        cmd.current_dir(workspace_root());
+        if let Ok(path) = env::join_paths(paths) {
+            cmd.env("PATH", path);
+        }
+        // cargo-zigbuild 的 check 子命令与 cargo check 参数相同。
+        return (cmd, zig_target);
+    }
+    (cargo(), target)
+}
+
 fn check(args: &[String]) -> ExitCode {
     let mut install = false;
     let mut all_arch = false;
@@ -331,7 +378,7 @@ fn check(args: &[String]) -> ExitCode {
                 }
                 installed.push(target.to_owned());
             }
-            let mut cmd = cargo();
+            let (mut cmd, target) = check_command(target);
             cmd.args(["check", "-p", "rustflows", "--target", target])
                 .args(feature_args(p));
             match p.artifact {

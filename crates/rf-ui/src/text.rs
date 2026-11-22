@@ -8,8 +8,6 @@ use glyphon::{Attrs, Buffer, Family, FontSystem, Metrics, Shaping, Weight};
 pub(crate) enum Style {
     /// 顶栏产品名。
     Brand,
-    /// 页面标题。
-    Heading,
     /// 卡片标题。
     Title,
     /// 正文。
@@ -22,6 +20,14 @@ pub(crate) enum Style {
     Small,
     /// 按钮。
     Button,
+    /// 页面大标题。
+    Display,
+    /// 小节标签。
+    Label,
+    /// 说明性小字。
+    Caption,
+    /// 大号代码（验证码）。
+    Code,
     /// 终端等宽文字。
     Mono,
     /// 终端等宽粗体。
@@ -36,8 +42,11 @@ impl Style {
 
     fn size(self) -> f32 {
         match self {
-            Style::Brand => 17.0,
-            Style::Heading => 22.0,
+            Style::Brand => 16.0,
+            Style::Display => 26.0,
+            Style::Label => 13.0,
+            Style::Caption => 12.5,
+            Style::Code => 30.0,
             Style::Title => 16.0,
             Style::Body | Style::Strong | Style::Button => 15.0,
             Style::Muted => 14.0,
@@ -48,9 +57,12 @@ impl Style {
 
     fn weight(self) -> Weight {
         match self {
-            Style::Brand | Style::Heading => Weight::BOLD,
-            Style::Title | Style::Strong | Style::Button | Style::Small => Weight::SEMIBOLD,
-            Style::Body | Style::Muted | Style::Mono => Weight::NORMAL,
+            Style::Brand | Style::Display => Weight::BOLD,
+            Style::Title | Style::Strong | Style::Button | Style::Small | Style::Label => {
+                Weight::SEMIBOLD
+            }
+            Style::Code => Weight::SEMIBOLD,
+            Style::Body | Style::Muted | Style::Mono | Style::Caption => Weight::NORMAL,
             Style::MonoBold => Weight::BOLD,
         }
     }
@@ -167,7 +179,7 @@ impl TextEngine {
         center: bool,
     ) -> Laid {
         let size = style.size() * scale;
-        let mono = matches!(style, Style::Mono | Style::MonoBold);
+        let mono = matches!(style, Style::Mono | Style::MonoBold | Style::Code);
         let line_height = if mono { size * 1.3 } else { size * 1.45 };
         let mut buffer = Buffer::new(&mut self.fonts, Metrics::new(size, line_height.ceil()));
         buffer.set_wrap(if mono { Wrap::None } else { Wrap::WordOrGlyph });

@@ -97,6 +97,27 @@ pub fn lan_addresses() -> Vec<String> {
     v4.into_iter().take(4).map(|ip| ip.to_string()).collect()
 }
 
+/// 设备名称：macOS 上使用“电脑名称”（例如“张三的 MacBook Pro”），其他系统使用主机名。
+pub fn device_name() -> String {
+    #[cfg(target_os = "macos")]
+    if let Ok(out) = std::process::Command::new("/usr/sbin/scutil")
+        .args(["--get", "ComputerName"])
+        .output()
+        && out.status.success()
+    {
+        let name = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        if !name.is_empty() {
+            return name.chars().take(64).collect();
+        }
+    }
+    gethostname::gethostname()
+        .to_string_lossy()
+        .trim_end_matches(".local")
+        .chars()
+        .take(64)
+        .collect()
+}
+
 fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -298,10 +319,7 @@ impl Personal {
             .unwrap_or_default();
         let me = DeviceRecord {
             fingerprint,
-            name: gethostname::gethostname()
-                .to_string_lossy()
-                .trim_end_matches(".local")
-                .to_owned(),
+            name: device_name(),
             os: os.to_owned(),
             addrs: lan_addresses(),
             services: BTreeMap::new(),

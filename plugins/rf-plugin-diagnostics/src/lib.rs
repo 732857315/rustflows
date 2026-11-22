@@ -1,6 +1,6 @@
 //! 诊断与自检插件。
 //!
-//! - 页面“自检”：运行协议核心自检并展示每一项结果；
+//! - 设置页中的“诊断”：运行协议核心自检并展示每一项结果；
 //! - 子命令 `selftest`：在命令行运行同一组检查，失败时以非零状态退出。
 //!
 //! 自检在本进程内让控制端和被控端会话经过真实的分帧与 Protobuf 编解码互相通信，
@@ -11,8 +11,8 @@ mod selftest;
 use std::io::{self, Write};
 
 use rf_plugin::{
-    ActionId, Badge, CapabilitySet, CommandOutcome, CommandSpec, Item, Manifest, Maturity, PageId,
-    PageSpec, Plugin, Tone, View,
+    ActionId, Badge, CapabilitySet, CommandOutcome, CommandSpec, Item, Manifest, Maturity, Plugin,
+    Tone, View,
 };
 
 pub use selftest::{Check, SelfTestReport, run_selftest};
@@ -26,10 +26,8 @@ const MANIFEST: Manifest = Manifest {
     platforms: rf_plugin::ALL_PLATFORMS,
 };
 
-/// 自检页面。
-pub const PAGE: PageId = PageId("selftest");
-/// 运行自检。
-pub const RUN: ActionId = ActionId("run");
+/// 运行自检（设置页中的操作）。
+pub const RUN: ActionId = ActionId("diagnostics-run");
 
 #[derive(Debug, Default)]
 struct Diagnostics {
@@ -46,48 +44,40 @@ impl Plugin for Diagnostics {
         &MANIFEST
     }
 
-    fn pages(&self) -> Vec<PageSpec> {
-        vec![PageSpec {
-            id: PAGE,
-            title: "自检".to_owned(),
-            order: 100,
-        }]
-    }
-
-    fn view(&mut self, _page: PageId) -> View {
+    fn settings(&mut self) -> Option<(String, View)> {
         let label = if self.last.is_some() {
-            "重新运行"
+            "重新运行自检"
         } else {
             "运行自检"
         };
-        let view = View::new()
-            .text("在本机进程内运行控制端与被控端会话，经过真实的分帧与 Protobuf 编解码，验证协议核心在这台设备上的行为。不使用网络，也不调用平台 API。")
-            .button(label, RUN, true);
-        let Some(report) = &self.last else {
-            return view;
-        };
-        let badge = if report.passed() {
-            Badge::new("全部通过", Tone::Positive)
-        } else {
-            Badge::new("有失败项", Tone::Negative)
-        };
-        let items = report
-            .checks
-            .iter()
-            .map(|c| Item::Check {
-                badge: if c.passed {
-                    Badge::new("通过", Tone::Positive)
-                } else {
-                    Badge::new("失败", Tone::Negative)
-                },
-                title: c.name.to_owned(),
-                detail: c.detail.clone(),
-            })
-            .collect();
-        view.summary(badge, report.summary()).card(None, items)
+        let mut view = View::new()
+            .text("在本机验证协议核心（握手、授权、防卡键、看门狗、分帧上限），不使用网络。")
+            .button(label, RUN, false);
+        if let Some(report) = &self.last {
+            let badge = if report.passed() {
+                Badge::new("全部通过", Tone::Positive)
+            } else {
+                Badge::new("有失败项", Tone::Negative)
+            };
+            let items = report
+                .checks
+                .iter()
+                .map(|c| Item::Check {
+                    badge: if c.passed {
+                        Badge::new("通过", Tone::Positive)
+                    } else {
+                        Badge::new("失败", Tone::Negative)
+                    },
+                    title: c.name.to_owned(),
+                    detail: c.detail.clone(),
+                })
+                .collect();
+            view = view.summary(badge, report.summary()).card(None, items);
+        }
+        Some(("诊断".to_owned(), view))
     }
 
-    fn act(&mut self, _page: PageId, action: ActionId) {
+    fn settings_act(&mut self, action: ActionId) {
         if action == RUN {
             self.last = Some(run_selftest());
         }
@@ -123,9 +113,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn page_shows_results_after_running() {
+    fn settings_show_results_after_running() {
         let mut p = plugin();
-        let before = p.view(PAGE);
+        assert!(p.pages().is_empty(), "自检放在设置页中，不单独占用导航");
+        let (_, before) = p.settings().unwrap();
         assert_eq!(before.actions(), vec![RUN]);
         assert!(
             !before
@@ -133,8 +124,8 @@ mod tests {
                 .iter()
                 .any(|b| matches!(b, Block::Card { .. }))
         );
-        p.act(PAGE, RUN);
-        let after = p.view(PAGE);
+        p.settings_act(RUN);
+        let (_, after) = p.settings().unwrap();
         let card = after.blocks.iter().find_map(|b| match b {
             Block::Card { items, .. } => Some(items.len()),
             _ => None,

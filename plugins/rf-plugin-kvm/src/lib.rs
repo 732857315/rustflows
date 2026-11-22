@@ -12,6 +12,8 @@
 mod agent;
 mod controller;
 mod layout;
+mod page;
+mod probe;
 mod trust;
 mod wire;
 
@@ -22,11 +24,11 @@ use std::thread;
 use std::time::Duration;
 
 use rf_link::{Fingerprint, Identity, Link, LinkError};
-use rf_personal::{DeviceRecord, Personal, lan_addresses};
-use rf_platform::{CaptureVerdict, InputCapture, Os, Permission, PermissionState, PlatformBackend};
+use rf_personal::{DeviceRecord, Personal};
+use rf_platform::{CaptureVerdict, InputCapture, Os, PlatformBackend};
 use rf_plugin::{
-    ActionId, Badge, Capability, CapabilitySet, FieldId, Manifest, Maturity, PageId, PageSpec,
-    Plugin, Tone, View, Waker,
+    ActionId, Capability, CapabilitySet, FieldId, Manifest, Maturity, PageId, PageSpec, Plugin,
+    View, Waker,
 };
 
 use crate::agent::{Agent, DEFAULT_PORT};
@@ -73,8 +75,6 @@ pub const CONNECT: ActionId = ActionId("connect");
 pub const DISCONNECT: ActionId = ActionId("disconnect");
 /// 对方身份变化后，重新核对验证码连接。
 pub const REVERIFY: ActionId = ActionId("reverify");
-/// 允许 / 不允许我的其他设备直接控制本机。
-pub const TOGGLE_AUTO: ActionId = ActionId("auto-accept");
 /// 连接“我的设备”中的第 i 台。
 pub const CONNECT_DEVICE: [ActionId; 8] = [
     ActionId("device-0"),
@@ -118,6 +118,12 @@ struct KvmPlugin {
     share_off: bool,
     /// 启动后在第一次定时驱动时开始监听（此时界面已经设置好唤醒器）。
     auto_share: bool,
+    /// 本人其他设备的在线探测。
+    prober: probe::Prober,
+    /// 上次更新探测目标的时间（毫秒）。
+    probe_updated: Option<u64>,
+    /// 设置页中输入的令牌（只在内存中，登录后清空）。
+    token: String,
 }
 
 /// 正在建立的连接。
@@ -155,6 +161,9 @@ pub fn plugin(data_dir: PathBuf, personal: Option<Personal>) -> Box<dyn Plugin> 
         personal,
         share_off,
         auto_share: !share_off,
+        prober: probe::Prober::default(),
+        probe_updated: None,
+        token: String::new(),
         data_dir: data_dir.clone(),
         identity: None,
         identity_error: None,
@@ -316,16 +325,41 @@ impl KvmPlugin {
         let _ = std::fs::write(path, b"");
     }
 
-    /// 我的其他设备中正在提供键鼠共享的。
+    /// 同一账号中的其他设备（最多 [`CONNECT_DEVICE`] 台）。
     fn my_devices(&self) -> Vec<DeviceRecord> {
-        self.personal
+        let mut devices = self
+            .personal
             .as_ref()
             .map(|p| p.view().devices)
-            .unwrap_or_default()
+            .unwrap_or_default();
+        devices.truncate(CONNECT_DEVICE.len());
+        devices
+    }
+
+    /// 更新在线探测的目标：本人其他设备的键鼠共享地址。
+    fn update_probe(&mut self, now_ms: u64) {
+        if self
+            .probe_updated
+            .is_some_and(|t| now_ms.saturating_sub(t) < 3000)
+        {
+            return;
+        }
+        self.probe_updated = Some(now_ms);
+        let targets = self
+            .my_devices()
             .into_iter()
-            .filter(|d| d.services.contains_key("kvm") && !d.addrs.is_empty())
-            .take(CONNECT_DEVICE.len())
-            .collect()
+            .filter_map(|d| {
+                let port = *d.services.get("kvm")?;
+                let addrs: Vec<std::net::SocketAddr> = d
+                    .addrs
+                    .iter()
+                    .filter_map(|a| a.parse::<std::net::IpAddr>().ok())
+                    .map(|ip| std::net::SocketAddr::new(ip, port))
+                    .collect();
+                (!addrs.is_empty()).then_some((d.fingerprint, addrs))
+            })
+            .collect();
+        self.prober.set_targets(targets);
     }
 
     /// 连接我的某台设备：按账号中的公钥指纹核对身份，不需要验证码；依次尝试它的各个地址。
@@ -333,7 +367,12 @@ impl KvmPlugin {
         if self.core.is_some() || self.connecting.is_some() {
             return;
         }
-        let Some(device) = self.my_devices().into_iter().nth(index) else {
+        let Some(device) = self
+            .my_devices()
+            .into_iter()
+            .nth(index)
+            .filter(|d| d.services.contains_key("kvm") && !d.addrs.is_empty())
+        else {
             return;
         };
         let (Some(identity), Ok(fp)) = (self.identity(), Fingerprint::parse(&device.fingerprint))
@@ -473,246 +512,6 @@ impl KvmPlugin {
             }
         }
     }
-
-    fn permission_note(&self, view: View) -> View {
-        let p = platform();
-        let info = p.info().capabilities;
-        if !info.global_input_capture || !info.inject_pointer {
-            return view.summary(
-                Badge::new("不支持", Tone::Neutral),
-                "本平台的全局键鼠捕获与注入尚未实现，目前只能在 macOS 上使用。",
-            );
-        }
-        if p.permission(Permission::Accessibility) != PermissionState::Granted {
-            return view.summary(
-                Badge::new("缺少权限", Tone::Negative),
-                "请在 系统设置 → 隐私与安全性 → 辅助功能 中允许本程序（或启动它的终端），然后重新打开。",
-            );
-        }
-        view
-    }
-
-    /// 账号：使用本机已有的 GitHub/Gitee 登录识别本人的设备。
-    fn account_view(&self, mut view: View) -> View {
-        let Some(personal) = &self.personal else {
-            return view;
-        };
-        let v = personal.view();
-        if !v.enabled {
-            return view;
-        }
-        view = view.section("我的设备");
-        if v.accounts.is_empty() {
-            let text = if v.synced {
-                "本机没有登录 GitHub 或 Gitee。登录后（例如用 git 或 gh 登录），同一账号的设备之间可以直接控制，不需要验证码。"
-            } else {
-                "正在通过本机的 GitHub / Gitee 登录识别你的设备…"
-            };
-            view = view.summary(Badge::new("账号", Tone::Neutral), text);
-        } else {
-            let names: Vec<String> = v
-                .accounts
-                .iter()
-                .map(|a| format!("{} {}", a.provider.label(), a.login))
-                .collect();
-            view = view.summary(
-                Badge::new("账号", Tone::Positive),
-                format!("{}：同一账号的设备自动互相识别", names.join("、")),
-            );
-            let (state, label) = if v.auto_accept {
-                ("允许你的其他设备直接控制本机", "关闭")
-            } else {
-                ("你的其他设备控制本机前也需要你在这里同意", "改为直接允许")
-            };
-            view = view
-                .summary(
-                    Badge::new(
-                        if v.auto_accept {
-                            "已开启"
-                        } else {
-                            "已关闭"
-                        },
-                        Tone::Neutral,
-                    ),
-                    state,
-                )
-                .button(label, TOGGLE_AUTO, false);
-        }
-        if let Some(e) = &v.error {
-            view = view.summary(Badge::new("同步", Tone::Negative), e.clone());
-        }
-        view
-    }
-
-    fn agent_view(&self, mut view: View) -> View {
-        view = view.section("允许其他设备控制本机");
-        match self.agent.listening() {
-            Some(addr) => {
-                let ips = lan_addresses();
-                let ip = match ips.as_slice() {
-                    [] => "本机 IP".to_owned(),
-                    [one] => one.clone(),
-                    [first, rest @ ..] => format!("{first}（或 {}）", rest.join("、")),
-                };
-                let port = match addr.port() {
-                    DEFAULT_PORT => String::new(),
-                    p => format!("，端口 {p}"),
-                };
-                let own = self.personal.as_ref().is_some_and(|p| {
-                    let v = p.view();
-                    v.enabled && v.auto_accept && !v.accounts.is_empty()
-                });
-                let rule = if own {
-                    "你的设备可以直接控制本机；其他设备需要你在这里核对验证码并同意。"
-                } else {
-                    "每个连接都需要你在这里核对验证码并同意。"
-                };
-                view = view.summary(
-                    Badge::new("已开启", Tone::Positive),
-                    format!("其他设备输入 {ip}{port} 即可连接。{rule}"),
-                );
-                if let Some(conn) = &self.agent.conn {
-                    if conn.prompt.is_some() {
-                        let seen = if self.allowed.contains(conn.peer_fingerprint()) {
-                            Badge::new("曾允许过", Tone::Neutral)
-                        } else {
-                            Badge::new("新设备", Tone::Accent)
-                        };
-                        view = view
-                            .summary(seen, format!("{} 请求控制本机键鼠", conn.remote()))
-                            .summary(Badge::new("验证码", Tone::Accent), conn.code())
-                            .text("请确认对方屏幕上显示的验证码与这里完全相同，再点“允许”。不一致时请拒绝：可能有人在冒充对方。")
-                            .button("允许", ALLOW, true)
-                            .button("拒绝", DENY, false);
-                    } else if conn.active {
-                        let who = match &conn.trusted {
-                            Some(name) => format!("你的设备「{name}」"),
-                            None => conn.remote(),
-                        };
-                        view = view
-                            .summary(
-                                Badge::new("被控中", Tone::Accent),
-                                format!(
-                                    "{who} 正在控制本机键鼠，已注入 {} 个事件。",
-                                    conn.injected
-                                ),
-                            )
-                            .button("断开", DROP_PEER, true);
-                    } else {
-                        view = view.summary(Badge::new("握手中", Tone::Neutral), conn.remote());
-                    }
-                }
-                view = view.button("停止", STOP_SHARE, false);
-            }
-            None => {
-                view = view
-                    .summary(
-                        Badge::new("未开启", Tone::Neutral),
-                        "开启后，你的其他设备可以直接控制本机；其他人的设备需要你在这里同意。",
-                    )
-                    .button("开启", START_SHARE, true);
-            }
-        }
-        if let Some(m) = &self.agent.message {
-            view = view.summary(Badge::new("提示", Tone::Neutral), m.clone());
-        }
-        view
-    }
-
-    fn controller_view(&self, mut view: View) -> View {
-        view = view.section("控制其他设备");
-        let state = self.core.as_ref().and_then(|c| {
-            c.lock().ok().map(|c| {
-                (
-                    c.active,
-                    c.awaiting_consent,
-                    c.remote_active(),
-                    c.forwarded,
-                    c.arrange_view(),
-                    c.layout_error.clone(),
-                    c.link().verification_code(),
-                )
-            })
-        });
-        match state {
-            Some((true, _, remote, forwarded, arrangement, layout_error, _)) => {
-                let now = if remote { "对方" } else { "本机" };
-                view = view.summary(
-                    Badge::new("已连接", Tone::Positive),
-                    format!("当前控制：{now} · 已转发 {forwarded} 个事件"),
-                );
-                match arrangement {
-                    Some(arrangement) => {
-                        view = view.arrange(arrangement).text(
-                            "把“对方”的屏幕拖到它们实际摆放的位置，松手后会贴到最近的屏幕边上。鼠标移出与对方屏幕相邻的边缘即可控制对方；按 Control+Option+Esc 立即回到本机。",
-                        );
-                    }
-                    None => {
-                        view = view
-                            .summary(Badge::new("排列", Tone::Neutral), "正在等待对方的屏幕信息…");
-                    }
-                }
-                if let Some(e) = layout_error {
-                    view = view.summary(Badge::new("排列", Tone::Negative), e);
-                }
-                view = view.button("断开", DISCONNECT, true);
-            }
-            Some((false, true, .., code)) => {
-                view = view
-                    .summary(
-                        Badge::new("等待同意", Tone::Accent),
-                        "请在对方设备上点“允许”。",
-                    )
-                    .summary(Badge::new("验证码", Tone::Accent), code)
-                    .text("对方屏幕上会显示同一个验证码，两边一致才说明连上的是对方本人的设备。")
-                    .button("取消", DISCONNECT, false);
-            }
-            Some(_) => {
-                view = view
-                    .summary(Badge::new("握手中", Tone::Neutral), "正在建立会话…")
-                    .button("取消", DISCONNECT, false);
-            }
-            None if self.connecting.is_some() => {
-                view = view.summary(Badge::new("连接中", Tone::Neutral), "正在建立加密连接…");
-            }
-            None => {
-                for (i, d) in self.my_devices().iter().enumerate() {
-                    let addr = d.addrs.first().cloned().unwrap_or_default();
-                    view = view
-                        .summary(
-                            Badge::new(d.os.clone(), Tone::Accent),
-                            format!("{} · {addr}", d.name),
-                        )
-                        .button(format!("控制 {}", d.name), CONNECT_DEVICE[i], true);
-                }
-                view = view
-                    .field(
-                        ADDR,
-                        "对方地址",
-                        self.addr.clone(),
-                        "对方的 IP，例如 192.168.1.20",
-                        Some(CONNECT),
-                    )
-                    .button("连接", CONNECT, self.my_devices().is_empty());
-                if let Some(addr) = &self.mismatch {
-                    view = view
-                        .summary(
-                            Badge::new("身份已变化", Tone::Negative),
-                            format!(
-                                "{addr} 上的设备与上次连接的不是同一台。如果对方重装过系统或换了设备，可以重新验证：连接后核对两边的验证码。否则可能有人在冒充对方。"
-                            ),
-                        )
-                        .button("重新验证", REVERIFY, false);
-                } else {
-                    view = view.text("只需输入对方的 IP。第一次连接时两边会显示同一个验证码供核对，之后自动识别这台设备。");
-                }
-            }
-        }
-        if let Some(m) = &self.ctl_message {
-            view = view.summary(Badge::new("提示", Tone::Neutral), m.clone());
-        }
-        view
-    }
 }
 
 impl Plugin for KvmPlugin {
@@ -723,8 +522,9 @@ impl Plugin for KvmPlugin {
     fn pages(&self) -> Vec<PageSpec> {
         vec![PageSpec {
             id: PAGE,
-            title: "键鼠共享".to_owned(),
-            order: 20,
+            title: "设备".to_owned(),
+            order: 0,
+            icon: rf_plugin::PageIcon::Devices,
         }]
     }
 
@@ -734,16 +534,7 @@ impl Plugin for KvmPlugin {
     }
 
     fn view(&mut self, _page: PageId) -> View {
-        let mut view = View::new().text(
-            "一套键盘鼠标控制多台电脑：鼠标移出屏幕边缘即切换到另一台设备。同一 GitHub/Gitee 账号的设备之间直接控制；其他设备只需输入 IP，第一次连接时核对验证码。",
-        );
-        if let (None, Some(e)) = (&self.identity, &self.identity_error) {
-            return view.summary(Badge::new("身份错误", Tone::Negative), e.clone());
-        }
-        view = self.permission_note(view);
-        view = self.account_view(view);
-        view = self.agent_view(view);
-        self.controller_view(view)
+        self.home()
     }
 
     fn act(&mut self, _page: PageId, action: ActionId) {
@@ -751,11 +542,7 @@ impl Plugin for KvmPlugin {
         match action {
             START_SHARE => self.start_sharing(),
             STOP_SHARE => self.stop_sharing(),
-            TOGGLE_AUTO => {
-                if let Some(p) = &self.personal {
-                    p.set_auto_accept(!p.view().auto_accept);
-                }
-            }
+
             ALLOW => {
                 if let Some(fp) = self.agent.conn.as_ref().map(|c| c.peer_fingerprint())
                     && let Err(e) = self.allowed.insert(fp)
@@ -796,6 +583,7 @@ impl Plugin for KvmPlugin {
         if let Some(p) = &self.personal {
             accept_own_device(&mut self.agent, p, &platform());
         }
+        self.update_probe(now_ms);
         self.controller_tick(now_ms);
     }
 
@@ -803,6 +591,7 @@ impl Plugin for KvmPlugin {
         if let Some(p) = &self.personal {
             p.set_waker(waker.clone());
         }
+        self.prober.set_waker(waker.clone());
         self.waker = Some(waker);
     }
 
@@ -835,6 +624,64 @@ impl Plugin for KvmPlugin {
 
     fn wants_attention(&mut self) -> bool {
         self.agent.take_attention()
+    }
+
+    fn settings(&mut self) -> Option<(String, View)> {
+        Some(self.settings_section())
+    }
+
+    fn settings_act(&mut self, action: ActionId) {
+        use crate::page::{
+            FORGET_GITEE, FORGET_GITHUB, TOGGLE_ACCOUNT, TOGGLE_AUTO, TOGGLE_SHARE, USE_GITEE,
+            USE_GITHUB,
+        };
+        use rf_personal::AccountProvider;
+        match action {
+            TOGGLE_SHARE => {
+                if self.agent.listening().is_some() {
+                    self.stop_sharing();
+                } else {
+                    self.start_sharing();
+                }
+            }
+            TOGGLE_AUTO => {
+                if let Some(p) = &self.personal {
+                    p.set_auto_accept(!p.view().auto_accept);
+                }
+            }
+            TOGGLE_ACCOUNT => {
+                if let Some(p) = &self.personal {
+                    p.set_enabled(!p.view().enabled);
+                }
+            }
+            USE_GITHUB | USE_GITEE => {
+                let provider = if action == USE_GITHUB {
+                    AccountProvider::GitHub
+                } else {
+                    AccountProvider::Gitee
+                };
+                if let Some(p) = &self.personal {
+                    p.use_token(provider, &std::mem::take(&mut self.token));
+                }
+            }
+            FORGET_GITHUB | FORGET_GITEE => {
+                let provider = if action == FORGET_GITHUB {
+                    AccountProvider::GitHub
+                } else {
+                    AccountProvider::Gitee
+                };
+                if let Some(p) = &self.personal {
+                    p.forget(provider);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn settings_field(&mut self, field: FieldId, value: String) {
+        if field == crate::page::TOKEN {
+            self.token = value.trim().chars().take(MAX_FIELD).collect();
+        }
     }
 
     fn commands(&self) -> Vec<rf_plugin::CommandSpec> {

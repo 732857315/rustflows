@@ -6,7 +6,8 @@
 //! [`WIDE_BREAKPOINT`] 时用左侧导航，否则（手机竖屏等）用底部标签栏。
 
 use rf_ui_core::{
-    Action, ArrangeView, Badge, Block, FieldId, Item, PageId, PageSpec, TerminalView, Tone, View,
+    Action, ActionId, ArrangeView, Badge, Block, DeviceKind, FieldId, Item, PageIcon, PageId,
+    PageSpec, TerminalView, Tile, Tone, View,
 };
 
 use crate::text::{Laid, Style, TextEngine};
@@ -238,6 +239,7 @@ impl Builder<'_> {
 
 /// 卡片：先放背景，内容排好后再补上高度。
 struct Card {
+    shadow: usize,
     border: usize,
     fill: usize,
     x: f32,
@@ -247,8 +249,9 @@ struct Card {
 
 impl Card {
     fn begin(b: &mut Builder<'_>, theme: &Theme, x: f32, y: f32, w: f32) -> Card {
-        let r = 12.0 * b.s;
+        let r = 14.0 * b.s;
         let t = b.s.max(1.0).round();
+        let shadow = b.rect(Rect::new(x, y + 2.0 * b.s, w, 0.0), theme.shadow, r);
         let border = b.rect(Rect::new(x, y, w, 0.0), theme.border, r);
         let fill = b.rect(
             Rect::new(x + t, y + t, w - 2.0 * t, 0.0),
@@ -256,6 +259,7 @@ impl Card {
             r - t,
         );
         Card {
+            shadow,
             border,
             fill,
             x,
@@ -267,6 +271,7 @@ impl Card {
     fn end(self, b: &mut Builder<'_>, bottom: f32) -> f32 {
         let t = b.s.max(1.0).round();
         let h = bottom - self.y;
+        b.quads[self.shadow].rect.h = h;
         b.quads[self.border].rect.h = h;
         b.quads[self.fill].rect.h = h - 2.0 * t;
         let _ = (self.x, self.w);
@@ -280,9 +285,10 @@ pub(crate) fn build(f: &Frame<'_>, text: &mut TextEngine) -> Scene {
     let th = f.theme;
     let (w, h) = (f.width, f.height);
     let wide = w / s >= WIDE_BREAKPOINT;
-    let top_h = (56.0 * s).round();
-    let nav_w = if wide { (216.0 * s).round() } else { 0.0 };
-    let tab_h = if wide { 0.0 } else { (64.0 * s).round() };
+    let px = s.max(1.0).round();
+    let nav_w = if wide { (232.0 * s).round() } else { 0.0 };
+    let top_h = if wide { 0.0 } else { (52.0 * s).round() };
+    let tab_h = if wide { 0.0 } else { (62.0 * s).round() };
     let full = Rect::new(0.0, 0.0, w, h);
     let content = Rect::new(
         nav_w,
@@ -302,15 +308,16 @@ pub(crate) fn build(f: &Frame<'_>, text: &mut TextEngine) -> Scene {
         content_bottom: 0.0,
     };
 
-    // 内容先按滚动 0 排版，算出总高度后再整体平移。
-    let pad = if wide { 32.0 * s } else { 16.0 * s };
-    let col_w = (content.w - 2.0 * pad).min(760.0 * s).max(0.0);
-    let col_x = content.x + pad;
+    // 内容先按滚动 0 排版，算出总高度后再整体平移。内容列在宽屏上居中、限制最大宽度。
+    let pad_x = if wide { 40.0 * s } else { 16.0 * s };
+    let pad_y = if wide { 36.0 * s } else { 16.0 * s };
+    let col_w = (content.w - 2.0 * pad_x).min(880.0 * s).max(0.0);
+    let col_x = content.x + ((content.w - col_w) / 2.0).max(pad_x.min(content.w / 2.0));
     let start = (b.quads.len(), b.texts.len(), b.hits.len());
-    let y0 = content.y + pad;
-    b.content_bottom = content.bottom() - pad;
+    let y0 = content.y + pad_y;
+    b.content_bottom = content.bottom() - pad_y;
     let end_y = render_view(&mut b, f, col_x, y0, col_w, wide);
-    let total = end_y + pad - content.y;
+    let total = end_y + pad_y - content.y;
     let max_scroll = (total - content.h).max(0.0);
     let scroll = f.scroll.clamp(0.0, max_scroll);
     for q in &mut b.quads[start.0..] {
@@ -323,88 +330,19 @@ pub(crate) fn build(f: &Frame<'_>, text: &mut TextEngine) -> Scene {
         rect.y -= scroll;
     }
 
-    // 外框：顶栏与导航，画在内容之后，不受滚动影响。
+    // 外框：侧栏或顶栏与标签栏，画在内容之后，不受滚动影响。
     b.clip = full;
-    b.rect(Rect::new(0.0, 0.0, w, top_h), th.surface, 0.0);
-    b.line(0.0, top_h - s.max(1.0).round(), w, th.border);
-    let mark = 28.0 * s;
-    let mark_x = if wide { 20.0 * s } else { 16.0 * s };
-    let mark_y = (top_h - mark) / 2.0;
-    b.rect(Rect::new(mark_x, mark_y, mark, mark), th.accent, 7.0 * s);
-    let rf = b.layout("RF", Style::Small, None, false);
-    let (rw, rh) = (rf.width, rf.height);
-    b.place(
-        rf,
-        mark_x + (mark - rw) / 2.0,
-        mark_y + (mark - rh) / 2.0,
-        th.on_accent,
-    );
-    let brand = b.layout(f.product, Style::Brand, None, false);
-    let bh = brand.height;
-    b.place(brand, mark_x + mark + 12.0 * s, (top_h - bh) / 2.0, th.text);
-    let ver = b.layout(f.version, Style::Muted, None, false);
-    let (vw, vh) = (ver.width, ver.height);
-    b.place(ver, w - vw - mark_x, (top_h - vh) / 2.0, th.muted);
-
     if wide {
-        b.rect(Rect::new(0.0, top_h, nav_w, h - top_h), th.surface, 0.0);
-        b.rect(
-            Rect::new(
-                nav_w - s.max(1.0).round(),
-                top_h,
-                s.max(1.0).round(),
-                h - top_h,
-            ),
-            th.border,
-            0.0,
-        );
-        for (i, page) in f.pages.iter().enumerate() {
-            let item = Rect::new(
-                12.0 * s,
-                top_h + 12.0 * s + i as f32 * 44.0 * s,
-                nav_w - 24.0 * s,
-                40.0 * s,
-            );
-            let action = Action::Select(page.id);
-            let selected = f.current.is_some_and(|c| c.id == page.id);
-            if selected {
-                b.rect(item, th.accent_soft, 8.0 * s);
-            } else if f.hover == Some(action) {
-                b.rect(item, th.hover, 8.0 * s);
-            }
-            let laid = b.layout(&page.title, Style::Strong, None, false);
-            let lh = laid.height;
-            let color = if selected { th.accent } else { th.text };
-            b.place(laid, item.x + 14.0 * s, item.y + (item.h - lh) / 2.0, color);
-            b.hit(item, action);
-        }
+        sidebar(&mut b, f, nav_w, h, px);
     } else {
-        let bar = Rect::new(0.0, h - tab_h, w, tab_h);
-        b.rect(bar, th.surface, 0.0);
-        b.line(0.0, bar.y, w, th.border);
-        let tab_w = w / f.pages.len().max(1) as f32;
-        for (i, page) in f.pages.iter().enumerate() {
-            let item = Rect::new(i as f32 * tab_w, bar.y, tab_w, tab_h);
-            let action = Action::Select(page.id);
-            let selected = f.current.is_some_and(|c| c.id == page.id);
-            if !selected && f.hover == Some(action) {
-                b.rect(item, th.hover, 0.0);
-            }
-            let laid = b.layout(&page.title, Style::Strong, None, false);
+        b.rect(Rect::new(0.0, 0.0, w, top_h), th.surface, 0.0);
+        b.line(0.0, top_h - px, w, th.border);
+        if let Some(page) = f.current {
+            let laid = b.layout(&page.title, Style::Title, None, false);
             let (lw, lh) = (laid.width, laid.height);
-            let color = if selected { th.accent } else { th.muted };
-            let ly = item.y + (item.h - lh) / 2.0 - 2.0 * s;
-            b.place(laid, item.x + (tab_w - lw) / 2.0, ly, color);
-            if selected {
-                let iw = 24.0 * s;
-                b.rect(
-                    Rect::new(item.x + (tab_w - iw) / 2.0, ly + lh + 4.0 * s, iw, 3.0 * s),
-                    th.accent,
-                    1.5 * s,
-                );
-            }
-            b.hit(item, action);
+            b.place(laid, (w - lw) / 2.0, (top_h - lh) / 2.0, th.text);
         }
+        tab_bar(&mut b, f, Rect::new(0.0, h - tab_h, w, tab_h), px);
     }
 
     let mut hits = Vec::new();
@@ -442,6 +380,276 @@ pub(crate) fn build(f: &Frame<'_>, text: &mut TextEngine) -> Scene {
     }
 }
 
+/// 宽屏左侧栏：品牌、带图标的导航和底部的版本信息。
+fn sidebar(b: &mut Builder<'_>, f: &Frame<'_>, nav_w: f32, h: f32, px: f32) {
+    let s = b.s;
+    let th = f.theme;
+    b.rect(Rect::new(0.0, 0.0, nav_w, h), th.sidebar, 0.0);
+    b.rect(Rect::new(nav_w - px, 0.0, px, h), th.border, 0.0);
+    let mark = 30.0 * s;
+    let (mx, my) = (20.0 * s, 22.0 * s);
+    b.rect(Rect::new(mx, my, mark, mark), th.accent, 8.0 * s);
+    let rf = b.layout("RF", Style::Small, None, false);
+    let (rw, rh) = (rf.width, rf.height);
+    b.place(
+        rf,
+        mx + (mark - rw) / 2.0,
+        my + (mark - rh) / 2.0,
+        th.on_accent,
+    );
+    let brand = b.layout(f.product, Style::Brand, None, false);
+    let bh = brand.height;
+    b.place(brand, mx + mark + 10.0 * s, my + (mark - bh) / 2.0, th.text);
+
+    let mut y = my + mark + 26.0 * s;
+    for page in f.pages {
+        let item = Rect::new(12.0 * s, y, nav_w - 24.0 * s, 40.0 * s);
+        let action = Action::Select(page.id);
+        let selected = f.current.is_some_and(|c| c.id == page.id);
+        let bg = if selected {
+            th.accent_soft
+        } else if f.hover == Some(action) {
+            th.hover
+        } else {
+            th.sidebar
+        };
+        if bg != th.sidebar {
+            b.rect(item, bg, 10.0 * s);
+        }
+        let color = if selected { th.accent } else { th.muted };
+        let isz = 18.0 * s;
+        icon(
+            b,
+            page.icon,
+            item.x + 12.0 * s,
+            item.y + (item.h - isz) / 2.0,
+            isz,
+            color,
+            bg,
+        );
+        let laid = b.layout(&page.title, Style::Strong, None, false);
+        let lh = laid.height;
+        let tc = if selected { th.accent } else { th.text };
+        b.place(laid, item.x + 42.0 * s, item.y + (item.h - lh) / 2.0, tc);
+        b.hit(item, action);
+        y += 44.0 * s;
+    }
+
+    let ver = b.layout(f.version, Style::Caption, Some(nav_w - 40.0 * s), false);
+    let vh = ver.height;
+    b.place(ver, 20.0 * s, h - 20.0 * s - vh, th.muted);
+}
+
+/// 窄屏底部标签栏：图标加文字。
+fn tab_bar(b: &mut Builder<'_>, f: &Frame<'_>, bar: Rect, px: f32) {
+    let s = b.s;
+    let th = f.theme;
+    b.rect(bar, th.surface, 0.0);
+    b.line(0.0, bar.y, bar.w, th.border);
+    let tab_w = bar.w / f.pages.len().max(1) as f32;
+    for (i, page) in f.pages.iter().enumerate() {
+        let item = Rect::new(i as f32 * tab_w, bar.y + px, tab_w, bar.h - px);
+        let action = Action::Select(page.id);
+        let selected = f.current.is_some_and(|c| c.id == page.id);
+        let mut bg = th.surface;
+        if !selected && f.hover == Some(action) {
+            bg = th.hover;
+            b.rect(item, bg, 0.0);
+        }
+        let color = if selected { th.accent } else { th.muted };
+        let isz = 20.0 * s;
+        icon(
+            b,
+            page.icon,
+            item.x + (tab_w - isz) / 2.0,
+            item.y + 9.0 * s,
+            isz,
+            color,
+            bg,
+        );
+        let laid = b.layout(&page.title, Style::Caption, None, false);
+        let (lw, _) = (laid.width, laid.height);
+        b.place(laid, item.x + (tab_w - lw) / 2.0, item.y + 33.0 * s, color);
+        b.hit(item, action);
+    }
+}
+
+/// 描边矩形：外框颜色加内部底色。
+fn outline(b: &mut Builder<'_>, r: Rect, radius: f32, t: f32, color: Rgba, bg: Rgba) {
+    b.rect(r, color, radius);
+    b.rect(
+        Rect::new(
+            r.x + t,
+            r.y + t,
+            (r.w - 2.0 * t).max(0.0),
+            (r.h - 2.0 * t).max(0.0),
+        ),
+        bg,
+        (radius - t).max(0.0),
+    );
+}
+
+/// 导航图标：用圆角矩形组合的简单图形，`bg` 为图标所在的底色。
+fn icon(b: &mut Builder<'_>, kind: PageIcon, x: f32, y: f32, size: f32, color: Rgba, bg: Rgba) {
+    let s = b.s;
+    let t = (1.7 * s).max(1.0);
+    match kind {
+        PageIcon::Devices => {
+            let screen = Rect::new(x, y + 1.5 * s, size, size * 0.68);
+            outline(b, screen, 3.0 * s, t, color, bg);
+            b.rect(
+                Rect::new(x + size / 2.0 - t / 2.0, screen.bottom(), t, size * 0.14),
+                color,
+                0.0,
+            );
+            b.rect(
+                Rect::new(x + size * 0.28, y + size - t - s, size * 0.44, t),
+                color,
+                t / 2.0,
+            );
+        }
+        PageIcon::Terminal => {
+            let r = Rect::new(x, y + 1.5 * s, size, size - 3.0 * s);
+            outline(b, r, 3.5 * s, t, color, bg);
+            b.rect(
+                Rect::new(x + 4.0 * s, r.y + r.h * 0.38, 4.5 * s, t),
+                color,
+                t / 2.0,
+            );
+            b.rect(
+                Rect::new(x + 8.0 * s, r.y + r.h * 0.62, 6.0 * s, t),
+                color,
+                t / 2.0,
+            );
+        }
+        PageIcon::Desktop => {
+            let screen = Rect::new(x, y + 1.5 * s, size, size * 0.68);
+            outline(b, screen, 3.0 * s, t, color, bg);
+            b.rect(
+                Rect::new(
+                    screen.x + 3.5 * s,
+                    screen.y + 3.5 * s,
+                    screen.w - 7.0 * s,
+                    screen.h - 7.0 * s,
+                ),
+                color,
+                1.5 * s,
+            );
+            b.rect(
+                Rect::new(x + size * 0.28, y + size - t - s, size * 0.44, t),
+                color,
+                t / 2.0,
+            );
+        }
+        PageIcon::Files => {
+            let r = Rect::new(x + 2.5 * s, y, size - 5.0 * s, size);
+            outline(b, r, 3.0 * s, t, color, bg);
+            for i in 0..3 {
+                let ly = r.y + r.h * (0.32 + 0.18 * i as f32);
+                b.rect(
+                    Rect::new(r.x + 3.5 * s, ly, r.w - 7.0 * s, t),
+                    color,
+                    t / 2.0,
+                );
+            }
+        }
+        PageIcon::Settings => {
+            // 三条滑杆，各带一个圆形滑块。
+            let k = size * 0.34;
+            for (i, at) in [0.68_f32, 0.3, 0.55].into_iter().enumerate() {
+                let cy = y + size * (0.18 + 0.32 * i as f32);
+                b.rect(Rect::new(x, cy - t / 2.0, size, t), color, t / 2.0);
+                let kx = x + size * at - k / 2.0;
+                outline(b, Rect::new(kx, cy - k / 2.0, k, k), k / 2.0, t, color, bg);
+            }
+        }
+        PageIcon::Generic => {
+            let d = size * 0.7;
+            b.rect(
+                Rect::new(x + (size - d) / 2.0, y + (size - d) / 2.0, d, d),
+                color,
+                4.0 * s,
+            );
+        }
+    }
+}
+
+/// 设备外形图（约 44×32 逻辑点）。
+fn device_glyph(b: &mut Builder<'_>, kind: DeviceKind, x: f32, y: f32, color: Rgba, bg: Rgba) {
+    let s = b.s;
+    let t = 2.0 * s;
+    match kind {
+        DeviceKind::Laptop => {
+            let screen = Rect::new(x + 5.0 * s, y + 2.0 * s, 34.0 * s, 23.0 * s);
+            outline(b, screen, 3.5 * s, t, color, bg);
+            b.rect(
+                Rect::new(x, y + 26.0 * s, 44.0 * s, 4.0 * s),
+                color,
+                2.0 * s,
+            );
+        }
+        DeviceKind::Desktop => {
+            let screen = Rect::new(x + 2.0 * s, y, 40.0 * s, 25.0 * s);
+            outline(b, screen, 3.5 * s, t, color, bg);
+            b.rect(
+                Rect::new(x + 20.5 * s, y + 25.0 * s, 3.0 * s, 4.0 * s),
+                color,
+                0.0,
+            );
+            b.rect(
+                Rect::new(x + 13.0 * s, y + 29.0 * s, 18.0 * s, 3.0 * s),
+                color,
+                1.5 * s,
+            );
+        }
+        DeviceKind::Phone => {
+            let body = Rect::new(x + 13.0 * s, y, 18.0 * s, 32.0 * s);
+            outline(b, body, 4.5 * s, t, color, bg);
+            b.rect(
+                Rect::new(x + 19.0 * s, y + 27.0 * s, 6.0 * s, 2.0 * s),
+                color,
+                s,
+            );
+        }
+        DeviceKind::Tablet => {
+            let body = Rect::new(x + 8.0 * s, y, 28.0 * s, 32.0 * s);
+            outline(b, body, 4.0 * s, t, color, bg);
+            b.rect(
+                Rect::new(x + 19.0 * s, y + 27.0 * s, 6.0 * s, 2.0 * s),
+                color,
+                s,
+            );
+        }
+        DeviceKind::Headset => {
+            let body = Rect::new(x, y + 6.0 * s, 44.0 * s, 20.0 * s);
+            outline(b, body, 10.0 * s, t, color, bg);
+            for lx in [x + 7.0 * s, x + 25.0 * s] {
+                b.rect(
+                    Rect::new(lx, y + 11.0 * s, 12.0 * s, 10.0 * s),
+                    color,
+                    5.0 * s,
+                );
+            }
+        }
+        DeviceKind::Server => {
+            for i in 0..2 {
+                let r = Rect::new(
+                    x + 2.0 * s,
+                    y + 2.0 * s + i as f32 * 15.0 * s,
+                    40.0 * s,
+                    12.0 * s,
+                );
+                outline(b, r, 3.0 * s, t, color, bg);
+                b.rect(
+                    Rect::new(r.x + 6.0 * s, r.y + 5.0 * s, 3.0 * s, 3.0 * s),
+                    color,
+                    1.5 * s,
+                );
+            }
+        }
+    }
+}
+
 fn tone_colors(th: &Theme, tone: Tone) -> (Rgba, Rgba) {
     match tone {
         Tone::Positive => (th.success, th.success_soft),
@@ -460,7 +668,51 @@ fn badge_width(b: &mut Builder<'_>, badge: &Badge) -> f32 {
     b.layout(&badge.text, Style::Small, None, false).width + 16.0 * b.s
 }
 
-/// 按钮，返回高度。`action` 为 None 时显示为不可用且不注册点击区域。
+const BUTTON_H: f32 = 38.0;
+
+fn button_width(b: &mut Builder<'_>, label: &str) -> f32 {
+    b.layout(label, Style::Button, None, false).width + 36.0 * b.s
+}
+
+/// 按钮，返回宽高。`action` 为 None 时显示为不可用且不注册点击区域。
+/// `on_soft` 为 true 时次要按钮用卡片底色（放在有色背景上）。
+#[allow(clippy::too_many_arguments)]
+fn button_at(
+    b: &mut Builder<'_>,
+    f: &Frame<'_>,
+    label: &str,
+    action: Option<Action>,
+    primary: bool,
+    on_soft: bool,
+    rect: Rect,
+) {
+    let s = b.s;
+    let th = f.theme;
+    let laid = b.layout(label, Style::Button, None, false);
+    let (lw, lh) = (laid.width, laid.height);
+    let hovered = action.is_some() && f.hover == action;
+    let pressed = action.is_some() && f.pressed == action;
+    let (bg, fg) = match (action.is_some(), primary) {
+        (false, _) => (th.neutral_soft, th.muted),
+        (true, true) if pressed => (th.accent_pressed, th.on_accent),
+        (true, true) if hovered => (th.accent_hover, th.on_accent),
+        (true, true) => (th.accent, th.on_accent),
+        (true, false) if hovered || pressed => (th.border, th.text),
+        (true, false) if on_soft => (th.surface, th.text),
+        (true, false) => (th.neutral_soft, th.text),
+    };
+    b.rect(rect, bg, 10.0 * s);
+    b.place(
+        laid,
+        rect.x + (rect.w - lw) / 2.0,
+        rect.y + (rect.h - lh) / 2.0,
+        fg,
+    );
+    if let Some(a) = action {
+        b.hit(rect, a);
+    }
+}
+
 fn button(
     b: &mut Builder<'_>,
     f: &Frame<'_>,
@@ -470,27 +722,263 @@ fn button(
     x: f32,
     y: f32,
 ) -> (f32, f32) {
+    let w = button_width(b, label);
+    let rect = Rect::new(x, y, w, BUTTON_H * b.s);
+    button_at(b, f, label, action, primary, false, rect);
+    (rect.w, rect.h)
+}
+
+/// 一行按钮，放不下时换行。返回高度。
+fn button_row(
+    b: &mut Builder<'_>,
+    f: &Frame<'_>,
+    buttons: &[(&str, Option<Action>, bool)],
+    on_soft: bool,
+    x: f32,
+    y: f32,
+    w: f32,
+) -> f32 {
+    let s = b.s;
+    let (gap, bh) = (10.0 * s, BUTTON_H * s);
+    let (mut cx, mut cy) = (x, y);
+    for (label, action, primary) in buttons {
+        let bw = button_width(b, label);
+        if cx > x && cx + bw > x + w {
+            cx = x;
+            cy += bh + gap;
+        }
+        button_at(
+            b,
+            f,
+            label,
+            *action,
+            *primary,
+            on_soft,
+            Rect::new(cx, cy, bw, bh),
+        );
+        cx += bw + gap;
+    }
+    cy + bh - y
+}
+
+/// 设备卡片网格。返回高度。
+fn tiles(
+    b: &mut Builder<'_>,
+    f: &Frame<'_>,
+    page: PageId,
+    items: &[Tile],
+    x: f32,
+    y: f32,
+    w: f32,
+) -> f32 {
     let s = b.s;
     let th = f.theme;
-    let laid = b.layout(label, Style::Button, None, false);
-    let (lw, lh) = (laid.width, laid.height);
-    let rect = Rect::new(x, y, lw + 40.0 * s, 40.0 * s);
-    let hovered = action.is_some() && f.hover == action;
-    let pressed = action.is_some() && f.pressed == action;
-    let (bg, fg) = match (action.is_some(), primary) {
-        (false, _) => (th.neutral_soft, th.muted),
-        (true, true) if pressed => (th.accent_pressed, th.on_accent),
-        (true, true) if hovered => (th.accent_hover, th.on_accent),
-        (true, true) => (th.accent, th.on_accent),
-        (true, false) if hovered || pressed => (th.border, th.text),
-        (true, false) => (th.neutral_soft, th.text),
-    };
-    b.rect(rect, bg, 8.0 * s);
-    b.place(laid, rect.x + 20.0 * s, rect.y + (rect.h - lh) / 2.0, fg);
-    if let Some(a) = action {
-        b.hit(rect, a);
+    let gap = 14.0 * s;
+    let pad = 18.0 * s;
+    let cols = (((w + gap) / (250.0 * s + gap)).floor() as usize).clamp(1, 3);
+    let tw = (w - gap * (cols - 1) as f32) / cols as f32;
+    let inner = (tw - 2.0 * pad).max(40.0 * s);
+    let mut cy = y;
+    for row in items.chunks(cols) {
+        // 先量出这一行最高的卡片，按钮在同一行内对齐到底部。
+        let mut row_h: f32 = 0.0;
+        for t in row {
+            let title_h = b.layout(&t.title, Style::Title, Some(inner), false).height;
+            let detail_h = if t.detail.is_empty() {
+                0.0
+            } else {
+                b.layout(&t.detail, Style::Caption, Some(inner), false)
+                    .height
+                    + 4.0 * s
+            };
+            let action_h = if t.action.is_some() {
+                16.0 * s + 34.0 * s
+            } else {
+                0.0
+            };
+            row_h = row_h.max(pad + 32.0 * s + 14.0 * s + title_h + detail_h + action_h + pad);
+        }
+        for (i, t) in row.iter().enumerate() {
+            let tx = x + i as f32 * (tw + gap);
+            let r = Rect::new(tx, cy, tw, row_h);
+            b.rect(Rect::new(r.x, r.y + 2.0 * s, r.w, r.h), th.shadow, 14.0 * s);
+            let border = if t.highlight { th.accent } else { th.border };
+            let bt = if t.highlight {
+                2.0 * s
+            } else {
+                s.max(1.0).round()
+            };
+            outline(b, r, 14.0 * s, bt, border, th.surface);
+            let online = t.online.unwrap_or(true);
+            let gc = if online { th.accent } else { th.muted };
+            device_glyph(b, t.kind, tx + pad, cy + pad, gc, th.surface);
+            // 右上角：标记或在线状态。
+            let top = cy + pad + 2.0 * s;
+            if let Some(tag) = &t.badge {
+                let bw = badge_width(b, tag);
+                badge(b, &th, tag, tx + tw - pad - bw, top);
+            } else if let Some(on) = t.online {
+                let label = if on { "在线" } else { "离线" };
+                let laid = b.layout(label, Style::Caption, None, false);
+                let (lw, lh) = (laid.width, laid.height);
+                let lx = tx + tw - pad - lw;
+                b.place(laid, lx, top, th.muted);
+                let d = 8.0 * s;
+                let dot = if on { th.success } else { th.switch_off };
+                b.rect(
+                    Rect::new(lx - d - 6.0 * s, top + (lh - d) / 2.0, d, d),
+                    dot,
+                    d / 2.0,
+                );
+            }
+            let mut ty = cy + pad + 32.0 * s + 14.0 * s;
+            ty += b.label(&t.title, Style::Title, tx + pad, ty, Some(inner), th.text);
+            if !t.detail.is_empty() {
+                ty += 4.0 * s;
+                b.label(
+                    &t.detail,
+                    Style::Caption,
+                    tx + pad,
+                    ty,
+                    Some(inner),
+                    th.muted,
+                );
+            }
+            if let Some((label, act)) = &t.action {
+                let br = Rect::new(tx + pad, cy + row_h - pad - 34.0 * s, inner, 34.0 * s);
+                let a = Some(Action::Invoke(page, *act));
+                button_at(b, f, label, a, online, false, br);
+            }
+        }
+        cy += row_h + gap;
     }
-    (rect.w, rect.h)
+    (cy - gap - y).max(0.0)
+}
+
+/// 一组设置开关，放在同一张卡片中。返回高度。
+fn toggles(
+    b: &mut Builder<'_>,
+    f: &Frame<'_>,
+    page: PageId,
+    rows: &[(&str, &str, bool, ActionId)],
+    x: f32,
+    y: f32,
+    w: f32,
+) -> f32 {
+    let s = b.s;
+    let th = f.theme;
+    let pad = 18.0 * s;
+    let (sw, sh) = (44.0 * s, 26.0 * s);
+    let text_w = (w - 2.0 * pad - sw - 16.0 * s).max(40.0 * s);
+    let card = Card::begin(b, &th, x, y, w);
+    let mut cy = y;
+    for (i, (label, detail, on, action)) in rows.iter().enumerate() {
+        if i > 0 {
+            b.line(x + pad, cy, w - 2.0 * pad, th.border);
+        }
+        let lh = b.layout(label, Style::Strong, Some(text_w), false).height;
+        let dh = if detail.is_empty() {
+            0.0
+        } else {
+            b.layout(detail, Style::Caption, Some(text_w), false).height + 3.0 * s
+        };
+        let row_h = (lh + dh).max(sh) + 2.0 * 14.0 * s;
+        let row = Rect::new(x, cy, w, row_h);
+        let act = Action::Invoke(page, *action);
+        if f.hover == Some(act) {
+            let inset = s.max(1.0).round();
+            b.rect(
+                Rect::new(
+                    row.x + inset,
+                    row.y + inset,
+                    row.w - 2.0 * inset,
+                    row.h - 2.0 * inset,
+                ),
+                th.hover,
+                if rows.len() == 1 { 13.0 * s } else { 0.0 },
+            );
+        }
+        let ty = cy + (row_h - lh - dh) / 2.0;
+        b.label(label, Style::Strong, x + pad, ty, Some(text_w), th.text);
+        if !detail.is_empty() {
+            b.label(
+                detail,
+                Style::Caption,
+                x + pad,
+                ty + lh + 3.0 * s,
+                Some(text_w),
+                th.muted,
+            );
+        }
+        let sx = x + w - pad - sw;
+        let sy = cy + (row_h - sh) / 2.0;
+        b.rect(
+            Rect::new(sx, sy, sw, sh),
+            if *on { th.accent } else { th.switch_off },
+            sh / 2.0,
+        );
+        let k = sh - 4.0 * s;
+        let kx = if *on {
+            sx + sw - 2.0 * s - k
+        } else {
+            sx + 2.0 * s
+        };
+        b.rect(
+            Rect::new(kx, sy + 2.0 * s, k, k),
+            [1.0, 1.0, 1.0, 1.0],
+            k / 2.0,
+        );
+        b.hit(row, act);
+        cy += row_h;
+    }
+    card.end(b, cy)
+}
+
+/// 通知卡片。返回高度。
+#[allow(clippy::too_many_arguments)]
+fn notice(
+    b: &mut Builder<'_>,
+    f: &Frame<'_>,
+    page: PageId,
+    tone: Tone,
+    title: &str,
+    detail: &str,
+    code: Option<&str>,
+    actions: &[(String, ActionId, bool)],
+    x: f32,
+    y: f32,
+    w: f32,
+) -> f32 {
+    let s = b.s;
+    let th = f.theme;
+    let (fg, soft) = tone_colors(&th, tone);
+    let pad = 20.0 * s;
+    let inner = (w - 2.0 * pad).max(40.0 * s);
+    let bg = b.rect(Rect::new(x, y, w, 0.0), soft, 14.0 * s);
+    let bar = b.rect(Rect::new(x, y, 4.0 * s, 0.0), fg, 2.0 * s);
+    let mut cy = y + pad;
+    cy += b.label(title, Style::Title, x + pad, cy, Some(inner), th.text);
+    if !detail.is_empty() {
+        cy += 6.0 * s;
+        cy += b.label(detail, Style::Body, x + pad, cy, Some(inner), th.muted);
+    }
+    if let Some(code) = code {
+        cy += 12.0 * s;
+        cy += b.label(code, Style::Code, x + pad, cy, Some(inner), fg);
+    }
+    if !actions.is_empty() {
+        cy += 16.0 * s;
+        let buttons: Vec<(&str, Option<Action>, bool)> = actions
+            .iter()
+            .map(|(l, a, p)| (l.as_str(), Some(Action::Invoke(page, *a)), *p))
+            .collect();
+        cy += button_row(b, f, &buttons, true, x + pad, cy, inner);
+    }
+    cy += pad;
+    let h = cy - y;
+    b.quads[bg].rect.h = h;
+    b.quads[bar].rect = Rect::new(x, y + 14.0 * s, 4.0 * s, (h - 28.0 * s).max(0.0));
+    h
 }
 
 /// 渲染当前页面：标题加声明式内容块。返回内容底部的 y。
@@ -501,25 +989,58 @@ fn render_view(b: &mut Builder<'_>, f: &Frame<'_>, x: f32, y: f32, w: f32, wide:
         return y;
     };
     let gap = 16.0 * s;
-    let mut y = y + b.label(&page.title, Style::Heading, x, y, Some(w), th.text) + gap;
-    for block in &f.view.blocks {
-        match block {
+    let mut y = y;
+    if wide {
+        y += b.label(&page.title, Style::Display, x, y, Some(w), th.text) + 22.0 * s;
+    }
+    let blocks = &f.view.blocks;
+    let mut i = 0;
+    while i < blocks.len() {
+        match &blocks[i] {
             Block::Section(title) => {
-                y += 8.0 * s;
-                y += b.label(title, Style::Title, x, y, Some(w), th.text) + 10.0 * s;
+                if i > 0 {
+                    y += 14.0 * s;
+                }
+                y += b.label(title, Style::Label, x, y, Some(w), th.muted) + 10.0 * s;
             }
             Block::Text(text) => {
                 y += b.label(text, Style::Muted, x, y, Some(w), th.muted) + gap;
             }
-            Block::Button {
-                label,
-                action,
-                primary,
-                enabled,
-            } => {
-                let a = enabled.then_some(Action::Invoke(page.id, *action));
-                let (_, bh) = button(b, f, label, a, *primary, x, y);
-                y += bh + gap;
+            Block::Button { .. } => {
+                // 连续的按钮排成一行。
+                let mut row = Vec::new();
+                while let Some(Block::Button {
+                    label,
+                    action,
+                    primary,
+                    enabled,
+                }) = blocks.get(i)
+                {
+                    row.push((
+                        label.as_str(),
+                        enabled.then_some(Action::Invoke(page.id, *action)),
+                        *primary,
+                    ));
+                    i += 1;
+                }
+                y += button_row(b, f, &row, false, x, y, w) + gap;
+                continue;
+            }
+            Block::Toggle { .. } => {
+                // 连续的开关放在同一张卡片中。
+                let mut rows = Vec::new();
+                while let Some(Block::Toggle {
+                    label,
+                    detail,
+                    on,
+                    action,
+                }) = blocks.get(i)
+                {
+                    rows.push((label.as_str(), detail.as_str(), *on, *action));
+                    i += 1;
+                }
+                y += toggles(b, f, page.id, &rows, x, y, w) + gap;
+                continue;
             }
             Block::Summary { badge: tag, text } => {
                 let (bw, bh) = badge(b, &th, tag, x, y);
@@ -541,7 +1062,8 @@ fn render_view(b: &mut Builder<'_>, f: &Frame<'_>, x: f32, y: f32, w: f32, wide:
                 value,
                 placeholder,
                 secret,
-                ..
+                submit,
+                button: attached,
             } => {
                 // 保密内容只显示圆点（每个字符一个，最多 32 个）。
                 let masked;
@@ -551,7 +1073,46 @@ fn render_view(b: &mut Builder<'_>, f: &Frame<'_>, x: f32, y: f32, w: f32, wide:
                 } else {
                     value.as_str()
                 };
-                y += field(b, f, page.id, *id, label, value, placeholder, x, y, w) + gap;
+                let attached = attached
+                    .as_deref()
+                    .map(|l| (l, submit.map(|a| Action::Invoke(page.id, a))));
+                y += field(
+                    b,
+                    f,
+                    page.id,
+                    *id,
+                    label,
+                    value,
+                    placeholder,
+                    attached,
+                    x,
+                    y,
+                    w,
+                ) + gap;
+            }
+            Block::Tiles(items) => {
+                y += tiles(b, f, page.id, items, x, y, w) + gap;
+            }
+            Block::Notice {
+                tone,
+                title,
+                detail,
+                code,
+                actions,
+            } => {
+                y += notice(
+                    b,
+                    f,
+                    page.id,
+                    *tone,
+                    title,
+                    detail,
+                    code.as_deref(),
+                    actions,
+                    x,
+                    y,
+                    w,
+                ) + gap;
             }
             Block::Arrange(view) => {
                 y += arrange(b, f, page.id, view, x, y, w) + gap;
@@ -568,21 +1129,29 @@ fn render_view(b: &mut Builder<'_>, f: &Frame<'_>, x: f32, y: f32, w: f32, wide:
                 button: btn,
             } => {
                 let card = Card::begin(b, &th, x, y, w);
-                let pad = 28.0 * s;
+                let pad = 32.0 * s;
                 let inner = (w - 2.0 * pad).max(40.0 * s);
                 let mut cy = y + pad;
+                device_glyph(
+                    b,
+                    DeviceKind::Laptop,
+                    x + (w - 44.0 * s) / 2.0,
+                    cy,
+                    th.muted,
+                    th.surface,
+                );
+                cy += 32.0 * s + 16.0 * s;
                 let t = b.layout(title, Style::Title, Some(inner), true);
                 let t_h = t.height;
                 b.place(t, x + pad, cy, th.text);
-                cy += t_h + 8.0 * s;
+                cy += t_h + 6.0 * s;
                 let d = b.layout(detail, Style::Muted, Some(inner), true);
                 let d_h = d.height;
                 b.place(d, x + pad, cy, th.muted);
                 cy += d_h;
                 if let Some((label, action)) = btn {
                     cy += 20.0 * s;
-                    let probe = b.layout(label, Style::Button, None, false);
-                    let bw = probe.width + 40.0 * s;
+                    let bw = button_width(b, label);
                     let a = action.map(|a| Action::Invoke(page.id, a));
                     let (_, bh) = button(b, f, label, a, true, x + (w - bw) / 2.0, cy);
                     cy += bh;
@@ -590,6 +1159,7 @@ fn render_view(b: &mut Builder<'_>, f: &Frame<'_>, x: f32, y: f32, w: f32, wide:
                 y += card.end(b, cy + pad) + gap;
             }
         }
+        i += 1;
     }
     y - gap
 }
@@ -604,6 +1174,7 @@ fn field(
     label: &str,
     value: &str,
     placeholder: &str,
+    attached: Option<(&str, Option<Action>)>,
     x: f32,
     y: f32,
     w: f32,
@@ -611,12 +1182,22 @@ fn field(
     let s = b.s;
     let th = f.theme;
     let focused = f.focus == Some(Focus::Field(page, id));
-    let lh = b.label(label, Style::Small, x, y, Some(w), th.muted);
-    let top = y + lh + 6.0 * s;
-    let bx = Rect::new(x, top, w.min(520.0 * s), 40.0 * s);
+    let lh = if label.is_empty() {
+        0.0
+    } else {
+        b.label(label, Style::Label, x, y, Some(w), th.muted) + 6.0 * s
+    };
+    let top = y + lh;
+    let total = w.min(560.0 * s);
+    let bw = attached.map_or(0.0, |(l, _)| button_width(b, l) + 8.0 * s);
+    let bx = Rect::new(x, top, (total - bw).max(80.0 * s), 40.0 * s);
+    if let Some((l, a)) = attached {
+        let br = Rect::new(bx.right() + 8.0 * s, top, bw - 8.0 * s, bx.h);
+        button_at(b, f, l, a, true, false, br);
+    }
     let t = s.max(1.0).round();
     let border = if focused { th.accent } else { th.border };
-    b.rect(bx, border, 8.0 * s);
+    b.rect(bx, border, 10.0 * s);
     let stroke = if focused { 2.0 * t } else { t };
     b.rect(
         Rect::new(
@@ -626,7 +1207,7 @@ fn field(
             bx.h - 2.0 * stroke,
         ),
         th.surface,
-        8.0 * s - stroke,
+        10.0 * s - stroke,
     );
     let inner = Rect::new(bx.x + 12.0 * s, bx.y, bx.w - 24.0 * s, bx.h);
     let (shown, color) = if value.is_empty() {
@@ -657,7 +1238,7 @@ fn field(
     }
     b.clip = saved;
     b.focus_area(bx, Focus::Field(page, id));
-    lh + 6.0 * s + bx.h
+    lh + bx.h
 }
 
 /// 屏幕排列：按比例画出全部屏幕，可拖动的组注册拖动区域。返回高度。
@@ -930,6 +1511,7 @@ mod tests {
                 id: PageId(id),
                 title: (*title).to_owned(),
                 order: i as i32,
+                icon: PageIcon::Generic,
             })
             .collect()
     }

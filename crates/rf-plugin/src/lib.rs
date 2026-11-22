@@ -18,8 +18,8 @@ use std::io::{self, Write};
 pub use rf_platform::Os;
 pub use rf_proto::{Capability, CapabilitySet};
 pub use rf_ui_core::{
-    ActionId, ArrangeScreen, ArrangeView, Badge, Block, FieldId, Item, Key, KeyInput, Modifiers,
-    PageId, PageSpec, TermRun, TerminalView, Tone, UiHost, View, Waker,
+    ActionId, ArrangeScreen, ArrangeView, Badge, Block, DeviceKind, FieldId, Item, Key, KeyInput,
+    Modifiers, PageIcon, PageId, PageSpec, TermRun, TerminalView, Tile, Tone, UiHost, View, Waker,
 };
 
 /// 插件的实现状态。
@@ -149,6 +149,17 @@ pub trait Plugin {
     fn wants_attention(&mut self) -> bool {
         false
     }
+
+    /// 宿主“设置”页中本插件的一节：标题与内容。没有可设置的内容时返回 None。
+    fn settings(&mut self) -> Option<(String, View)> {
+        None
+    }
+
+    /// 设置页中本插件那一节的操作。
+    fn settings_act(&mut self, _action: ActionId) {}
+
+    /// 设置页中本插件那一节的输入框被编辑。
+    fn settings_field(&mut self, _field: FieldId, _value: String) {}
 }
 
 /// 构建宿主失败。
@@ -179,7 +190,7 @@ pub enum HostError {
 }
 
 /// 宿主内置页面：概览。
-pub const OVERVIEW: PageId = PageId("overview");
+pub const SETTINGS: PageId = PageId("settings");
 /// 宿主内置页面：设备。
 pub const DEVICES: PageId = PageId("devices");
 
@@ -227,7 +238,7 @@ impl HostBuilder {
     /// 校验并构建宿主。
     pub fn build(self) -> Result<Host, HostError> {
         let mut ids = BTreeSet::new();
-        let mut pages: BTreeSet<&'static str> = [OVERVIEW.0, DEVICES.0].into_iter().collect();
+        let mut pages: BTreeSet<&'static str> = [SETTINGS.0, DEVICES.0].into_iter().collect();
         let mut commands: BTreeSet<&'static str> = self.reserved.iter().copied().collect();
         for p in &self.plugins {
             let m = p.manifest();
@@ -257,6 +268,7 @@ impl HostBuilder {
             info: self.info,
             plugins: self.plugins,
             started: false,
+            settings_owner: std::collections::BTreeMap::new(),
         })
     }
 }
@@ -268,6 +280,8 @@ pub struct Host {
     info: Vec<(String, String)>,
     plugins: Vec<Box<dyn Plugin>>,
     started: bool,
+    /// 设置页中各操作与输入框属于哪个插件（构建设置页时记录）。
+    settings_owner: std::collections::BTreeMap<&'static str, usize>,
 }
 
 impl std::fmt::Debug for Host {
@@ -374,7 +388,43 @@ impl Host {
             .find(|p| p.pages().iter().any(|s| s.id == page))
     }
 
-    fn overview(&self) -> View {
+    /// 设置页：各插件的设置，然后是关于本机与插件列表。
+    fn settings(&mut self) -> View {
+        let mut view = View::new();
+        let mut owner = std::collections::BTreeMap::new();
+        for (i, p) in self.plugins.iter_mut().enumerate() {
+            let Some((title, section)) = p.settings() else {
+                continue;
+            };
+            for block in &section.blocks {
+                match block {
+                    Block::Button { action, .. } | Block::Toggle { action, .. } => {
+                        owner.insert(action.0, i);
+                    }
+                    Block::Notice { actions, .. } => {
+                        for (_, a, _) in actions {
+                            owner.insert(a.0, i);
+                        }
+                    }
+                    Block::Field { id, submit, .. } => {
+                        owner.insert(id.0, i);
+                        if let Some(a) = submit {
+                            owner.insert(a.0, i);
+                        }
+                    }
+                    Block::Empty {
+                        button: Some((_, Some(a))),
+                        ..
+                    } => {
+                        owner.insert(a.0, i);
+                    }
+                    _ => {}
+                }
+            }
+            view = view.section(title);
+            view.blocks.extend(section.blocks);
+        }
+        self.settings_owner = owner;
         let fields = self
             .info
             .iter()
@@ -385,29 +435,22 @@ impl Host {
             .collect();
         let plugins = self
             .manifests()
-            .map(|m| {
-                let caps = if m.capabilities.is_empty() {
-                    String::new()
-                } else {
-                    format!("（能力：{}）", m.capabilities)
-                };
-                Item::Status {
-                    title: m.name.to_owned(),
-                    badge: maturity_badge(m.maturity),
-                    detail: format!("{}{caps}", m.summary),
-                }
+            .map(|m| Item::Status {
+                title: m.name.to_owned(),
+                badge: maturity_badge(m.maturity),
+                detail: m.summary.to_owned(),
             })
             .collect();
-        View::new()
-            .card(Some("本机"), fields)
-            .card(Some("插件"), plugins)
+        view.section("关于")
+            .card(None, fields)
+            .card(Some("功能模块"), plugins)
     }
 
     fn devices(&self) -> View {
         View::new().empty(
-            "尚无已配对设备",
-            "设备配对（SAS）与网络连接（LAN、P2P、Relay）属于核心功能，尚未实现，暂时无法添加设备。",
-            Some(("添加设备".to_owned(), None)),
+            "还没有其他设备",
+            "在本机用 git 或 gh 登录 GitHub / Gitee 后，同一账号的设备会出现在这里。",
+            None,
         )
     }
 }
@@ -428,26 +471,29 @@ impl UiHost for Host {
     }
 
     fn pages(&self) -> Vec<PageSpec> {
-        let mut pages = vec![
-            PageSpec {
-                id: OVERVIEW,
-                title: "概览".to_owned(),
-                order: 0,
-            },
-            PageSpec {
+        let mut pages: Vec<PageSpec> = self.plugins.iter().flat_map(|p| p.pages()).collect();
+        // 没有插件提供设备页时显示内置的设备页。
+        if !pages.iter().any(|p| p.icon == PageIcon::Devices) {
+            pages.push(PageSpec {
                 id: DEVICES,
                 title: "设备".to_owned(),
-                order: 10,
-            },
-        ];
-        pages.extend(self.plugins.iter().flat_map(|p| p.pages()));
+                order: 0,
+                icon: PageIcon::Devices,
+            });
+        }
+        pages.push(PageSpec {
+            id: SETTINGS,
+            title: "设置".to_owned(),
+            order: 1000,
+            icon: PageIcon::Settings,
+        });
         pages.sort_by_key(|p| p.order);
         pages
     }
 
     fn view(&mut self, page: PageId) -> View {
         match page {
-            OVERVIEW => self.overview(),
+            SETTINGS => self.settings(),
             DEVICES => self.devices(),
             other => match self.owner(other) {
                 Some(p) => p.view(other),
@@ -457,6 +503,17 @@ impl UiHost for Host {
     }
 
     fn act(&mut self, page: PageId, action: ActionId) {
+        if page == SETTINGS {
+            if self.settings_owner.is_empty() {
+                let _ = self.settings();
+            }
+            if let Some(&i) = self.settings_owner.get(action.0)
+                && let Some(p) = self.plugins.get_mut(i)
+            {
+                p.settings_act(action);
+            }
+            return;
+        }
         if let Some(p) = self.owner(page) {
             p.act(page, action);
         }
@@ -467,6 +524,17 @@ impl UiHost for Host {
     }
 
     fn field_changed(&mut self, page: PageId, field: FieldId, value: String) {
+        if page == SETTINGS {
+            if self.settings_owner.is_empty() {
+                let _ = self.settings();
+            }
+            if let Some(&i) = self.settings_owner.get(field.0)
+                && let Some(p) = self.plugins.get_mut(i)
+            {
+                p.settings_field(field, value);
+            }
+            return;
+        }
         if let Some(p) = self.owner(page) {
             p.field_changed(page, field, value);
         }
@@ -520,6 +588,39 @@ mod tests {
     struct Demo {
         manifest: Manifest,
         clicks: u32,
+        toggles: u32,
+    }
+
+    /// 只有设置、没有页面的插件。
+    struct SettingsOnly(Demo);
+
+    impl Plugin for SettingsOnly {
+        fn manifest(&self) -> &Manifest {
+            &self.0.manifest
+        }
+        fn settings(&mut self) -> Option<(String, View)> {
+            self.0.settings()
+        }
+        fn settings_act(&mut self, action: ActionId) {
+            self.0.settings_act(action);
+        }
+    }
+
+    /// 提供设备页的插件。
+    struct DevicesDemo(Demo);
+
+    impl Plugin for DevicesDemo {
+        fn manifest(&self) -> &Manifest {
+            &self.0.manifest
+        }
+        fn pages(&self) -> Vec<PageSpec> {
+            vec![PageSpec {
+                id: PageId("my-devices"),
+                title: "设备".into(),
+                order: 0,
+                icon: PageIcon::Devices,
+            }]
+        }
     }
 
     const PAGE: PageId = PageId("demo");
@@ -536,6 +637,7 @@ mod tests {
                 platforms,
             },
             clicks: 0,
+            toggles: 0,
         })
     }
 
@@ -548,6 +650,7 @@ mod tests {
                 id: PAGE,
                 title: "演示".into(),
                 order: 50,
+                icon: PageIcon::Generic,
             }]
         }
         fn view(&mut self, _page: PageId) -> View {
@@ -557,6 +660,25 @@ mod tests {
             if action == CLICK {
                 self.clicks += 1;
             }
+        }
+        fn settings(&mut self) -> Option<(String, View)> {
+            let action = if self.manifest.id == "demo" {
+                ActionId("toggle-demo")
+            } else {
+                ActionId("toggle-other")
+            };
+            Some((
+                self.manifest.name.to_owned(),
+                View::new().toggle(
+                    format!("开关 {}：{}", self.manifest.id, self.toggles),
+                    "",
+                    self.toggles % 2 == 1,
+                    action,
+                ),
+            ))
+        }
+        fn settings_act(&mut self, _action: ActionId) {
+            self.toggles += 1;
         }
         fn commands(&self) -> Vec<CommandSpec> {
             vec![CommandSpec {
@@ -590,7 +712,7 @@ mod tests {
     fn plugin_pages_actions_and_commands_are_routed() {
         let mut h = host(vec![demo("demo", ALL_PLATFORMS)]).unwrap();
         let ids: Vec<_> = h.pages().iter().map(|p| p.id).collect();
-        assert_eq!(ids, vec![OVERVIEW, DEVICES, PAGE]);
+        assert_eq!(ids, vec![DEVICES, PAGE, SETTINGS]);
         h.act(PAGE, CLICK);
         assert_eq!(h.view(PAGE), View::new().text("点击 1 次"));
 
@@ -605,11 +727,56 @@ mod tests {
     }
 
     #[test]
-    fn overview_lists_plugins() {
-        let mut h = host(vec![demo("demo", ALL_PLATFORMS)]).unwrap();
-        let v = h.view(OVERVIEW);
+    fn settings_collects_plugin_sections_and_routes_their_actions() {
+        let other = Demo {
+            manifest: Manifest {
+                id: "other",
+                name: "另一个",
+                summary: "",
+                maturity: Maturity::Ready,
+                capabilities: CapabilitySet::EMPTY,
+                platforms: ALL_PLATFORMS,
+            },
+            clicks: 0,
+            toggles: 0,
+        };
+        let mut h = host(vec![
+            demo("demo", ALL_PLATFORMS),
+            Box::new(SettingsOnly(other)),
+        ])
+        .unwrap();
+        let v = h.view(SETTINGS);
         let text = format!("{v:?}");
-        assert!(text.contains("演示") && text.contains("可用") && text.contains("view"));
+        assert!(text.contains("演示") && text.contains("可用") && text.contains("关于"));
+        // 第一个插件的设置开关只交给第一个插件。
+        h.act(SETTINGS, ActionId("toggle-demo"));
+        h.act(SETTINGS, ActionId("toggle-demo"));
+        h.act(SETTINGS, ActionId("toggle-other"));
+        let v = format!("{:?}", h.view(SETTINGS));
+        assert!(
+            v.contains("开关 demo：2") && v.contains("开关 other：1"),
+            "{v}"
+        );
+    }
+
+    #[test]
+    fn builtin_devices_page_yields_to_a_plugin_devices_page() {
+        let mut d = Demo {
+            manifest: Manifest {
+                id: "dev",
+                name: "设备",
+                summary: "",
+                maturity: Maturity::Ready,
+                capabilities: CapabilitySet::EMPTY,
+                platforms: ALL_PLATFORMS,
+            },
+            clicks: 0,
+            toggles: 0,
+        };
+        d.manifest.id = "dev";
+        let h = host(vec![Box::new(DevicesDemo(d))]).unwrap();
+        let ids: Vec<_> = h.pages().iter().map(|p| p.id).collect();
+        assert_eq!(ids, vec![PageId("my-devices"), SETTINGS]);
     }
 
     #[test]
