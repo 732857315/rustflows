@@ -1,0 +1,12 @@
+[package]
+name = "rf-testkit"
+description = "协议、网络、终端、帐号和媒体测试工具"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

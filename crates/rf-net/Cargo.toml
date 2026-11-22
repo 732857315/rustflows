@@ -1,0 +1,12 @@
+[package]
+name = "rf-net"
+description = "QUIC、TLS、TCP 承载和连接抽象"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

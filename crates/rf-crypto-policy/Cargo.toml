@@ -1,0 +1,12 @@
+[package]
+name = "rf-crypto-policy"
+description = "INTL、CN、混合密码 profile 与抗降级策略"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

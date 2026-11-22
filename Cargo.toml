@@ -1,0 +1,47 @@
+[workspace]
+resolver = "3"
+members = ["crates/*", "apps/*", "xtask"]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.96"
+publish = false
+
+[workspace.dependencies]
+# 外部依赖：固定到小版本，Cargo.lock 提交进仓库（README §15）。
+bytes = "1.12"
+prost = { version = "0.14.6", default-features = false, features = ["derive", "std"] }
+thiserror = "2.0.21"
+
+# 项目内部 crate
+rf-proto = { path = "crates/rf-proto" }
+rf-core = { path = "crates/rf-core" }
+rf-input = { path = "crates/rf-input" }
+rf-platform = { path = "crates/rf-platform" }
+rf-sys-mac = { path = "crates/rf-sys-mac" }
+rf-sys-win = { path = "crates/rf-sys-win" }
+rf-sys-linux = { path = "crates/rf-sys-linux" }
+rf-sys-android = { path = "crates/rf-sys-android" }
+rf-sys-ios = { path = "crates/rf-sys-ios" }
+rf-ui-core = { path = "crates/rf-ui-core" }
+rf-ui-gpui = { path = "crates/rf-ui-gpui" }
+rf-ui-native = { path = "crates/rf-ui-native" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+
+[workspace.lints.rust]
+# 纯逻辑 crate 禁止 unsafe（README §3）。rf-sys-* 不继承本节，自行声明 lint。
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+unreachable_pub = "warn"
+
+[workspace.lints.clippy]
+dbg_macro = "deny"
+todo = "deny"
+unwrap_used = "deny"
+expect_used = "warn"
+panic = "warn"

@@ -1,0 +1,29 @@
+[package]
+name = "rf-platform"
+description = "按编译目标选择平台后端，并给出各操作系统的能力边界"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+rf-proto.workspace = true
+
+# 平台后端由编译目标自动选择，不需要 feature。
+[target.'cfg(target_os = "macos")'.dependencies]
+rf-sys-mac.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+rf-sys-win.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rf-sys-linux.workspace = true
+
+[target.'cfg(target_os = "android")'.dependencies]
+rf-sys-android.workspace = true
+
+[target.'cfg(target_os = "ios")'.dependencies]
+rf-sys-ios.workspace = true
+
+[lints]
+workspace = true

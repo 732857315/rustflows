@@ -1,0 +1,12 @@
+[package]
+name = "rf-terminal"
+description = "VT 网格、转义解析和有界滚动缓冲区"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

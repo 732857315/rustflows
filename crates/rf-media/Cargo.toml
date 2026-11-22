@@ -1,0 +1,12 @@
+[package]
+name = "rf-media"
+description = "帧节奏、码控、订阅、音频和背压"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

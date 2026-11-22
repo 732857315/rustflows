@@ -1,0 +1,12 @@
+[package]
+name = "rf-account"
+description = "帐号、管理员、设备、组、策略版本与撤销"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

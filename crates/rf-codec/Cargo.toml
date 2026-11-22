@@ -1,0 +1,12 @@
+[package]
+name = "rf-codec"
+description = "H.264/HEVC/AV1 和硬件/软件编解码"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

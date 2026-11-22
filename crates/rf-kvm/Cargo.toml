@@ -1,0 +1,12 @@
+[package]
+name = "rf-kvm"
+description = "全局捕获、桌面拓扑和越边状态机"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

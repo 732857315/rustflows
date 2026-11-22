@@ -1,0 +1,15 @@
+[package]
+name = "rf-proto"
+description = "完整线格式、能力、版本、帧与终端元数据"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+bytes.workspace = true
+prost.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

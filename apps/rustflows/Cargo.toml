@@ -1,0 +1,66 @@
+[package]
+name = "rustflows"
+description = "RustFlows 单一程序：所有平台共用，角色和 UI 由编译选项组合"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+# 库：全部逻辑。移动平台由打包步骤通过 `cargo rustc --crate-type cdylib|staticlib`
+# 产出 Android 的 .so 或 iOS 的 .a，不需要另建 crate（见 `cargo xtask build`）。
+[lib]
+name = "rustflows"
+path = "src/lib.rs"
+
+# 桌面平台的可执行文件。移动平台不启用 cli，因此不会构建它。
+[[bin]]
+name = "rustflows"
+path = "src/main.rs"
+required-features = ["cli"]
+
+# 各平台的预设组合见 xtask/src/main.rs 中的 PLATFORMS。
+[features]
+default = ["controller", "ui-gpui", "agent", "cli"]
+# 控制端：远程桌面、宫格、KVM 源端、SSH 终端。需要至少一个 UI 实现。
+controller = ["dep:rf-ui-core"]
+# GPUI 下游分支（桌面）。
+ui-gpui = ["controller", "dep:rf-ui-gpui"]
+# 自研原生 UI（桌面与移动）。
+ui-native = ["controller", "dep:rf-ui-native"]
+# 被控端。以独立进程运行（`rustflows agent`），只含本角色的构建不链接任何 UI。
+agent = []
+# Rendezvous 与 Relay 服务器。
+server = []
+# 命令行入口与管理子命令（仅桌面）。
+cli = []
+
+[dependencies]
+bytes.workspace = true
+prost.workspace = true
+rf-core.workspace = true
+rf-input.workspace = true
+rf-platform.workspace = true
+rf-proto.workspace = true
+thiserror.workspace = true
+rf-ui-core = { workspace = true, optional = true }
+rf-ui-gpui = { workspace = true, optional = true }
+rf-ui-native = { workspace = true, optional = true }
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni-sys = "0.3.1"
+
+# 与工作区 lint 相同，但 unsafe_code 为 deny 而不是 forbid：
+# 移动端入口导出（src/ffi.rs）需要 `#[unsafe(no_mangle)]`，只在该模块局部放开。
+[lints.rust]
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+missing_debug_implementations = "warn"
+unreachable_pub = "warn"
+
+[lints.clippy]
+dbg_macro = "deny"
+todo = "deny"
+unwrap_used = "deny"
+expect_used = "warn"
+panic = "warn"
+undocumented_unsafe_blocks = "deny"

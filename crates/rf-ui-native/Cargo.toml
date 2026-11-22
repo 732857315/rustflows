@@ -1,0 +1,12 @@
+[package]
+name = "rf-ui-native"
+description = "自研原生 UI 实现"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

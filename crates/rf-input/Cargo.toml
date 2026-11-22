@@ -1,0 +1,13 @@
+[package]
+name = "rf-input"
+description = "HID、键盘布局、按键账本和输入路由"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+
+[lints]
+workspace = true

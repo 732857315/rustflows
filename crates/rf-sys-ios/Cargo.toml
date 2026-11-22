@@ -1,0 +1,18 @@
+[package]
+name = "rf-sys-ios"
+description = "iOS FFI 与平台能力（ReplayKit、VideoToolbox、UIKit 输入）"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+# 平台 FFI crate：允许 unsafe，但每个 unsafe 块必须有 SAFETY 注释（README §3）。
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+missing_debug_implementations = "warn"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
+multiple_unsafe_ops_per_block = "deny"

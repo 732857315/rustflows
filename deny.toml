@@ -1,0 +1,42 @@
+# cargo-deny 配置（README §15）。本机尚未安装 cargo-deny，此文件未经实际运行验证。
+
+[graph]
+all-features = true
+
+[advisories]
+version = 2
+yanked = "deny"
+
+[licenses]
+version = 2
+confidence-threshold = 0.93
+# GPL/AGPL 与编解码器相关许可证需逐项法律审查后再加入（README §15）。
+allow = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "MIT",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "Zlib",
+]
+
+[licenses.private]
+ignore = true
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+deny = [
+    # 不变量 2：被控 agent 不链接 GPUI。GPUI 只能经由 rf-ui-gpui 进入，rf-ui-gpui 只能被 rustflows 的 ui-gpui feature 引入。
+    # 只含 agent 的编译配置不得包含任何 UI crate，由 `cargo xtask invariants` 检查。
+    { crate = "gpui", wrappers = ["rf-ui-gpui"] },
+    { crate = "rf-ui-gpui", wrappers = ["rustflows"] },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

@@ -1,0 +1,570 @@
+//! RustFlows 构建工具。
+//!
+//! 所有平台共用同一个 `rustflows` 程序，平台之间只有编译选项不同：
+//! 目标三元组、cargo feature 和产物类型。这些组合统一维护在 [`PLATFORMS`]。
+//!
+//! ```text
+//! cargo xtask matrix                                   列出各平台的编译预设
+//! cargo xtask check [平台...] [--all-arch] [--install] 按预设对各平台做编译检查
+//! cargo xtask build <平台> [--target <三元组>] [--release]
+//! cargo xtask dist [平台...]                           生成各平台的实际产物到 dist/
+//! cargo xtask tools                                    安装交叉链接工具（zig、cargo-zigbuild）
+//! cargo xtask invariants                               检查架构不变量
+//! ```
+//!
+//! 所有外部命令都以参数数组启动，不经过 shell（README §11.5）。
+
+mod dist;
+mod tools;
+
+use std::env;
+use std::ffi::OsString;
+use std::path::PathBuf;
+use std::process::{Command, ExitCode};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Artifact {
+    /// 可执行文件。
+    Bin,
+    /// 动态库，供 Android App 外壳加载。
+    Cdylib,
+    /// 静态库，供 iOS App 外壳链接。
+    Staticlib,
+}
+
+impl Artifact {
+    fn describe(self) -> &'static str {
+        match self {
+            Artifact::Bin => "可执行文件 rustflows",
+            Artifact::Cdylib => "动态库 librustflows.so",
+            Artifact::Staticlib => "静态库 librustflows.a",
+        }
+    }
+}
+
+#[derive(Debug)]
+struct Platform {
+    name: &'static str,
+    title: &'static str,
+    /// 第一个是默认检查目标。
+    targets: &'static [&'static str],
+    features: &'static [&'static str],
+    artifact: Artifact,
+}
+
+const DESKTOP: &[&str] = &["controller", "ui-gpui", "agent", "cli"];
+
+/// 各平台的编译预设。
+const PLATFORMS: &[Platform] = &[
+    Platform {
+        name: "macos",
+        title: "macOS",
+        targets: &["aarch64-apple-darwin", "x86_64-apple-darwin"],
+        features: DESKTOP,
+        artifact: Artifact::Bin,
+    },
+    Platform {
+        name: "windows",
+        title: "Windows",
+        // msvc 用于 Windows 主机；windows-gnu 用于从其他主机交叉构建（zig 链接）。
+        targets: &[
+            "x86_64-pc-windows-msvc",
+            "aarch64-pc-windows-msvc",
+            "x86_64-pc-windows-gnu",
+        ],
+        features: DESKTOP,
+        artifact: Artifact::Bin,
+    },
+    Platform {
+        name: "linux",
+        title: "Linux 桌面",
+        targets: &["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"],
+        features: &["controller", "ui-gpui", "agent", "server", "cli"],
+        artifact: Artifact::Bin,
+    },
+    Platform {
+        name: "linux-headless",
+        title: "Linux 无图形（被控端 + 服务器）",
+        // musl 静态链接，可在任意发行版和容器中运行。
+        targets: &[
+            "x86_64-unknown-linux-musl",
+            "aarch64-unknown-linux-musl",
+            "x86_64-unknown-linux-gnu",
+            "aarch64-unknown-linux-gnu",
+        ],
+        features: &["agent", "server", "cli"],
+        artifact: Artifact::Bin,
+    },
+    Platform {
+        name: "android",
+        title: "Android",
+        targets: &[
+            "aarch64-linux-android",
+            "x86_64-linux-android",
+            "armv7-linux-androideabi",
+        ],
+        features: &["controller", "ui-native", "agent"],
+        artifact: Artifact::Cdylib,
+    },
+    Platform {
+        name: "ios",
+        title: "iOS / iPadOS",
+        targets: &[
+            "aarch64-apple-ios",
+            "aarch64-apple-ios-sim",
+            "x86_64-apple-ios",
+        ],
+        features: &["controller", "ui-native", "agent"],
+        artifact: Artifact::Staticlib,
+    },
+];
+
+const USAGE: &str = "\
+用法：
+  cargo xtask matrix
+  cargo xtask check [平台...] [--all-arch] [--install]
+  cargo xtask build <平台> [--target <三元组>] [--release]
+  cargo xtask dist [平台...]
+  cargo xtask tools
+  cargo xtask invariants
+
+平台：macos windows linux linux-headless android ios（check 不指定时检查全部）
+  --all-arch   检查该平台的全部架构，默认只检查第一个
+  --install    自动用 rustup 安装缺少的编译目标";
+
+fn main() -> ExitCode {
+    let args: Vec<String> = env::args().skip(1).collect();
+    let rest = args.get(1..).unwrap_or_default();
+    match args.first().map(String::as_str) {
+        Some("matrix") => matrix(),
+        Some("check") => check(rest),
+        Some("build") => build(rest),
+        Some("dist") => dist::dist(rest),
+        Some("tools") => tools::install(),
+        Some("invariants") => invariants(),
+        _ => {
+            eprintln!("{USAGE}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn find_platform(name: &str) -> Option<&'static Platform> {
+    PLATFORMS.iter().find(|p| p.name == name)
+}
+
+fn workspace_root() -> PathBuf {
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    manifest.parent().map(PathBuf::from).unwrap_or(manifest)
+}
+
+fn cargo() -> Command {
+    let program = env::var_os("CARGO").unwrap_or_else(|| OsString::from("cargo"));
+    let mut cmd = Command::new(program);
+    cmd.current_dir(workspace_root());
+    cmd
+}
+
+fn feature_args(p: &Platform) -> [String; 3] {
+    [
+        "--no-default-features".to_owned(),
+        "--features".to_owned(),
+        p.features.join(","),
+    ]
+}
+
+/// 打印并执行命令，返回是否成功。
+fn run(cmd: &mut Command) -> bool {
+    let shown: Vec<String> = std::iter::once(cmd.get_program())
+        .chain(cmd.get_args())
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+    eprintln!("$ {}", shown.join(" "));
+    match cmd.status() {
+        Ok(status) => status.success(),
+        Err(e) => {
+            eprintln!("无法启动命令：{e}");
+            false
+        }
+    }
+}
+
+/// 执行命令并取得标准输出；失败时返回 None。
+fn output(cmd: &mut Command) -> Option<String> {
+    let out = cmd.output().ok()?;
+    if !out.status.success() {
+        eprintln!("{}", String::from_utf8_lossy(&out.stderr));
+        return None;
+    }
+    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+fn installed_targets() -> Option<Vec<String>> {
+    let mut cmd = Command::new("rustup");
+    cmd.current_dir(workspace_root())
+        .args(["target", "list", "--installed"]);
+    output(&mut cmd).map(|s| s.lines().map(|l| l.trim().to_owned()).collect())
+}
+
+fn host_triple() -> Option<String> {
+    let mut cmd = Command::new("rustc");
+    cmd.current_dir(workspace_root()).arg("-vV");
+    output(&mut cmd)?
+        .lines()
+        .find_map(|l| l.strip_prefix("host: ").map(str::to_owned))
+}
+
+/// 按终端显示宽度补齐（中日韩字符和全角符号按 2 列计）。
+fn pad(s: &str, width: usize) -> String {
+    let shown: usize = s
+        .chars()
+        .map(|c| if (c as u32) >= 0x1100 { 2 } else { 1 })
+        .sum();
+    format!("{s}{}", " ".repeat(width.saturating_sub(shown)))
+}
+
+fn matrix() -> ExitCode {
+    for p in PLATFORMS {
+        println!("{} ({})", p.title, p.name);
+        println!("  目标      {}", p.targets.join(", "));
+        println!("  feature   {}", p.features.join(", "));
+        println!("  产物      {}", p.artifact.describe());
+    }
+    ExitCode::SUCCESS
+}
+
+enum Outcome {
+    Ok,
+    Failed,
+    Skipped(&'static str),
+}
+
+fn check(args: &[String]) -> ExitCode {
+    let mut install = false;
+    let mut all_arch = false;
+    let mut selected = Vec::new();
+    for a in args {
+        match a.as_str() {
+            "--install" => install = true,
+            "--all-arch" => all_arch = true,
+            name => match find_platform(name) {
+                Some(p) => selected.push(p),
+                None => {
+                    eprintln!("未知平台：{name}\n\n{USAGE}");
+                    return ExitCode::from(2);
+                }
+            },
+        }
+    }
+    if selected.is_empty() {
+        selected = PLATFORMS.iter().collect();
+    }
+
+    let mut installed = installed_targets().unwrap_or_default();
+    let mut results: Vec<(&Platform, &str, Outcome)> = Vec::new();
+    for p in selected {
+        let targets = if all_arch { p.targets } else { &p.targets[..1] };
+        for &target in targets {
+            if !installed.iter().any(|t| t == target) {
+                if !install {
+                    results.push((
+                        p,
+                        target,
+                        Outcome::Skipped("未安装编译目标，加 --install 自动安装"),
+                    ));
+                    continue;
+                }
+                let mut add = Command::new("rustup");
+                add.current_dir(workspace_root())
+                    .args(["target", "add", target]);
+                if !run(&mut add) {
+                    results.push((p, target, Outcome::Failed));
+                    continue;
+                }
+                installed.push(target.to_owned());
+            }
+            let mut cmd = cargo();
+            cmd.args(["check", "-p", "rustflows", "--target", target])
+                .args(feature_args(p));
+            match p.artifact {
+                Artifact::Bin => cmd.args(["--lib", "--bins"]),
+                Artifact::Cdylib | Artifact::Staticlib => cmd.arg("--lib"),
+            };
+            let outcome = if run(&mut cmd) {
+                Outcome::Ok
+            } else {
+                Outcome::Failed
+            };
+            results.push((p, target, outcome));
+        }
+    }
+
+    println!("\n{}  {}  结果", pad("平台", 34), pad("目标", 28));
+    let mut not_ok = 0;
+    for (p, target, outcome) in &results {
+        let text = match outcome {
+            Outcome::Ok => "通过".to_owned(),
+            Outcome::Failed => {
+                not_ok += 1;
+                "失败".to_owned()
+            }
+            Outcome::Skipped(why) => {
+                not_ok += 1;
+                format!("跳过：{why}")
+            }
+        };
+        println!("{}  {}  {text}", pad(p.title, 34), pad(target, 28));
+    }
+    if not_ok == 0 {
+        ExitCode::SUCCESS
+    } else {
+        eprintln!("\n{not_ok} 个目标未通过检查");
+        ExitCode::FAILURE
+    }
+}
+
+fn build(args: &[String]) -> ExitCode {
+    let mut platform = None;
+    let mut target: Option<String> = None;
+    let mut release = false;
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--release" => release = true,
+            "--target" => match it.next() {
+                Some(t) => target = Some(t.clone()),
+                None => {
+                    eprintln!("--target 需要一个三元组");
+                    return ExitCode::from(2);
+                }
+            },
+            name => match find_platform(name) {
+                Some(p) if platform.is_none() => platform = Some(p),
+                _ => {
+                    eprintln!("无法识别的参数：{name}\n\n{USAGE}");
+                    return ExitCode::from(2);
+                }
+            },
+        }
+    }
+    let Some(p) = platform else {
+        eprintln!("需要指定平台\n\n{USAGE}");
+        return ExitCode::from(2);
+    };
+    let target = match target {
+        Some(t) if p.targets.contains(&t.as_str()) => t,
+        Some(t) => {
+            eprintln!("{t} 不属于平台 {}，可选：{}", p.name, p.targets.join(", "));
+            return ExitCode::from(2);
+        }
+        // 默认优先用本机三元组（如果它属于该平台）。
+        None => host_triple()
+            .filter(|h| p.targets.contains(&h.as_str()))
+            .unwrap_or_else(|| p.targets[0].to_owned()),
+    };
+
+    let mut cmd = cargo();
+    match p.artifact {
+        Artifact::Bin => cmd.args(["build", "-p", "rustflows"]),
+        Artifact::Cdylib => cmd.args([
+            "rustc",
+            "-p",
+            "rustflows",
+            "--lib",
+            "--crate-type",
+            "cdylib",
+        ]),
+        Artifact::Staticlib => cmd.args([
+            "rustc",
+            "-p",
+            "rustflows",
+            "--lib",
+            "--crate-type",
+            "staticlib",
+        ]),
+    };
+    cmd.args(["--target", &target]).args(feature_args(p));
+    if release {
+        cmd.arg("--release");
+    }
+    let linker_var = format!(
+        "CARGO_TARGET_{}_LINKER",
+        target.to_uppercase().replace('-', "_")
+    );
+    if p.artifact == Artifact::Cdylib && env::var_os(&linker_var).is_none() {
+        match android_linker(&target) {
+            Some(linker) => {
+                eprintln!("使用 NDK 链接器：{}", linker.display());
+                cmd.env(&linker_var, linker);
+            }
+            None => eprintln!(
+                "未找到 Android NDK（ANDROID_NDK_HOME 或 ANDROID_HOME/ndk/），将使用默认链接器"
+            ),
+        }
+    }
+    if !run(&mut cmd) {
+        if p.artifact == Artifact::Cdylib {
+            eprintln!(
+                "提示：Android 动态库需要 NDK 链接器，可设置 {linker_var} 或 ANDROID_NDK_HOME"
+            );
+        }
+        return ExitCode::FAILURE;
+    }
+    let profile = if release { "release" } else { "debug" };
+    println!(
+        "{}：target/{target}/{profile}/ 下的{}",
+        p.title,
+        p.artifact.describe()
+    );
+    ExitCode::SUCCESS
+}
+
+/// 默认最低 Android API 级别（Android 8.0），可用 `RUSTFLOWS_ANDROID_API` 覆盖。
+const DEFAULT_ANDROID_API: &str = "26";
+
+/// 在 NDK 中查找目标对应的 clang 链接器。
+fn android_linker(target: &str) -> Option<PathBuf> {
+    let ndk = match env::var_os("ANDROID_NDK_HOME") {
+        Some(dir) => PathBuf::from(dir),
+        None => newest_ndk(&PathBuf::from(env::var_os("ANDROID_HOME")?).join("ndk"))?,
+    };
+    let host = match env::consts::OS {
+        "macos" => "darwin-x86_64",
+        "linux" => "linux-x86_64",
+        "windows" => "windows-x86_64",
+        _ => return None,
+    };
+    let api = env::var("RUSTFLOWS_ANDROID_API").unwrap_or_else(|_| DEFAULT_ANDROID_API.to_owned());
+    // armv7 目标的 clang 前缀与 Rust 三元组不同。
+    let prefix = match target {
+        "armv7-linux-androideabi" => "armv7a-linux-androideabi",
+        other => other,
+    };
+    let suffix = if env::consts::OS == "windows" {
+        ".cmd"
+    } else {
+        ""
+    };
+    let linker = ndk
+        .join("toolchains/llvm/prebuilt")
+        .join(host)
+        .join("bin")
+        .join(format!("{prefix}{api}-clang{suffix}"));
+    linker.is_file().then_some(linker)
+}
+
+/// `ndk/` 下版本号最大的子目录。
+fn newest_ndk(dir: &PathBuf) -> Option<PathBuf> {
+    let version = |name: &str| -> Option<Vec<u64>> {
+        name.split('.').map(|part| part.parse().ok()).collect()
+    };
+    std::fs::read_dir(dir)
+        .ok()?
+        .filter_map(Result::ok)
+        .filter_map(|e| {
+            let name = e.file_name().into_string().ok()?;
+            Some((version(&name)?, e.path()))
+        })
+        .max_by(|a, b| a.0.cmp(&b.0))
+        .map(|(_, path)| path)
+}
+
+/// 依赖树中出现的 crate 名（去重前）。
+fn tree_crates(args: &[&str]) -> Option<Vec<String>> {
+    let mut cmd = cargo();
+    cmd.arg("tree")
+        .args(args)
+        .args(["-e", "normal", "--prefix", "none", "--target", "all"]);
+    let out = output(&mut cmd)?;
+    Some(
+        out.lines()
+            .filter_map(|l| l.split_whitespace().next())
+            .map(str::to_owned)
+            .collect(),
+    )
+}
+
+fn forbid(label: &str, args: &[&str], forbidden: &[&str]) -> bool {
+    let Some(crates) = tree_crates(args) else {
+        eprintln!("[失败] {label}：无法获取依赖树");
+        return false;
+    };
+    let mut hits: Vec<&String> = crates
+        .iter()
+        .filter(|c| forbidden.iter().any(|f| c.starts_with(f)))
+        .collect();
+    hits.sort();
+    hits.dedup();
+    if hits.is_empty() {
+        println!("[通过] {label}");
+        true
+    } else {
+        let names: Vec<&str> = hits.iter().map(|s| s.as_str()).collect();
+        eprintln!("[失败] {label}：出现了 {}", names.join(", "));
+        false
+    }
+}
+
+fn invariants() -> ExitCode {
+    let mut ok = true;
+
+    // 不变量 3：协议核心 sans-IO，不依赖 Tokio、QUIC、UI 或平台层。
+    let io_and_ui = [
+        "tokio",
+        "quinn",
+        "async-std",
+        "gpui",
+        "rf-ui-",
+        "rf-net",
+        "rf-platform",
+        "rf-sys-",
+    ];
+    for core in ["rf-proto", "rf-input", "rf-core"] {
+        ok &= forbid(
+            &format!("{core} 不依赖 IO 运行时、UI 和平台层"),
+            &["-p", core],
+            &io_and_ui,
+        );
+    }
+
+    // 不变量 2：不含控制端的编译配置不链接任何 UI。
+    for p in PLATFORMS
+        .iter()
+        .filter(|p| !p.features.contains(&"controller"))
+    {
+        let features = p.features.join(",");
+        ok &= forbid(
+            &format!("{} 预设不链接 UI", p.name),
+            &[
+                "-p",
+                "rustflows",
+                "--no-default-features",
+                "--features",
+                &features,
+            ],
+            &["rf-ui-", "gpui"],
+        );
+    }
+
+    // 移动平台预设不得包含操作系统不允许的角色（编译期也会报错，这里提前发现）。
+    for p in PLATFORMS.iter().filter(|p| p.artifact != Artifact::Bin) {
+        let bad: Vec<&str> = p
+            .features
+            .iter()
+            .copied()
+            .filter(|f| matches!(*f, "server" | "cli"))
+            .collect();
+        if bad.is_empty() {
+            println!("[通过] {} 预设不含 server / cli", p.name);
+        } else {
+            eprintln!("[失败] {} 预设包含 {}", p.name, bad.join(", "));
+            ok = false;
+        }
+    }
+
+    if ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
