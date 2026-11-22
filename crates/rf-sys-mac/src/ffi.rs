@@ -1,0 +1,329 @@
+//! CoreGraphics / CoreFoundation / ApplicationServices 的最小 FFI 封装。
+//!
+//! 每个 `unsafe` 调用都包在一个函数里并写明前提；对外只暴露安全函数。
+//! 所有权约定：名字含 Create 的函数返回需要 CFRelease 的对象，由 [`Owned`] 负责释放。
+
+use std::ffi::c_void;
+use std::ptr::NonNull;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct CGPoint {
+    pub(crate) x: f64,
+    pub(crate) y: f64,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct CGSize {
+    pub(crate) width: f64,
+    pub(crate) height: f64,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct CGRect {
+    pub(crate) origin: CGPoint,
+    pub(crate) size: CGSize,
+}
+
+pub(crate) type CGEventRef = *mut c_void;
+type CFTypeRef = *const c_void;
+pub(crate) type CFMachPortRef = *mut c_void;
+pub(crate) type CFRunLoopRef = *mut c_void;
+type CFRunLoopSourceRef = *mut c_void;
+type CFStringRef = *const c_void;
+
+pub(crate) type TapCallback = extern "C" fn(
+    proxy: *mut c_void,
+    event_type: u32,
+    event: CGEventRef,
+    user: *mut c_void,
+) -> CGEventRef;
+
+// 事件投递位置与事件拦截选项。
+pub(crate) const HID_EVENT_TAP: u32 = 0;
+pub(crate) const SESSION_EVENT_TAP: u32 = 1;
+pub(crate) const HEAD_INSERT: u32 = 0;
+pub(crate) const TAP_OPTION_DEFAULT: u32 = 0;
+
+// 事件类型。
+pub(crate) const LEFT_DOWN: u32 = 1;
+pub(crate) const LEFT_UP: u32 = 2;
+pub(crate) const RIGHT_DOWN: u32 = 3;
+pub(crate) const RIGHT_UP: u32 = 4;
+pub(crate) const MOUSE_MOVED: u32 = 5;
+pub(crate) const LEFT_DRAGGED: u32 = 6;
+pub(crate) const RIGHT_DRAGGED: u32 = 7;
+pub(crate) const KEY_DOWN: u32 = 10;
+pub(crate) const KEY_UP: u32 = 11;
+pub(crate) const FLAGS_CHANGED: u32 = 12;
+pub(crate) const SCROLL_WHEEL: u32 = 22;
+pub(crate) const OTHER_DOWN: u32 = 25;
+pub(crate) const OTHER_UP: u32 = 26;
+pub(crate) const OTHER_DRAGGED: u32 = 27;
+pub(crate) const TAP_DISABLED_BY_TIMEOUT: u32 = 0xFFFF_FFFE;
+pub(crate) const TAP_DISABLED_BY_USER: u32 = 0xFFFF_FFFF;
+
+// 事件字段。
+pub(crate) const FIELD_CLICK_STATE: u32 = 1;
+pub(crate) const FIELD_BUTTON_NUMBER: u32 = 3;
+pub(crate) const FIELD_DELTA_X: u32 = 4;
+pub(crate) const FIELD_DELTA_Y: u32 = 5;
+pub(crate) const FIELD_KEYCODE: u32 = 9;
+pub(crate) const FIELD_USER_DATA: u32 = 42;
+pub(crate) const FIELD_SCROLL_POINT_DELTA_1: u32 = 96;
+pub(crate) const FIELD_SCROLL_POINT_DELTA_2: u32 = 97;
+
+pub(crate) const SCROLL_UNIT_PIXEL: u32 = 0;
+
+unsafe extern "C" {
+    fn CGMainDisplayID() -> u32;
+    fn CGDisplayBounds(display: u32) -> CGRect;
+    fn CGGetActiveDisplayList(max: u32, displays: *mut u32, count: *mut u32) -> i32;
+    fn CGEventCreate(source: *mut c_void) -> CGEventRef;
+    fn CGEventGetLocation(event: CGEventRef) -> CGPoint;
+    fn CGEventCreateMouseEvent(
+        source: *mut c_void,
+        kind: u32,
+        pos: CGPoint,
+        button: u32,
+    ) -> CGEventRef;
+    fn CGEventCreateKeyboardEvent(source: *mut c_void, keycode: u16, down: bool) -> CGEventRef;
+    fn CGEventCreateScrollWheelEvent2(
+        source: *mut c_void,
+        units: u32,
+        count: u32,
+        wheel1: i32,
+        wheel2: i32,
+        wheel3: i32,
+    ) -> CGEventRef;
+    fn CGEventSetFlags(event: CGEventRef, flags: u64);
+    fn CGEventGetFlags(event: CGEventRef) -> u64;
+    fn CGEventSetIntegerValueField(event: CGEventRef, field: u32, value: i64);
+    fn CGEventGetIntegerValueField(event: CGEventRef, field: u32) -> i64;
+    fn CGEventPost(tap: u32, event: CGEventRef);
+    fn CGWarpMouseCursorPosition(pos: CGPoint) -> i32;
+    fn CGAssociateMouseAndMouseCursorPosition(connected: i32) -> i32;
+    fn CGEventTapCreate(
+        tap: u32,
+        place: u32,
+        options: u32,
+        mask: u64,
+        callback: TapCallback,
+        user: *mut c_void,
+    ) -> CFMachPortRef;
+    fn CGEventTapEnable(tap: CFMachPortRef, enable: bool);
+    fn CGPreflightScreenCaptureAccess() -> bool;
+    fn CGPreflightListenEventAccess() -> bool;
+
+    fn CFRelease(cf: CFTypeRef);
+    fn CFMachPortCreateRunLoopSource(
+        alloc: *const c_void,
+        port: CFMachPortRef,
+        order: isize,
+    ) -> CFRunLoopSourceRef;
+    fn CFMachPortInvalidate(port: CFMachPortRef);
+    fn CFRunLoopGetCurrent() -> CFRunLoopRef;
+    fn CFRunLoopAddSource(rl: CFRunLoopRef, source: CFRunLoopSourceRef, mode: CFStringRef);
+    fn CFRunLoopRun();
+    fn CFRunLoopStop(rl: CFRunLoopRef);
+    static kCFRunLoopCommonModes: CFStringRef;
+
+    fn AXIsProcessTrusted() -> u8;
+}
+
+#[link(name = "CoreGraphics", kind = "framework")]
+unsafe extern "C" {}
+#[link(name = "CoreFoundation", kind = "framework")]
+unsafe extern "C" {}
+#[link(name = "ApplicationServices", kind = "framework")]
+unsafe extern "C" {}
+
+/// 持有一个 CoreFoundation 对象，丢弃时 CFRelease。
+pub(crate) struct Owned(NonNull<c_void>);
+
+impl Owned {
+    fn new(ptr: *mut c_void) -> Option<Self> {
+        NonNull::new(ptr).map(Self)
+    }
+
+    pub(crate) fn as_ptr(&self) -> *mut c_void {
+        self.0.as_ptr()
+    }
+}
+
+impl Drop for Owned {
+    fn drop(&mut self) {
+        // SAFETY: 指针来自 Create 系列函数且非空，所有权在本对象，只释放一次。
+        unsafe { CFRelease(self.0.as_ptr()) };
+    }
+}
+
+// 本对象只在创建它的线程上使用；事件对象本身可跨线程投递。
+// SAFETY: CGEvent 是不可变引用计数对象，CFRelease 线程安全。
+unsafe impl Send for Owned {}
+
+/// 全部活动显示器：(编号, 全局矩形, 是否主显示器)。
+pub(crate) fn active_displays() -> Vec<(u32, CGRect, bool)> {
+    let mut ids = [0u32; 32];
+    let mut count = 0u32;
+    // SAFETY: ids 有 32 个元素，max 与之一致；count 为有效的输出指针。
+    let err = unsafe { CGGetActiveDisplayList(ids.len() as u32, ids.as_mut_ptr(), &mut count) };
+    if err != 0 {
+        return Vec::new();
+    }
+    // SAFETY: 无参数，只读查询。
+    let main = unsafe { CGMainDisplayID() };
+    ids[..(count as usize).min(ids.len())]
+        .iter()
+        .map(|&id| {
+            // SAFETY: id 来自系统的活动显示器列表。
+            let rect = unsafe { CGDisplayBounds(id) };
+            (id, rect, id == main)
+        })
+        .collect()
+}
+
+pub(crate) fn main_display_bounds() -> CGRect {
+    // SAFETY: 无参数，只读查询。
+    let id = unsafe { CGMainDisplayID() };
+    // SAFETY: id 来自系统，CGDisplayBounds 对无效 id 返回空矩形。
+    unsafe { CGDisplayBounds(id) }
+}
+
+/// 当前光标位置（全局逻辑点）。
+pub(crate) fn cursor_location() -> CGPoint {
+    // SAFETY: 传入空 source 是文档允许的用法。
+    let event = Owned::new(unsafe { CGEventCreate(std::ptr::null_mut()) });
+    match event {
+        // SAFETY: e 是有效的事件对象。
+        Some(e) => unsafe { CGEventGetLocation(e.as_ptr()) },
+        None => CGPoint { x: 0.0, y: 0.0 },
+    }
+}
+
+pub(crate) fn mouse_event(kind: u32, pos: CGPoint, button: u32) -> Option<Owned> {
+    // SAFETY: 空 source 合法；kind/button 为文档常量。
+    Owned::new(unsafe { CGEventCreateMouseEvent(std::ptr::null_mut(), kind, pos, button) })
+}
+
+pub(crate) fn keyboard_event(keycode: u16, down: bool) -> Option<Owned> {
+    // SAFETY: 空 source 合法。
+    Owned::new(unsafe { CGEventCreateKeyboardEvent(std::ptr::null_mut(), keycode, down) })
+}
+
+pub(crate) fn scroll_event(dy: i32, dx: i32) -> Option<Owned> {
+    // SAFETY: 空 source 合法；两个滚轮轴，单位为像素。
+    Owned::new(unsafe {
+        CGEventCreateScrollWheelEvent2(std::ptr::null_mut(), SCROLL_UNIT_PIXEL, 2, dy, dx, 0)
+    })
+}
+
+pub(crate) fn set_flags(event: &Owned, flags: u64) {
+    // SAFETY: event 有效。
+    unsafe { CGEventSetFlags(event.as_ptr(), flags) };
+}
+
+pub(crate) fn set_field(event: &Owned, field: u32, value: i64) {
+    // SAFETY: event 有效，field 为文档常量。
+    unsafe { CGEventSetIntegerValueField(event.as_ptr(), field, value) };
+}
+
+pub(crate) fn post(event: &Owned) {
+    // SAFETY: event 有效；投递到 HID 层。
+    unsafe { CGEventPost(HID_EVENT_TAP, event.as_ptr()) };
+}
+
+/// 读取事件回调收到的（借用的）事件字段。
+pub(crate) fn event_field(event: CGEventRef, field: u32) -> i64 {
+    // SAFETY: 调用方保证 event 是回调期间有效的事件。
+    unsafe { CGEventGetIntegerValueField(event, field) }
+}
+
+pub(crate) fn event_flags(event: CGEventRef) -> u64 {
+    // SAFETY: 同上。
+    unsafe { CGEventGetFlags(event) }
+}
+
+pub(crate) fn event_location(event: CGEventRef) -> CGPoint {
+    // SAFETY: 同上。
+    unsafe { CGEventGetLocation(event) }
+}
+
+pub(crate) fn warp(pos: CGPoint) -> bool {
+    // SAFETY: 只移动光标位置。
+    unsafe { CGWarpMouseCursorPosition(pos) == 0 }
+}
+
+pub(crate) fn associate_mouse(connected: bool) -> bool {
+    // SAFETY: 只切换鼠标与光标是否联动。
+    unsafe { CGAssociateMouseAndMouseCursorPosition(i32::from(connected)) == 0 }
+}
+
+pub(crate) fn tap_create(mask: u64, callback: TapCallback, user: *mut c_void) -> CFMachPortRef {
+    // SAFETY: user 由调用方保证在 run loop 运行期间有效；回调签名与文档一致。
+    unsafe {
+        CGEventTapCreate(
+            SESSION_EVENT_TAP,
+            HEAD_INSERT,
+            TAP_OPTION_DEFAULT,
+            mask,
+            callback,
+            user,
+        )
+    }
+}
+
+pub(crate) fn tap_enable(port: CFMachPortRef, enable: bool) {
+    // SAFETY: port 为 tap_create 返回的有效端口。
+    unsafe { CGEventTapEnable(port, enable) };
+}
+
+/// 在当前线程上用 run loop 运行事件拦截，直到 [`run_loop_stop`]。返回前清理端口。
+pub(crate) fn run_tap(port: CFMachPortRef, on_ready: impl FnOnce(CFRunLoopRef)) {
+    // SAFETY: port 有效，默认分配器。
+    let source = unsafe { CFMachPortCreateRunLoopSource(std::ptr::null(), port, 0) };
+    // SAFETY: 无参数。
+    let rl = unsafe { CFRunLoopGetCurrent() };
+    if !source.is_null() {
+        // SAFETY: 读取系统常量。
+        let mode = unsafe { kCFRunLoopCommonModes };
+        // SAFETY: rl、source 有效，mode 为系统常量。
+        unsafe { CFRunLoopAddSource(rl, source, mode) };
+        tap_enable(port, true);
+        on_ready(rl);
+        // SAFETY: 在当前线程运行，直到被停止。
+        unsafe { CFRunLoopRun() };
+        // SAFETY: source 由 Create 返回，释放一次。
+        unsafe { CFRelease(source) };
+    } else {
+        on_ready(std::ptr::null_mut());
+    }
+    // SAFETY: port 有效；先失效再释放。
+    unsafe { CFMachPortInvalidate(port) };
+    // SAFETY: port 由 Create 返回，释放一次。
+    unsafe { CFRelease(port) };
+}
+
+pub(crate) fn run_loop_stop(rl: CFRunLoopRef) {
+    if !rl.is_null() {
+        // SAFETY: rl 为目标线程的 run loop，CFRunLoopStop 可跨线程调用。
+        unsafe { CFRunLoopStop(rl) };
+    }
+}
+
+pub(crate) fn accessibility_trusted() -> bool {
+    // SAFETY: 只读查询。
+    unsafe { AXIsProcessTrusted() != 0 }
+}
+
+pub(crate) fn screen_capture_allowed() -> bool {
+    // SAFETY: 只读查询，不弹窗。
+    unsafe { CGPreflightScreenCaptureAccess() }
+}
+
+pub(crate) fn input_monitoring_allowed() -> bool {
+    // SAFETY: 只读查询，不弹窗。
+    unsafe { CGPreflightListenEventAccess() }
+}

@@ -29,12 +29,6 @@ ignore = true
 multiple-versions = "warn"
 wildcards = "deny"
 allow-wildcard-paths = true
-deny = [
-    # 不变量 2：被控 agent 不链接 GPUI。GPUI 只能经由 rf-ui-gpui 进入，rf-ui-gpui 只能被 rustflows 的 ui-gpui feature 引入。
-    # 只含 agent 的编译配置不得包含任何 UI crate，由 `cargo xtask invariants` 检查。
-    { crate = "gpui", wrappers = ["rf-ui-gpui"] },
-    { crate = "rf-ui-gpui", wrappers = ["rustflows"] },
-]
 
 [sources]
 unknown-registry = "deny"

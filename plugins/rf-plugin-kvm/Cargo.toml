@@ -1,0 +1,21 @@
+[package]
+name = "rf-plugin-kvm"
+description = "软件 KVM 插件：一套键鼠控制多台设备"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+if-addrs.workspace = true
+prost.workspace = true
+rf-core.workspace = true
+rf-input.workspace = true
+rf-kvm.workspace = true
+rf-link.workspace = true
+rf-platform.workspace = true
+rf-plugin.workspace = true
+rf-proto.workspace = true
+
+[lints]
+workspace = true

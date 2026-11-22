@@ -7,6 +7,9 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+rf-capture.workspace = true
+rf-codec.workspace = true
+thiserror.workspace = true
 
 [lints]
 workspace = true

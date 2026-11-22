@@ -52,7 +52,17 @@ struct Platform {
     artifact: Artifact,
 }
 
-const DESKTOP: &[&str] = &["controller", "ui-gpui", "agent", "cli"];
+const DESKTOP: &[&str] = &[
+    "controller",
+    "agent",
+    "cli",
+    "plugin-diagnostics",
+    "plugin-desktop",
+    "plugin-kvm",
+    "plugin-terminal",
+    "plugin-transfer",
+    "plugin-audio",
+];
 
 /// 各平台的编译预设。
 const PLATFORMS: &[Platform] = &[
@@ -79,7 +89,18 @@ const PLATFORMS: &[Platform] = &[
         name: "linux",
         title: "Linux 桌面",
         targets: &["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"],
-        features: &["controller", "ui-gpui", "agent", "server", "cli"],
+        features: &[
+            "controller",
+            "agent",
+            "server",
+            "cli",
+            "plugin-diagnostics",
+            "plugin-desktop",
+            "plugin-kvm",
+            "plugin-terminal",
+            "plugin-transfer",
+            "plugin-audio",
+        ],
         artifact: Artifact::Bin,
     },
     Platform {
@@ -92,7 +113,17 @@ const PLATFORMS: &[Platform] = &[
             "x86_64-unknown-linux-gnu",
             "aarch64-unknown-linux-gnu",
         ],
-        features: &["agent", "server", "cli"],
+        features: &[
+            "agent",
+            "server",
+            "cli",
+            "plugin-diagnostics",
+            "plugin-desktop",
+            "plugin-kvm",
+            "plugin-terminal",
+            "plugin-transfer",
+            "plugin-audio",
+        ],
         artifact: Artifact::Bin,
     },
     Platform {
@@ -103,7 +134,16 @@ const PLATFORMS: &[Platform] = &[
             "x86_64-linux-android",
             "armv7-linux-androideabi",
         ],
-        features: &["controller", "ui-native", "agent"],
+        features: &[
+            "controller",
+            "agent",
+            "plugin-diagnostics",
+            "plugin-desktop",
+            "plugin-kvm",
+            "plugin-terminal",
+            "plugin-transfer",
+            "plugin-audio",
+        ],
         artifact: Artifact::Cdylib,
     },
     Platform {
@@ -114,7 +154,15 @@ const PLATFORMS: &[Platform] = &[
             "aarch64-apple-ios-sim",
             "x86_64-apple-ios",
         ],
-        features: &["controller", "ui-native", "agent"],
+        features: &[
+            "controller",
+            "agent",
+            "plugin-diagnostics",
+            "plugin-desktop",
+            "plugin-terminal",
+            "plugin-transfer",
+            "plugin-audio",
+        ],
         artifact: Artifact::Staticlib,
     },
 ];
@@ -491,7 +539,11 @@ fn forbid(label: &str, args: &[&str], forbidden: &[&str]) -> bool {
     };
     let mut hits: Vec<&String> = crates
         .iter()
-        .filter(|c| forbidden.iter().any(|f| c.starts_with(f)))
+        .filter(|c| {
+            forbidden
+                .iter()
+                .any(|f| c.as_str() == *f || (f.ends_with('-') && c.starts_with(f)))
+        })
         .collect();
     hits.sort();
     hits.dedup();
@@ -513,17 +565,50 @@ fn invariants() -> ExitCode {
         "tokio",
         "quinn",
         "async-std",
-        "gpui",
-        "rf-ui-",
+        "rf-ui",
+        "winit",
+        "wgpu",
         "rf-net",
         "rf-platform",
         "rf-sys-",
     ];
-    for core in ["rf-proto", "rf-input", "rf-core"] {
+    for core in [
+        "rf-proto",
+        "rf-input",
+        "rf-core",
+        "rf-platform-api",
+        "rf-account",
+        "rf-git-control",
+        "rf-crypto-policy",
+        "rf-route",
+        "rf-kvm",
+        "rf-capture",
+        "rf-codec",
+        "rf-media",
+        "rf-render",
+        "rf-terminal",
+        "rf-ssh",
+        "rf-transfer",
+    ] {
         ok &= forbid(
             &format!("{core} 不依赖 IO 运行时、UI 和平台层"),
             &["-p", core],
             &io_and_ui,
+        );
+    }
+
+    for (lower, higher, dependency) in [
+        ("rf-account", "rf-git-control", "rf-git-control"),
+        ("rf-terminal", "rf-ssh", "rf-ssh"),
+        ("rf-route", "rf-net", "rf-net"),
+        ("rf-capture", "rf-codec", "rf-codec"),
+        ("rf-capture", "rf-media", "rf-media"),
+        ("rf-capture", "rf-render", "rf-render"),
+    ] {
+        ok &= forbid(
+            &format!("{lower} 不反向依赖 {higher}"),
+            &["-p", lower],
+            &[dependency],
         );
     }
 
@@ -542,7 +627,7 @@ fn invariants() -> ExitCode {
                 "--features",
                 &features,
             ],
-            &["rf-ui-", "gpui"],
+            &["rf-ui", "winit", "wgpu", "glyphon"],
         );
     }
 
@@ -566,5 +651,49 @@ fn invariants() -> ExitCode {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn presets_include_intended_plugins() {
+        for platform in PLATFORMS {
+            for feature in [
+                "plugin-diagnostics",
+                "plugin-desktop",
+                "plugin-terminal",
+                "plugin-transfer",
+                "plugin-audio",
+            ] {
+                assert!(
+                    platform.features.contains(&feature),
+                    "{} lacks {feature}",
+                    platform.name
+                );
+            }
+            assert_eq!(
+                platform.features.contains(&"plugin-kvm"),
+                platform.name != "ios"
+            );
+        }
+    }
+
+    #[test]
+    fn mobile_presets_exclude_desktop_only_roles() {
+        for platform in PLATFORMS.iter().filter(|p| p.artifact != Artifact::Bin) {
+            assert!(!platform.features.contains(&"server"));
+            assert!(!platform.features.contains(&"cli"));
+        }
+    }
+
+    #[test]
+    fn feature_arguments_disable_defaults() {
+        let platform = PLATFORMS.first().unwrap();
+        let args = feature_args(platform);
+        assert_eq!(args[0], "--no-default-features");
+        assert!(args[2].contains("plugin-diagnostics"));
     }
 }

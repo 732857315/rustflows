@@ -1,14 +1,23 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- RustFlows Android 外壳。minSdk / targetSdk / 版本号由 `cargo xtask dist android` 通过 aapt2 注入。 -->
+<!--
+  RustFlows Android 外壳：系统自带的 NativeActivity 直接加载 librustflows.so，
+  由 Rust 的 android_main 创建窗口并运行统一 UI，不包含任何 Java 代码。
+  minSdk / targetSdk / 版本号由 `cargo xtask dist android` 通过 aapt2 注入。
+-->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="dev.rustflows">
 
     <application
         android:allowBackup="false"
+        android:hasCode="false"
         android:label="RustFlows">
         <activity
-            android:name=".MainActivity"
+            android:name="android.app.NativeActivity"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|density|uiMode"
             android:exported="true">
+            <meta-data
+                android:name="android.app.lib_name"
+                android:value="rustflows" />
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />

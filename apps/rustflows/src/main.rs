@@ -1,66 +1,106 @@
 //! 桌面平台的命令行入口（需要 `cli` feature）。移动平台不编译本文件。
+//!
+//! 内置命令之外的子命令由插件提供，例如诊断插件的 `selftest`。
 
+use std::io::Write;
 use std::process::ExitCode;
 
-use rustflows::{Role, build_info, run, run_selftest};
+use rustflows::{CommandOutcome, Host, Role, build_info, host, run};
 
 const USAGE: &str = "\
 用法：rustflows [命令]
 
-命令：
-  controller   启动控制端
+内置命令：
+  controller   打开控制端界面
   agent        启动被控端（独立进程）
   server       启动 Rendezvous / Relay 服务器
-  info         显示本构建的平台、角色和能力
-  selftest     在本机运行协议核心自检
+  info         显示本构建的平台、角色和插件
+  snapshot <输出.png> [--page 页面] [--set 输入框=值]... [--invoke 操作]...
+           [--wait 毫秒] [--size 宽x高] [--scale 倍数] [--dark]
+               不打开窗口，把界面渲染成 PNG（可先填写、点击并等待输出）
   --version    显示版本
   --help       显示本帮助
 
 不带命令时启动本构建包含的第一个角色（controller → agent → server）。";
 
-fn main() -> ExitCode {
-    let mut args = std::env::args().skip(1);
-    let command = args.next();
-    if let Some(extra) = args.next() {
-        eprintln!("rustflows: 多余的参数：{extra}\n\n{USAGE}");
-        return ExitCode::from(2);
+fn usage(host: Option<&Host>) -> String {
+    let mut text = USAGE.to_owned();
+    if let Some(h) = host {
+        let commands = h.commands();
+        if !commands.is_empty() {
+            text.push_str("\n\n插件命令：");
+            for c in commands {
+                text.push_str(&format!("\n  {:<12} {}", c.name, c.summary));
+            }
+        }
     }
-    match command.as_deref() {
+    text
+}
+
+fn usage_error(host: Option<&Host>, msg: &str) -> ExitCode {
+    eprintln!("rustflows: {msg}\n\n{}", usage(host));
+    ExitCode::from(2)
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut host = match host() {
+        Ok(h) => h,
+        Err(e) => {
+            eprintln!("rustflows: 插件装配失败：{e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let command = args.first().map(String::as_str);
+    let rest = args.get(1..).unwrap_or_default();
+    let takes_args = command == Some("snapshot")
+        || command.is_some_and(|c| host.commands().iter().any(|s| s.name == c));
+    if !takes_args && let Some(extra) = rest.first() {
+        return usage_error(Some(&host), &format!("多余的参数：{extra}"));
+    }
+    match command {
         None => match Role::ALL.into_iter().find(|r| r.compiled()) {
             Some(role) => start(role),
-            None => {
-                eprintln!("{USAGE}");
-                ExitCode::from(2)
-            }
+            None => usage_error(Some(&host), "此构建没有可启动的角色"),
         },
         Some("info") => {
             println!("{}", build_info());
+            println!("\n插件");
+            for m in host.manifests() {
+                println!("  {:<24} {:<10} {}", m.id, m.maturity.label(), m.name);
+            }
             ExitCode::SUCCESS
         }
-        Some("selftest") => {
-            let report = run_selftest();
-            print!("{report}");
-            if report.passed() {
-                ExitCode::SUCCESS
-            } else {
-                ExitCode::FAILURE
-            }
-        }
+        Some("snapshot") => snapshot(&host, rest),
         Some("--version" | "-V") => {
             println!("rustflows {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
         Some("--help" | "-h" | "help") => {
-            println!("{USAGE}");
+            println!("{}", usage(Some(&host)));
             ExitCode::SUCCESS
         }
-        Some(other) => match Role::parse(other) {
-            Some(role) => start(role),
-            None => {
-                eprintln!("rustflows: 未知命令：{other}\n\n{USAGE}");
-                ExitCode::from(2)
+        Some(name) => {
+            if let Some(role) = Role::parse(name) {
+                return start(role);
             }
-        },
+            let mut out = std::io::stdout().lock();
+            match host.run_command(name, rest, &mut out) {
+                Some(Ok(CommandOutcome::Success)) => {
+                    let _ = out.flush();
+                    ExitCode::SUCCESS
+                }
+                Some(Ok(CommandOutcome::Failure)) => ExitCode::FAILURE,
+                Some(Err(e)) => {
+                    eprintln!("rustflows: {name}：{e}");
+                    ExitCode::FAILURE
+                }
+                None => {
+                    drop(out);
+                    usage_error(Some(&host), &format!("未知命令：{name}"))
+                }
+            }
+        }
     }
 }
 
@@ -69,6 +109,87 @@ fn start(role: Role) -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("rustflows: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(not(feature = "controller"))]
+fn snapshot(host: &Host, _args: &[String]) -> ExitCode {
+    usage_error(Some(host), "此构建不包含界面（controller）")
+}
+
+#[cfg(feature = "controller")]
+fn snapshot(host: &Host, args: &[String]) -> ExitCode {
+    use rustflows::{SnapshotOptions, ui_snapshot};
+
+    let mut out: Option<&str> = None;
+    let mut opts = SnapshotOptions::default();
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--dark" => opts.dark = true,
+            "--page" => match it.next() {
+                Some(p) => opts.page = Some(p.clone()),
+                None => return usage_error(Some(host), "--page 需要页面标识"),
+            },
+            "--invoke" => match it.next() {
+                Some(a) => opts.invoke.push(a.clone()),
+                None => return usage_error(Some(host), "--invoke 需要操作标识"),
+            },
+            "--set" => match it.next().and_then(|v| v.split_once('=')) {
+                Some((k, v)) => opts.fields.push((k.to_owned(), v.to_owned())),
+                None => return usage_error(Some(host), "--set 需要 输入框=值"),
+            },
+            "--wait" => match it.next().and_then(|v| v.parse::<u64>().ok()) {
+                Some(ms) if ms <= 60_000 => opts.wait_ms = ms,
+                _ => return usage_error(Some(host), "--wait 需要 0–60000 毫秒"),
+            },
+            "--size" => {
+                let parsed = it.next().and_then(|v| {
+                    let (w, h) = v.split_once('x')?;
+                    Some((w.parse().ok()?, h.parse().ok()?))
+                });
+                match parsed {
+                    Some((w, h)) if (200..=4096).contains(&w) && (200..=4096).contains(&h) => {
+                        opts.width = w;
+                        opts.height = h;
+                    }
+                    _ => {
+                        return usage_error(
+                            Some(host),
+                            "--size 需要 宽x高，例如 960x640（200–4096）",
+                        );
+                    }
+                }
+            }
+            "--scale" => match it.next().and_then(|v| v.parse::<f32>().ok()) {
+                Some(s) if (0.5..=4.0).contains(&s) => opts.scale = s,
+                _ => return usage_error(Some(host), "--scale 需要 0.5–4 之间的数"),
+            },
+            path if out.is_none() && !path.starts_with('-') => out = Some(path),
+            other => return usage_error(Some(host), &format!("无法识别的参数：{other}")),
+        }
+    }
+    let Some(out) = out else {
+        return usage_error(Some(host), "snapshot 需要输出文件路径");
+    };
+    match ui_snapshot(&opts) {
+        Ok(shot) => match std::fs::write(out, &shot.png) {
+            Ok(()) => {
+                println!(
+                    "{out}：{}x{} 逻辑像素 ×{}，GPU {}，字体 {}",
+                    opts.width, opts.height, opts.scale, shot.adapter, shot.font_family
+                );
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("rustflows: 无法写入 {out}：{e}");
+                ExitCode::FAILURE
+            }
+        },
+        Err(e) => {
+            eprintln!("rustflows: 截图失败：{e}");
             ExitCode::FAILURE
         }
     }

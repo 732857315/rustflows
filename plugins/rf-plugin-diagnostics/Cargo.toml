@@ -1,0 +1,18 @@
+[package]
+name = "rf-plugin-diagnostics"
+description = "诊断与自检插件：在本机验证协议核心"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+bytes.workspace = true
+prost.workspace = true
+rf-core.workspace = true
+rf-input.workspace = true
+rf-plugin.workspace = true
+rf-proto.workspace = true
+
+[lints]
+workspace = true

@@ -1,11 +1,101 @@
 //! macOS FFI 与平台能力
 //!
 //! 平台 unsafe 集中在本 crate，需维护所有权、线程、回调和生命周期说明（README §3、§5.2）。
-//! 本 crate 尚未实现；非 macos 目标上编译为空库。
+//! 非 macos 目标上编译为空库。
+//!
+//! 已实现：键鼠注入（CGEventPost）、全局键鼠捕获与拦截（CGEventTap）、光标定位与冻结、
+//! 权限查询。屏幕采集与编解码尚未接入。
 #![cfg(target_os = "macos")]
+
+mod ffi;
+mod input;
+mod keymap;
+
+use rf_platform_api::{
+    BackendCapabilities, BackendInfo, CaptureHandler, DisplayDesc, InputCapture, InputInjector,
+    Permission, PermissionState, PlatformError, ScreenRect,
+};
 
 /// 后端名称。
 pub const NAME: &str = "rf-sys-mac";
 
-/// 平台层是否已实现。实现采集、注入、编解码等平台能力后改为 true。
+/// 平台层是否已完整实现（采集与编解码尚未接入，因此为 false）。
 pub const IMPLEMENTED: bool = false;
+
+/// 后端信息与已实现的能力。
+pub const INFO: BackendInfo = BackendInfo {
+    name: NAME,
+    implemented: IMPLEMENTED,
+    capabilities: BackendCapabilities {
+        inject_keyboard: true,
+        inject_pointer: true,
+        global_input_capture: true,
+        ..BackendCapabilities::NONE
+    },
+};
+
+/// macOS 后端。
+#[derive(Debug, Default)]
+pub struct Backend;
+
+fn granted(ok: bool) -> PermissionState {
+    if ok {
+        PermissionState::Granted
+    } else {
+        PermissionState::Denied
+    }
+}
+
+impl rf_platform_api::PlatformBackend for Backend {
+    fn info(&self) -> BackendInfo {
+        INFO
+    }
+
+    fn permission(&self, permission: Permission) -> PermissionState {
+        match permission {
+            Permission::Accessibility => granted(ffi::accessibility_trusted()),
+            Permission::ScreenCapture => granted(ffi::screen_capture_allowed()),
+            Permission::InputMonitoring => granted(ffi::input_monitoring_allowed()),
+            _ => PermissionState::Unsupported,
+        }
+    }
+
+    fn displays(&self) -> Vec<DisplayDesc> {
+        ffi::active_displays()
+            .into_iter()
+            .filter(|(_, r, _)| r.size.width > 0.0 && r.size.height > 0.0)
+            .map(|(id, r, primary)| DisplayDesc {
+                id,
+                rect: ScreenRect {
+                    x: r.origin.x,
+                    y: r.origin.y,
+                    width: r.size.width,
+                    height: r.size.height,
+                },
+                primary,
+            })
+            .collect()
+    }
+
+    fn input_injector(&self) -> Result<Box<dyn InputInjector>, PlatformError> {
+        if !ffi::accessibility_trusted() {
+            return Err(PlatformError::PermissionDenied(Permission::Accessibility));
+        }
+        Ok(Box::new(input::MacInjector::default()))
+    }
+
+    fn capture_input(
+        &self,
+        handler: CaptureHandler,
+    ) -> Result<Box<dyn InputCapture>, PlatformError> {
+        Ok(Box::new(input::start_capture(handler)?))
+    }
+
+    fn warp_pointer(&self, x: f64, y: f64) -> Result<(), PlatformError> {
+        input::warp(x, y)
+    }
+
+    fn freeze_pointer(&self, frozen: bool) -> Result<(), PlatformError> {
+        input::freeze(frozen)
+    }
+}

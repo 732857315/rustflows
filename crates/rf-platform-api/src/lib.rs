@@ -1,0 +1,225 @@
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Permission {
+    ScreenCapture,
+    Accessibility,
+    InputMonitoring,
+    Microphone,
+    Camera,
+    LocalNetwork,
+    Notifications,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PermissionState {
+    Granted,
+    Denied,
+    NotDetermined,
+    Restricted,
+    Unsupported,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct BackendCapabilities {
+    pub capture: bool,
+    pub hardware_encode: bool,
+    pub hardware_decode: bool,
+    pub inject_keyboard: bool,
+    pub inject_pointer: bool,
+    pub inject_gestures: bool,
+    pub global_input_capture: bool,
+    pub terminal: bool,
+    pub file_transfer: bool,
+}
+
+impl BackendCapabilities {
+    pub const NONE: Self = Self {
+        capture: false,
+        hardware_encode: false,
+        hardware_decode: false,
+        inject_keyboard: false,
+        inject_pointer: false,
+        inject_gestures: false,
+        global_input_capture: false,
+        terminal: false,
+        file_transfer: false,
+    };
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BackendInfo {
+    pub name: &'static str,
+    pub implemented: bool,
+    pub capabilities: BackendCapabilities,
+}
+
+impl BackendInfo {
+    pub const fn unimplemented(name: &'static str) -> Self {
+        Self {
+            name,
+            implemented: false,
+            capabilities: BackendCapabilities::NONE,
+        }
+    }
+}
+
+/// 显示器在全局坐标中的矩形（逻辑点，左上角为原点）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScreenRect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+/// 一块显示器：系统分配的编号与在全局坐标中的位置。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DisplayDesc {
+    /// 编号，在本机内唯一且在显示器连接期间稳定。
+    pub id: u32,
+    /// 全局坐标中的矩形（逻辑点）。
+    pub rect: ScreenRect,
+    /// 是否为主显示器。
+    pub primary: bool,
+}
+
+/// 全局捕获到的本机输入。按钮编号：1 左、2 右、3 中、4 后退、5 前进；按键为 USB HID usage。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum CapturedInput {
+    /// 指针移动：当前位置（全局逻辑点）和原始位移。
+    PointerMove { x: f64, y: f64, dx: i32, dy: i32 },
+    /// 按钮。
+    Button { button: u8, pressed: bool },
+    /// 滚轮（像素）。
+    Wheel { dx: i32, dy: i32 },
+    /// 物理键。
+    Key { usage: u16, pressed: bool },
+}
+
+/// 捕获回调的决定：交给本机系统，或拦截（转发到远端设备时）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaptureVerdict {
+    Pass,
+    Swallow,
+}
+
+/// 捕获回调。在平台的事件线程上调用，必须尽快返回。
+pub type CaptureHandler = Box<dyn FnMut(CapturedInput) -> CaptureVerdict + Send>;
+
+/// 正在进行的全局输入捕获。丢弃即停止。
+pub trait InputCapture: Send {}
+
+/// 输入注入。注入的事件带有标记，本机的全局捕获会忽略它们，避免回环。
+pub trait InputInjector: Send {
+    /// 指定显示器上的归一化绝对位置（0..=65535）；编号不存在时使用主显示器。
+    fn pointer_absolute(&mut self, display: u32, x: u16, y: u16);
+    /// 相对移动（逻辑点）。
+    fn pointer_relative(&mut self, dx: i32, dy: i32);
+    /// 按钮按下或松开。
+    fn button(&mut self, button: u8, pressed: bool);
+    /// 滚轮（像素）。
+    fn wheel(&mut self, dx: i32, dy: i32);
+    /// 物理键按下或松开。
+    fn key(&mut self, usage: u16, pressed: bool);
+}
+
+/// 平台调用失败。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlatformError {
+    /// 本平台后端尚未支持。
+    Unsupported,
+    /// 缺少系统权限。
+    PermissionDenied(Permission),
+    /// 其他错误。
+    Failed(String),
+}
+
+impl core::fmt::Display for PlatformError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            PlatformError::Unsupported => f.write_str("本平台尚未支持"),
+            PlatformError::PermissionDenied(p) => write!(f, "缺少系统权限：{p:?}"),
+            PlatformError::Failed(e) => f.write_str(e),
+        }
+    }
+}
+
+/// 平台后端。输入相关方法默认不支持，后端按能力逐项实现。
+pub trait PlatformBackend {
+    fn info(&self) -> BackendInfo;
+    fn permission(&self, permission: Permission) -> PermissionState;
+
+    /// 主显示器。
+    fn main_display(&self) -> Option<ScreenRect> {
+        self.displays()
+            .into_iter()
+            .find(|d| d.primary)
+            .map(|d| d.rect)
+    }
+
+    /// 全部活动显示器。
+    fn displays(&self) -> Vec<DisplayDesc> {
+        Vec::new()
+    }
+
+    /// 创建输入注入器。
+    fn input_injector(&self) -> Result<Box<dyn InputInjector>, PlatformError> {
+        Err(PlatformError::Unsupported)
+    }
+
+    /// 开始全局捕获本机键鼠。
+    fn capture_input(
+        &self,
+        _handler: CaptureHandler,
+    ) -> Result<Box<dyn InputCapture>, PlatformError> {
+        Err(PlatformError::Unsupported)
+    }
+
+    /// 把本机光标移到全局逻辑点。
+    fn warp_pointer(&self, _x: f64, _y: f64) -> Result<(), PlatformError> {
+        Err(PlatformError::Unsupported)
+    }
+
+    /// 冻结或恢复本机光标（冻结时仍能捕获鼠标位移）。
+    fn freeze_pointer(&self, _frozen: bool) -> Result<(), PlatformError> {
+        Err(PlatformError::Unsupported)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct UnsupportedBackend {
+    info: BackendInfo,
+}
+
+impl UnsupportedBackend {
+    pub const fn new(name: &'static str) -> Self {
+        Self {
+            info: BackendInfo::unimplemented(name),
+        }
+    }
+}
+
+impl PlatformBackend for UnsupportedBackend {
+    fn info(&self) -> BackendInfo {
+        self.info
+    }
+
+    fn permission(&self, _permission: Permission) -> PermissionState {
+        PermissionState::Unsupported
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unsupported_backend_never_claims_capabilities_or_permissions() {
+        let backend = UnsupportedBackend::new("test");
+        assert_eq!(backend.info(), BackendInfo::unimplemented("test"));
+        assert!(!backend.info().capabilities.capture);
+        assert_eq!(
+            backend.permission(Permission::ScreenCapture),
+            PermissionState::Unsupported
+        );
+    }
+}

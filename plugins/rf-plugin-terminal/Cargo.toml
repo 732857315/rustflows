@@ -1,0 +1,19 @@
+[package]
+name = "rf-plugin-terminal"
+description = "SSH 终端插件：系统 OpenSSH + 伪终端 + 终端模拟"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+rf-plugin.workspace = true
+rf-ssh.workspace = true
+rf-terminal.workspace = true
+
+# 伪终端只在桌面平台可用；移动平台不允许 App 启动外部进程，需要内置 SSH 实现。
+[target.'cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))'.dependencies]
+portable-pty.workspace = true
+
+[lints]
+workspace = true

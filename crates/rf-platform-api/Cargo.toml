@@ -1,0 +1,10 @@
+[package]
+name = "rf-platform-api"
+description = "平台后端能力与权限的轻量公共类型"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

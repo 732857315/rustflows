@@ -1,0 +1,390 @@
+//! 输入注入与全局键鼠捕获（需要“辅助功能”权限）。
+
+use std::ffi::c_void;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::mpsc;
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use rf_platform_api::{
+    CaptureHandler, CaptureVerdict, CapturedInput, InputCapture, InputInjector, PlatformError,
+};
+
+use crate::ffi::{self, CGEventRef, CGPoint};
+use crate::keymap::{MODIFIERS, hid_to_mac, mac_to_hid};
+
+/// 本程序注入事件的标记。全局捕获忽略带此标记的事件，避免回环。
+const INJECT_MARK: i64 = 0x5246_4C57; // "RFLW"
+
+const DOUBLE_CLICK: Duration = Duration::from_millis(500);
+const DOUBLE_CLICK_DISTANCE: f64 = 4.0;
+
+fn rect_of(display: u32) -> (f64, f64, f64, f64) {
+    let r = ffi::active_displays()
+        .into_iter()
+        .find(|(id, _, _)| *id == display)
+        .map_or_else(ffi::main_display_bounds, |(_, r, _)| r);
+    (
+        r.origin.x,
+        r.origin.y,
+        r.size.width.max(1.0),
+        r.size.height.max(1.0),
+    )
+}
+
+/// 把点限制在显示器范围内：落在某块显示器上则不变，否则贴到 `from` 所在显示器的边缘。
+fn clamp_to_displays(from: CGPoint, to: CGPoint) -> CGPoint {
+    let displays = ffi::active_displays();
+    let inside = |p: CGPoint, r: &ffi::CGRect| {
+        p.x >= r.origin.x
+            && p.y >= r.origin.y
+            && p.x < r.origin.x + r.size.width
+            && p.y < r.origin.y + r.size.height
+    };
+    if displays.iter().any(|(_, r, _)| inside(to, r)) {
+        return to;
+    }
+    let r = displays
+        .iter()
+        .find(|(_, r, _)| inside(from, r))
+        .map_or_else(ffi::main_display_bounds, |(_, r, _)| *r);
+    CGPoint {
+        x: to.x.clamp(r.origin.x, r.origin.x + r.size.width - 1.0),
+        y: to.y.clamp(r.origin.y, r.origin.y + r.size.height - 1.0),
+    }
+}
+
+/// macOS 注入器。
+#[derive(Debug, Default)]
+pub(crate) struct MacInjector {
+    /// 已按住的按钮（位 0..=4 对应按钮 1..=5）。
+    buttons: u8,
+    /// 已按住的修饰键（HID usage）。
+    modifiers: Vec<u16>,
+    last_click: Option<(u8, Instant, CGPoint, i64)>,
+}
+
+impl MacInjector {
+    fn flags(&self) -> u64 {
+        MODIFIERS
+            .iter()
+            .filter(|(usage, _, _)| self.modifiers.contains(usage))
+            .fold(0, |acc, (_, device, generic)| acc | device | generic)
+    }
+
+    fn post(&self, event: &ffi::Owned) {
+        ffi::set_field(event, ffi::FIELD_USER_DATA, INJECT_MARK);
+        ffi::set_flags(event, self.flags());
+        ffi::post(event);
+    }
+
+    fn move_to(&self, pos: CGPoint) {
+        let (kind, button) = if self.buttons & 0b1 != 0 {
+            (ffi::LEFT_DRAGGED, 0)
+        } else if self.buttons & 0b10 != 0 {
+            (ffi::RIGHT_DRAGGED, 1)
+        } else if self.buttons != 0 {
+            (ffi::OTHER_DRAGGED, 2)
+        } else {
+            (ffi::MOUSE_MOVED, 0)
+        };
+        if let Some(e) = ffi::mouse_event(kind, pos, button) {
+            self.post(&e);
+        }
+    }
+}
+
+impl InputInjector for MacInjector {
+    fn pointer_absolute(&mut self, display: u32, x: u16, y: u16) {
+        let (ox, oy, w, h) = rect_of(display);
+        let pos = CGPoint {
+            x: ox + f64::from(x) / 65535.0 * (w - 1.0),
+            y: oy + f64::from(y) / 65535.0 * (h - 1.0),
+        };
+        self.move_to(pos);
+    }
+
+    fn pointer_relative(&mut self, dx: i32, dy: i32) {
+        let cur = ffi::cursor_location();
+        let to = CGPoint {
+            x: cur.x + f64::from(dx),
+            y: cur.y + f64::from(dy),
+        };
+        self.move_to(clamp_to_displays(cur, to));
+    }
+
+    fn button(&mut self, button: u8, pressed: bool) {
+        if !(1..=5).contains(&button) {
+            return;
+        }
+        let bit = 1u8 << (button - 1);
+        if pressed == (self.buttons & bit != 0) {
+            return;
+        }
+        let pos = ffi::cursor_location();
+        let (kind, cg_button) = match (button, pressed) {
+            (1, true) => (ffi::LEFT_DOWN, 0),
+            (1, false) => (ffi::LEFT_UP, 0),
+            (2, true) => (ffi::RIGHT_DOWN, 1),
+            (2, false) => (ffi::RIGHT_UP, 1),
+            (b, true) => (ffi::OTHER_DOWN, u32::from(b) - 1),
+            (b, false) => (ffi::OTHER_UP, u32::from(b) - 1),
+        };
+        // 双击：同一按钮在短时间内、位置接近时累加点击次数。
+        let clicks = if pressed {
+            let n = match self.last_click {
+                Some((b, at, p, n))
+                    if b == button
+                        && at.elapsed() < DOUBLE_CLICK
+                        && (p.x - pos.x).abs() < DOUBLE_CLICK_DISTANCE
+                        && (p.y - pos.y).abs() < DOUBLE_CLICK_DISTANCE =>
+                {
+                    n + 1
+                }
+                _ => 1,
+            };
+            self.last_click = Some((button, Instant::now(), pos, n));
+            n
+        } else {
+            self.last_click.map_or(1, |(_, _, _, n)| n)
+        };
+        if let Some(e) = ffi::mouse_event(kind, pos, cg_button) {
+            ffi::set_field(&e, ffi::FIELD_CLICK_STATE, clicks);
+            if button > 2 {
+                ffi::set_field(&e, ffi::FIELD_BUTTON_NUMBER, i64::from(cg_button));
+            }
+            if pressed {
+                self.buttons |= bit;
+            } else {
+                self.buttons &= !bit;
+            }
+            self.post(&e);
+        }
+    }
+
+    fn wheel(&mut self, dx: i32, dy: i32) {
+        if let Some(e) = ffi::scroll_event(dy, dx) {
+            self.post(&e);
+        }
+    }
+
+    fn key(&mut self, usage: u16, pressed: bool) {
+        let Some(code) = hid_to_mac(usage) else {
+            return;
+        };
+        if MODIFIERS.iter().any(|(u, _, _)| *u == usage) {
+            if pressed {
+                if !self.modifiers.contains(&usage) {
+                    self.modifiers.push(usage);
+                }
+            } else {
+                self.modifiers.retain(|u| *u != usage);
+            }
+        }
+        if let Some(e) = ffi::keyboard_event(code, pressed) {
+            self.post(&e);
+        }
+    }
+}
+
+impl Drop for MacInjector {
+    /// 兜底：注入器被丢弃时松开仍按住的按钮和修饰键（rf-core 的账本已负责常规释放）。
+    fn drop(&mut self) {
+        for b in 1..=5u8 {
+            if self.buttons & (1 << (b - 1)) != 0 {
+                self.button(b, false);
+            }
+        }
+        for usage in self.modifiers.clone() {
+            self.key(usage, false);
+        }
+    }
+}
+
+struct TapState {
+    handler: CaptureHandler,
+    port: ffi::CFMachPortRef,
+}
+
+fn mask(kinds: &[u32]) -> u64 {
+    kinds.iter().fold(0, |m, k| m | (1u64 << k))
+}
+
+fn translate(kind: u32, event: CGEventRef) -> Option<CapturedInput> {
+    match kind {
+        ffi::MOUSE_MOVED | ffi::LEFT_DRAGGED | ffi::RIGHT_DRAGGED | ffi::OTHER_DRAGGED => {
+            let p = ffi::event_location(event);
+            Some(CapturedInput::PointerMove {
+                x: p.x,
+                y: p.y,
+                dx: ffi::event_field(event, ffi::FIELD_DELTA_X) as i32,
+                dy: ffi::event_field(event, ffi::FIELD_DELTA_Y) as i32,
+            })
+        }
+        ffi::LEFT_DOWN | ffi::LEFT_UP => Some(CapturedInput::Button {
+            button: 1,
+            pressed: kind == ffi::LEFT_DOWN,
+        }),
+        ffi::RIGHT_DOWN | ffi::RIGHT_UP => Some(CapturedInput::Button {
+            button: 2,
+            pressed: kind == ffi::RIGHT_DOWN,
+        }),
+        ffi::OTHER_DOWN | ffi::OTHER_UP => {
+            let n = ffi::event_field(event, ffi::FIELD_BUTTON_NUMBER);
+            let button = match n {
+                2 => 3,
+                3 => 4,
+                4 => 5,
+                _ => return None,
+            };
+            Some(CapturedInput::Button {
+                button,
+                pressed: kind == ffi::OTHER_DOWN,
+            })
+        }
+        ffi::SCROLL_WHEEL => Some(CapturedInput::Wheel {
+            dx: ffi::event_field(event, ffi::FIELD_SCROLL_POINT_DELTA_2) as i32,
+            dy: ffi::event_field(event, ffi::FIELD_SCROLL_POINT_DELTA_1) as i32,
+        }),
+        ffi::KEY_DOWN | ffi::KEY_UP => {
+            let code = ffi::event_field(event, ffi::FIELD_KEYCODE) as u16;
+            mac_to_hid(code).map(|usage| CapturedInput::Key {
+                usage,
+                pressed: kind == ffi::KEY_DOWN,
+            })
+        }
+        ffi::FLAGS_CHANGED => {
+            let code = ffi::event_field(event, ffi::FIELD_KEYCODE) as u16;
+            let usage = mac_to_hid(code)?;
+            let flags = ffi::event_flags(event);
+            let (_, device, _) = MODIFIERS.iter().find(|(u, _, _)| *u == usage)?;
+            Some(CapturedInput::Key {
+                usage,
+                pressed: flags & device != 0,
+            })
+        }
+        _ => None,
+    }
+}
+
+extern "C" fn tap_callback(
+    _proxy: *mut c_void,
+    kind: u32,
+    event: CGEventRef,
+    user: *mut c_void,
+) -> CGEventRef {
+    if user.is_null() || event.is_null() {
+        return event;
+    }
+    // SAFETY: user 指向 run_capture 线程栈上存活的 TapState，回调只在该线程的 run loop 中调用。
+    let state = unsafe { &mut *user.cast::<TapState>() };
+    if kind == ffi::TAP_DISABLED_BY_TIMEOUT || kind == ffi::TAP_DISABLED_BY_USER {
+        // 系统因回调超时等原因禁用了拦截：重新启用。
+        ffi::tap_enable(state.port, true);
+        return event;
+    }
+    if ffi::event_field(event, ffi::FIELD_USER_DATA) == INJECT_MARK {
+        return event;
+    }
+    let Some(input) = translate(kind, event) else {
+        return event;
+    };
+    // panic 不能跨越 FFI 边界展开：出错时放行事件。
+    let verdict =
+        catch_unwind(AssertUnwindSafe(|| (state.handler)(input))).unwrap_or(CaptureVerdict::Pass);
+    match verdict {
+        CaptureVerdict::Pass => event,
+        CaptureVerdict::Swallow => std::ptr::null_mut(),
+    }
+}
+
+/// 正在运行的全局捕获。丢弃时停止 run loop 并等待线程结束。
+pub(crate) struct MacCapture {
+    run_loop: usize,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl InputCapture for MacCapture {}
+
+impl Drop for MacCapture {
+    fn drop(&mut self) {
+        ffi::run_loop_stop(self.run_loop as ffi::CFRunLoopRef);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+pub(crate) fn start_capture(handler: CaptureHandler) -> Result<MacCapture, PlatformError> {
+    if !ffi::accessibility_trusted() {
+        return Err(PlatformError::PermissionDenied(
+            rf_platform_api::Permission::Accessibility,
+        ));
+    }
+    let (tx, rx) = mpsc::channel::<Result<usize, PlatformError>>();
+    let thread = thread::Builder::new()
+        .name("rf-mac-event-tap".to_owned())
+        .spawn(move || {
+            let mut state = Box::new(TapState {
+                handler,
+                port: std::ptr::null_mut(),
+            });
+            let kinds = [
+                ffi::MOUSE_MOVED,
+                ffi::LEFT_DRAGGED,
+                ffi::RIGHT_DRAGGED,
+                ffi::OTHER_DRAGGED,
+                ffi::LEFT_DOWN,
+                ffi::LEFT_UP,
+                ffi::RIGHT_DOWN,
+                ffi::RIGHT_UP,
+                ffi::OTHER_DOWN,
+                ffi::OTHER_UP,
+                ffi::SCROLL_WHEEL,
+                ffi::KEY_DOWN,
+                ffi::KEY_UP,
+                ffi::FLAGS_CHANGED,
+            ];
+            let user: *mut TapState = &mut *state;
+            let port = ffi::tap_create(mask(&kinds), tap_callback, user.cast());
+            if port.is_null() {
+                let _ = tx.send(Err(PlatformError::Failed(
+                    "无法创建全局事件拦截（检查“辅助功能”与“输入监控”权限）".to_owned(),
+                )));
+                return;
+            }
+            state.port = port;
+            ffi::run_tap(port, |rl| {
+                let _ = tx.send(Ok(rl as usize));
+            });
+            drop(state);
+        })
+        .map_err(|e| PlatformError::Failed(e.to_string()))?;
+    match rx.recv_timeout(Duration::from_secs(5)) {
+        Ok(Ok(run_loop)) => Ok(MacCapture {
+            run_loop,
+            thread: Some(thread),
+        }),
+        Ok(Err(e)) => {
+            let _ = thread.join();
+            Err(e)
+        }
+        Err(_) => Err(PlatformError::Failed("事件拦截线程未就绪".to_owned())),
+    }
+}
+
+pub(crate) fn warp(x: f64, y: f64) -> Result<(), PlatformError> {
+    if ffi::warp(CGPoint { x, y }) {
+        Ok(())
+    } else {
+        Err(PlatformError::Failed("无法移动光标".to_owned()))
+    }
+}
+
+pub(crate) fn freeze(frozen: bool) -> Result<(), PlatformError> {
+    if ffi::associate_mouse(!frozen) {
+        Ok(())
+    } else {
+        Err(PlatformError::Failed("无法冻结光标".to_owned()))
+    }
+}

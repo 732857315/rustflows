@@ -20,13 +20,19 @@ required-features = ["cli"]
 
 # 各平台的预设组合见 xtask/src/main.rs 中的 PLATFORMS。
 [features]
-default = ["controller", "ui-gpui", "agent", "cli"]
-# 控制端：远程桌面、宫格、KVM 源端、SSH 终端。需要至少一个 UI 实现。
-controller = ["dep:rf-ui-core"]
-# GPUI 下游分支（桌面）。
-ui-gpui = ["controller", "dep:rf-ui-gpui"]
-# 自研原生 UI（桌面与移动）。
-ui-native = ["controller", "dep:rf-ui-native"]
+default = [
+    "controller",
+    "agent",
+    "cli",
+    "plugin-diagnostics",
+    "plugin-desktop",
+    "plugin-kvm",
+    "plugin-terminal",
+    "plugin-transfer",
+    "plugin-audio",
+]
+# 控制端：远程桌面、宫格、KVM 源端、SSH 终端，使用统一 UI（rf-ui）。
+controller = ["dep:rf-ui-core", "dep:rf-ui"]
 # 被控端。以独立进程运行（`rustflows agent`），只含本角色的构建不链接任何 UI。
 agent = []
 # Rendezvous 与 Relay 服务器。
@@ -34,20 +40,32 @@ server = []
 # 命令行入口与管理子命令（仅桌面）。
 cli = []
 
+# 插件（README §3.3）：在编译期选择，各平台预设见 xtask。
+# 诊断与自检。
+plugin-diagnostics = ["dep:rf-plugin-diagnostics"]
+# 远程桌面。
+plugin-desktop = ["dep:rf-plugin-desktop"]
+# 软件 KVM（不支持 iOS）。
+plugin-kvm = ["dep:rf-plugin-kvm"]
+# SSH 终端。
+plugin-terminal = ["dep:rf-plugin-terminal"]
+# 剪贴板与文件。
+plugin-transfer = ["dep:rf-plugin-transfer"]
+# 远程音频。
+plugin-audio = ["dep:rf-plugin-audio"]
+
 [dependencies]
-bytes.workspace = true
-prost.workspace = true
-rf-core.workspace = true
-rf-input.workspace = true
 rf-platform.workspace = true
-rf-proto.workspace = true
+rf-plugin.workspace = true
 thiserror.workspace = true
 rf-ui-core = { workspace = true, optional = true }
-rf-ui-gpui = { workspace = true, optional = true }
-rf-ui-native = { workspace = true, optional = true }
-
-[target.'cfg(target_os = "android")'.dependencies]
-jni-sys = "0.3.1"
+rf-ui = { workspace = true, optional = true }
+rf-plugin-audio = { workspace = true, optional = true }
+rf-plugin-desktop = { workspace = true, optional = true }
+rf-plugin-diagnostics = { workspace = true, optional = true }
+rf-plugin-kvm = { workspace = true, optional = true }
+rf-plugin-terminal = { workspace = true, optional = true }
+rf-plugin-transfer = { workspace = true, optional = true }
 
 # 与工作区 lint 相同，但 unsafe_code 为 deny 而不是 forbid：
 # 移动端入口导出（src/ffi.rs）需要 `#[unsafe(no_mangle)]`，只在该模块局部放开。
