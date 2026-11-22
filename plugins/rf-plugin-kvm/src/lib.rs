@@ -293,6 +293,10 @@ impl KvmPlugin {
     /// 开始允许其他设备连接本机。默认端口被占用时（例如同一台机器上的第二个实例）改用随机端口，
     /// 端口通过账号设备目录告知本人的其他设备。
     fn start_sharing(&mut self) {
+        // 系统不允许注入键鼠的设备（手机、头显等）不监听，避免对方连上后才被拒绝。
+        if !page::can_share() {
+            return;
+        }
         let Some(id) = self.identity() else {
             return;
         };

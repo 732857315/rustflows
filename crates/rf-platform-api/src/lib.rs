@@ -143,10 +143,66 @@ impl core::fmt::Display for PlatformError {
     }
 }
 
+/// 设备外形。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FormFactor {
+    /// 台式机或笔记本。
+    Computer,
+    /// 手机。
+    Phone,
+    /// 平板。
+    Tablet,
+    /// 头戴设备（例如 Meta Quest）。
+    Headset,
+}
+
+/// 运行时识别到的设备：同一个程序（例如同一个 Android 安装包）可能运行在手机或头显上。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceProfile {
+    /// 系统名称，例如 “macOS”、“Android”、“Meta Horizon OS”。
+    pub os_label: String,
+    /// 设备型号，例如 “Quest 3”。
+    pub model: Option<String>,
+    /// 外形。
+    pub form: FormFactor,
+}
+
+impl DeviceProfile {
+    /// 由 Android 系统属性（厂商、型号、`ro.build.characteristics`）判断设备：
+    /// Meta Quest 等运行 Horizon OS 的头显、平板或手机。
+    pub fn from_android(manufacturer: &str, model: &str, characteristics: &str) -> Self {
+        let m = manufacturer.to_ascii_lowercase();
+        let headset = m.contains("oculus")
+            || (m.contains("meta") && model.to_ascii_lowercase().contains("quest"));
+        if headset {
+            let model = if model.is_empty() { "Quest" } else { model };
+            return Self {
+                os_label: "Meta Horizon OS".to_owned(),
+                model: Some(format!("Meta {model}")),
+                form: FormFactor::Headset,
+            };
+        }
+        Self {
+            os_label: "Android".to_owned(),
+            model: (!model.is_empty()).then(|| model.to_owned()),
+            form: if characteristics.contains("tablet") {
+                FormFactor::Tablet
+            } else {
+                FormFactor::Phone
+            },
+        }
+    }
+}
+
 /// 平台后端。输入相关方法默认不支持，后端按能力逐项实现。
 pub trait PlatformBackend {
     fn info(&self) -> BackendInfo;
     fn permission(&self, permission: Permission) -> PermissionState;
+
+    /// 运行时识别到的设备。无法识别时返回 None，由上层按编译目标给出默认值。
+    fn device_profile(&self) -> Option<DeviceProfile> {
+        None
+    }
 
     /// 主显示器。
     fn main_display(&self) -> Option<ScreenRect> {
@@ -211,6 +267,31 @@ impl PlatformBackend for UnsupportedBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn android_profiles_recognize_quest_phones_and_tablets() {
+        let q = DeviceProfile::from_android("Oculus", "Quest 3", "default");
+        assert_eq!(q.form, FormFactor::Headset);
+        assert_eq!(q.os_label, "Meta Horizon OS");
+        assert_eq!(q.model.as_deref(), Some("Meta Quest 3"));
+        assert_eq!(
+            DeviceProfile::from_android("Meta", "Quest 3S", "").form,
+            FormFactor::Headset
+        );
+        let phone = DeviceProfile::from_android("Google", "Pixel 8", "default");
+        assert_eq!(
+            (phone.form, phone.model.as_deref()),
+            (FormFactor::Phone, Some("Pixel 8"))
+        );
+        assert_eq!(
+            DeviceProfile::from_android("samsung", "SM-X710", "tablet").form,
+            FormFactor::Tablet
+        );
+        assert_eq!(
+            DeviceProfile::from_android("Meta", "Ray-Ban", "").form,
+            FormFactor::Phone
+        );
+    }
 
     #[test]
     fn unsupported_backend_never_claims_capabilities_or_permissions() {

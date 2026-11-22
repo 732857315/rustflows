@@ -363,6 +363,14 @@ impl Personal {
         self.lock().waker = Some(waker);
     }
 
+    /// 设置本机在账号中显示的名称（例如手机或头显的型号）。
+    pub fn set_name(&self, name: &str) {
+        let name: String = name.trim().chars().take(64).collect();
+        if !name.is_empty() {
+            self.lock().me.name = name;
+        }
+    }
+
     /// 本机的设备记录。
     pub fn me(&self) -> DeviceRecord {
         self.lock().me.clone()

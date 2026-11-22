@@ -155,6 +155,8 @@ pub(crate) struct App {
     terminal_size_sent: Option<(PageId, u16, u16)>,
     retry_at: Option<Instant>,
     clock_start: Instant,
+    /// 额外放大倍数（头显等需要更大的点击目标）。
+    pub(crate) zoom: f32,
     next_tick: Instant,
     pub(crate) error: Option<UiError>,
 }
@@ -190,6 +192,7 @@ impl App {
             terminal_size_sent: None,
             retry_at: None,
             clock_start: now,
+            zoom: 1.0,
             next_tick: now + TICK_INTERVAL,
             error: None,
         }
@@ -206,6 +209,7 @@ impl App {
             .as_ref()
             .map(|g| g.window.scale_factor() as f32)
             .unwrap_or(1.0)
+            * self.zoom
     }
 
     fn hit_at(&self, p: PhysicalPosition<f64>) -> Option<Action> {
@@ -447,7 +451,7 @@ impl App {
             theme: Theme::pick(self.dark),
             width: g.config.width as f32,
             height: g.config.height as f32,
-            scale: g.window.scale_factor() as f32,
+            scale: g.window.scale_factor() as f32 * self.zoom,
             scroll: self.scroll,
             hover: self.hover,
             pressed: self.pressed,

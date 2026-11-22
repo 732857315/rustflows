@@ -147,6 +147,22 @@ const PLATFORMS: &[Platform] = &[
         artifact: Artifact::Cdylib,
     },
     Platform {
+        name: "quest",
+        title: "Meta Quest（Horizon OS）",
+        targets: &["aarch64-linux-android"],
+        features: &[
+            "controller",
+            "agent",
+            "plugin-diagnostics",
+            "plugin-desktop",
+            "plugin-kvm",
+            "plugin-terminal",
+            "plugin-transfer",
+            "plugin-audio",
+        ],
+        artifact: Artifact::Cdylib,
+    },
+    Platform {
         name: "ios",
         title: "iOS / iPadOS",
         targets: &[
@@ -176,7 +192,7 @@ const USAGE: &str = "\
   cargo xtask tools
   cargo xtask invariants
 
-平台：macos windows linux linux-headless android ios（check 不指定时检查全部）
+平台：macos windows linux linux-headless android quest ios（check 不指定时检查全部）
   --all-arch   检查该平台的全部架构，默认只检查第一个
   --install    自动用 rustup 安装缺少的编译目标";
 
@@ -299,20 +315,7 @@ fn check_command(target: &'static str) -> (Command, &'static str) {
             && target.starts_with(env::consts::ARCH));
     if target.contains("android") {
         let mut cmd = cargo();
-        if let Some(clang) = android_linker(target) {
-            let key = target.replace('-', "_");
-            if let Some(dir) = clang.parent() {
-                cmd.env(
-                    format!("AR_{key}"),
-                    dir.join(if cfg!(windows) {
-                        "llvm-ar.exe"
-                    } else {
-                        "llvm-ar"
-                    }),
-                );
-            }
-            cmd.env(format!("CC_{key}"), clang);
-        }
+        android_c_toolchain(&mut cmd, target);
         return (cmd, target);
     }
     let zig_target = if target == "x86_64-pc-windows-msvc" && env::consts::OS != "windows" {
@@ -518,6 +521,23 @@ fn build(args: &[String]) -> ExitCode {
 const DEFAULT_ANDROID_API: &str = "26";
 
 /// 在 NDK 中查找目标对应的 clang 链接器。
+/// 依赖中的 C 代码（ring）用 NDK 的 clang 与 llvm-ar 编译。
+pub(crate) fn android_c_toolchain(cmd: &mut Command, target: &str) {
+    let Some(clang) = android_linker(target) else {
+        return;
+    };
+    let key = target.replace('-', "_");
+    if let Some(dir) = clang.parent() {
+        let ar = if cfg!(windows) {
+            "llvm-ar.exe"
+        } else {
+            "llvm-ar"
+        };
+        cmd.env(format!("AR_{key}"), dir.join(ar));
+    }
+    cmd.env(format!("CC_{key}"), clang);
+}
+
 fn android_linker(target: &str) -> Option<PathBuf> {
     let ndk = match env::var_os("ANDROID_NDK_HOME") {
         Some(dir) => PathBuf::from(dir),
