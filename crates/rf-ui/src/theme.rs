@@ -16,6 +16,12 @@ const fn hex(rgb: u32) -> Rgba {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Theme {
     pub(crate) bg: Rgba,
+    /// 侧栏背景。
+    pub(crate) sidebar: Rgba,
+    /// 卡片下方的淡阴影。
+    pub(crate) shadow: Rgba,
+    /// 开关关闭时的底色。
+    pub(crate) switch_off: Rgba,
     pub(crate) surface: Rgba,
     pub(crate) border: Rgba,
     pub(crate) hover: Rgba,
@@ -39,7 +45,10 @@ pub(crate) struct Theme {
 
 impl Theme {
     pub(crate) const LIGHT: Theme = Theme {
-        bg: hex(0xF4F5F7),
+        bg: hex(0xF5F6F8),
+        sidebar: hex(0xFBFBFC),
+        shadow: [0.06, 0.09, 0.16, 0.05],
+        switch_off: hex(0xD5D9E0),
         surface: hex(0xFFFFFF),
         border: hex(0xE3E5EA),
         hover: hex(0xF0F2F5),
@@ -61,7 +70,10 @@ impl Theme {
     };
 
     pub(crate) const DARK: Theme = Theme {
-        bg: hex(0x15171B),
+        bg: hex(0x141619),
+        sidebar: hex(0x1A1C20),
+        shadow: [0.0, 0.0, 0.0, 0.25],
+        switch_off: hex(0x3A3F47),
         surface: hex(0x1E2126),
         border: hex(0x2E333B),
         hover: hex(0x262A31),

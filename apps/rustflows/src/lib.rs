@@ -188,6 +188,8 @@ pub struct BuildInfo {
     pub backend: &'static str,
     /// 平台后端是否已实现。
     pub backend_implemented: bool,
+    /// 平台后端是否已实现部分能力（例如键鼠捕获与注入）。
+    pub backend_partial: bool,
 }
 
 /// 当前构建的信息。
@@ -201,6 +203,8 @@ pub fn build_info() -> BuildInfo {
         cli: cfg!(feature = "cli"),
         backend: rf_platform::backend_name(),
         backend_implemented: rf_platform::backend_implemented(),
+        backend_partial: rf_platform::backend_info().capabilities
+            != rf_platform::BackendCapabilities::NONE,
     }
 }
 
@@ -225,10 +229,10 @@ impl BuildInfo {
             AgentInput::None => "系统不允许注入，只能被观看",
         };
         let yes_no = |b: bool| if b { "是" } else { "否" }.to_owned();
-        let backend_state = if self.backend_implemented {
-            "已实现"
-        } else {
-            "未实现"
+        let backend_state = match (self.backend_implemented, self.backend_partial) {
+            (true, _) => "已实现",
+            (false, true) => "部分实现",
+            (false, false) => "未实现",
         };
         vec![
             ("目标平台", format!("{} ({})", self.os.name(), self.arch)),

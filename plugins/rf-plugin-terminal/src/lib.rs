@@ -115,9 +115,6 @@ pub fn plugin() -> Box<dyn Plugin> {
     })
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-const INTRO: &str = "使用本机的 OpenSSH 连接标准 sshd：沿用 ~/.ssh/config、密钥和 ssh-agent。首次连接的主机会在终端中显示指纹，请核对后输入 yes；主机密钥变化时连接会被拒绝。";
-
 impl TerminalPlugin {
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     fn connect(&mut self) {
@@ -149,35 +146,43 @@ impl TerminalPlugin {
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     fn desktop_view(&self) -> View {
         let Some((label, s)) = &self.session else {
-            let view = View::new()
-                .text(INTRO)
-                .field(
+            let mut view = View::new()
+                .field_button(
                     TARGET,
-                    "目标",
+                    "",
                     self.target.clone(),
                     "user@host 或 user@host:端口",
-                    Some(CONNECT),
+                    "连接",
+                    CONNECT,
                 )
-                .button("连接", CONNECT, true);
-            return match &self.error {
-                Some(e) => view.summary(Badge::new("无法连接", Tone::Negative), e.clone()),
-                None => view,
-            };
+                .text("使用这台电脑的 OpenSSH：沿用 ~/.ssh 中的配置、密钥和 ssh-agent；第一次连接的主机会在终端里显示指纹，确认后输入 yes。");
+            if let Some(e) = &self.error {
+                view = view.notice(Tone::Negative, "无法连接", e.clone(), None, vec![]);
+            }
+            return view;
         };
-        let (badge, text, button) = match &s.state {
-            session::State::Running => (
-                Badge::new("运行中", Tone::Positive),
-                format!("ssh {label}"),
-                ("断开", DISCONNECT),
-            ),
+        let (title, tone, button) = match &s.state {
+            session::State::Running => {
+                (format!("ssh {label}"), Tone::Positive, ("断开", DISCONNECT))
+            }
             session::State::Exited(why) => (
-                Badge::new("已结束", Tone::Neutral),
-                format!("ssh {label}：{why}"),
+                format!("ssh {label} · {why}"),
+                Tone::Neutral,
                 ("返回", CLOSE),
             ),
         };
         View::new()
-            .summary(badge, text)
+            .summary(
+                Badge::new(
+                    if tone == Tone::Positive {
+                        "已连接"
+                    } else {
+                        "已结束"
+                    },
+                    tone,
+                ),
+                title,
+            )
             .button(button.0, button.1, false)
             .terminal(screen::snapshot(&s.term))
     }
@@ -193,6 +198,7 @@ impl Plugin for TerminalPlugin {
             id: PAGE,
             title: "终端".to_owned(),
             order: 30,
+            icon: rf_plugin::PageIcon::Terminal,
         }]
     }
 
