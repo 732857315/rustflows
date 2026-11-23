@@ -19,7 +19,8 @@ pub use rf_platform::Os;
 pub use rf_proto::{Capability, CapabilitySet};
 pub use rf_ui_core::{
     ActionId, ArrangeScreen, ArrangeView, Badge, Block, DeviceKind, FieldId, Item, Key, KeyInput,
-    Modifiers, PageIcon, PageId, PageSpec, TermRun, TerminalView, Tile, Tone, UiHost, View, Waker,
+    Modifiers, PageIcon, PageId, PageSpec, TermRun, TerminalView, Tile, Tone, UiHost, VideoInput,
+    VideoSurface, View, Waker,
 };
 
 /// 插件的实现状态。
@@ -143,6 +144,9 @@ pub trait Plugin {
 
     /// 屏幕排列中松开拖动的组。
     fn arrange_drop(&mut self, _page: PageId, _group: u32) {}
+
+    /// 页面中视频画面上的输入。
+    fn video_input(&mut self, _page: PageId, _input: VideoInput) {}
 
     /// 是否需要用户立即处理（例如同意请求）。返回 true 时界面切换到本插件的第一个页面。
     /// 应只在新情况出现时返回一次 true。
@@ -567,6 +571,12 @@ impl UiHost for Host {
     fn arrange_drop(&mut self, page: PageId, group: u32) {
         if let Some(p) = self.owner(page) {
             p.arrange_drop(page, group);
+        }
+    }
+
+    fn video_input(&mut self, page: PageId, input: VideoInput) {
+        if let Some(p) = self.owner(page) {
+            p.video_input(page, input);
         }
     }
 

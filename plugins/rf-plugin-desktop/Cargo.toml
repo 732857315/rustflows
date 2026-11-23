@@ -7,7 +7,15 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+rf-codec.workspace = true
+rf-core.workspace = true
+rf-input.workspace = true
+rf-link.workspace = true
+rf-personal.workspace = true
+rf-platform.workspace = true
 rf-plugin.workspace = true
+rf-proto.workspace = true
+rf-session.workspace = true
 
 [lints]
 workspace = true

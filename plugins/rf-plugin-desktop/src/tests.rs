@@ -1,0 +1,277 @@
+//! 远程桌面端到端：真实的 TLS 连接，平台层为模拟对象（模拟两块显示器的画面与键鼠注入）。
+
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use rf_platform::{
+    BackendInfo, DisplayDesc, InputInjector, Permission, PermissionState, PlatformBackend,
+    PlatformError, ScreenFrame, ScreenRect, ScreenStream,
+};
+
+use super::*;
+
+#[derive(Debug, Clone, PartialEq)]
+enum Injected {
+    Abs(u32, u16, u16),
+    Button(u8, bool),
+    Key(u16, bool),
+    Wheel(i32, i32),
+}
+
+#[derive(Clone, Default)]
+struct Mock {
+    injected: Arc<Mutex<Vec<Injected>>>,
+}
+
+struct MockInjector(Arc<Mutex<Vec<Injected>>>);
+
+impl InputInjector for MockInjector {
+    fn pointer_absolute(&mut self, display: u32, x: u16, y: u16) {
+        self.0.lock().unwrap().push(Injected::Abs(display, x, y));
+    }
+    fn pointer_relative(&mut self, _dx: i32, _dy: i32) {}
+    fn button(&mut self, button: u8, pressed: bool) {
+        self.0
+            .lock()
+            .unwrap()
+            .push(Injected::Button(button, pressed));
+    }
+    fn wheel(&mut self, dx: i32, dy: i32) {
+        self.0.lock().unwrap().push(Injected::Wheel(dx, dy));
+    }
+    fn key(&mut self, usage: u16, pressed: bool) {
+        self.0.lock().unwrap().push(Injected::Key(usage, pressed));
+    }
+}
+
+impl PlatformBackend for Mock {
+    fn info(&self) -> BackendInfo {
+        BackendInfo::unimplemented("mock")
+    }
+    fn permission(&self, _p: Permission) -> PermissionState {
+        PermissionState::Granted
+    }
+    fn displays(&self) -> Vec<DisplayDesc> {
+        let d = |id, x, width, height, primary| DisplayDesc {
+            id,
+            rect: ScreenRect {
+                x,
+                y: 0.0,
+                width,
+                height,
+            },
+            primary,
+        };
+        vec![
+            d(1, 0.0, 1000.0, 800.0, true),
+            d(7, -800.0, 800.0, 600.0, false),
+        ]
+    }
+    fn input_injector(&self) -> Result<Box<dyn InputInjector>, PlatformError> {
+        Ok(Box::new(MockInjector(self.injected.clone())))
+    }
+}
+
+/// 模拟画面：显示器 1 为 100×80，显示器 7 为 80×60，每行带 16 字节填充。
+fn picture(display: u32) -> ScreenFrame {
+    let (w, h) = if display == 1 { (100, 80) } else { (80, 60) };
+    let stride = w as usize * 4 + 16;
+    let mut data = vec![0xEE; stride * h as usize];
+    for y in 0..h as usize {
+        for x in 0..w as usize {
+            let i = y * stride + x * 4;
+            data[i..i + 4].copy_from_slice(&[x as u8, y as u8, display as u8, 255]);
+        }
+    }
+    ScreenFrame {
+        width: w,
+        height: h,
+        stride,
+        data,
+    }
+}
+
+fn compact(f: &ScreenFrame) -> Vec<u8> {
+    (0..f.height as usize)
+        .flat_map(|y| f.data[y * f.stride..y * f.stride + f.width as usize * 4].to_vec())
+        .collect()
+}
+
+struct MockStream(Option<ScreenFrame>);
+
+impl ScreenStream for MockStream {
+    fn latest(&mut self) -> Option<ScreenFrame> {
+        self.0.take()
+    }
+}
+
+fn pump(
+    agent: &mut Agent,
+    viewer: &mut Viewer,
+    mock: &Mock,
+    done: impl Fn(&Agent, &Viewer) -> bool,
+) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        agent.tick(mock);
+        while let Some(ev) = viewer.link().try_recv() {
+            viewer.on_link(ev);
+        }
+        viewer.tick();
+        if done(agent, viewer) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    false
+}
+
+fn shows(viewer: &Viewer, f: &ScreenFrame) -> bool {
+    let b = viewer.surface.lock();
+    (b.width, b.height) == (f.width, f.height) && b.pixels == compact(f)
+}
+
+#[test]
+fn remote_desktop_end_to_end_over_tls() {
+    let mock = Mock::default();
+    let requested: Arc<Mutex<Vec<u32>>> = Arc::default();
+    let log = requested.clone();
+    let capture: Capture = Arc::new(move |display, max_width| {
+        assert!(max_width >= 640);
+        log.lock().unwrap().push(display);
+        Ok(Box::new(MockStream(Some(picture(display)))) as Box<dyn ScreenStream>)
+    });
+    let mut agent = Agent::new(AGENT).with_view(Box::new(move |link, displays| {
+        stream::start(link, displays, capture.clone())
+    }));
+    let agent_id = Identity::generate().unwrap();
+    let viewer_id = Identity::generate().unwrap();
+    agent.start(&agent_id, None, 0);
+    let port = agent.listening().unwrap().port();
+    let link = rf_link::connect(&format!("127.0.0.1:{port}"), &viewer_id, None, None).unwrap();
+    let mut viewer = Viewer::new(Arc::new(link));
+
+    // 1. 需要被控端同意；同意前看不到画面。
+    assert!(pump(&mut agent, &mut viewer, &mock, |a, _| a
+        .conn
+        .as_ref()
+        .is_some_and(|c| c.prompt.is_some())));
+    assert!(viewer.surface.lock().width == 0);
+    agent.decide(true, &mock);
+
+    // 2. 收到主显示器的画面与显示器列表，授予画面与键鼠。
+    let main = picture(1);
+    assert!(
+        pump(&mut agent, &mut viewer, &mock, |_, v| shows(v, &main)),
+        "没有收到主显示器的画面"
+    );
+    assert!(viewer.granted.contains(Capability::Input));
+    assert!(pump(&mut agent, &mut viewer, &mock, |_, v| v
+        .displays
+        .len()
+        == 2));
+    assert_eq!(viewer.display, Some(1));
+
+    // 3. 画面上的指针、按钮、滚轮注入到对方的对应显示器。
+    viewer.input(VideoInput::PointerMove { x: 0.5, y: 0.25 });
+    viewer.input(VideoInput::Button {
+        button: 1,
+        pressed: true,
+    });
+    viewer.input(VideoInput::Button {
+        button: 1,
+        pressed: false,
+    });
+    viewer.input(VideoInput::Wheel { dx: 0, dy: -40 });
+    let want = [
+        Injected::Abs(1, 32768, 16384),
+        Injected::Button(1, true),
+        Injected::Button(1, false),
+        Injected::Wheel(0, -40),
+    ];
+    assert!(
+        pump(&mut agent, &mut viewer, &mock, |_, _| mock
+            .injected
+            .lock()
+            .unwrap()
+            .len()
+            >= 4),
+        "输入没有注入"
+    );
+    assert_eq!(mock.injected.lock().unwrap()[..4], want[..]);
+
+    // 4. 切换到另一块显示器：重新采集并发送完整画面，之后的指针落在该显示器上。
+    viewer.select_display(7);
+    let second = picture(7);
+    assert!(
+        pump(&mut agent, &mut viewer, &mock, |_, v| shows(v, &second)),
+        "切换显示器后没有收到画面"
+    );
+    assert_eq!(*requested.lock().unwrap(), vec![1, 7]);
+    viewer.input(VideoInput::PointerMove { x: 1.0, y: 0.0 });
+    assert!(pump(&mut agent, &mut viewer, &mock, |_, _| mock
+        .injected
+        .lock()
+        .unwrap()
+        .contains(&Injected::Abs(7, 65535, 0))));
+
+    // 5. 画面失去焦点时松开按住的键。
+    viewer.input(VideoInput::Key {
+        usage: 0x04,
+        pressed: true,
+    });
+    viewer.input(VideoInput::FocusLost);
+    assert!(pump(&mut agent, &mut viewer, &mock, |_, _| mock
+        .injected
+        .lock()
+        .unwrap()
+        .contains(&Injected::Key(0x04, false))));
+
+    // 6. 断开：被控端结束会话并停止推流。
+    viewer.disconnect();
+    assert!(pump(&mut agent, &mut viewer, &mock, |a, _| a
+        .conn
+        .is_none()));
+    agent.stop();
+}
+
+#[test]
+fn page_offers_connect_by_ip_without_devices() {
+    let dir = std::env::temp_dir().join(format!("rf-desktop-page-{}", std::process::id()));
+    let mut p = DesktopPlugin::new(
+        dir.clone(),
+        None,
+        Arc::new(|_, _| Err(PlatformError::Unsupported)),
+    );
+    assert_eq!(p.pages()[0].id, PAGE);
+    let v = p.view(PAGE);
+    assert!(v.actions().contains(&CONNECT));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// 手动联调用：用真实的屏幕采集作为被控端，在测试代码中直接同意第一个请求，运行 20 秒。
+/// `RF_DESKTOP_LIVE_PORT=47812 cargo test -p rf-plugin-desktop live_agent -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn live_agent_with_real_capture() {
+    let port: u16 = std::env::var("RF_DESKTOP_LIVE_PORT").map_or(47812, |p| p.parse().unwrap());
+    let mut agent = Agent::new(AGENT).with_view(Box::new(|link, displays| {
+        stream::start(link, displays, real_capture())
+    }));
+    let id = Identity::generate().unwrap();
+    agent.start(&id, None, port);
+    let p = platform();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < deadline {
+        agent.tick(&p);
+        if agent.conn.as_ref().is_some_and(|c| c.prompt.is_some()) {
+            println!(
+                "同意请求（测试代码），验证码 {}",
+                agent.conn.as_ref().unwrap().code()
+            );
+            agent.decide(true, &p);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    agent.stop();
+}

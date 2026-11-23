@@ -5,6 +5,7 @@ mod error;
 mod kind;
 mod packet;
 mod registry;
+pub mod tiles;
 
 pub use config::{
     CodecConfig, LowLatencySettings, MAX_BITRATE_BPS, MAX_CODEC_DIMENSION, MAX_FPS, MAX_GOP_FRAMES,

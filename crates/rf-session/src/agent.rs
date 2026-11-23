@@ -1,8 +1,11 @@
-//! 被控端：监听加密连接，每次连接都需要本机用户同意，同意后把收到的键鼠注入本机。
+//! 被控端：监听加密连接，每个连接都需要本机同意（或由上层按账号直接同意），同意后按授予的
+//! 能力服务对方：注入键鼠、提供屏幕画面。
 //!
-//! - 同一时间只允许一个控制端（rf-core 输入租约）；已有会话时新的连接直接关闭；
+//! - 同一时间只服务一个控制端；已有会话时新的连接直接关闭；
 //! - 输入经 rf-core 会话的序号检查、看门狗和按键账本后才注入；断线、超时或会话结束时释放全部按键；
-//! - 授予的能力 = 对方请求 ∩ 本机系统允许 ∩ {键鼠}。
+//! - 授予的能力 = 对方请求 ∩ 本机系统允许 ∩ 本服务可授予；缺少本服务必需的能力时拒绝；
+//! - 会话激活后告知对方本机的全部显示器，变化时再次告知；授予画面时由上层提供的
+//!   [`ViewStarter`] 开始推送画面，会话结束时停止。
 
 use std::net::{SocketAddr, TcpStream};
 use std::sync::Arc;
@@ -13,20 +16,38 @@ use std::time::{Duration, Instant};
 
 use rf_core::{AgentConfig, AgentOutput, AgentSession, ConsentDecision, LeaseArbiter, SessionId};
 use rf_input::InputEvent;
-use rf_link::{ChannelKind, Identity, Link, LinkEvent, Listener, Waker};
+use rf_link::{ChannelKind, Fingerprint, Identity, Link, LinkEvent, Listener, Waker};
 use rf_platform::{InputInjector, Os, PlatformBackend};
 use rf_proto::msg::CloseReason;
 use rf_proto::{Capability, CapabilitySet};
 
-use crate::controller::close_text;
-use crate::layout::{Screen, local_screens};
+use crate::close_text;
+use crate::screen::{Screen, local_screens};
 use crate::wire;
-
-/// 默认监听端口。
-pub(crate) const DEFAULT_PORT: u16 = 47801;
 
 /// 被控期间检查本机显示器变化的间隔。
 const DISPLAY_POLL: Duration = Duration::from_secs(2);
+
+/// 正在向控制端推送的画面。丢弃即停止。
+pub trait ViewStream: Send {
+    /// 控制端在数据通道上发来的消息（例如切换显示器）。
+    fn on_data(&mut self, _payload: &[u8]) {}
+}
+
+/// 授予画面后开始推送：参数为连接与本机显示器。
+pub type ViewStarter =
+    Box<dyn FnMut(Arc<Link>, &[Screen]) -> Result<Box<dyn ViewStream>, String> + Send>;
+
+/// 一项被控服务的配置。
+#[derive(Debug, Clone, Copy)]
+pub struct AgentOptions {
+    /// 本服务可以授予的能力。
+    pub grantable: CapabilitySet,
+    /// 本服务必需的能力：不能授予时拒绝连接。
+    pub required: Capability,
+    /// 监听线程名。
+    pub thread_name: &'static str,
+}
 
 struct ListenerHandle {
     stop: Arc<AtomicBool>,
@@ -46,34 +67,52 @@ impl Drop for ListenerHandle {
 }
 
 /// 一个控制端连接。
-pub(crate) struct AgentConn {
-    link: Link,
+pub struct AgentConn {
+    link: Arc<Link>,
     session: AgentSession,
     start: Instant,
     injector: Option<Box<dyn InputInjector>>,
-    pub(crate) prompt: Option<CapabilitySet>,
-    pub(crate) active: bool,
-    pub(crate) injected: u64,
-    /// 对方是本账号的设备时为它的名称（已直接允许）。
-    pub(crate) trusted: Option<String>,
+    view: Option<Box<dyn ViewStream>>,
+    /// 等待本机同意的能力请求。
+    pub prompt: Option<CapabilitySet>,
+    /// 会话已激活。
+    pub active: bool,
+    /// 授予的能力。
+    pub granted: CapabilitySet,
+    /// 已注入的输入事件数。
+    pub injected: u64,
+    /// 对方是本人的设备时为它的名称（已直接同意）。
+    pub trusted: Option<String>,
     /// 承载断开的原因，用于提示。
     lost: Option<String>,
-    /// 本机全部显示器，会话激活后告知控制端，变化时再次告知。
+    /// 本机全部显示器。
     displays: Vec<Screen>,
     displays_polled: Instant,
 }
 
+impl std::fmt::Debug for AgentConn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgentConn")
+            .field("peer", &self.link.peer_fingerprint())
+            .field("active", &self.active)
+            .field("granted", &self.granted)
+            .finish_non_exhaustive()
+    }
+}
+
 impl AgentConn {
-    pub(crate) fn peer_fingerprint(&self) -> rf_link::Fingerprint {
+    /// 对方的公钥指纹。
+    pub fn peer_fingerprint(&self) -> Fingerprint {
         self.link.peer_fingerprint()
     }
 
     /// 本连接的验证码，与控制端显示的相同。
-    pub(crate) fn code(&self) -> String {
+    pub fn code(&self) -> String {
         self.link.verification_code()
     }
 
-    pub(crate) fn remote(&self) -> String {
+    /// 对方地址（IP）。
+    pub fn remote(&self) -> String {
         self.link.remote_addr().ip().to_string()
     }
 
@@ -83,23 +122,60 @@ impl AgentConn {
 }
 
 /// 被控端状态。
-#[derive(Default)]
-pub(crate) struct Agent {
+pub struct Agent {
+    options: AgentOptions,
+    view_starter: Option<ViewStarter>,
     listener: Option<ListenerHandle>,
     incoming: Option<Receiver<Link>>,
-    pub(crate) conn: Option<AgentConn>,
+    /// 当前连接。
+    pub conn: Option<AgentConn>,
     arbiter: LeaseArbiter,
     next_session: u64,
-    pub(crate) message: Option<String>,
+    /// 需要提示用户的消息。
+    pub message: Option<String>,
     attention: bool,
 }
 
+impl std::fmt::Debug for Agent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Agent")
+            .field("options", &self.options)
+            .field("listening", &self.listening())
+            .field("conn", &self.conn)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Agent {
-    pub(crate) fn listening(&self) -> Option<SocketAddr> {
+    /// 创建一项被控服务。
+    pub fn new(options: AgentOptions) -> Self {
+        Self {
+            options,
+            view_starter: None,
+            listener: None,
+            incoming: None,
+            conn: None,
+            arbiter: LeaseArbiter::default(),
+            next_session: 0,
+            message: None,
+            attention: false,
+        }
+    }
+
+    /// 授予画面时用于开始推送画面。
+    #[must_use]
+    pub fn with_view(mut self, starter: ViewStarter) -> Self {
+        self.view_starter = Some(starter);
+        self
+    }
+
+    /// 正在监听的地址。
+    pub fn listening(&self) -> Option<SocketAddr> {
         self.listener.as_ref().map(|l| l.addr)
     }
 
-    pub(crate) fn start(&mut self, identity: &Identity, waker: Option<Waker>, port: u16) {
+    /// 开始监听。
+    pub fn start(&mut self, identity: &Identity, waker: Option<Waker>, port: u16) {
         if self.listener.is_some() {
             return;
         }
@@ -121,7 +197,7 @@ impl Agent {
         let (tx, rx) = mpsc::channel();
         let flag = stop.clone();
         let thread = thread::Builder::new()
-            .name("rf-kvm-listen".to_owned())
+            .name(self.options.thread_name.to_owned())
             .spawn(move || {
                 while !flag.load(Ordering::SeqCst) {
                     // 握手失败（端口扫描、指纹不符等）只影响这一个连接。
@@ -149,14 +225,15 @@ impl Agent {
         }
     }
 
-    pub(crate) fn stop(&mut self) {
+    /// 停止监听并断开当前连接。
+    pub fn stop(&mut self) {
         self.disconnect();
         self.listener = None;
         self.incoming = None;
     }
 
-    /// 本机用户的决定。
-    pub(crate) fn decide(&mut self, allow: bool, platform: &dyn PlatformBackend) {
+    /// 本机用户（或上层按账号）的决定。
+    pub fn decide(&mut self, allow: bool, platform: &dyn PlatformBackend) {
         let Some(conn) = &mut self.conn else {
             return;
         };
@@ -168,66 +245,81 @@ impl Agent {
         if !allow {
             let now = conn.now();
             let _ = conn.session.consent(now, ConsentDecision::Deny);
-        } else {
-            let granted = requested
-                .intersection(Os::current().agent_capability_ceiling())
-                .intersection(CapabilitySet::EMPTY.with(Capability::Input));
-            let injector = if granted.contains(Capability::Input) {
-                match platform.input_injector() {
-                    Ok(i) => Some(i),
-                    Err(e) => {
-                        self.message = Some(format!("无法注入键鼠：{e}"));
-                        None
-                    }
-                }
-            } else {
-                None
-            };
-            // 创建注入器可能较慢：在它之后再取时间，避免看门狗以过时的时间起算而误触发。
-            let now = conn.now();
-            match (injector, self.arbiter.try_acquire(conn.session.id())) {
-                (Some(inj), Ok(lease)) => {
-                    conn.injector = Some(inj);
-                    if let Err(e) = conn.session.consent(
-                        now,
-                        ConsentDecision::Accept {
-                            granted,
-                            input_lease: Some(lease),
-                        },
-                    ) {
-                        if let Some(l) = e.lease {
-                            self.arbiter.release(l);
-                        }
-                        let _ = conn.session.consent(now, ConsentDecision::Deny);
-                    }
-                }
-                (_, Ok(lease)) => {
-                    self.arbiter.release(lease);
-                    let _ = conn.session.consent(now, ConsentDecision::Deny);
-                }
-                (_, Err(_)) => {
-                    let _ = conn.session.consent(now, ConsentDecision::Deny);
+            self.pump(platform);
+            return;
+        }
+        let mut granted = requested
+            .intersection(Os::current().agent_capability_ceiling())
+            .intersection(self.options.grantable);
+        if granted.contains(Capability::Input) {
+            match platform.input_injector() {
+                Ok(i) => conn.injector = Some(i),
+                Err(e) => {
+                    granted = granted.without(Capability::Input);
+                    self.message = Some(format!("无法注入键鼠：{e}"));
                 }
             }
         }
-        self.pump();
+        // 创建注入器可能较慢：在它之后再取时间，避免看门狗以过时的时间起算而误触发。
+        let now = conn.now();
+        if !granted.contains(self.options.required) {
+            conn.injector = None;
+            let _ = conn.session.consent(now, ConsentDecision::Deny);
+            self.pump(platform);
+            return;
+        }
+        let lease = if granted.contains(Capability::Input) {
+            match self.arbiter.try_acquire(conn.session.id()) {
+                Ok(l) => Some(l),
+                Err(_) => {
+                    granted = granted.without(Capability::Input);
+                    conn.injector = None;
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        if !granted.contains(self.options.required) {
+            let _ = conn.session.consent(now, ConsentDecision::Deny);
+        } else {
+            conn.granted = granted;
+            if let Err(e) = conn.session.consent(
+                now,
+                ConsentDecision::Accept {
+                    granted,
+                    input_lease: lease,
+                },
+            ) {
+                if let Some(l) = e.lease {
+                    self.arbiter.release(l);
+                }
+                conn.injector = None;
+                let _ = conn.session.consent(now, ConsentDecision::Deny);
+            }
+        }
+        self.pump(platform);
     }
 
     /// 本机主动断开当前控制端。
-    pub(crate) fn disconnect(&mut self) {
+    pub fn disconnect(&mut self) {
         if let Some(conn) = &mut self.conn {
             conn.session.close(CloseReason::LocalDisconnect);
+            conn.view = None;
         }
-        self.pump();
-        self.conn = None;
+        self.drain_outputs();
+        if let Some(conn) = self.conn.take() {
+            conn.link.close();
+        }
     }
 
-    pub(crate) fn take_attention(&mut self) -> bool {
+    /// 新的同意请求出现过（只返回一次）。
+    pub fn take_attention(&mut self) -> bool {
         std::mem::take(&mut self.attention)
     }
 
     /// 处理新连接、收到的消息、超时，并注入输入。
-    pub(crate) fn tick(&mut self, platform: &dyn PlatformBackend) {
+    pub fn tick(&mut self, platform: &dyn PlatformBackend) {
         if let Some(rx) = &self.incoming {
             while let Ok(link) = rx.try_recv() {
                 if self.conn.is_some() {
@@ -238,16 +330,20 @@ impl Agent {
                 self.next_session += 1;
                 self.message = None;
                 let config = AgentConfig {
-                    capability_ceiling: Os::current().agent_capability_ceiling(),
+                    capability_ceiling: Os::current()
+                        .agent_capability_ceiling()
+                        .intersection(self.options.grantable),
                     ..AgentConfig::default()
                 };
                 self.conn = Some(AgentConn {
-                    link,
+                    link: Arc::new(link),
                     session: AgentSession::new(SessionId(self.next_session), config, 0),
                     start: Instant::now(),
                     injector: None,
+                    view: None,
                     prompt: None,
                     active: false,
+                    granted: CapabilitySet::EMPTY,
                     injected: 0,
                     trusted: None,
                     lost: None,
@@ -276,6 +372,14 @@ impl Agent {
                             conn.session.handle_input(now, m);
                         }
                     }
+                    LinkEvent::Frame {
+                        kind: ChannelKind::Data,
+                        payload,
+                    } => {
+                        if let Some(v) = &mut conn.view {
+                            v.on_data(&payload);
+                        }
+                    }
                     LinkEvent::Frame { .. } => {}
                     LinkEvent::Closed(reason) => {
                         conn.lost = Some(reason);
@@ -296,10 +400,14 @@ impl Agent {
                 }
             }
         }
-        self.pump();
+        self.pump(platform);
     }
 
-    fn pump(&mut self) {
+    fn pump(&mut self, _platform: &dyn PlatformBackend) {
+        self.drain_outputs();
+    }
+
+    fn drain_outputs(&mut self) {
         let mut finished: Option<(CloseReason, Option<String>)> = None;
         if let Some(conn) = &mut self.conn {
             while let Some(out) = conn.session.poll_output() {
@@ -317,6 +425,17 @@ impl Agent {
                             let _ = conn
                                 .link
                                 .send(ChannelKind::Data, wire::encode_displays(&conn.displays));
+                        }
+                        if conn.granted.contains(Capability::View)
+                            && let Some(start) = &mut self.view_starter
+                        {
+                            match start(conn.link.clone(), &conn.displays) {
+                                Ok(v) => conn.view = Some(v),
+                                Err(e) => {
+                                    self.message = Some(format!("无法提供画面：{e}"));
+                                    conn.session.close(CloseReason::Normal);
+                                }
+                            }
                         }
                     }
                     AgentOutput::Inject(event) => {
@@ -339,7 +458,8 @@ impl Agent {
                 }
                 _ => close_text(reason),
             });
-            if let Some(conn) = self.conn.take() {
+            if let Some(mut conn) = self.conn.take() {
+                conn.view = None;
                 conn.link.close();
             }
         }

@@ -1,0 +1,291 @@
+//! 控制端观看：解码对方的画面到共享的 [`VideoSurface`]，把画面上的输入转成对方显示器上的
+//! 绝对指针、按钮、滚轮和按键。
+//!
+//! - 只有对方授予键鼠时才发送输入；只授予画面时为纯观看；
+//! - 画面失去焦点或断开时释放所有按住的键和按钮（rf-core 会话账本另有兜底）。
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+use std::time::Instant;
+
+use rf_codec::tiles::TileDecoder;
+use rf_core::{ControllerConfig, ControllerOutput, ControllerSession};
+use rf_input::{DisplayId, HidUsage, InputEvent, MouseButton};
+use rf_link::{ChannelKind, Link, LinkEvent};
+use rf_plugin::{VideoInput, VideoSurface};
+use rf_proto::msg::{CloseReason, control_message::Body as Control};
+use rf_proto::{Capability, CapabilitySet};
+use rf_session::{Screen, close_text, wire};
+
+use crate::stream::encode_select;
+
+/// 观看一台设备。
+pub(crate) struct Viewer {
+    link: Arc<Link>,
+    session: ControllerSession,
+    start: Instant,
+    decoder: TileDecoder,
+    pub(crate) surface: VideoSurface,
+    pub(crate) displays: Vec<Screen>,
+    pub(crate) display: Option<u32>,
+    pub(crate) active: bool,
+    pub(crate) awaiting_consent: bool,
+    pub(crate) granted: CapabilitySet,
+    pub(crate) closed: Option<String>,
+    lost: Option<String>,
+    keys: BTreeSet<u16>,
+    buttons: u8,
+    pub(crate) frames: u64,
+}
+
+impl Viewer {
+    pub(crate) fn new(link: Arc<Link>) -> Self {
+        let session = ControllerSession::new(
+            ControllerConfig {
+                requested: CapabilitySet::EMPTY
+                    .with(Capability::View)
+                    .with(Capability::Input),
+                ..ControllerConfig::default()
+            },
+            0,
+        );
+        let mut v = Self {
+            link,
+            session,
+            start: Instant::now(),
+            decoder: TileDecoder::new(),
+            surface: VideoSurface::new(),
+            displays: Vec::new(),
+            display: None,
+            active: false,
+            awaiting_consent: false,
+            granted: CapabilitySet::EMPTY,
+            closed: None,
+            lost: None,
+            keys: BTreeSet::new(),
+            buttons: 0,
+            frames: 0,
+        };
+        v.pump();
+        v
+    }
+
+    pub(crate) fn link(&self) -> &Link {
+        &self.link
+    }
+
+    fn now(&self) -> u64 {
+        self.start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64
+    }
+
+    fn pump(&mut self) {
+        while let Some(out) = self.session.poll_output() {
+            match out {
+                ControllerOutput::SendControl(m) => wire::send_control(&self.link, &m),
+                ControllerOutput::SendInput(m) => wire::send_input(&self.link, &m),
+                ControllerOutput::AwaitingConsent => self.awaiting_consent = true,
+                ControllerOutput::Activated { granted, .. } => {
+                    self.awaiting_consent = false;
+                    self.granted = granted;
+                    self.active = granted.contains(Capability::View);
+                    if !self.active {
+                        self.closed = Some("对方没有允许查看屏幕".to_owned());
+                    }
+                }
+                ControllerOutput::InputReset { .. } => {}
+                ControllerOutput::Closed { reason } => {
+                    self.active = false;
+                    self.awaiting_consent = false;
+                    self.closed = Some(match &self.lost {
+                        Some(d) if reason == CloseReason::TransportLost => format!("连接中断：{d}"),
+                        _ => close_text(reason),
+                    });
+                }
+            }
+        }
+    }
+
+    /// 处理连接上的事件。
+    pub(crate) fn on_link(&mut self, event: LinkEvent) {
+        let now = self.now();
+        match event {
+            LinkEvent::Frame {
+                kind: ChannelKind::Control,
+                payload,
+            } => {
+                if let Some(msg) = wire::decode_control(&payload) {
+                    let close = matches!(msg.body, Some(Control::Close(_)));
+                    self.session.handle_control(now, msg);
+                    if close {
+                        self.release_all();
+                    }
+                }
+            }
+            LinkEvent::Frame {
+                kind: ChannelKind::Video,
+                payload,
+            } => {
+                if self.active && self.decoder.apply(&payload).is_ok() {
+                    self.present();
+                }
+            }
+            LinkEvent::Frame {
+                kind: ChannelKind::Data,
+                payload,
+            } => {
+                if let Some(screens) = wire::decode_displays(&payload) {
+                    if self
+                        .display
+                        .is_none_or(|d| !screens.iter().any(|s| s.id == d))
+                    {
+                        self.display = screens
+                            .iter()
+                            .find(|s| s.primary)
+                            .or_else(|| screens.first())
+                            .map(|s| s.id);
+                    }
+                    self.displays = screens;
+                }
+            }
+            LinkEvent::Frame { .. } => {}
+            LinkEvent::Closed(reason) => {
+                self.lost = Some(reason);
+                self.session.transport_lost();
+            }
+        }
+        self.pump();
+    }
+
+    /// 把解码后的变化区域复制到共享画面。
+    fn present(&mut self) {
+        let (w, h) = self.decoder.size();
+        let dirty = self.decoder.take_dirty();
+        let src = self.decoder.pixels();
+        let mut buf = self.surface.lock();
+        let full = (0, 0, w, h);
+        let rect = if (buf.width, buf.height) != (w, h) {
+            buf.width = w;
+            buf.height = h;
+            buf.pixels = vec![0; src.len()];
+            full
+        } else {
+            match dirty {
+                Some(d) => d,
+                None => return,
+            }
+        };
+        let (x, y, rw, rh) = rect;
+        let row = w as usize * 4;
+        for r in y as usize..(y + rh) as usize {
+            let a = r * row + x as usize * 4;
+            let b = a + rw as usize * 4;
+            buf.pixels[a..b].copy_from_slice(&src[a..b]);
+        }
+        buf.dirty = Some(match buf.dirty {
+            None => rect,
+            Some((dx, dy, dw, dh)) => {
+                let (x0, y0) = (dx.min(x), dy.min(y));
+                let (x1, y1) = ((dx + dw).max(x + rw), (dy + dh).max(y + rh));
+                (x0, y0, x1 - x0, y1 - y0)
+            }
+        });
+        buf.seq += 1;
+        self.frames += 1;
+    }
+
+    /// 心跳与超时。
+    pub(crate) fn tick(&mut self) {
+        let now = self.now();
+        self.session.handle_timeout(now);
+        self.pump();
+    }
+
+    /// 切换到对方的另一块显示器。
+    pub(crate) fn select_display(&mut self, id: u32) {
+        if self.displays.iter().any(|s| s.id == id) && self.display != Some(id) {
+            self.display = Some(id);
+            let _ = self.link.send(ChannelKind::Data, encode_select(id));
+        }
+    }
+
+    fn send(&mut self, event: InputEvent) {
+        if self.active && self.granted.contains(Capability::Input) {
+            let now = self.now();
+            let _ = self.session.send_input(now, event);
+            self.pump();
+        }
+    }
+
+    /// 画面上的输入。
+    pub(crate) fn input(&mut self, input: VideoInput) {
+        match input {
+            VideoInput::PointerMove { x, y } => {
+                let Some(display) = self.display else {
+                    return;
+                };
+                let n = |v: f64| (v.clamp(0.0, 1.0) * 65535.0).round() as u16;
+                self.send(InputEvent::PointerAbsolute {
+                    display: DisplayId(display),
+                    x: n(x),
+                    y: n(y),
+                });
+            }
+            VideoInput::Button { button, pressed } => {
+                if let Ok(b) = MouseButton::from_wire(u32::from(button)) {
+                    let bit = 1u8 << (button - 1);
+                    if pressed {
+                        self.buttons |= bit;
+                    } else {
+                        self.buttons &= !bit;
+                    }
+                    self.send(InputEvent::Button { button: b, pressed });
+                }
+            }
+            VideoInput::Wheel { dx, dy } => self.send(InputEvent::Wheel { dx, dy }),
+            VideoInput::Key { usage, pressed } => {
+                if let Ok(u) = HidUsage::new(usage) {
+                    if pressed {
+                        self.keys.insert(usage);
+                    } else {
+                        self.keys.remove(&usage);
+                    }
+                    self.send(InputEvent::Key { usage: u, pressed });
+                }
+            }
+            VideoInput::FocusLost => self.release_all(),
+        }
+    }
+
+    /// 松开所有按住的键和按钮。
+    fn release_all(&mut self) {
+        for usage in std::mem::take(&mut self.keys) {
+            if let Ok(u) = HidUsage::new(usage) {
+                self.send(InputEvent::Key {
+                    usage: u,
+                    pressed: false,
+                });
+            }
+        }
+        for button in 1..=5u8 {
+            if self.buttons & (1 << (button - 1)) != 0
+                && let Ok(b) = MouseButton::from_wire(u32::from(button))
+            {
+                self.send(InputEvent::Button {
+                    button: b,
+                    pressed: false,
+                });
+            }
+        }
+        self.buttons = 0;
+    }
+
+    /// 主动断开。
+    pub(crate) fn disconnect(&mut self) {
+        self.release_all();
+        self.session.close(CloseReason::LocalDisconnect);
+        self.pump();
+        self.link.close();
+        self.active = false;
+        self.closed.get_or_insert_with(|| "已断开".to_owned());
+    }
+}

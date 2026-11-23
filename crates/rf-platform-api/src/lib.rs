@@ -143,6 +143,25 @@ impl core::fmt::Display for PlatformError {
     }
 }
 
+/// 一帧屏幕画面（BGRA，每行 `stride` 字节）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScreenFrame {
+    /// 宽（像素）。
+    pub width: u32,
+    /// 高（像素）。
+    pub height: u32,
+    /// 每行字节数。
+    pub stride: usize,
+    /// 像素数据。
+    pub data: Vec<u8>,
+}
+
+/// 持续采集一块显示器的画面。丢弃即停止。
+pub trait ScreenStream: Send {
+    /// 自上次调用以来最新的一帧；没有新画面时返回 None。
+    fn latest(&mut self) -> Option<ScreenFrame>;
+}
+
 /// 设备外形。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FormFactor {
@@ -202,6 +221,15 @@ pub trait PlatformBackend {
     /// 运行时识别到的设备。无法识别时返回 None，由上层按编译目标给出默认值。
     fn device_profile(&self) -> Option<DeviceProfile> {
         None
+    }
+
+    /// 开始采集显示器 `display` 的画面，宽度不超过 `max_width`（保持比例）。
+    fn screen_stream(
+        &self,
+        _display: u32,
+        _max_width: u32,
+    ) -> Result<Box<dyn ScreenStream>, PlatformError> {
+        Err(PlatformError::Unsupported)
     }
 
     /// 主显示器。

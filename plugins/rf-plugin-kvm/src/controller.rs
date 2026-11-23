@@ -21,8 +21,9 @@ use rf_plugin::ArrangeView;
 use rf_proto::msg::{CloseReason, control_message::Body as Control};
 use rf_proto::{Capability, CapabilitySet};
 
-use crate::layout::{Arrangement, Screen};
-use crate::wire;
+use rf_session::{Screen, close_text, wire};
+
+use crate::layout::Arrangement;
 
 /// 拓扑中对方屏幕编号的起点；本机屏幕从 1 开始编号。
 const REMOTE_BASE: u32 = 1 << 16;
@@ -443,15 +444,5 @@ impl ControllerCore {
 
     pub(crate) fn link(&self) -> &Link {
         &self.link
-    }
-}
-
-pub(crate) fn close_text(reason: CloseReason) -> String {
-    match reason {
-        CloseReason::ConsentDenied => "对方拒绝了请求".to_owned(),
-        CloseReason::ConsentTimeout => "对方没有在时限内回应".to_owned(),
-        CloseReason::LocalDisconnect | CloseReason::Normal => "连接已结束".to_owned(),
-        CloseReason::TransportLost => "连接中断".to_owned(),
-        other => format!("连接已关闭（{other:?}）"),
     }
 }

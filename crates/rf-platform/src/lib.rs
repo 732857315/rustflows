@@ -10,7 +10,7 @@
 pub use rf_platform_api::{
     BackendCapabilities, BackendInfo, CaptureHandler, CaptureVerdict, CapturedInput, DeviceProfile,
     DisplayDesc, FormFactor, InputCapture, InputInjector, Permission, PermissionState,
-    PlatformBackend, PlatformError, ScreenRect,
+    PlatformBackend, PlatformError, ScreenFrame, ScreenRect, ScreenStream,
 };
 use rf_proto::{Capability, CapabilitySet};
 

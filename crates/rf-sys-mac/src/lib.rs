@@ -4,16 +4,17 @@
 //! 非 macos 目标上编译为空库。
 //!
 //! 已实现：键鼠注入（CGEventPost）、全局键鼠捕获与拦截（CGEventTap）、光标定位与冻结、
-//! 权限查询。屏幕采集与编解码尚未接入。
+//! 屏幕采集（CGDisplayStream）、权限查询。硬件编解码尚未接入。
 #![cfg(target_os = "macos")]
 
 mod ffi;
 mod input;
 mod keymap;
+mod screen;
 
 use rf_platform_api::{
     BackendCapabilities, BackendInfo, CaptureHandler, DisplayDesc, InputCapture, InputInjector,
-    Permission, PermissionState, PlatformError, ScreenRect,
+    Permission, PermissionState, PlatformError, ScreenRect, ScreenStream,
 };
 
 /// 后端名称。
@@ -27,6 +28,7 @@ pub const INFO: BackendInfo = BackendInfo {
     name: NAME,
     implemented: IMPLEMENTED,
     capabilities: BackendCapabilities {
+        capture: true,
         inject_keyboard: true,
         inject_pointer: true,
         global_input_capture: true,
@@ -97,5 +99,13 @@ impl rf_platform_api::PlatformBackend for Backend {
 
     fn freeze_pointer(&self, frozen: bool) -> Result<(), PlatformError> {
         input::freeze(frozen)
+    }
+
+    fn screen_stream(
+        &self,
+        display: u32,
+        max_width: u32,
+    ) -> Result<Box<dyn ScreenStream>, PlatformError> {
+        Ok(Box::new(screen::start(display, max_width)?))
     }
 }

@@ -44,7 +44,7 @@ cli = []
 # 诊断与自检。
 plugin-diagnostics = ["dep:rf-plugin-diagnostics"]
 # 远程桌面。
-plugin-desktop = ["dep:rf-plugin-desktop"]
+plugin-desktop = ["dep:rf-plugin-desktop", "dep:rf-personal"]
 # 软件 KVM（不支持 iOS）。
 plugin-kvm = ["dep:rf-plugin-kvm", "dep:rf-personal"]
 # SSH 终端。

@@ -7,7 +7,7 @@
 
 use rf_ui_core::{
     Action, ActionId, ArrangeView, Badge, Block, DeviceKind, FieldId, Item, PageIcon, PageId,
-    PageSpec, TerminalView, Tile, Tone, View,
+    PageSpec, TerminalView, Tile, Tone, VideoSurface, VideoView, View,
 };
 
 use crate::text::{Laid, Style, TextEngine};
@@ -84,6 +84,8 @@ pub(crate) enum Focus {
     Field(PageId, FieldId),
     /// 终端。
     Terminal(PageId),
+    /// 视频画面（远程桌面）：键盘输入送给画面。
+    Video(PageId),
 }
 
 /// 页面默认焦点：优先终端，其次第一个输入框。
@@ -118,12 +120,41 @@ enum Target {
     Drag(PageId, u32, f32),
 }
 
+/// 要绘制的视频画面。
+#[derive(Debug, Clone)]
+pub(crate) struct ImageQuad {
+    pub(crate) rect: Rect,
+    pub(crate) clip: Rect,
+    pub(crate) surface: VideoSurface,
+}
+
+/// 视频画面在屏幕上的区域（已裁剪到可见部分），用于把指针位置换算成画面坐标。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct VideoArea {
+    /// 画面完整矩形（可能部分不可见）。
+    pub(crate) rect: Rect,
+    /// 可见部分。
+    pub(crate) visible: Rect,
+    pub(crate) page: PageId,
+}
+
+impl VideoArea {
+    /// 屏幕坐标换算成画面中的归一化坐标。
+    pub(crate) fn normalize(&self, x: f32, y: f32) -> (f64, f64) {
+        let nx = ((x - self.rect.x) / self.rect.w.max(1.0)).clamp(0.0, 1.0);
+        let ny = ((y - self.rect.y) / self.rect.h.max(1.0)).clamp(0.0, 1.0);
+        (f64::from(nx), f64::from(ny))
+    }
+}
+
 /// 一帧的绘制内容。
 #[derive(Debug)]
 pub(crate) struct Scene {
     pub(crate) clear: Rgba,
     pub(crate) quads: Vec<Quad>,
     pub(crate) texts: Vec<TextItem>,
+    pub(crate) images: Vec<ImageQuad>,
+    pub(crate) video_areas: Vec<VideoArea>,
     pub(crate) hits: Vec<Hit>,
     /// 点击后获得焦点的区域。
     pub(crate) focus_areas: Vec<(Rect, Focus)>,
@@ -157,6 +188,8 @@ pub(crate) struct Frame<'a> {
 struct Builder<'a> {
     quads: Vec<Quad>,
     texts: Vec<TextItem>,
+    images: Vec<ImageQuad>,
+    videos: Vec<(Rect, PageId, Rect)>,
     /// 原始点击区域、目标及其裁剪矩形；滚动平移之后再裁剪。
     hits: Vec<(Rect, Target, Rect)>,
     terminal_size: Option<(PageId, u16, u16)>,
@@ -300,6 +333,8 @@ pub(crate) fn build(f: &Frame<'_>, text: &mut TextEngine) -> Scene {
     let mut b = Builder {
         quads: Vec::new(),
         texts: Vec::new(),
+        images: Vec::new(),
+        videos: Vec::new(),
         hits: Vec::new(),
         text,
         s,
@@ -327,6 +362,12 @@ pub(crate) fn build(f: &Frame<'_>, text: &mut TextEngine) -> Scene {
         t.y -= scroll;
     }
     for (rect, _, _) in &mut b.hits[start.2..] {
+        rect.y -= scroll;
+    }
+    for img in &mut b.images {
+        img.rect.y -= scroll;
+    }
+    for (rect, _, _) in &mut b.videos {
         rect.y -= scroll;
     }
 
@@ -367,10 +408,24 @@ pub(crate) fn build(f: &Frame<'_>, text: &mut TextEngine) -> Scene {
             }),
         }
     }
+    let video_areas = b
+        .videos
+        .iter()
+        .filter_map(|(rect, page, clip)| {
+            let visible = rect.intersect(clip);
+            (visible.w > 0.0 && visible.h > 0.0).then_some(VideoArea {
+                rect: *rect,
+                visible,
+                page: *page,
+            })
+        })
+        .collect();
     Scene {
         clear: th.bg,
         quads: b.quads,
         texts: b.texts,
+        images: b.images,
+        video_areas,
         hits,
         focus_areas,
         drag_areas,
@@ -1117,6 +1172,9 @@ fn render_view(b: &mut Builder<'_>, f: &Frame<'_>, x: f32, y: f32, w: f32, wide:
             Block::Arrange(view) => {
                 y += arrange(b, f, page.id, view, x, y, w) + gap;
             }
+            Block::Video(view) => {
+                y += video(b, f, page.id, view, x, y, w) + gap;
+            }
             Block::Terminal(term) => {
                 y += terminal(b, f, page.id, term, x, y, w) + gap;
             }
@@ -1239,6 +1297,67 @@ fn field(
     b.clip = saved;
     b.focus_area(bx, Focus::Field(page, id));
     lh + bx.h
+}
+
+/// 视频画面：按比例放进可用区域（宽度为内容列宽，高度不超过可视区域），居中显示。
+/// 点击获得键盘焦点；获得焦点时画一圈强调色描边。返回高度。
+fn video(
+    b: &mut Builder<'_>,
+    f: &Frame<'_>,
+    page: PageId,
+    view: &VideoView,
+    x: f32,
+    y: f32,
+    w: f32,
+) -> f32 {
+    let s = b.s;
+    let th = f.theme;
+    let aspect = if view.width > 0 && view.height > 0 {
+        view.height as f32 / view.width as f32
+    } else {
+        10.0 / 16.0
+    };
+    let avail_h = (b.content_bottom - y).max(240.0 * s);
+    let (mut vw, mut vh) = (w, w * aspect);
+    if vh > avail_h {
+        vh = avail_h;
+        vw = vh / aspect;
+    }
+    let rect = Rect::new(
+        (x + (w - vw) / 2.0).round(),
+        y.round(),
+        vw.round(),
+        vh.round(),
+    );
+    let focused = f.focus == Some(Focus::Video(page));
+    let t = if focused { 2.0 * s } else { s.max(1.0).round() };
+    let border = if focused { th.accent } else { th.border };
+    b.rect(
+        Rect::new(rect.x - t, rect.y - t, rect.w + 2.0 * t, rect.h + 2.0 * t),
+        border,
+        4.0 * s,
+    );
+    b.rect(rect, th.term_bg, 2.0 * s);
+    if view.width == 0 {
+        let laid = b.layout("正在等待画面…", Style::Muted, None, false);
+        let (lw, lh) = (laid.width, laid.height);
+        b.place(
+            laid,
+            rect.x + (rect.w - lw) / 2.0,
+            rect.y + (rect.h - lh) / 2.0,
+            th.term_fg,
+        );
+    } else {
+        b.images.push(ImageQuad {
+            rect,
+            clip: b.clip,
+            surface: view.surface.clone(),
+        });
+    }
+    b.focus_area(rect, Focus::Video(page));
+    let clip = b.clip;
+    b.videos.push((rect, page, clip));
+    vh + t
 }
 
 /// 屏幕排列：按比例画出全部屏幕，可拖动的组注册拖动区域。返回高度。

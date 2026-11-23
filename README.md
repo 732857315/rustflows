@@ -249,7 +249,7 @@ App 外壳只负责打包和调用库入口，不包含产品逻辑。外壳源�
 | Linux 无图形 | `rustflows-headless-<版本>-linux-x86_64-musl`（静态） | Rust 自带的 rust-lld，不需要外部工具 |
 | Android | `rustflows-<版本>-android.apk`（arm64-v8a、x86_64） | NDK clang（含依赖中的 C 代码）；aapt2、zipalign、apksigner |
 | Meta Quest | `rustflows-<版本>-quest.apk`（arm64-v8a） | 同 Android |
-| iOS | `ios/RustFlows.xcframework`（真机 arm64；模拟器 arm64 + x86_64）及外壳源码 | 静态库 + lipo |
+| iOS | `ios/RustFlows.xcframework`（真机 arm64；模拟器 arm64 + x86_64）及外壳源码 | 静态库 + lipo；依赖中的 C 代码（TLS 库 ring）需要 Xcode 的 iOS SDK |
 
 工具说明：
 - zig 与 cargo-zigbuild 按固定版本安装在 `target/tools/`，zig 安装包会校验官方 SHA-256。
@@ -278,7 +278,8 @@ App 外壳只负责打包和调用库入口，不包含产品逻辑。外壳源�
 | rf-git-provider、rf-personal | 个人模式已实现：复用本机 git/gh 登录，私有仓库设备目录，同账号设备免确认互控（§8.2.1）；未用真实 GitHub/Gitee 账号联调 |
 | 软件 KVM（rf-plugin-kvm、rf-sys-mac） | macOS 全局捕获与注入、多屏排列与吸附、按显示器注入已实现，经真实 TLS 与模拟平台的端到端测试；其他平台的捕获与注入尚未实现 |
 | SSH 终端（rf-plugin-terminal、rf-ssh、rf-terminal） | 桌面平台通过系统 OpenSSH 与 PTY 实现，已对真实 sshd 测试；移动端需要内置 SSH，尚未实现 |
-| 远程桌面、编解码、P2P/Relay、传输、音频、Windows/Linux/Android/iOS 平台后端 | 尚未实现 |
+| 远程桌面（rf-plugin-desktop、rf-session、rf-codec 图块编码） | 观看端在所有平台可用（统一 UI 视频画面、画面内键鼠、多显示器切换）；被控端在 macOS 上用 CGDisplayStream 采集、图块 + LZ4 无损编码，经真实 TLS 端到端测试并在本机实测；硬件 H.264/HEVC 尚未接入 |
+| P2P/Relay、传输、音频、Windows/Linux/Android/iOS 的采集与注入 | 尚未实现 |
 | 全平台产物 | 2026-11-22 在 Intel Mac（macOS 15.8.1）上用 `cargo xtask dist` 生成了全部六类产物，验证情况见下表 |
 
 | 产物 | 验证方式 | 是否在目标系统上运行过 |
@@ -346,7 +347,7 @@ GPUI 仅可作为 `rf-ui` 的底层适配实现进行评估。若使用项目维
 | 平台 | 采集 | 输入注入与捕获 | 编解码与互操作 |
 |---|---|---|---|
 | Windows | DXGI Desktop Duplication、Windows.Graphics.Capture | SendInput、Raw Input、低级钩子 | Media Foundation、D3D11 Video Processor、共享纹理 |
-| macOS | ScreenCaptureKit | CGEventPost、CGEventTap | VideoToolbox、CVPixelBuffer、IOSurface、Metal |
+| macOS | ScreenCaptureKit（当前实现为 CGDisplayStream：系统按目标尺寸缩放并交出 IOSurface，macOS 15 SDK 中标记为过时但运行时可用，之后迁移到 ScreenCaptureKit） | CGEventPost、CGEventTap | VideoToolbox、CVPixelBuffer、IOSurface、Metal |
 | Linux Wayland | ScreenCast Portal、PipeWire | RemoteDesktop/InputCapture Portal、libei | VA-API、DMA-BUF、Vulkan/wgpu |
 | Linux X11 | XShm、XDamage | XTest、XInput2 | VA-API 或软件路径 |
 | Android | MediaProjection（每次会话由用户确认，需前台服务） | 注入：无障碍服务手势（`AccessibilityService.dispatchGesture`），不能注入物理键；捕获：应用内触摸、外接键盘与鼠标事件 | MediaCodec、AHardwareBuffer、Vulkan/GLES |
@@ -374,6 +375,7 @@ Android 和 iOS 的这些限制来自系统政策和公开资料，尚未在本�
 
 ### 5.3 编解码与质量
 
+- 局域网与桌面内容优先使用图块编码：画面切成 64×64 图块，只发送与对方已收到内容不同的图块，LZ4 无损压缩；拥塞时被拒绝的包中的图块自动留到下一帧，因此只降低帧率、不产生错误画面；静止画面不产生数据。
 - H.264 低延迟配置和软件回退构成通用兼容基线。
 - HEVC/AV1 通过能力和硬件支持协商。
 - 支持长 GOP、按需 IDR、intra-refresh/LTR 和高质量静止细化帧。

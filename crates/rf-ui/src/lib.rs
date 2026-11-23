@@ -9,6 +9,7 @@
 //! 不包含任何业务页面。
 
 mod app;
+mod hid;
 mod render;
 mod scene;
 mod snapshot;
