@@ -52,6 +52,7 @@ rf-ui-core = { path = "crates/rf-ui-core" }
 rf-ui = { path = "crates/rf-ui" }
 rf-plugin = { path = "crates/rf-plugin" }
 rf-link = { path = "crates/rf-link" }
+rf-session = { path = "crates/rf-session" }
 rf-git-provider = { path = "crates/rf-git-provider" }
 rf-personal = { path = "crates/rf-personal" }
 

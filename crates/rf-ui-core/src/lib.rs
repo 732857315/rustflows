@@ -53,6 +53,98 @@ pub struct TerminalView {
     pub cursor: Option<(u16, u16)>,
 }
 
+/// 视频画面的像素（BGRA，紧凑排列）。由插件写入，界面读取并上传到 GPU。
+#[derive(Debug, Default)]
+pub struct VideoBuffer {
+    /// 宽（像素）。
+    pub width: u32,
+    /// 高（像素）。
+    pub height: u32,
+    /// 像素。
+    pub pixels: Vec<u8>,
+    /// 内容序号：每次更新加一。
+    pub seq: u64,
+    /// 自界面上次读取以来变化的区域 (x, y, w, h)；None 表示整幅可能都变了。
+    pub dirty: Option<(u32, u32, u32, u32)>,
+}
+
+/// 插件与界面共享的视频画面。比较时只比较是否同一块画面。
+#[derive(Debug, Clone, Default)]
+pub struct VideoSurface(std::sync::Arc<std::sync::Mutex<VideoBuffer>>);
+
+impl PartialEq for VideoSurface {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl VideoSurface {
+    /// 新的空画面。
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 读写像素。
+    pub fn lock(&self) -> std::sync::MutexGuard<'_, VideoBuffer> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// 区分不同画面的标识。
+    pub fn id(&self) -> usize {
+        std::sync::Arc::as_ptr(&self.0) as usize
+    }
+}
+
+/// 页面中的视频画面（例如远程桌面）。`seq`、宽高随内容变化，使页面在新画面到达时重绘。
+#[derive(Debug, Clone, PartialEq)]
+pub struct VideoView {
+    /// 画面。
+    pub surface: VideoSurface,
+    /// 内容序号。
+    pub seq: u64,
+    /// 宽（像素）。
+    pub width: u32,
+    /// 高（像素）。
+    pub height: u32,
+}
+
+/// 视频画面上的输入。坐标归一化到画面 0..=1。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum VideoInput {
+    /// 指针移动到画面中的位置。
+    PointerMove {
+        /// 横向位置。
+        x: f64,
+        /// 纵向位置。
+        y: f64,
+    },
+    /// 鼠标按钮：1 左、2 右、3 中、4 后退、5 前进。
+    Button {
+        /// 按钮。
+        button: u8,
+        /// true 为按下。
+        pressed: bool,
+    },
+    /// 滚动（像素，正值为向上、向右）。
+    Wheel {
+        /// 横向。
+        dx: i32,
+        /// 纵向。
+        dy: i32,
+    },
+    /// 物理键（HID usage）。
+    Key {
+        /// HID usage。
+        usage: u16,
+        /// true 为按下。
+        pressed: bool,
+    },
+    /// 画面失去键盘焦点：应释放所有按住的键和按钮。
+    FocusLost,
+}
+
 /// 排列视图中的一块屏幕（统一桌面坐标，逻辑点）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct ArrangeScreen {
@@ -382,6 +474,9 @@ pub enum Block {
     Terminal(TerminalView),
     /// 屏幕排列。每页最多一个。
     Arrange(ArrangeView),
+    /// 视频画面（例如远程桌面）。点击后获得键盘焦点，输入通过 [`UiHost::video_input`] 送给插件。
+    /// 每页最多一个。
+    Video(VideoView),
 }
 
 /// 一个页面的内容。
@@ -578,6 +673,22 @@ impl View {
         self
     }
 
+    /// 追加视频画面。
+    #[must_use]
+    pub fn video(mut self, surface: VideoSurface) -> Self {
+        let (seq, width, height) = {
+            let b = surface.lock();
+            (b.seq, b.width, b.height)
+        };
+        self.blocks.push(Block::Video(VideoView {
+            surface,
+            seq,
+            width,
+            height,
+        }));
+        self
+    }
+
     /// 追加终端。
     #[must_use]
     pub fn terminal(mut self, view: TerminalView) -> Self {
@@ -646,6 +757,8 @@ pub trait UiHost {
     fn arrange_drag(&mut self, _page: PageId, _group: u32, _dx: f64, _dy: f64) {}
     /// 屏幕排列中松开拖动的组。
     fn arrange_drop(&mut self, _page: PageId, _group: u32) {}
+    /// 页面中视频画面上的输入。
+    fn video_input(&mut self, _page: PageId, _input: VideoInput) {}
     /// 需要用户立即处理的页面（例如有设备请求控制本机）。界面会切换到该页面并请求关注。
     fn attention(&mut self) -> Option<PageId> {
         None

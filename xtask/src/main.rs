@@ -318,6 +318,16 @@ fn check_command(target: &'static str) -> (Command, &'static str) {
         android_c_toolchain(&mut cmd, target);
         return (cmd, target);
     }
+    if target.contains("apple-ios") && !ios_sdk_available() {
+        // 依赖中的 C 代码（ring）需要 iOS SDK 的头文件。没有安装 Xcode 时借用 macOS SDK 的
+        // C 头文件做编译检查（只检查，不用于发布：`dist ios` 仍需要 Xcode）。
+        let mut cmd = cargo();
+        if let Some(sdk) = command_output("xcrun", &["--show-sdk-path"]) {
+            eprintln!("提示：没有找到 iOS SDK，借用 macOS SDK 的头文件做 iOS 编译检查");
+            cmd.env("SDKROOT", sdk);
+        }
+        return (cmd, target);
+    }
     let zig_target = if target == "x86_64-pc-windows-msvc" && env::consts::OS != "windows" {
         "x86_64-pc-windows-gnu"
     } else {
@@ -521,6 +531,17 @@ fn build(args: &[String]) -> ExitCode {
 const DEFAULT_ANDROID_API: &str = "26";
 
 /// 在 NDK 中查找目标对应的 clang 链接器。
+/// 是否安装了 iOS SDK（Xcode）。
+fn ios_sdk_available() -> bool {
+    command_output("xcrun", &["--sdk", "iphoneos", "--show-sdk-path"]).is_some()
+}
+
+fn command_output(program: &str, args: &[&str]) -> Option<String> {
+    let out = Command::new(program).args(args).output().ok()?;
+    let text = String::from_utf8(out.stdout).ok()?.trim().to_owned();
+    (out.status.success() && !text.is_empty()).then_some(text)
+}
+
 /// 依赖中的 C 代码（ring）用 NDK 的 clang 与 llvm-ar 编译。
 pub(crate) fn android_c_toolchain(cmd: &mut Command, target: &str) {
     let Some(clang) = android_linker(target) else {

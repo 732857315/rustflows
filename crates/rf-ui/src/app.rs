@@ -10,18 +10,20 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use rf_ui_core::{Action, AppState, Block, Key, KeyInput, Modifiers, PageId, UiHost, View};
+use rf_ui_core::{
+    Action, AppState, Block, Key, KeyInput, Modifiers, PageId, UiHost, VideoInput, View,
+};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, Touch, TouchPhase, WindowEvent};
 use winit::event::{Ime, KeyEvent, StartCause};
 use winit::event_loop::{ActiveEventLoop, ControlFlow};
-use winit::keyboard::{Key as WinitKey, ModifiersState, NamedKey};
+use winit::keyboard::{Key as WinitKey, ModifiersState, NamedKey, PhysicalKey};
 use winit::window::{Theme as WindowTheme, Window, WindowId};
 
 use crate::UiError;
 use crate::render::{RenderTarget, Renderer};
-use crate::scene::{self, DragArea, Focus, Frame, Hit, Rect};
+use crate::scene::{self, DragArea, Focus, Frame, Hit, Rect, VideoArea};
 use crate::text::TextEngine;
 use crate::theme::Theme;
 
@@ -141,6 +143,11 @@ pub(crate) struct App {
     hits: Vec<Hit>,
     focus_areas: Vec<(Rect, Focus)>,
     drag_areas: Vec<DragArea>,
+    video_areas: Vec<VideoArea>,
+    /// 在视频画面上按下、尚未松开的鼠标按钮（位 0 为左键）。
+    video_buttons: u8,
+    /// 正在视频画面上的触摸：触摸编号与页面。
+    video_touch: Option<(u64, PageId)>,
     /// 正在拖动的分组与上一次指针位置。
     dragging: Option<(DragArea, PhysicalPosition<f64>, Option<u64>)>,
     focus: Option<Focus>,
@@ -182,6 +189,9 @@ impl App {
             hits: Vec::new(),
             focus_areas: Vec::new(),
             drag_areas: Vec::new(),
+            video_areas: Vec::new(),
+            video_buttons: 0,
+            video_touch: None,
             dragging: None,
             focus: None,
             blurred: false,
@@ -241,12 +251,72 @@ impl App {
 
     fn set_focus(&mut self, focus: Option<Focus>) {
         if self.focus != focus {
+            if let Some(Focus::Video(page)) = self.focus {
+                // 离开视频画面：让插件释放按住的键和按钮。
+                self.video_buttons = 0;
+                self.host.video_input(page, VideoInput::FocusLost);
+            }
             self.focus = focus;
             if let Some(g) = &self.gfx {
-                // 有输入目标时才允许输入法（中文等）。
-                g.window.set_ime_allowed(focus.is_some());
+                // 有文字输入目标时才允许输入法（中文等）；视频画面直接发送物理键。
+                let text = matches!(focus, Some(Focus::Field(..) | Focus::Terminal(_)));
+                g.window.set_ime_allowed(text);
             }
             self.request_redraw();
+        }
+    }
+
+    fn video_at(&self, p: PhysicalPosition<f64>) -> Option<VideoArea> {
+        let (x, y) = (p.x as f32, p.y as f32);
+        self.video_areas
+            .iter()
+            .find(|a| a.visible.contains(x, y))
+            .copied()
+    }
+
+    /// 指针在视频画面上移动（或按住按钮拖出画面）时告知插件。
+    fn video_pointer(&mut self, p: PhysicalPosition<f64>) -> bool {
+        let area = match (self.video_at(p), self.focus) {
+            (Some(a), _) => a,
+            (None, Some(Focus::Video(page))) if self.video_buttons != 0 => {
+                match self.video_areas.iter().find(|a| a.page == page) {
+                    Some(a) => *a,
+                    None => return false,
+                }
+            }
+            _ => return false,
+        };
+        let (x, y) = area.normalize(p.x as f32, p.y as f32);
+        self.host
+            .video_input(area.page, VideoInput::PointerMove { x, y });
+        true
+    }
+
+    /// 视频画面上的鼠标按钮。返回是否已处理。
+    fn video_button(&mut self, button: u8, pressed: bool) -> bool {
+        let bit = 1u8 << (button - 1);
+        if pressed {
+            let Some(area) = self.cursor.and_then(|p| self.video_at(p)) else {
+                return false;
+            };
+            self.blurred = false;
+            self.set_focus(Some(Focus::Video(area.page)));
+            if let Some(p) = self.cursor {
+                self.video_pointer(p);
+            }
+            self.video_buttons |= bit;
+            self.host
+                .video_input(area.page, VideoInput::Button { button, pressed });
+            true
+        } else if self.video_buttons & bit != 0 {
+            self.video_buttons &= !bit;
+            if let Some(Focus::Video(page)) = self.focus {
+                self.host
+                    .video_input(page, VideoInput::Button { button, pressed });
+            }
+            true
+        } else {
+            false
         }
     }
 
@@ -355,11 +425,23 @@ impl App {
             Some(Focus::Terminal(page)) => {
                 self.host.key_input(page, KeyInput::Text(text.to_owned()));
             }
-            None => {}
+            Some(Focus::Video(_)) | None => {}
         }
     }
 
     fn keyboard(&mut self, event: &KeyEvent) {
+        // 视频画面获得焦点时按物理键发送按下与松开（包括 Command 组合键），由对方系统解释。
+        if let Some(Focus::Video(page)) = self.focus {
+            if !event.repeat
+                && let PhysicalKey::Code(code) = event.physical_key
+                && let Some(usage) = crate::hid::hid_usage(code)
+            {
+                let pressed = event.state == ElementState::Pressed;
+                self.host
+                    .video_input(page, VideoInput::Key { usage, pressed });
+            }
+            return;
+        }
         if event.state != ElementState::Pressed {
             return;
         }
@@ -401,7 +483,7 @@ impl App {
                 Some(input) => self.host.key_input(page, input),
                 None => {}
             },
-            None => {}
+            Some(Focus::Video(_)) | None => {}
         }
     }
 
@@ -521,6 +603,7 @@ impl App {
         self.hits = scene.hits;
         self.focus_areas = scene.focus_areas;
         self.drag_areas = scene.drag_areas;
+        self.video_areas = scene.video_areas;
         self.last_view = page_view;
         if let Err(e) = result {
             self.error = Some(e);
@@ -529,6 +612,45 @@ impl App {
     }
 
     fn touch(&mut self, t: Touch) {
+        // 视频画面上的触摸（手机、平板、头显的手柄射线与捏合）当作左键按下、移动、松开。
+        if let Some((id, page)) = self.video_touch {
+            if id == t.id {
+                if let Some(area) = self.video_areas.iter().find(|a| a.page == page).copied() {
+                    let (x, y) = area.normalize(t.location.x as f32, t.location.y as f32);
+                    self.host
+                        .video_input(page, VideoInput::PointerMove { x, y });
+                }
+                if matches!(t.phase, TouchPhase::Ended | TouchPhase::Cancelled) {
+                    self.host.video_input(
+                        page,
+                        VideoInput::Button {
+                            button: 1,
+                            pressed: false,
+                        },
+                    );
+                    self.video_touch = None;
+                }
+            }
+            return;
+        }
+        if t.phase == TouchPhase::Started
+            && let Some(area) = self.video_at(t.location)
+        {
+            self.blurred = false;
+            self.set_focus(Some(Focus::Video(area.page)));
+            let (x, y) = area.normalize(t.location.x as f32, t.location.y as f32);
+            self.host
+                .video_input(area.page, VideoInput::PointerMove { x, y });
+            self.host.video_input(
+                area.page,
+                VideoInput::Button {
+                    button: 1,
+                    pressed: true,
+                },
+            );
+            self.video_touch = Some((t.id, area.page));
+            return;
+        }
         let slop = TOUCH_SLOP * self.scale();
         match t.phase {
             TouchPhase::Started => {
@@ -657,6 +779,7 @@ impl ApplicationHandler<Wake> for App {
                     self.drag_move(position);
                     return;
                 }
+                self.video_pointer(position);
                 let hover = self.hit_at(position);
                 if hover != self.hover {
                     self.hover = hover;
@@ -669,6 +792,9 @@ impl ApplicationHandler<Wake> for App {
                 self.pressed = None;
                 self.request_redraw();
             }
+            WindowEvent::MouseInput { state, button, .. }
+                if button_number(button)
+                    .is_some_and(|n| self.video_button(n, state == ElementState::Pressed)) => {}
             WindowEvent::MouseInput {
                 state,
                 button: MouseButton::Left,
@@ -696,6 +822,23 @@ impl ApplicationHandler<Wake> for App {
                     }
                 }
                 self.request_redraw();
+            }
+            WindowEvent::MouseWheel { delta, .. }
+                if let Some(area) = self.cursor.and_then(|p| self.video_at(p)) =>
+            {
+                // 视频画面上的滚动发给对方（逻辑像素，正值为向上、向右）。
+                let s = f64::from(self.scale().max(0.1));
+                let (dx, dy) = match delta {
+                    MouseScrollDelta::LineDelta(x, y) => (f64::from(x) * 40.0, f64::from(y) * 40.0),
+                    MouseScrollDelta::PixelDelta(p) => (p.x / s, p.y / s),
+                };
+                self.host.video_input(
+                    area.page,
+                    VideoInput::Wheel {
+                        dx: dx.round() as i32,
+                        dy: dy.round() as i32,
+                    },
+                );
             }
             WindowEvent::MouseWheel { delta, .. } => {
                 let dy = match delta {
@@ -774,12 +917,25 @@ fn to_key_input(event: &KeyEvent, mods: Modifiers) -> Option<KeyInput> {
     }
 }
 
+/// 鼠标按钮的线上编号：1 左、2 右、3 中、4 后退、5 前进。
+fn button_number(button: MouseButton) -> Option<u8> {
+    match button {
+        MouseButton::Left => Some(1),
+        MouseButton::Right => Some(2),
+        MouseButton::Middle => Some(3),
+        MouseButton::Back => Some(4),
+        MouseButton::Forward => Some(5),
+        MouseButton::Other(_) => None,
+    }
+}
+
 fn focus_targets(page: PageId, view: &View) -> Vec<Focus> {
     view.blocks
         .iter()
         .filter_map(|b| match b {
             Block::Field { id, .. } => Some(Focus::Field(page, *id)),
             Block::Terminal(_) => Some(Focus::Terminal(page)),
+            Block::Video(_) => Some(Focus::Video(page)),
             _ => None,
         })
         .collect()

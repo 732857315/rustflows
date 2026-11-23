@@ -94,19 +94,27 @@ pub fn host() -> Result<Host, HostError> {
     )
     .info(info)
     .reserved_commands(RESERVED_COMMANDS);
-    #[cfg(feature = "plugin-desktop")]
-    {
-        builder = builder.plugin(rf_plugin_desktop::plugin());
-    }
-    #[cfg(feature = "plugin-kvm")]
-    {
+    // 本人设备目录：键鼠共享与远程桌面共用（同一账号的设备之间直接连接）。
+    #[cfg(any(feature = "plugin-kvm", feature = "plugin-desktop"))]
+    let personal = {
         let profile = rf_platform::device_profile();
         let personal = rf_personal::Personal::open(&data_dir(), &profile.os_label);
         // 手机和头显的主机名没有意义，用型号作为设备名称（例如“Meta Quest 3”）。
         if let (Os::Android | Os::Ios, Some(model)) = (Os::current(), &profile.model) {
             personal.set_name(model);
         }
-        builder = builder.plugin(rf_plugin_kvm::plugin(data_dir(), Some(personal)));
+        personal
+    };
+    #[cfg(feature = "plugin-desktop")]
+    {
+        builder = builder.plugin(rf_plugin_desktop::plugin(
+            data_dir(),
+            Some(personal.clone()),
+        ));
+    }
+    #[cfg(feature = "plugin-kvm")]
+    {
+        builder = builder.plugin(rf_plugin_kvm::plugin(data_dir(), Some(personal.clone())));
     }
     #[cfg(feature = "plugin-terminal")]
     {
@@ -336,7 +344,11 @@ mod tests {
         assert_eq!(info.ui, cfg!(feature = "controller"));
         assert!(info.to_string().contains(info.os.name()));
         assert_eq!(info.rows().len(), 8);
-        assert!(info.rows().iter().any(|(k, v)| *k == "设备" && !v.is_empty()));
+        assert!(
+            info.rows()
+                .iter()
+                .any(|(k, v)| *k == "设备" && !v.is_empty())
+        );
     }
 
     #[test]

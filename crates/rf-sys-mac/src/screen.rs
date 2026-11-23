@@ -1,0 +1,359 @@
+//! 屏幕采集：CGDisplayStream 在系统的派发队列上回调，交出已按目标尺寸缩放的 IOSurface 帧。
+//!
+//! - 回调是一个 Objective-C block。这里按 block ABI 构造一个“全局 block”：系统复制它时直接
+//!   返回同一个指针、从不释放，block 的内存由 [`MacScreenStream`] 拥有；
+//! - 回调把 IOSurface 的像素复制到共享缓冲区，采集方通过 [`ScreenStream::latest`] 取最新一帧；
+//! - 停止时先 `CGDisplayStreamStop`，等系统交出“已停止”回调后才释放 block 与共享状态；
+//!   超时等不到时宁可泄漏这一小块内存，也不在回调可能仍在执行时释放。
+
+use std::ffi::{c_char, c_int, c_ulong, c_void};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::time::Duration;
+
+use rf_platform_api::{PlatformError, ScreenFrame, ScreenStream};
+
+use crate::ffi;
+
+type CFTypeRef = *const c_void;
+type IOSurfaceRef = *mut c_void;
+type DispatchQueue = *mut c_void;
+
+const BGRA: i32 = 0x4247_5241; // 'BGRA'
+const FRAME_COMPLETE: i32 = 0;
+const FRAME_STOPPED: i32 = 3;
+const LOCK_READ_ONLY: u32 = 1;
+const NUMBER_DOUBLE: c_int = 13; // kCFNumberDoubleType
+const BLOCK_IS_GLOBAL: c_int = 1 << 28;
+
+#[link(name = "CoreGraphics", kind = "framework")]
+unsafe extern "C" {
+    fn CGDisplayStreamCreateWithDispatchQueue(
+        display: u32,
+        output_width: usize,
+        output_height: usize,
+        pixel_format: i32,
+        properties: CFTypeRef,
+        queue: DispatchQueue,
+        handler: *const HandlerBlock,
+    ) -> *mut c_void;
+    fn CGDisplayStreamStart(stream: *mut c_void) -> i32;
+    fn CGDisplayStreamStop(stream: *mut c_void) -> i32;
+    static kCGDisplayStreamMinimumFrameTime: CFTypeRef;
+    static kCGDisplayStreamShowCursor: CFTypeRef;
+}
+
+#[link(name = "CoreFoundation", kind = "framework")]
+unsafe extern "C" {
+    fn CFNumberCreate(allocator: CFTypeRef, kind: c_int, value: *const c_void) -> CFTypeRef;
+    fn CFDictionaryCreate(
+        allocator: CFTypeRef,
+        keys: *const CFTypeRef,
+        values: *const CFTypeRef,
+        count: isize,
+        key_callbacks: *const c_void,
+        value_callbacks: *const c_void,
+    ) -> CFTypeRef;
+    fn CFRelease(cf: CFTypeRef);
+    static kCFBooleanTrue: CFTypeRef;
+    static kCFTypeDictionaryKeyCallBacks: c_void;
+    static kCFTypeDictionaryValueCallBacks: c_void;
+}
+
+#[link(name = "IOSurface", kind = "framework")]
+unsafe extern "C" {
+    fn IOSurfaceLock(surface: IOSurfaceRef, options: u32, seed: *mut u32) -> i32;
+    fn IOSurfaceUnlock(surface: IOSurfaceRef, options: u32, seed: *mut u32) -> i32;
+    fn IOSurfaceGetBaseAddress(surface: IOSurfaceRef) -> *const u8;
+    fn IOSurfaceGetBytesPerRow(surface: IOSurfaceRef) -> usize;
+    fn IOSurfaceGetWidth(surface: IOSurfaceRef) -> usize;
+    fn IOSurfaceGetHeight(surface: IOSurfaceRef) -> usize;
+}
+
+// libdispatch 与 block 运行时都在 libSystem 中。
+unsafe extern "C" {
+    fn dispatch_queue_create(label: *const c_char, attr: *const c_void) -> DispatchQueue;
+    fn dispatch_release(object: *mut c_void);
+    static _NSConcreteGlobalBlock: [*const c_void; 32];
+}
+
+/// 回调共享的状态。
+#[derive(Default)]
+struct Shared {
+    frame: Mutex<Option<ScreenFrame>>,
+    stopped: Mutex<bool>,
+    stopped_cv: Condvar,
+}
+
+#[repr(C)]
+struct BlockDescriptor {
+    reserved: c_ulong,
+    size: c_ulong,
+}
+
+/// block 的内存布局（Apple Block ABI），末尾是捕获的上下文指针。
+#[repr(C)]
+struct HandlerBlock {
+    isa: *const c_void,
+    flags: c_int,
+    reserved: c_int,
+    invoke: unsafe extern "C" fn(*const HandlerBlock, i32, u64, IOSurfaceRef, *mut c_void),
+    descriptor: *const BlockDescriptor,
+    /// 捕获的上下文：`*const Shared`（对系统不透明）。
+    shared: *const c_void,
+}
+
+static DESCRIPTOR: BlockDescriptor = BlockDescriptor {
+    reserved: 0,
+    size: std::mem::size_of::<HandlerBlock>() as c_ulong,
+};
+
+/// 帧回调：在系统派发队列上执行。
+unsafe extern "C" fn on_frame(
+    block: *const HandlerBlock,
+    status: i32,
+    _time: u64,
+    surface: IOSurfaceRef,
+    _update: *mut c_void,
+) {
+    // SAFETY: block 指向 MacScreenStream 拥有的 HandlerBlock；它在“已停止”回调之前一直有效。
+    let shared_ptr = unsafe { (*block).shared }.cast::<Shared>();
+    // SAFETY: shared 由 Arc::into_raw 得到，与 block 同生命周期。
+    let shared = unsafe { &*shared_ptr };
+    if status == FRAME_STOPPED {
+        *shared
+            .stopped
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = true;
+        shared.stopped_cv.notify_all();
+        return;
+    }
+    if status != FRAME_COMPLETE || surface.is_null() {
+        return;
+    }
+    // SAFETY: surface 在回调期间由系统保证有效；只读锁定以读取像素。
+    if unsafe { IOSurfaceLock(surface, LOCK_READ_ONLY, std::ptr::null_mut()) } != 0 {
+        return;
+    }
+    // SAFETY: surface 已锁定。
+    let base = unsafe { IOSurfaceGetBaseAddress(surface) };
+    // SAFETY: 同上。
+    let stride = unsafe { IOSurfaceGetBytesPerRow(surface) };
+    // SAFETY: 同上。
+    let width = unsafe { IOSurfaceGetWidth(surface) };
+    // SAFETY: 同上。
+    let height = unsafe { IOSurfaceGetHeight(surface) };
+    if !base.is_null() && width > 0 && height > 0 && stride >= width * 4 {
+        // SAFETY: 锁定期间 base 指向 stride × height 字节的像素。
+        let bytes = unsafe { std::slice::from_raw_parts(base, stride * height) };
+        let frame = ScreenFrame {
+            width: width as u32,
+            height: height as u32,
+            stride,
+            data: bytes.to_vec(),
+        };
+        *shared.frame.lock().unwrap_or_else(PoisonError::into_inner) = Some(frame);
+    }
+    // SAFETY: 与上面的 IOSurfaceLock 配对。
+    unsafe { IOSurfaceUnlock(surface, LOCK_READ_ONLY, std::ptr::null_mut()) };
+}
+
+/// 一块显示器的持续采集。
+pub(crate) struct MacScreenStream {
+    stream: *mut c_void,
+    queue: DispatchQueue,
+    block: *mut HandlerBlock,
+    shared: *const Shared,
+}
+
+impl std::fmt::Debug for MacScreenStream {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MacScreenStream").finish_non_exhaustive()
+    }
+}
+
+// SAFETY: 指针只在 Drop 中使用一次；共享状态通过互斥锁访问，系统对象可跨线程停止与释放。
+unsafe impl Send for MacScreenStream {}
+
+fn properties(fps: f64) -> CFTypeRef {
+    let interval = 1.0 / fps;
+    // SAFETY: 传入 f64 的地址与对应的类型常量，返回新建的 CFNumber。
+    let number = unsafe {
+        CFNumberCreate(
+            std::ptr::null(),
+            NUMBER_DOUBLE,
+            (&raw const interval).cast(),
+        )
+    };
+    // SAFETY: 读取 CoreGraphics 导出的常量。
+    let k_frame_time = unsafe { kCGDisplayStreamMinimumFrameTime };
+    // SAFETY: 同上。
+    let k_cursor = unsafe { kCGDisplayStreamShowCursor };
+    // SAFETY: 读取 CoreFoundation 导出的常量。
+    let yes = unsafe { kCFBooleanTrue };
+    let keys = [k_frame_time, k_cursor];
+    let values = [number, yes];
+    // SAFETY: 键值数组各 2 项且都是有效的 CF 对象；回调表为 CoreFoundation 提供的标准表。
+    let dict = unsafe {
+        CFDictionaryCreate(
+            std::ptr::null(),
+            keys.as_ptr(),
+            values.as_ptr(),
+            2,
+            (&raw const kCFTypeDictionaryKeyCallBacks).cast(),
+            (&raw const kCFTypeDictionaryValueCallBacks).cast(),
+        )
+    };
+    if !number.is_null() {
+        // SAFETY: 字典已持有 number 的引用，这里释放我们创建时的引用。
+        unsafe { CFRelease(number) };
+    }
+    dict
+}
+
+/// 开始采集。输出尺寸为显示器的逻辑尺寸（不超过 `max_width`，保持比例）。
+pub(crate) fn start(display: u32, max_width: u32) -> Result<MacScreenStream, PlatformError> {
+    if !ffi::screen_capture_allowed() {
+        return Err(PlatformError::PermissionDenied(
+            rf_platform_api::Permission::ScreenCapture,
+        ));
+    }
+    let rect = ffi::active_displays()
+        .into_iter()
+        .find(|(id, _, _)| *id == display)
+        .map(|(_, r, _)| r)
+        .ok_or_else(|| PlatformError::Failed(format!("显示器 {display} 不存在")))?;
+    let (w, h) = (rect.size.width.max(1.0), rect.size.height.max(1.0));
+    let scale = (f64::from(max_width.max(64)) / w).min(1.0);
+    let (out_w, out_h) = ((w * scale).round() as usize, (h * scale).round() as usize);
+
+    let shared = Arc::into_raw(Arc::new(Shared::default()));
+    // 全局 block 的 isa：取符号地址不需要 unsafe。
+    let isa = (&raw const _NSConcreteGlobalBlock).cast::<c_void>();
+    let block = Box::into_raw(Box::new(HandlerBlock {
+        isa,
+        flags: BLOCK_IS_GLOBAL,
+        reserved: 0,
+        invoke: on_frame,
+        descriptor: &raw const DESCRIPTOR,
+        shared: shared.cast(),
+    }));
+    // SAFETY: 标签为以 NUL 结尾的静态字符串，attr 为空表示串行队列。
+    let queue = unsafe { dispatch_queue_create(c"rustflows.screen".as_ptr(), std::ptr::null()) };
+    let props = properties(30.0);
+    // SAFETY: 参数均有效；block 在流停止前一直有效（见 Drop）。
+    let stream = unsafe {
+        CGDisplayStreamCreateWithDispatchQueue(display, out_w, out_h, BGRA, props, queue, block)
+    };
+    if !props.is_null() {
+        // SAFETY: 流已复制所需的属性，释放我们创建的字典。
+        unsafe { CFRelease(props) };
+    }
+    let cleanup = |queue: DispatchQueue| {
+        if !queue.is_null() {
+            // SAFETY: 队列由 dispatch_queue_create 创建，释放一次。
+            unsafe { dispatch_release(queue) };
+        }
+        // SAFETY: 流没有创建或启动，block 与共享状态不会再被使用，按创建方式释放。
+        drop(unsafe { Box::from_raw(block) });
+        // SAFETY: 同上。
+        drop(unsafe { Arc::from_raw(shared) });
+    };
+    if stream.is_null() {
+        cleanup(queue);
+        return Err(PlatformError::Failed("无法创建屏幕采集".to_owned()));
+    }
+    // SAFETY: stream 为刚创建的有效对象。
+    if unsafe { CGDisplayStreamStart(stream) } != 0 {
+        // SAFETY: 释放创建的流，它从未启动。
+        unsafe { CFRelease(stream) };
+        cleanup(queue);
+        return Err(PlatformError::Failed("无法开始屏幕采集".to_owned()));
+    }
+    Ok(MacScreenStream {
+        stream,
+        queue,
+        block,
+        shared,
+    })
+}
+
+impl ScreenStream for MacScreenStream {
+    fn latest(&mut self) -> Option<ScreenFrame> {
+        // SAFETY: shared 在本对象存活期间有效。
+        let shared = unsafe { &*self.shared };
+        shared
+            .frame
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+    }
+}
+
+impl Drop for MacScreenStream {
+    fn drop(&mut self) {
+        // SAFETY: stream 有效且已启动；停止后系统会在队列上交出“已停止”回调。
+        unsafe { CGDisplayStreamStop(self.stream) };
+        // SAFETY: shared 有效。
+        let shared = unsafe { &*self.shared };
+        let stopped = {
+            let guard = shared
+                .stopped
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let (guard, _) = shared
+                .stopped_cv
+                .wait_timeout_while(guard, Duration::from_secs(2), |s| !*s)
+                .unwrap_or_else(PoisonError::into_inner);
+            *guard
+        };
+        // SAFETY: 流由 Create 函数创建，释放一次。
+        unsafe { CFRelease(self.stream) };
+        // SAFETY: 队列由 dispatch_queue_create 创建，释放一次。
+        unsafe { dispatch_release(self.queue) };
+        if stopped {
+            // SAFETY: 已收到“已停止”回调，不会再有回调使用 block 与共享状态。
+            drop(unsafe { Box::from_raw(self.block) });
+            // SAFETY: 同上。
+            drop(unsafe { Arc::from_raw(self.shared) });
+        } else if let Ok(mut f) = shared.frame.lock() {
+            // 没等到停止回调：不释放 block（可能仍被使用），只丢掉最大的那块画面内存。
+            *f = None;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Instant;
+
+    use super::*;
+
+    /// 需要“屏幕录制”权限，手动运行：`cargo test -p rf-sys-mac screen -- --ignored --nocapture`。
+    #[test]
+    #[ignore]
+    fn streams_main_display_frames() {
+        let main = ffi::active_displays()
+            .into_iter()
+            .find(|(_, _, primary)| *primary)
+            .map(|(id, _, _)| id)
+            .unwrap();
+        let t0 = Instant::now();
+        let mut s = start(main, 1280).unwrap();
+        let mut frames = 0;
+        let mut size = (0, 0);
+        while t0.elapsed() < Duration::from_secs(2) {
+            if let Some(f) = s.latest() {
+                frames += 1;
+                size = (f.width, f.height);
+                assert!(f.stride >= f.width as usize * 4);
+                assert_eq!(f.data.len(), f.stride * f.height as usize);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let t1 = Instant::now();
+        drop(s);
+        println!("frames={frames} size={size:?} stop={:?}", t1.elapsed());
+        assert!(frames >= 1, "至少应收到第一帧");
+        assert!(size.0 <= 1280 && size.0 > 0);
+    }
+}

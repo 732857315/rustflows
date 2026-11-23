@@ -9,21 +9,17 @@
 //!
 //! 平台能力通过 rf-platform 调用；目前 macOS 已实现，其他平台的后端尚未实现时页面会说明。
 
-mod agent;
 mod controller;
 mod layout;
 mod page;
 mod probe;
-mod trust;
-mod wire;
 
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
-use std::thread;
 use std::time::Duration;
 
-use rf_link::{Fingerprint, Identity, Link, LinkError};
+use rf_link::{Fingerprint, Identity, LinkError};
 use rf_personal::{DeviceRecord, Personal};
 use rf_platform::{CaptureVerdict, InputCapture, Os, PlatformBackend};
 use rf_plugin::{
@@ -31,10 +27,11 @@ use rf_plugin::{
     View, Waker,
 };
 
-use crate::agent::{Agent, DEFAULT_PORT};
 use crate::controller::ControllerCore;
-use crate::layout::local_screens;
-use crate::trust::{AllowedControllers, KnownPeers};
+use rf_session::{
+    Agent, AgentOptions, AllowedControllers, Connecting, KnownPeers, connect_in_background,
+    local_screens, normalize_addr,
+};
 
 const SUPPORTED: bool = cfg!(target_os = "macos");
 
@@ -126,28 +123,15 @@ struct KvmPlugin {
     token: String,
 }
 
-/// 正在建立的连接。
-struct Connecting {
-    rx: Receiver<Result<Link, LinkError>>,
-    addr: String,
-}
+/// 键鼠共享的默认监听端口。
+pub(crate) const DEFAULT_PORT: u16 = 47801;
 
-/// 补全默认端口。
-fn normalize_addr(input: &str) -> Option<String> {
-    let addr = input.trim();
-    if addr.is_empty() {
-        return None;
-    }
-    // 不带端口的 IPv4/主机名，或带方括号的 IPv6。
-    if !addr.contains(':') || addr.ends_with(']') {
-        return Some(format!("{addr}:{DEFAULT_PORT}"));
-    }
-    // 不带方括号的 IPv6。
-    if addr.matches(':').count() > 1 && !addr.starts_with('[') {
-        return Some(format!("[{addr}]:{DEFAULT_PORT}"));
-    }
-    Some(addr.to_owned())
-}
+/// 键鼠共享服务：只授予键鼠。
+const AGENT: AgentOptions = AgentOptions {
+    grantable: CapabilitySet::EMPTY.with(Capability::Input),
+    required: Capability::Input,
+    thread_name: "rf-kvm-listen",
+};
 
 fn share_off_path(data_dir: &Path) -> PathBuf {
     data_dir.join("kvm").join("share-off")
@@ -168,12 +152,12 @@ pub fn plugin(data_dir: PathBuf, personal: Option<Personal>) -> Box<dyn Plugin> 
         identity: None,
         identity_error: None,
         waker: None,
-        agent: Agent::default(),
+        agent: Agent::new(AGENT),
         addr: String::new(),
         displays_polled: 0,
         connecting: None,
-        known: KnownPeers::load(data_dir.join("kvm").join("peers.txt")),
-        allowed: AllowedControllers::load(data_dir.join("kvm").join("allowed.txt")),
+        known: KnownPeers::load(data_dir.join("devices").join("known.txt")),
+        allowed: AllowedControllers::load(data_dir.join("devices").join("allowed.txt")),
         session_addr: None,
         mismatch: None,
         core: None,
@@ -259,7 +243,7 @@ impl KvmPlugin {
         let Some(identity) = self.identity() else {
             return;
         };
-        let Some(addr) = normalize_addr(&self.addr) else {
+        let Some(addr) = normalize_addr(&self.addr, DEFAULT_PORT) else {
             self.ctl_message = Some("请输入对方地址，例如 192.168.1.20".to_owned());
             return;
         };
@@ -269,21 +253,15 @@ impl KvmPlugin {
             self.known.get(&addr)
         };
         self.mismatch = None;
-        let (tx, rx) = mpsc::channel();
-        let waker = self.waker.clone();
-        let target = addr.clone();
-        let spawned = thread::Builder::new()
-            .name("rf-kvm-connect".to_owned())
-            .spawn(move || {
-                let result = rf_link::connect(&target, &identity, expected, waker.clone());
-                let _ = tx.send(result);
-                if let Some(w) = waker {
-                    w();
-                }
-            });
-        match spawned {
-            Ok(_) => {
-                self.connecting = Some(Connecting { rx, addr });
+        match connect_in_background(
+            vec![addr.clone()],
+            identity,
+            expected,
+            self.waker.clone(),
+            addr,
+        ) {
+            Ok(c) => {
+                self.connecting = Some(c);
                 self.ctl_message = None;
             }
             Err(e) => self.ctl_message = Some(e.to_string()),
@@ -387,31 +365,17 @@ impl KvmPlugin {
         let targets: Vec<String> = device
             .addrs
             .iter()
-            .filter_map(|a| normalize_addr(&format!("{a}:{port}")))
+            .filter_map(|a| normalize_addr(&format!("{a}:{port}"), DEFAULT_PORT))
             .collect();
-        let (tx, rx) = mpsc::channel();
-        let waker = self.waker.clone();
-        let spawned = thread::Builder::new()
-            .name("rf-kvm-connect".to_owned())
-            .spawn(move || {
-                let mut result = Err(LinkError::Closed);
-                for t in &targets {
-                    result = rf_link::connect(t, &identity, Some(fp), waker.clone());
-                    if result.is_ok() {
-                        break;
-                    }
-                }
-                let _ = tx.send(result);
-                if let Some(w) = waker {
-                    w();
-                }
-            });
-        match spawned {
-            Ok(_) => {
-                self.connecting = Some(Connecting {
-                    rx,
-                    addr: String::new(),
-                });
+        match connect_in_background(
+            targets,
+            identity,
+            Some(fp),
+            self.waker.clone(),
+            String::new(),
+        ) {
+            Ok(c) => {
+                self.connecting = Some(c);
                 self.ctl_message = None;
             }
             Err(e) => self.ctl_message = Some(e.to_string()),
@@ -841,35 +805,6 @@ mod tests {
         CapturedInput::Key { usage, pressed }
     }
 
-    #[test]
-    fn address_gets_default_port() {
-        assert_eq!(
-            normalize_addr(" 192.168.1.20 ").as_deref(),
-            Some("192.168.1.20:47801")
-        );
-        assert_eq!(
-            normalize_addr("192.168.1.20:9000").as_deref(),
-            Some("192.168.1.20:9000")
-        );
-        assert_eq!(
-            normalize_addr("mac-mini.local").as_deref(),
-            Some("mac-mini.local:47801")
-        );
-        assert_eq!(
-            normalize_addr("fe80::1").as_deref(),
-            Some("[fe80::1]:47801")
-        );
-        assert_eq!(
-            normalize_addr("[fe80::1]").as_deref(),
-            Some("[fe80::1]:47801")
-        );
-        assert_eq!(
-            normalize_addr("[fe80::1]:9000").as_deref(),
-            Some("[fe80::1]:9000")
-        );
-        assert_eq!(normalize_addr("  "), None);
-    }
-
     fn injected(mock: &Mock) -> Vec<Injected> {
         mock.injected.lock().unwrap().clone()
     }
@@ -921,7 +856,7 @@ mod tests {
         synced(&a);
 
         let mock = Mock::default();
-        let mut agent = Agent::default();
+        let mut agent = Agent::new(AGENT);
         let a_id = Identity::load_or_create(&da.join("identity")).unwrap();
         agent.start(&a_id, None, 0);
 
@@ -976,7 +911,7 @@ mod tests {
         let agent_id = Identity::generate().unwrap();
         let ctl_id = Identity::generate().unwrap();
         let mock = Mock::default();
-        let mut agent = Agent::default();
+        let mut agent = Agent::new(AGENT);
         agent.start(&agent_id, None, 0);
         let port = agent.listening().unwrap().port();
         let link = rf_link::connect(&format!("127.0.0.1:{port}"), &ctl_id, None, None).unwrap();

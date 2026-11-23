@@ -21,8 +21,21 @@ pub(crate) struct RenderTarget<'a> {
 }
 
 // glyphon 的类型没有实现 Debug。
+/// 一个视频画面在 GPU 上的资源。
+struct GpuImage {
+    texture: wgpu::Texture,
+    params: wgpu::Buffer,
+    bind_group: wgpu::BindGroup,
+    size: (u32, u32),
+    seq: Option<u64>,
+}
+
 pub(crate) struct Renderer {
     pipeline: wgpu::RenderPipeline,
+    image_pipeline: wgpu::RenderPipeline,
+    image_layout: wgpu::BindGroupLayout,
+    sampler: wgpu::Sampler,
+    images: std::collections::HashMap<usize, GpuImage>,
     uniform: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
     instances: wgpu::Buffer,
@@ -130,6 +143,13 @@ impl Renderer {
         });
         let capacity = 256;
         let instances = Self::instance_buffer(device, capacity);
+        let (image_pipeline, image_layout) = Self::image_pipeline(device, format);
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("rf-ui image"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..wgpu::SamplerDescriptor::default()
+        });
 
         let srgb_target = format.is_srgb();
         let cache = Cache::new(device);
@@ -144,6 +164,10 @@ impl Renderer {
         let text = TextRenderer::new(&mut atlas, device, wgpu::MultisampleState::default(), None);
         Self {
             pipeline,
+            image_pipeline,
+            image_layout,
+            sampler,
+            images: std::collections::HashMap::new(),
             uniform,
             bind_group,
             instances,
@@ -153,6 +177,205 @@ impl Renderer {
             viewport,
             atlas,
             text,
+        }
+    }
+
+    fn image_pipeline(
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+    ) -> (wgpu::RenderPipeline, wgpu::BindGroupLayout) {
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("rf-ui image"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("image.wgsl").into()),
+        });
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("rf-ui image"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("rf-ui image"),
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
+        });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("rf-ui image"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        (pipeline, layout)
+    }
+
+    /// 准备视频画面：尺寸变化时重建纹理，内容变化时只上传变化的区域。
+    fn prepare_images(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene: &Scene,
+        target: (u32, u32),
+    ) {
+        let format = if self.srgb_target {
+            wgpu::TextureFormat::Bgra8UnormSrgb
+        } else {
+            wgpu::TextureFormat::Bgra8Unorm
+        };
+        let used: std::collections::HashSet<usize> =
+            scene.images.iter().map(|i| i.surface.id()).collect();
+        self.images.retain(|id, _| used.contains(id));
+        for img in &scene.images {
+            let mut buf = img.surface.lock();
+            let (w, h) = (buf.width, buf.height);
+            if w == 0 || h == 0 || buf.pixels.len() < (w as usize) * (h as usize) * 4 {
+                continue;
+            }
+            let entry = self.images.get(&img.surface.id());
+            if entry.is_none_or(|e| e.size != (w, h)) {
+                let texture = device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("rf-ui video"),
+                    size: wgpu::Extent3d {
+                        width: w,
+                        height: h,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                    view_formats: &[],
+                });
+                let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+                let params = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("rf-ui video params"),
+                    size: 32,
+                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("rf-ui video"),
+                    layout: &self.image_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: params.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::TextureView(&view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::Sampler(&self.sampler),
+                        },
+                    ],
+                });
+                self.images.insert(
+                    img.surface.id(),
+                    GpuImage {
+                        texture,
+                        params,
+                        bind_group,
+                        size: (w, h),
+                        seq: None,
+                    },
+                );
+            }
+            let Some(gpu) = self.images.get_mut(&img.surface.id()) else {
+                continue;
+            };
+            if gpu.seq != Some(buf.seq) {
+                let full = (0, 0, w, h);
+                let (x, y, rw, rh) = if gpu.seq.is_none() {
+                    full
+                } else {
+                    buf.dirty.unwrap_or(full)
+                };
+                let (rw, rh) = (rw.min(w.saturating_sub(x)), rh.min(h.saturating_sub(y)));
+                if rw > 0 && rh > 0 {
+                    let offset = (y as u64 * u64::from(w) + u64::from(x)) * 4;
+                    queue.write_texture(
+                        wgpu::TexelCopyTextureInfo {
+                            texture: &gpu.texture,
+                            mip_level: 0,
+                            origin: wgpu::Origin3d { x, y, z: 0 },
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        &buf.pixels,
+                        wgpu::TexelCopyBufferLayout {
+                            offset,
+                            bytes_per_row: Some(w * 4),
+                            rows_per_image: Some(h),
+                        },
+                        wgpu::Extent3d {
+                            width: rw,
+                            height: rh,
+                            depth_or_array_layers: 1,
+                        },
+                    );
+                }
+                gpu.seq = Some(buf.seq);
+                buf.dirty = None;
+            }
+            let mut params = Vec::with_capacity(32);
+            for v in [
+                img.rect.x,
+                img.rect.y,
+                img.rect.w,
+                img.rect.h,
+                target.0 as f32,
+                target.1 as f32,
+                0.0,
+                0.0,
+            ] {
+                params.extend_from_slice(&v.to_le_bytes());
+            }
+            queue.write_buffer(&gpu.params, 0, &params);
         }
     }
 
@@ -220,6 +443,7 @@ impl Renderer {
             queue.write_buffer(&self.instances, 0, &data);
         }
 
+        self.prepare_images(device, queue, scene, (width, height));
         self.viewport.update(queue, Resolution { width, height });
         let areas = scene.texts.iter().map(|t| {
             let c = t.color;
@@ -281,6 +505,23 @@ impl Renderer {
                 pass.set_vertex_buffer(0, self.instances.slice(..count * INSTANCE_STRIDE));
                 pass.draw(0..6, 0..count as u32);
             }
+            for img in &scene.images {
+                let Some(gpu) = self.images.get(&img.surface.id()) else {
+                    continue;
+                };
+                let x0 = img.clip.x.max(0.0).floor() as u32;
+                let y0 = img.clip.y.max(0.0).floor() as u32;
+                let x1 = (img.clip.right().ceil() as u32).min(width);
+                let y1 = (img.clip.bottom().ceil() as u32).min(height);
+                if x1 <= x0 || y1 <= y0 {
+                    continue;
+                }
+                pass.set_scissor_rect(x0, y0, x1 - x0, y1 - y0);
+                pass.set_pipeline(&self.image_pipeline);
+                pass.set_bind_group(0, &gpu.bind_group, &[]);
+                pass.draw(0..6, 0..1);
+            }
+            pass.set_scissor_rect(0, 0, width, height);
             self.text.render(&self.atlas, &self.viewport, &mut pass)?;
         }
         queue.submit(Some(encoder.finish()));

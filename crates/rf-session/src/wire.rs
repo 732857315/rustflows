@@ -4,7 +4,7 @@ use prost::Message;
 use rf_link::{ChannelKind, Link};
 use rf_proto::msg::{ControlMessage, InputMessage};
 
-use crate::layout::Screen;
+use crate::screen::Screen;
 
 const DISPLAYS_MAGIC: &[u8; 7] = b"RFKVMD2";
 /// 一台设备最多上报的显示器数量。
@@ -12,24 +12,28 @@ const MAX_DISPLAYS: usize = 16;
 const ENTRY: usize = 4 + 4 + 4 + 4 + 4 + 1;
 const MAX_COORD: i32 = 1 << 20;
 
-pub(crate) fn send_control(link: &Link, msg: &ControlMessage) {
+/// 发送会话控制消息。
+pub fn send_control(link: &Link, msg: &ControlMessage) {
     let _ = link.send(ChannelKind::Control, msg.encode_to_vec());
 }
 
-pub(crate) fn send_input(link: &Link, msg: &InputMessage) {
+/// 发送输入消息。
+pub fn send_input(link: &Link, msg: &InputMessage) {
     let _ = link.send(ChannelKind::Input, msg.encode_to_vec());
 }
 
-pub(crate) fn decode_control(bytes: &[u8]) -> Option<ControlMessage> {
+/// 解析会话控制消息。
+pub fn decode_control(bytes: &[u8]) -> Option<ControlMessage> {
     ControlMessage::decode(bytes).ok()
 }
 
-pub(crate) fn decode_input(bytes: &[u8]) -> Option<InputMessage> {
+/// 解析输入消息。
+pub fn decode_input(bytes: &[u8]) -> Option<InputMessage> {
     InputMessage::decode(bytes).ok()
 }
 
 /// 被控端的全部显示器（系统全局坐标，逻辑点）。
-pub(crate) fn encode_displays(screens: &[Screen]) -> Vec<u8> {
+pub fn encode_displays(screens: &[Screen]) -> Vec<u8> {
     let screens = &screens[..screens.len().min(MAX_DISPLAYS)];
     let mut out = DISPLAYS_MAGIC.to_vec();
     out.push(screens.len() as u8);
@@ -45,7 +49,7 @@ pub(crate) fn encode_displays(screens: &[Screen]) -> Vec<u8> {
 }
 
 /// 解析对方上报的显示器；数量、尺寸、坐标越界或彼此重叠时整条拒绝。
-pub(crate) fn decode_displays(bytes: &[u8]) -> Option<Vec<Screen>> {
+pub fn decode_displays(bytes: &[u8]) -> Option<Vec<Screen>> {
     let rest = bytes.strip_prefix(DISPLAYS_MAGIC.as_slice())?;
     let (&count, body) = rest.split_first()?;
     let count = usize::from(count);

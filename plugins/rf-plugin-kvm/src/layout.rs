@@ -3,79 +3,8 @@
 //! 对方的屏幕作为一组整体移动（保持对方系统中的相对位置）。松手时吸附到本机某块屏幕的
 //! 上、下、左、右边，保证至少有一段共享边且不与本机屏幕重叠，像系统“显示器排列”一样。
 
-use rf_platform::PlatformBackend;
 use rf_plugin::{ArrangeScreen, ArrangeView};
-
-/// 一块屏幕。
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) struct Screen {
-    pub(crate) id: u32,
-    pub(crate) x: f64,
-    pub(crate) y: f64,
-    pub(crate) w: f64,
-    pub(crate) h: f64,
-    pub(crate) primary: bool,
-}
-
-impl Screen {
-    pub(crate) fn right(&self) -> f64 {
-        self.x + self.w
-    }
-
-    pub(crate) fn bottom(&self) -> f64 {
-        self.y + self.h
-    }
-
-    fn shifted(&self, (dx, dy): (f64, f64)) -> Screen {
-        Screen {
-            x: self.x + dx,
-            y: self.y + dy,
-            ..*self
-        }
-    }
-
-    /// 内部是否重叠（只共享边不算）。
-    pub(crate) fn overlaps(&self, o: &Screen) -> bool {
-        const EPS: f64 = 0.5;
-        self.x < o.right() - EPS
-            && o.x < self.right() - EPS
-            && self.y < o.bottom() - EPS
-            && o.y < self.bottom() - EPS
-    }
-
-    pub(crate) fn contains(&self, x: f64, y: f64) -> bool {
-        x >= self.x && x < self.right() && y >= self.y && y < self.bottom()
-    }
-}
-
-/// 本机全部屏幕（坐标取整到逻辑点）。系统没有报告显示器列表时退回主显示器。
-pub(crate) fn local_screens(platform: &dyn PlatformBackend) -> Vec<Screen> {
-    let mut screens: Vec<Screen> = platform
-        .displays()
-        .into_iter()
-        .map(|d| Screen {
-            id: d.id,
-            x: d.rect.x.round(),
-            y: d.rect.y.round(),
-            w: d.rect.width.round().max(1.0),
-            h: d.rect.height.round().max(1.0),
-            primary: d.primary,
-        })
-        .collect();
-    if screens.is_empty()
-        && let Some(r) = platform.main_display()
-    {
-        screens.push(Screen {
-            id: 0,
-            x: r.x.round(),
-            y: r.y.round(),
-            w: r.width.round().max(1.0),
-            h: r.height.round().max(1.0),
-            primary: true,
-        });
-    }
-    screens
-}
+use rf_session::Screen;
 
 fn label(owner: &str, index: usize, count: usize, primary: bool) -> String {
     match (count, primary) {
