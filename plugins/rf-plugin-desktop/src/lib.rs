@@ -26,7 +26,7 @@ use rf_session::{
     normalize_addr,
 };
 
-use crate::stream::Capture;
+use crate::stream::{DecoderFactory, Media};
 use crate::viewer::Viewer;
 
 const MANIFEST: Manifest = Manifest {
@@ -103,6 +103,7 @@ struct DesktopPlugin {
     mismatch: Option<String>,
     viewer: Option<Viewer>,
     message: Option<String>,
+    decoder: Option<DecoderFactory>,
 }
 
 fn platform() -> impl PlatformBackend {
@@ -118,20 +119,28 @@ fn share_off_path(data_dir: &Path) -> PathBuf {
     data_dir.join("desktop").join("share-off")
 }
 
-fn real_capture() -> Capture {
-    Arc::new(|display, max_width| platform().screen_stream(display, max_width))
+/// 本机平台的采集与 H.264 编解码。
+fn real_media() -> Media {
+    Media {
+        capture: Arc::new(|display, max_width| platform().screen_stream(display, max_width)),
+        encoder: Some(Arc::new(|w, h, fps, rate| {
+            platform().h264_encoder(w, h, fps, rate)
+        })),
+        decoder: Some(Arc::new(|| platform().h264_decoder())),
+    }
 }
 
 /// 创建插件。`personal` 为本人设备目录：同一账号的设备之间直接连接。
 pub fn plugin(data_dir: PathBuf, personal: Option<Personal>) -> Box<dyn Plugin> {
-    Box::new(DesktopPlugin::new(data_dir, personal, real_capture()))
+    Box::new(DesktopPlugin::new(data_dir, personal, real_media()))
 }
 
 impl DesktopPlugin {
-    fn new(data_dir: PathBuf, personal: Option<Personal>, capture: Capture) -> Self {
+    fn new(data_dir: PathBuf, personal: Option<Personal>, media: Media) -> Self {
         let share_off = share_off_path(&data_dir).exists();
+        let decoder = media.decoder.clone();
         let agent = Agent::new(AGENT).with_view(Box::new(move |link, displays| {
-            stream::start(link, displays, capture.clone())
+            stream::start(link, displays, media.clone())
         }));
         Self {
             known: KnownPeers::load(data_dir.join("devices").join("known.txt")),
@@ -150,6 +159,7 @@ impl DesktopPlugin {
             mismatch: None,
             viewer: None,
             message: None,
+            decoder,
         }
     }
 
@@ -327,7 +337,7 @@ impl DesktopPlugin {
                 Ok(Ok(link)) => {
                     self.session_addr = Some(pending.addr.clone()).filter(|a| !a.is_empty());
                     self.connecting = None;
-                    self.viewer = Some(Viewer::new(Arc::new(link)));
+                    self.viewer = Some(Viewer::new(Arc::new(link), self.decoder.clone()));
                 }
                 Ok(Err(LinkError::FingerprintMismatch)) if pending.addr.is_empty() => {
                     self.connecting = None;
@@ -431,9 +441,14 @@ impl DesktopPlugin {
                 } else {
                     "对方只允许查看。"
                 };
+                let codec = if v.h264_frames > 0 {
+                    "H.264"
+                } else {
+                    "图块编码"
+                };
                 view = view.summary(
                     Badge::new("已连接", Tone::Positive),
-                    format!("{name} · {hint}"),
+                    format!("{name} · {codec} · {hint}"),
                 );
                 if v.displays.len() > 1 {
                     for (i, s) in v.displays.iter().enumerate().take(DISPLAY.len()) {

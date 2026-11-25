@@ -278,7 +278,7 @@ App 外壳只负责打包和调用库入口，不包含产品逻辑。外壳源�
 | rf-git-provider、rf-personal | 个人模式已实现：复用本机 git/gh 登录，私有仓库设备目录，同账号设备免确认互控（§8.2.1）；未用真实 GitHub/Gitee 账号联调 |
 | 软件 KVM（rf-plugin-kvm、rf-sys-mac） | macOS 全局捕获与注入、多屏排列与吸附、按显示器注入已实现，经真实 TLS 与模拟平台的端到端测试；其他平台的捕获与注入尚未实现 |
 | SSH 终端（rf-plugin-terminal、rf-ssh、rf-terminal） | 桌面平台通过系统 OpenSSH 与 PTY 实现，已对真实 sshd 测试；移动端需要内置 SSH，尚未实现 |
-| 远程桌面（rf-plugin-desktop、rf-session、rf-codec 图块编码） | 观看端在所有平台可用（统一 UI 视频画面、画面内键鼠、多显示器切换）；被控端在 macOS 上用 CGDisplayStream 采集、图块 + LZ4 无损编码，经真实 TLS 端到端测试并在本机实测；硬件 H.264/HEVC 尚未接入 |
+| 远程桌面（rf-plugin-desktop、rf-session、rf-codec 图块编码） | 观看端在所有平台可用（统一 UI 视频画面、画面内键鼠、多显示器切换）；被控端在 macOS 上用 CGDisplayStream 采集；编码按双方能力协商：都支持时用 VideoToolbox 硬件 H.264（macOS 观看端硬件解码），否则用图块 + LZ4 无损编码；经真实 TLS 端到端测试并在本机实测；其他平台的 H.264 解码、HEVC/AV1 与码率自适应尚未接入 |
 | P2P/Relay、传输、音频、Windows/Linux/Android/iOS 的采集与注入 | 尚未实现 |
 | 全平台产物 | 2026-11-22 在 Intel Mac（macOS 15.8.1）上用 `cargo xtask dist` 生成了全部六类产物，验证情况见下表 |
 
@@ -376,7 +376,7 @@ Android 和 iOS 的这些限制来自系统政策和公开资料，尚未在本�
 ### 5.3 编解码与质量
 
 - 局域网与桌面内容优先使用图块编码：画面切成 64×64 图块，只发送与对方已收到内容不同的图块，LZ4 无损压缩；拥塞时被拒绝的包中的图块自动留到下一帧，因此只降低帧率、不产生错误画面；静止画面不产生数据。
-- H.264 低延迟配置和软件回退构成通用兼容基线。
+- H.264 低延迟配置和软件回退构成通用兼容基线。当前实现：观看端在会话开始时告知可解码的格式（数据通道 `RFDCAP`），双方都支持 H.264 时被控端用 VideoToolbox 实时编码（无 B 帧、关键帧间隔 10 秒、按画面大小设定码率），以 Annex B 字节流发送；发送队列积压时暂停编码新画面而不丢弃已编码帧，发送失败或观看端解码出错（`RFDKEY`）时从关键帧重新开始。
 - HEVC/AV1 通过能力和硬件支持协商。
 - 支持长 GOP、按需 IDR、intra-refresh/LTR 和高质量静止细化帧。
 - 文字清晰度和色彩范围作为显式媒体能力协商。

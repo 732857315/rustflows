@@ -4,9 +4,12 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use rf_platform::{
-    BackendInfo, DisplayDesc, InputInjector, Permission, PermissionState, PlatformBackend,
-    PlatformError, ScreenFrame, ScreenRect, ScreenStream,
+    BackendInfo, DisplayDesc, EncodedVideo, InputInjector, Permission, PermissionState,
+    PlatformBackend, PlatformError, ScreenFrame, ScreenRect, ScreenStream, VideoDecoder,
+    VideoEncoder,
 };
+
+use crate::stream::{Capture, DecoderFactory, EncoderFactory, Media};
 
 use super::*;
 
@@ -131,6 +134,110 @@ fn shows(viewer: &Viewer, f: &ScreenFrame) -> bool {
     (b.width, b.height) == (f.width, f.height) && b.pixels == compact(f)
 }
 
+/// 被控端（带 `media`）与观看端（可选 H.264 解码器）经真实 TLS 建立会话。
+fn session(media: Media, decoder: Option<DecoderFactory>) -> (Agent, Viewer) {
+    let mut agent = Agent::new(AGENT).with_view(Box::new(move |link, displays| {
+        stream::start(link, displays, media.clone())
+    }));
+    let agent_id = Identity::generate().unwrap();
+    let viewer_id = Identity::generate().unwrap();
+    agent.start(&agent_id, None, 0);
+    let port = agent.listening().unwrap().port();
+    let link = rf_link::connect(&format!("127.0.0.1:{port}"), &viewer_id, None, None).unwrap();
+    (agent, Viewer::new(Arc::new(link), decoder))
+}
+
+fn mock_capture() -> Capture {
+    Arc::new(|display, _| Ok(Box::new(MockStream(Some(picture(display)))) as Box<dyn ScreenStream>))
+}
+
+/// 模拟的“H.264”：Annex B 中只有一个 NAL，内容为宽、高和紧凑像素；记录关键帧的次数。
+struct MockEncoder {
+    keyframes: Arc<Mutex<u32>>,
+    first: bool,
+}
+
+impl VideoEncoder for MockEncoder {
+    fn encode(
+        &mut self,
+        f: &ScreenFrame,
+        force: bool,
+    ) -> Result<Option<EncodedVideo>, PlatformError> {
+        let key = force || std::mem::take(&mut self.first);
+        if key {
+            *self.keyframes.lock().unwrap() += 1;
+        }
+        let mut data = vec![0, 0, 0, 1, if key { 0x65 } else { 0x41 }];
+        data.extend_from_slice(&f.width.to_be_bytes());
+        data.extend_from_slice(&f.height.to_be_bytes());
+        data.extend_from_slice(&compact(f));
+        Ok(Some(EncodedVideo {
+            keyframe: key,
+            data,
+        }))
+    }
+}
+
+struct MockDecoder;
+
+impl VideoDecoder for MockDecoder {
+    fn decode(&mut self, d: &[u8]) -> Result<Option<ScreenFrame>, PlatformError> {
+        let w = u32::from_be_bytes([d[5], d[6], d[7], d[8]]);
+        let h = u32::from_be_bytes([d[9], d[10], d[11], d[12]]);
+        Ok(Some(ScreenFrame {
+            width: w,
+            height: h,
+            stride: w as usize * 4,
+            data: d[13..].to_vec(),
+        }))
+    }
+}
+
+/// 双方都支持 H.264 时改用 H.264：画面一致，切换显示器时从关键帧开始。
+#[test]
+fn h264_is_negotiated_when_both_sides_support_it() {
+    let mock = Mock::default();
+    let keyframes: Arc<Mutex<u32>> = Arc::default();
+    let k = keyframes.clone();
+    let encoder: EncoderFactory = Arc::new(move |_, _, fps, rate| {
+        assert!(fps > 0 && rate >= 1_000_000);
+        Ok(Box::new(MockEncoder {
+            keyframes: k.clone(),
+            first: true,
+        }) as Box<dyn VideoEncoder>)
+    });
+    let decoder: DecoderFactory = Arc::new(|| Ok(Box::new(MockDecoder) as Box<dyn VideoDecoder>));
+    let media = Media {
+        capture: mock_capture(),
+        encoder: Some(encoder),
+        decoder: None,
+    };
+    let (mut agent, mut viewer) = session(media, Some(decoder));
+    assert!(pump(&mut agent, &mut viewer, &mock, |a, _| a
+        .conn
+        .as_ref()
+        .is_some_and(|c| c.prompt.is_some())));
+    agent.decide(true, &mock);
+    assert!(pump(&mut agent, &mut viewer, &mock, |_, v| v
+        .displays
+        .len()
+        == 2));
+    // 切换显示器以产生一帧新画面（此时对方已知道观看端支持 H.264）。
+    viewer.select_display(7);
+    let second = picture(7);
+    assert!(
+        pump(&mut agent, &mut viewer, &mock, |_, v| v.h264_frames > 0
+            && shows(v, &second)),
+        "没有通过 H.264 收到画面"
+    );
+    assert!(*keyframes.lock().unwrap() >= 1, "新画面应从关键帧开始");
+    viewer.disconnect();
+    assert!(pump(&mut agent, &mut viewer, &mock, |a, _| a
+        .conn
+        .is_none()));
+    agent.stop();
+}
+
 #[test]
 fn remote_desktop_end_to_end_over_tls() {
     let mock = Mock::default();
@@ -141,15 +248,12 @@ fn remote_desktop_end_to_end_over_tls() {
         log.lock().unwrap().push(display);
         Ok(Box::new(MockStream(Some(picture(display)))) as Box<dyn ScreenStream>)
     });
-    let mut agent = Agent::new(AGENT).with_view(Box::new(move |link, displays| {
-        stream::start(link, displays, capture.clone())
-    }));
-    let agent_id = Identity::generate().unwrap();
-    let viewer_id = Identity::generate().unwrap();
-    agent.start(&agent_id, None, 0);
-    let port = agent.listening().unwrap().port();
-    let link = rf_link::connect(&format!("127.0.0.1:{port}"), &viewer_id, None, None).unwrap();
-    let mut viewer = Viewer::new(Arc::new(link));
+    let media = Media {
+        capture,
+        encoder: None,
+        decoder: None,
+    };
+    let (mut agent, mut viewer) = session(media, None);
 
     // 1. 需要被控端同意；同意前看不到画面。
     assert!(pump(&mut agent, &mut viewer, &mock, |a, _| a
@@ -238,11 +342,12 @@ fn remote_desktop_end_to_end_over_tls() {
 #[test]
 fn page_offers_connect_by_ip_without_devices() {
     let dir = std::env::temp_dir().join(format!("rf-desktop-page-{}", std::process::id()));
-    let mut p = DesktopPlugin::new(
-        dir.clone(),
-        None,
-        Arc::new(|_, _| Err(PlatformError::Unsupported)),
-    );
+    let media = Media {
+        capture: Arc::new(|_, _| Err(PlatformError::Unsupported)),
+        encoder: None,
+        decoder: None,
+    };
+    let mut p = DesktopPlugin::new(dir.clone(), None, media);
     assert_eq!(p.pages()[0].id, PAGE);
     let v = p.view(PAGE);
     assert!(v.actions().contains(&CONNECT));
@@ -256,7 +361,7 @@ fn page_offers_connect_by_ip_without_devices() {
 fn live_agent_with_real_capture() {
     let port: u16 = std::env::var("RF_DESKTOP_LIVE_PORT").map_or(47812, |p| p.parse().unwrap());
     let mut agent = Agent::new(AGENT).with_view(Box::new(|link, displays| {
-        stream::start(link, displays, real_capture())
+        stream::start(link, displays, real_media())
     }));
     let id = Identity::generate().unwrap();
     agent.start(&id, None, port);
