@@ -4,17 +4,19 @@
 //! 非 macos 目标上编译为空库。
 //!
 //! 已实现：键鼠注入（CGEventPost）、全局键鼠捕获与拦截（CGEventTap）、光标定位与冻结、
-//! 屏幕采集（CGDisplayStream）、权限查询。硬件编解码尚未接入。
+//! 屏幕采集（CGDisplayStream）、H.264 硬件编解码（VideoToolbox）、权限查询。
 #![cfg(target_os = "macos")]
 
 mod ffi;
 mod input;
 mod keymap;
 mod screen;
+mod video;
 
 use rf_platform_api::{
     BackendCapabilities, BackendInfo, CaptureHandler, DisplayDesc, InputCapture, InputInjector,
-    Permission, PermissionState, PlatformError, ScreenRect, ScreenStream,
+    Permission, PermissionState, PlatformError, ScreenRect, ScreenStream, VideoDecoder,
+    VideoEncoder,
 };
 
 /// 后端名称。
@@ -29,6 +31,8 @@ pub const INFO: BackendInfo = BackendInfo {
     implemented: IMPLEMENTED,
     capabilities: BackendCapabilities {
         capture: true,
+        hardware_encode: true,
+        hardware_decode: true,
         inject_keyboard: true,
         inject_pointer: true,
         global_input_capture: true,
@@ -107,5 +111,21 @@ impl rf_platform_api::PlatformBackend for Backend {
         max_width: u32,
     ) -> Result<Box<dyn ScreenStream>, PlatformError> {
         Ok(Box::new(screen::start(display, max_width)?))
+    }
+
+    fn h264_encoder(
+        &self,
+        width: u32,
+        height: u32,
+        fps: u32,
+        bitrate: u32,
+    ) -> Result<Box<dyn VideoEncoder>, PlatformError> {
+        Ok(Box::new(video::VtEncoder::new(
+            width, height, fps, bitrate,
+        )?))
+    }
+
+    fn h264_decoder(&self) -> Result<Box<dyn VideoDecoder>, PlatformError> {
+        Ok(Box::new(video::VtDecoder::new()))
     }
 }

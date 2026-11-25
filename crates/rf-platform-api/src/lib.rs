@@ -162,6 +162,31 @@ pub trait ScreenStream: Send {
     fn latest(&mut self) -> Option<ScreenFrame>;
 }
 
+/// 一段 H.264 编码后的画面（Annex B 字节流：起始码分隔的 NAL 单元；关键帧前带 SPS/PPS）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EncodedVideo {
+    /// 是否为关键帧（可以从这里开始解码）。
+    pub keyframe: bool,
+    /// Annex B 字节流。
+    pub data: Vec<u8>,
+}
+
+/// 视频编码器。按顺序输入画面，输出编码结果（可能延迟或没有输出）。
+pub trait VideoEncoder: Send {
+    /// 编码一帧；`force_keyframe` 为 true 时输出关键帧。
+    fn encode(
+        &mut self,
+        frame: &ScreenFrame,
+        force_keyframe: bool,
+    ) -> Result<Option<EncodedVideo>, PlatformError>;
+}
+
+/// 视频解码器。输入 Annex B 字节流，输出 BGRA 画面（紧凑排列）。
+pub trait VideoDecoder: Send {
+    /// 解码；还没有可显示的画面（例如尚未收到关键帧）时返回 None。
+    fn decode(&mut self, annex_b: &[u8]) -> Result<Option<ScreenFrame>, PlatformError>;
+}
+
 /// 设备外形。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FormFactor {
@@ -221,6 +246,22 @@ pub trait PlatformBackend {
     /// 运行时识别到的设备。无法识别时返回 None，由上层按编译目标给出默认值。
     fn device_profile(&self) -> Option<DeviceProfile> {
         None
+    }
+
+    /// H.264 编码器（尺寸、帧率、平均码率 bit/s）。
+    fn h264_encoder(
+        &self,
+        _width: u32,
+        _height: u32,
+        _fps: u32,
+        _bitrate: u32,
+    ) -> Result<Box<dyn VideoEncoder>, PlatformError> {
+        Err(PlatformError::Unsupported)
+    }
+
+    /// H.264 解码器。
+    fn h264_decoder(&self) -> Result<Box<dyn VideoDecoder>, PlatformError> {
+        Err(PlatformError::Unsupported)
     }
 
     /// 开始采集显示器 `display` 的画面，宽度不超过 `max_width`（保持比例）。

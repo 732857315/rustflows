@@ -17,7 +17,11 @@ use rf_proto::msg::{CloseReason, control_message::Body as Control};
 use rf_proto::{Capability, CapabilitySet};
 use rf_session::{Screen, close_text, wire};
 
-use crate::stream::encode_select;
+use crate::stream::{
+    CAP_H264, CAP_TILES, DecoderFactory, decode_h264, encode_caps, encode_keyframe_request,
+    encode_select,
+};
+use rf_platform::VideoDecoder;
 
 /// 观看一台设备。
 pub(crate) struct Viewer {
@@ -25,6 +29,12 @@ pub(crate) struct Viewer {
     session: ControllerSession,
     start: Instant,
     decoder: TileDecoder,
+    h264_factory: Option<DecoderFactory>,
+    h264: Option<Box<dyn VideoDecoder>>,
+    /// 上次请求关键帧的时间（限制频率）。
+    key_requested: Option<Instant>,
+    /// 收到的 H.264 帧数。
+    pub(crate) h264_frames: u64,
     pub(crate) surface: VideoSurface,
     pub(crate) displays: Vec<Screen>,
     pub(crate) display: Option<u32>,
@@ -39,7 +49,7 @@ pub(crate) struct Viewer {
 }
 
 impl Viewer {
-    pub(crate) fn new(link: Arc<Link>) -> Self {
+    pub(crate) fn new(link: Arc<Link>, h264: Option<DecoderFactory>) -> Self {
         let session = ControllerSession::new(
             ControllerConfig {
                 requested: CapabilitySet::EMPTY
@@ -54,6 +64,10 @@ impl Viewer {
             session,
             start: Instant::now(),
             decoder: TileDecoder::new(),
+            h264_factory: h264,
+            h264: None,
+            key_requested: None,
+            h264_frames: 0,
             surface: VideoSurface::new(),
             displays: Vec::new(),
             display: None,
@@ -88,7 +102,15 @@ impl Viewer {
                     self.awaiting_consent = false;
                     self.granted = granted;
                     self.active = granted.contains(Capability::View);
-                    if !self.active {
+                    if self.active {
+                        // 告诉对方本机能解码的格式。
+                        let caps = if self.h264_factory.is_some() {
+                            CAP_TILES | CAP_H264
+                        } else {
+                            CAP_TILES
+                        };
+                        let _ = self.link.send(ChannelKind::Data, encode_caps(caps));
+                    } else {
                         self.closed = Some("对方没有允许查看屏幕".to_owned());
                     }
                 }
@@ -125,7 +147,10 @@ impl Viewer {
                 kind: ChannelKind::Video,
                 payload,
             } => {
-                if self.active && self.decoder.apply(&payload).is_ok() {
+                if !self.active {
+                } else if let Some((w, h, _, annex_b)) = decode_h264(&payload) {
+                    self.on_h264(w, h, annex_b);
+                } else if self.decoder.apply(&payload).is_ok() {
                     self.present();
                 }
             }
@@ -154,6 +179,47 @@ impl Viewer {
             }
         }
         self.pump();
+    }
+
+    /// H.264 画面：解码后整幅更新共享画面。解码器不可用时退回图块编码，解码出错时请求关键帧。
+    fn on_h264(&mut self, width: u32, height: u32, annex_b: &[u8]) {
+        if self.h264.is_none() {
+            match self.h264_factory.as_ref().map(|make| make()) {
+                Some(Ok(d)) => self.h264 = Some(d),
+                _ => {
+                    self.h264_factory = None;
+                    let _ = self.link.send(ChannelKind::Data, encode_caps(CAP_TILES));
+                    return;
+                }
+            }
+        }
+        let Some(dec) = &mut self.h264 else {
+            return;
+        };
+        match dec.decode(annex_b) {
+            Ok(Some(frame)) if (frame.width, frame.height) == (width, height) => {
+                self.h264_frames += 1;
+                let mut buf = self.surface.lock();
+                buf.width = frame.width;
+                buf.height = frame.height;
+                buf.pixels = frame.data;
+                buf.dirty = None;
+                buf.seq += 1;
+                drop(buf);
+                self.frames += 1;
+            }
+            Ok(_) => {}
+            Err(_) => {
+                self.h264 = None;
+                let due = self
+                    .key_requested
+                    .is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(1));
+                if due {
+                    self.key_requested = Some(Instant::now());
+                    let _ = self.link.send(ChannelKind::Data, encode_keyframe_request());
+                }
+            }
+        }
     }
 
     /// 把解码后的变化区域复制到共享画面。

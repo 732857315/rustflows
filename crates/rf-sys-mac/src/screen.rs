@@ -224,7 +224,9 @@ pub(crate) fn start(display: u32, max_width: u32) -> Result<MacScreenStream, Pla
         .ok_or_else(|| PlatformError::Failed(format!("显示器 {display} 不存在")))?;
     let (w, h) = (rect.size.width.max(1.0), rect.size.height.max(1.0));
     let scale = (f64::from(max_width.max(64)) / w).min(1.0);
-    let (out_w, out_h) = ((w * scale).round() as usize, (h * scale).round() as usize);
+    // 宽高取偶数：H.264 编码要求。
+    let even = |v: f64| ((v.round() as usize) & !1).max(2);
+    let (out_w, out_h) = (even(w * scale), even(h * scale));
 
     let shared = Arc::into_raw(Arc::new(Shared::default()));
     // 全局 block 的 isa：取符号地址不需要 unsafe。
