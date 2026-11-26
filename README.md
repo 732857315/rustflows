@@ -279,7 +279,8 @@ App 外壳只负责打包和调用库入口，不包含产品逻辑。外壳源�
 | 软件 KVM（rf-plugin-kvm、rf-sys-mac） | macOS 全局捕获与注入、多屏排列与吸附、按显示器注入已实现，经真实 TLS 与模拟平台的端到端测试；其他平台的捕获与注入尚未实现 |
 | SSH 终端（rf-plugin-terminal、rf-ssh、rf-terminal） | 桌面平台通过系统 OpenSSH 与 PTY 实现，已对真实 sshd 测试；移动端需要内置 SSH，尚未实现 |
 | 远程桌面（rf-plugin-desktop、rf-session、rf-codec 图块编码） | 观看端在所有平台可用（统一 UI 视频画面、画面内键鼠、多显示器切换）；被控端在 macOS 上用 CGDisplayStream 采集；编码按双方能力协商：都支持时用 VideoToolbox 硬件 H.264（macOS 观看端硬件解码），否则用图块 + LZ4 无损编码；经真实 TLS 端到端测试并在本机实测；其他平台的 H.264 解码、HEVC/AV1 与码率自适应尚未接入 |
-| P2P/Relay、传输、音频、Windows/Linux/Android/iOS 的采集与注入 | 尚未实现 |
+| 剪贴板与文件（rf-session、rf-transfer、rf-plugin-transfer） | 键鼠共享与远程桌面会话中双向同步文字剪贴板（只同步新复制，不回声）；拖入窗口的文件分块发送，逐块与整文件 SHA-256 校验，保存到对方的 下载/RustFlows，不覆盖已有文件；剪贴板与接收文件按本机开关授予；macOS 剪贴板已实现，经真实 TLS 端到端测试 |
+| P2P/Relay、音频、图片/文件剪贴板、Windows/Linux/Android/iOS 的采集、注入与剪贴板 | 尚未实现 |
 | 全平台产物 | 2026-11-22 在 Intel Mac（macOS 15.8.1）上用 `cargo xtask dist` 生成了全部六类产物，验证情况见下表 |
 
 | 产物 | 验证方式 | 是否在目标系统上运行过 |

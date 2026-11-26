@@ -2178,6 +2178,7 @@ name = "rf-plugin-transfer"
 version = "0.0.0"
 dependencies = [
  "rf-plugin",
+ "rf-session",
 ]
 
 [[package]]
@@ -2216,6 +2217,8 @@ dependencies = [
  "rf-link",
  "rf-platform",
  "rf-proto",
+ "rf-transfer",
+ "sha2",
 ]
 
 [[package]]

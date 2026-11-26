@@ -148,6 +148,9 @@ pub trait Plugin {
     /// 页面中视频画面上的输入。
     fn video_input(&mut self, _page: PageId, _input: VideoInput) {}
 
+    /// 文件被拖放到窗口中，当前页面属于本插件。
+    fn files_dropped(&mut self, _page: PageId, _paths: Vec<std::path::PathBuf>) {}
+
     /// 是否需要用户立即处理（例如同意请求）。返回 true 时界面切换到本插件的第一个页面。
     /// 应只在新情况出现时返回一次 true。
     fn wants_attention(&mut self) -> bool {
@@ -577,6 +580,12 @@ impl UiHost for Host {
     fn video_input(&mut self, page: PageId, input: VideoInput) {
         if let Some(p) = self.owner(page) {
             p.video_input(page, input);
+        }
+    }
+
+    fn files_dropped(&mut self, page: PageId, paths: Vec<std::path::PathBuf>) {
+        if let Some(p) = self.owner(page) {
+            p.files_dropped(page, paths);
         }
     }
 

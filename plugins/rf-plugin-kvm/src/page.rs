@@ -20,6 +20,7 @@ pub(crate) const TOGGLE_SHARE: ActionId = ActionId("kvm-share");
 pub(crate) const TOGGLE_AUTO: ActionId = ActionId("kvm-auto-accept");
 /// 设置：用账号识别我的设备。
 pub(crate) const TOGGLE_ACCOUNT: ActionId = ActionId("kvm-account");
+
 /// 设置：令牌输入框。
 pub(crate) const TOKEN: FieldId = FieldId("kvm-token");
 /// 设置：用令牌登录 GitHub / Gitee。
@@ -121,6 +122,65 @@ impl KvmPlugin {
         if let Some(m) = &self.agent.message {
             view = view.notice(Tone::Neutral, m.clone(), "", None, vec![]);
         }
+        if let Some(rx) = self.agent.conn.as_ref().and_then(|c| c.files.as_ref()) {
+            for (name, got, total) in rx.progress() {
+                let pct = (got * 100).checked_div(total).unwrap_or(100);
+                view = view.summary(
+                    Badge::new("接收中", Tone::Accent),
+                    format!("{name} · {pct}%"),
+                );
+            }
+        }
+        if let Some(last) = self.received.last() {
+            let name = last
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let more = if self.received.len() > 1 {
+                format!(" 等 {} 个文件", self.received.len())
+            } else {
+                String::new()
+            };
+            view = view.summary(
+                Badge::new("已收到", Tone::Positive),
+                format!("{name}{more} · 保存在 下载/RustFlows"),
+            );
+        }
+        view
+    }
+
+    /// 连接中发给对方的文件（最近 3 个）与提示。
+    fn transfers(&self, mut view: View) -> View {
+        let Some(core) = &self.core else {
+            return view;
+        };
+        let Ok(c) = core.lock() else {
+            return view;
+        };
+        if c.can_send_files() {
+            view = view.text("把文件拖到窗口中即可发送给对方；两台电脑之间可以直接复制粘贴。");
+        }
+        let items: Vec<_> = c.outbox.items.iter().rev().take(3).collect();
+        for o in items.into_iter().rev() {
+            let (badge, text) = match (&o.result, o.error().as_ref()) {
+                (Some(Ok(saved)), _) => (
+                    Badge::new("已发送", Tone::Positive),
+                    format!("{} → {saved}", o.name),
+                ),
+                (Some(Err(e)), _) | (None, Some(e)) => (
+                    Badge::new("发送失败", Tone::Negative),
+                    format!("{}：{e}", o.name),
+                ),
+                (None, None) => {
+                    let pct = (o.sent() * 100).checked_div(o.size).unwrap_or(100);
+                    (
+                        Badge::new("发送中", Tone::Accent),
+                        format!("{} · {pct}%", o.name),
+                    )
+                }
+            };
+            view = view.summary(badge, text);
+        }
         view
     }
 
@@ -161,6 +221,7 @@ impl KvmPlugin {
                     None,
                     vec![("断开".to_owned(), DISCONNECT, false)],
                 );
+                view = self.transfers(view);
                 match arrangement {
                     Some(a) => {
                         view = view
@@ -327,7 +388,7 @@ impl KvmPlugin {
         let mut view = View::new();
         if can_share() {
             view = view.toggle(
-                "允许其他设备连接这台电脑",
+                "允许其他设备用键鼠控制这台电脑",
                 "你的设备直接连接；其他设备需要你在这里同意",
                 sharing,
                 TOGGLE_SHARE,

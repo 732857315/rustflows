@@ -108,6 +108,8 @@ struct KvmPlugin {
     mismatch: Option<String>,
     core: Option<Arc<Mutex<ControllerCore>>>,
     capture: Option<Box<dyn InputCapture>>,
+    /// 本机收到的文件（最新的在后）。
+    received: Vec<PathBuf>,
     ctl_message: Option<String>,
     /// 账号中的本人设备（同一 GitHub/Gitee 账号）。
     personal: Option<Personal>,
@@ -128,7 +130,11 @@ pub(crate) const DEFAULT_PORT: u16 = 47801;
 
 /// 键鼠共享服务：只授予键鼠。
 const AGENT: AgentOptions = AgentOptions {
-    grantable: CapabilitySet::EMPTY.with(Capability::Input),
+    grantable: CapabilitySet::EMPTY
+        .with(Capability::Input)
+        .with(Capability::ClipboardIn)
+        .with(Capability::ClipboardOut)
+        .with(Capability::FileIn),
     required: Capability::Input,
     thread_name: "rf-kvm-listen",
 };
@@ -152,7 +158,10 @@ pub fn plugin(data_dir: PathBuf, personal: Option<Personal>) -> Box<dyn Plugin> 
         identity: None,
         identity_error: None,
         waker: None,
-        agent: Agent::new(AGENT),
+        agent: Agent::new(AGENT).with_transfers(
+            rf_session::prefs_path(&data_dir),
+            rf_session::downloads_dir(&data_dir),
+        ),
         addr: String::new(),
         displays_polled: 0,
         connecting: None,
@@ -162,6 +171,7 @@ pub fn plugin(data_dir: PathBuf, personal: Option<Personal>) -> Box<dyn Plugin> 
         mismatch: None,
         core: None,
         capture: None,
+        received: Vec::new(),
         ctl_message: None,
     })
 }
@@ -445,7 +455,7 @@ impl KvmPlugin {
             while let Some(event) = c.link().try_recv() {
                 c.on_link(event, &p);
             }
-            c.tick();
+            c.tick(&p);
             if now_ms.saturating_sub(self.displays_polled) >= DISPLAY_POLL_MS {
                 self.displays_polled = now_ms;
                 c.set_local(local_screens(&p));
@@ -548,6 +558,9 @@ impl Plugin for KvmPlugin {
             p.sync_if_stale(ACCOUNT_SYNC);
         }
         self.agent.tick(&platform());
+        if let Some(rx) = self.agent.conn.as_mut().and_then(|c| c.files.as_mut()) {
+            self.received.append(&mut rx.saved);
+        }
         if let Some(p) = &self.personal {
             accept_own_device(&mut self.agent, p, &platform());
         }
@@ -587,6 +600,21 @@ impl Plugin for KvmPlugin {
             && let Err(e) = save_layout(&layout_path(&self.data_dir, peer), offset)
         {
             self.ctl_message = Some(format!("无法保存屏幕排列：{e}"));
+        }
+    }
+
+    fn files_dropped(&mut self, _page: PageId, paths: Vec<PathBuf>) {
+        let Some(core) = self.core.clone() else {
+            self.ctl_message = Some("连接到对方后，把文件拖到窗口中即可发送".to_owned());
+            return;
+        };
+        let Ok(mut c) = core.lock() else {
+            return;
+        };
+        for p in paths {
+            if let Err(e) = c.send_file(&p) {
+                self.ctl_message = Some(format!("无法发送 {}：{e}", p.display()));
+            }
         }
     }
 
@@ -710,6 +738,7 @@ mod tests {
         injected: Arc<Mutex<Vec<Injected>>>,
         frozen: Arc<Mutex<bool>>,
         warps: Arc<Mutex<Vec<(f64, f64)>>>,
+        board: Arc<Mutex<(u64, String)>>,
     }
 
     struct MockInjector(Arc<Mutex<Vec<Injected>>>);
@@ -770,6 +799,18 @@ mod tests {
             *self.frozen.lock().unwrap() = frozen;
             Ok(())
         }
+        fn clipboard_change_count(&self) -> Option<u64> {
+            Some(self.board.lock().unwrap().0)
+        }
+        fn clipboard_text(&self) -> Option<String> {
+            Some(self.board.lock().unwrap().1.clone())
+        }
+        fn set_clipboard_text(&self, text: &str) -> Result<(), PlatformError> {
+            let mut b = self.board.lock().unwrap();
+            b.0 += 1;
+            b.1 = text.to_owned();
+            Ok(())
+        }
     }
 
     fn pump(
@@ -784,7 +825,7 @@ mod tests {
             while let Some(ev) = core.link().try_recv() {
                 core.on_link(ev, mock);
             }
-            core.tick();
+            core.tick(mock);
             if done(agent, core) {
                 return true;
             }
@@ -903,6 +944,68 @@ mod tests {
         assert!(!accept_own_device(&mut agent, &a, &mock));
         agent.stop();
         let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// 键鼠共享时两台电脑之间可以直接复制粘贴（两端各自的剪贴板）。
+    #[test]
+    fn clipboard_is_shared_while_sharing_keyboard_and_mouse() {
+        let dir = std::env::temp_dir().join(format!("rf-kvm-clip-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (am, cm) = (Mock::default(), Mock::default());
+        let mut agent =
+            Agent::new(AGENT).with_transfers(rf_session::prefs_path(&dir), dir.join("received"));
+        let agent_id = Identity::generate().unwrap();
+        let ctl_id = Identity::generate().unwrap();
+        agent.start(&agent_id, None, 0);
+        let port = agent.listening().unwrap().port();
+        let link = rf_link::connect(&format!("127.0.0.1:{port}"), &ctl_id, None, None).unwrap();
+        let mut core = ControllerCore::new(
+            Arc::new(link),
+            local_screens(&cm),
+            ctl_id.fingerprint(),
+            None,
+        )
+        .unwrap();
+        let step = |agent: &mut Agent, core: &mut ControllerCore| {
+            agent.tick(&am);
+            while let Some(ev) = core.link().try_recv() {
+                core.on_link(ev, &cm);
+            }
+            core.tick(&cm);
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        let wait = |agent: &mut Agent,
+                    core: &mut ControllerCore,
+                    f: &dyn Fn(&Agent, &ControllerCore) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                step(agent, core);
+                if f(agent, core) {
+                    return true;
+                }
+            }
+            false
+        };
+        assert!(wait(&mut agent, &mut core, &|a, _| a
+            .conn
+            .as_ref()
+            .is_some_and(|c| c.prompt.is_some())));
+        agent.decide(true, &am);
+        assert!(wait(&mut agent, &mut core, &|_, c| c.active
+            && c.can_send_files()));
+        cm.set_clipboard_text("在控制端复制").unwrap();
+        assert!(wait(&mut agent, &mut core, &|_, _| am
+            .clipboard_text()
+            .as_deref()
+            == Some("在控制端复制")));
+        am.set_clipboard_text("在被控端复制").unwrap();
+        assert!(wait(&mut agent, &mut core, &|_, _| cm
+            .clipboard_text()
+            .as_deref()
+            == Some("在被控端复制")));
+        core.disconnect(&cm);
+        agent.stop();
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// 被控端与控制端经真实的 TLS 连接通信，平台层为模拟对象。

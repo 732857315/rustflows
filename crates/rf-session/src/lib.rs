@@ -3,16 +3,25 @@
 //! - [`Agent`]：被控端监听、同意（含验证码）与会话，按服务配置授予能力，注入输入并推送画面；
 //! - [`connect_in_background`]：控制端连接，首次核对验证码，已知设备按公钥指纹核对；
 //! - [`KnownPeers`] / [`AllowedControllers`]：记住的设备；
-//! - [`Screen`] 与显示器列表消息：会话激活后被控端告知自己的全部显示器。
+//! - [`Screen`] 与显示器列表消息：会话激活后被控端告知自己的全部显示器；
+//! - [`ClipboardSync`]、[`Outbox`]、[`FileReceiver`]：会话中的剪贴板同步与文件传输。
 
 mod agent;
+mod clipboard;
 mod connect;
+mod files;
+mod prefs;
 mod screen;
 mod trust;
 pub mod wire;
 
 pub use agent::{Agent, AgentConn, AgentOptions, ViewStarter, ViewStream};
+pub use clipboard::{ClipboardSync, MAX_CLIPBOARD_BYTES, is_clipboard_message};
 pub use connect::{Connecting, connect_in_background, normalize_addr};
+pub use files::{
+    CHUNK, FileReceiver, MAX_FILE_BYTES, Outbox, Outgoing, downloads_dir, is_file_ack,
+};
+pub use prefs::{Prefs, prefs_path};
 pub use screen::{Screen, local_screens};
 pub use trust::{AllowedControllers, KnownPeers, host_of};
 

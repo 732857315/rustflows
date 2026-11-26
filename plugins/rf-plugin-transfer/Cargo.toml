@@ -8,6 +8,7 @@ publish.workspace = true
 
 [dependencies]
 rf-plugin.workspace = true
+rf-session.workspace = true
 
 [lints]
 workspace = true
