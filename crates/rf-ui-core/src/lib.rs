@@ -759,6 +759,9 @@ pub trait UiHost {
     fn arrange_drop(&mut self, _page: PageId, _group: u32) {}
     /// 页面中视频画面上的输入。
     fn video_input(&mut self, _page: PageId, _input: VideoInput) {}
+
+    /// 文件被拖放到窗口中（当前页面）。
+    fn files_dropped(&mut self, _page: PageId, _paths: Vec<std::path::PathBuf>) {}
     /// 需要用户立即处理的页面（例如有设备请求控制本机）。界面会切换到该页面并请求关注。
     fn attention(&mut self) -> Option<PageId> {
         None

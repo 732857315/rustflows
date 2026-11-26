@@ -12,10 +12,13 @@ use rf_codec::tiles::TileDecoder;
 use rf_core::{ControllerConfig, ControllerOutput, ControllerSession};
 use rf_input::{DisplayId, HidUsage, InputEvent, MouseButton};
 use rf_link::{ChannelKind, Link, LinkEvent};
+use rf_platform::PlatformBackend;
 use rf_plugin::{VideoInput, VideoSurface};
 use rf_proto::msg::{CloseReason, control_message::Body as Control};
 use rf_proto::{Capability, CapabilitySet};
-use rf_session::{Screen, close_text, wire};
+use rf_session::{
+    ClipboardSync, Outbox, Screen, close_text, is_clipboard_message, is_file_ack, wire,
+};
 
 use crate::stream::{
     CAP_H264, CAP_TILES, DecoderFactory, decode_h264, encode_caps, encode_keyframe_request,
@@ -46,6 +49,9 @@ pub(crate) struct Viewer {
     keys: BTreeSet<u16>,
     buttons: u8,
     pub(crate) frames: u64,
+    clipboard: Option<ClipboardSync>,
+    /// 发给对方的文件。
+    pub(crate) outbox: Outbox,
 }
 
 impl Viewer {
@@ -54,7 +60,10 @@ impl Viewer {
             ControllerConfig {
                 requested: CapabilitySet::EMPTY
                     .with(Capability::View)
-                    .with(Capability::Input),
+                    .with(Capability::Input)
+                    .with(Capability::ClipboardIn)
+                    .with(Capability::ClipboardOut)
+                    .with(Capability::FileIn),
                 ..ControllerConfig::default()
             },
             0,
@@ -79,6 +88,8 @@ impl Viewer {
             keys: BTreeSet::new(),
             buttons: 0,
             frames: 0,
+            clipboard: None,
+            outbox: Outbox::default(),
         };
         v.pump();
         v
@@ -128,7 +139,7 @@ impl Viewer {
     }
 
     /// 处理连接上的事件。
-    pub(crate) fn on_link(&mut self, event: LinkEvent) {
+    pub(crate) fn on_link(&mut self, event: LinkEvent, platform: &dyn PlatformBackend) {
         let now = self.now();
         match event {
             LinkEvent::Frame {
@@ -153,6 +164,22 @@ impl Viewer {
                 } else if self.decoder.apply(&payload).is_ok() {
                     self.present();
                 }
+            }
+            LinkEvent::Frame {
+                kind: ChannelKind::Data,
+                payload,
+            } if is_clipboard_message(&payload) => {
+                if self.granted.contains(Capability::ClipboardOut)
+                    && let Some(c) = &mut self.clipboard
+                {
+                    c.apply(platform, &payload);
+                }
+            }
+            LinkEvent::Frame {
+                kind: ChannelKind::Data,
+                payload,
+            } if is_file_ack(&payload) => {
+                self.outbox.on_ack(&payload);
             }
             LinkEvent::Frame {
                 kind: ChannelKind::Data,
@@ -259,11 +286,40 @@ impl Viewer {
         self.frames += 1;
     }
 
-    /// 心跳与超时。
-    pub(crate) fn tick(&mut self) {
+    /// 心跳与超时；同步本机剪贴板。
+    pub(crate) fn tick(&mut self, platform: &dyn PlatformBackend) {
         let now = self.now();
         self.session.handle_timeout(now);
         self.pump();
+        if !self.active {
+            return;
+        }
+        let clip = self.granted.contains(Capability::ClipboardIn)
+            || self.granted.contains(Capability::ClipboardOut);
+        if clip && self.clipboard.is_none() {
+            self.clipboard = ClipboardSync::new(platform);
+        }
+        if self.granted.contains(Capability::ClipboardIn)
+            && let Some(c) = &mut self.clipboard
+            && let Some(msg) = c.poll(platform)
+        {
+            let _ = self.link.send(ChannelKind::Data, msg);
+        }
+    }
+
+    /// 对方是否允许接收文件。
+    pub(crate) fn can_send_files(&self) -> bool {
+        self.active && self.granted.contains(Capability::FileIn)
+    }
+
+    /// 把文件发给对方。
+    pub(crate) fn send_file(&mut self, path: &std::path::Path) -> Result<(), String> {
+        if !self.can_send_files() {
+            return Err("对方没有允许接收文件".to_owned());
+        }
+        self.outbox
+            .send(self.link.clone(), path)
+            .map_err(|e| e.to_string())
     }
 
     /// 切换到对方的另一块显示器。

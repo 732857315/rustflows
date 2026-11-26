@@ -21,7 +21,9 @@ use rf_plugin::ArrangeView;
 use rf_proto::msg::{CloseReason, control_message::Body as Control};
 use rf_proto::{Capability, CapabilitySet};
 
-use rf_session::{Screen, close_text, wire};
+use rf_session::{
+    ClipboardSync, Outbox, Screen, close_text, is_clipboard_message, is_file_ack, wire,
+};
 
 use crate::layout::Arrangement;
 
@@ -103,6 +105,11 @@ pub(crate) struct ControllerCore {
     pub(crate) layout_error: Option<String>,
     /// 承载断开的原因，用于提示。
     lost: Option<String>,
+    /// 对方授予的能力。
+    pub(crate) granted: CapabilitySet,
+    clipboard: Option<ClipboardSync>,
+    /// 发给对方的文件。
+    pub(crate) outbox: Outbox,
 }
 
 impl ControllerCore {
@@ -120,7 +127,11 @@ impl ControllerCore {
         let engine = build_engine(local_dev, remote_dev, &local, &[])?;
         let session = ControllerSession::new(
             ControllerConfig {
-                requested: CapabilitySet::EMPTY.with(Capability::Input),
+                requested: CapabilitySet::EMPTY
+                    .with(Capability::Input)
+                    .with(Capability::ClipboardIn)
+                    .with(Capability::ClipboardOut)
+                    .with(Capability::FileIn),
                 ..ControllerConfig::default()
             },
             0,
@@ -143,6 +154,9 @@ impl ControllerCore {
             forwarded: 0,
             layout_error: None,
             lost: None,
+            granted: CapabilitySet::EMPTY,
+            clipboard: None,
+            outbox: Outbox::default(),
         };
         core.pump();
         Some(core)
@@ -165,6 +179,7 @@ impl ControllerCore {
                 ControllerOutput::AwaitingConsent => self.awaiting_consent = true,
                 ControllerOutput::Activated { granted, .. } => {
                     self.awaiting_consent = false;
+                    self.granted = granted;
                     self.active = granted.contains(Capability::Input);
                     if !self.active {
                         self.closed = Some("对方没有授予键鼠控制权限".to_owned());
@@ -277,6 +292,22 @@ impl ControllerCore {
             LinkEvent::Frame {
                 kind: ChannelKind::Data,
                 payload,
+            } if is_clipboard_message(&payload) => {
+                if self.granted.contains(Capability::ClipboardOut)
+                    && let Some(c) = &mut self.clipboard
+                {
+                    c.apply(platform, &payload);
+                }
+            }
+            LinkEvent::Frame {
+                kind: ChannelKind::Data,
+                payload,
+            } if is_file_ack(&payload) => {
+                self.outbox.on_ack(&payload);
+            }
+            LinkEvent::Frame {
+                kind: ChannelKind::Data,
+                payload,
             } => {
                 if let Some(remote) = wire::decode_displays(&payload)
                     && self.arrangement.as_ref().is_none_or(|a| a.remote != remote)
@@ -298,11 +329,40 @@ impl ControllerCore {
         self.pump();
     }
 
-    /// 定期驱动：心跳与超时。
-    pub(crate) fn tick(&mut self) {
+    /// 定期驱动：心跳与超时；同步本机剪贴板。
+    pub(crate) fn tick(&mut self, platform: &dyn PlatformBackend) {
         let now = self.now();
         self.session.handle_timeout(now);
         self.pump();
+        if !self.active {
+            return;
+        }
+        let clip = self.granted.contains(Capability::ClipboardIn)
+            || self.granted.contains(Capability::ClipboardOut);
+        if clip && self.clipboard.is_none() {
+            self.clipboard = ClipboardSync::new(platform);
+        }
+        if self.granted.contains(Capability::ClipboardIn)
+            && let Some(c) = &mut self.clipboard
+            && let Some(msg) = c.poll(platform)
+        {
+            let _ = self.link.send(ChannelKind::Data, msg);
+        }
+    }
+
+    /// 对方是否允许接收文件。
+    pub(crate) fn can_send_files(&self) -> bool {
+        self.active && self.granted.contains(Capability::FileIn)
+    }
+
+    /// 把文件发给对方。
+    pub(crate) fn send_file(&mut self, path: &std::path::Path) -> Result<(), String> {
+        if !self.can_send_files() {
+            return Err("对方没有允许接收文件".to_owned());
+        }
+        self.outbox
+            .send(self.link.clone(), path)
+            .map_err(|e| e.to_string())
     }
 
     fn on_local(&self, x: f64, y: f64) -> bool {

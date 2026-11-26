@@ -122,7 +122,7 @@ pub fn host() -> Result<Host, HostError> {
     }
     #[cfg(feature = "plugin-transfer")]
     {
-        builder = builder.plugin(rf_plugin_transfer::plugin());
+        builder = builder.plugin(rf_plugin_transfer::plugin(data_dir()));
     }
     #[cfg(feature = "plugin-audio")]
     {

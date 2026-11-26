@@ -248,6 +248,21 @@ pub trait PlatformBackend {
         None
     }
 
+    /// 剪贴板变化计数：每次剪贴板内容改变都会增加，用于低开销地检测变化。不支持时为 None。
+    fn clipboard_change_count(&self) -> Option<u64> {
+        None
+    }
+
+    /// 剪贴板中的文字。
+    fn clipboard_text(&self) -> Option<String> {
+        None
+    }
+
+    /// 把文字放入剪贴板。
+    fn set_clipboard_text(&self, _text: &str) -> Result<(), PlatformError> {
+        Err(PlatformError::Unsupported)
+    }
+
     /// H.264 编码器（尺寸、帧率、平均码率 bit/s）。
     fn h264_encoder(
         &self,

@@ -7,6 +7,7 @@
 //! 屏幕采集（CGDisplayStream）、H.264 硬件编解码（VideoToolbox）、权限查询。
 #![cfg(target_os = "macos")]
 
+mod clipboard;
 mod ffi;
 mod input;
 mod keymap;
@@ -111,6 +112,18 @@ impl rf_platform_api::PlatformBackend for Backend {
         max_width: u32,
     ) -> Result<Box<dyn ScreenStream>, PlatformError> {
         Ok(Box::new(screen::start(display, max_width)?))
+    }
+
+    fn clipboard_change_count(&self) -> Option<u64> {
+        clipboard::change_count()
+    }
+
+    fn clipboard_text(&self) -> Option<String> {
+        clipboard::text()
+    }
+
+    fn set_clipboard_text(&self, text: &str) -> Result<(), PlatformError> {
+        clipboard::set_text(text)
     }
 
     fn h264_encoder(

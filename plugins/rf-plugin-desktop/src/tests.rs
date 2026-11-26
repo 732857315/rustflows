@@ -24,6 +24,8 @@ enum Injected {
 #[derive(Clone, Default)]
 struct Mock {
     injected: Arc<Mutex<Vec<Injected>>>,
+    /// 剪贴板：变化计数与文字。
+    board: Arc<Mutex<(u64, String)>>,
 }
 
 struct MockInjector(Arc<Mutex<Vec<Injected>>>);
@@ -73,6 +75,18 @@ impl PlatformBackend for Mock {
     fn input_injector(&self) -> Result<Box<dyn InputInjector>, PlatformError> {
         Ok(Box::new(MockInjector(self.injected.clone())))
     }
+    fn clipboard_change_count(&self) -> Option<u64> {
+        Some(self.board.lock().unwrap().0)
+    }
+    fn clipboard_text(&self) -> Option<String> {
+        Some(self.board.lock().unwrap().1.clone())
+    }
+    fn set_clipboard_text(&self, text: &str) -> Result<(), PlatformError> {
+        let mut b = self.board.lock().unwrap();
+        b.0 += 1;
+        b.1 = text.to_owned();
+        Ok(())
+    }
 }
 
 /// 模拟画面：显示器 1 为 100×80，显示器 7 为 80×60，每行带 16 字节填充。
@@ -118,9 +132,9 @@ fn pump(
     while Instant::now() < deadline {
         agent.tick(mock);
         while let Some(ev) = viewer.link().try_recv() {
-            viewer.on_link(ev);
+            viewer.on_link(ev, mock);
         }
-        viewer.tick();
+        viewer.tick(mock);
         if done(agent, viewer) {
             return true;
         }
@@ -379,4 +393,129 @@ fn live_agent_with_real_capture() {
         std::thread::sleep(Duration::from_millis(10));
     }
     agent.stop();
+}
+
+/// 被控端与观看端各用自己的模拟平台（各自的剪贴板）。
+fn pump2(
+    agent: &mut Agent,
+    agent_mock: &Mock,
+    viewer: &mut Viewer,
+    viewer_mock: &Mock,
+    done: impl Fn(&Agent, &Viewer) -> bool,
+) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        agent.tick(agent_mock);
+        while let Some(ev) = viewer.link().try_recv() {
+            viewer.on_link(ev, viewer_mock);
+        }
+        viewer.tick(viewer_mock);
+        if done(agent, viewer) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    false
+}
+
+fn transfer_session(dir: &std::path::Path, prefs: rf_session::Prefs) -> (Agent, Viewer) {
+    let prefs_path = rf_session::prefs_path(dir);
+    prefs.save(&prefs_path).unwrap();
+    let media = Media {
+        capture: mock_capture(),
+        encoder: None,
+        decoder: None,
+    };
+    let mut agent = Agent::new(AGENT)
+        .with_view(Box::new(move |link, displays| {
+            stream::start(link, displays, media.clone())
+        }))
+        .with_transfers(prefs_path, dir.join("received"));
+    let agent_id = Identity::generate().unwrap();
+    let viewer_id = Identity::generate().unwrap();
+    agent.start(&agent_id, None, 0);
+    let port = agent.listening().unwrap().port();
+    let link = rf_link::connect(&format!("127.0.0.1:{port}"), &viewer_id, None, None).unwrap();
+    (agent, Viewer::new(Arc::new(link), None))
+}
+
+/// 会话中两端的剪贴板互通，拖入的文件保存到对方的接收目录。
+#[test]
+fn clipboard_and_files_flow_during_a_session() {
+    let dir = std::env::temp_dir().join(format!("rf-desktop-xfer-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let (am, vm) = (Mock::default(), Mock::default());
+    am.set_clipboard_text("连接前 A").unwrap();
+    let (mut agent, mut viewer) = transfer_session(&dir, rf_session::Prefs::default());
+    assert!(pump2(&mut agent, &am, &mut viewer, &vm, |a, _| a
+        .conn
+        .as_ref()
+        .is_some_and(|c| c.prompt.is_some())));
+    agent.decide(true, &am);
+    assert!(pump2(&mut agent, &am, &mut viewer, &vm, |_, v| v.can_send_files()));
+
+    // 观看端复制 → 被控端可以粘贴。
+    vm.set_clipboard_text("来自观看端").unwrap();
+    assert!(
+        pump2(&mut agent, &am, &mut viewer, &vm, |_, _| am
+            .clipboard_text()
+            .as_deref()
+            == Some("来自观看端")),
+        "被控端没有收到剪贴板"
+    );
+    // 被控端复制 → 观看端可以粘贴。
+    am.set_clipboard_text("来自被控端").unwrap();
+    assert!(
+        pump2(&mut agent, &am, &mut viewer, &vm, |_, _| vm
+            .clipboard_text()
+            .as_deref()
+            == Some("来自被控端")),
+        "观看端没有收到剪贴板"
+    );
+
+    // 拖入文件：对方收到并保存，回执带回保存的文件名。
+    let file = dir.join("照片.dat");
+    let data: Vec<u8> = (0..(rf_session::CHUNK as usize + 999))
+        .map(|i| (i * 13) as u8)
+        .collect();
+    std::fs::write(&file, &data).unwrap();
+    viewer.send_file(&file).unwrap();
+    assert!(
+        pump2(&mut agent, &am, &mut viewer, &vm, |_, v| v.outbox.items[0]
+            .result
+            .is_some()),
+        "没有收到回执"
+    );
+    assert_eq!(
+        viewer.outbox.items[0].result,
+        Some(Ok("照片.dat".to_owned()))
+    );
+    assert_eq!(
+        std::fs::read(dir.join("received").join("照片.dat")).unwrap(),
+        data
+    );
+    viewer.disconnect();
+    assert!(pump2(&mut agent, &am, &mut viewer, &vm, |a, _| a
+        .conn
+        .is_none()));
+    agent.stop();
+
+    // 被控端关闭剪贴板与接收文件后，这两项不再授予。
+    let off = rf_session::Prefs {
+        clipboard: false,
+        receive_files: false,
+    };
+    let (mut agent, mut viewer) = transfer_session(&dir, off);
+    assert!(pump2(&mut agent, &am, &mut viewer, &vm, |a, _| a
+        .conn
+        .as_ref()
+        .is_some_and(|c| c.prompt.is_some())));
+    agent.decide(true, &am);
+    assert!(pump2(&mut agent, &am, &mut viewer, &vm, |_, v| v.active));
+    assert!(!viewer.can_send_files());
+    assert!(!viewer.granted.contains(Capability::ClipboardIn));
+    viewer.disconnect();
+    agent.stop();
+    let _ = std::fs::remove_dir_all(dir);
 }

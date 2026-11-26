@@ -848,6 +848,12 @@ impl ApplicationHandler<Wake> for App {
                 self.scroll_by(dy);
             }
             WindowEvent::Touch(t) => self.touch(t),
+            WindowEvent::DroppedFile(path) => {
+                if let Some(page) = self.state.current().map(|p| p.id) {
+                    self.host.files_dropped(page, vec![path]);
+                    self.request_redraw();
+                }
+            }
             WindowEvent::ModifiersChanged(m) => self.modifiers = m.state(),
             WindowEvent::KeyboardInput { event, .. } => self.keyboard(&event),
             WindowEvent::Ime(Ime::Commit(text)) => self.ime_commit(&text),

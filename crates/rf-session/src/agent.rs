@@ -21,7 +21,10 @@ use rf_platform::{InputInjector, Os, PlatformBackend};
 use rf_proto::msg::CloseReason;
 use rf_proto::{Capability, CapabilitySet};
 
+use crate::clipboard::{ClipboardSync, is_clipboard_message};
 use crate::close_text;
+use crate::files::FileReceiver;
+use crate::prefs::Prefs;
 use crate::screen::{Screen, local_screens};
 use crate::wire;
 
@@ -88,6 +91,10 @@ pub struct AgentConn {
     /// 本机全部显示器。
     displays: Vec<Screen>,
     displays_polled: Instant,
+    /// 剪贴板同步（授予剪贴板能力时）。
+    clipboard: Option<ClipboardSync>,
+    /// 接收文件（授予文件能力时）。
+    pub files: Option<FileReceiver>,
 }
 
 impl std::fmt::Debug for AgentConn {
@@ -125,6 +132,9 @@ impl AgentConn {
 pub struct Agent {
     options: AgentOptions,
     view_starter: Option<ViewStarter>,
+    /// 偏好文件与接收文件的目录。
+    prefs_path: Option<std::path::PathBuf>,
+    files_dir: Option<std::path::PathBuf>,
     listener: Option<ListenerHandle>,
     incoming: Option<Receiver<Link>>,
     /// 当前连接。
@@ -152,6 +162,8 @@ impl Agent {
         Self {
             options,
             view_starter: None,
+            prefs_path: None,
+            files_dir: None,
             listener: None,
             incoming: None,
             conn: None,
@@ -166,6 +178,18 @@ impl Agent {
     #[must_use]
     pub fn with_view(mut self, starter: ViewStarter) -> Self {
         self.view_starter = Some(starter);
+        self
+    }
+
+    /// 按本机偏好授予剪贴板与文件能力；接收的文件保存到 `files_dir`。
+    #[must_use]
+    pub fn with_transfers(
+        mut self,
+        prefs_path: std::path::PathBuf,
+        files_dir: std::path::PathBuf,
+    ) -> Self {
+        self.prefs_path = Some(prefs_path);
+        self.files_dir = Some(files_dir);
         self
     }
 
@@ -251,6 +275,17 @@ impl Agent {
         let mut granted = requested
             .intersection(Os::current().agent_capability_ceiling())
             .intersection(self.options.grantable);
+        // 剪贴板与文件按本机偏好授予；没有配置时不授予。
+        let prefs = self.prefs_path.as_deref().map(Prefs::load);
+        if !prefs.is_some_and(|p| p.clipboard) {
+            granted = granted
+                .without(Capability::ClipboardIn)
+                .without(Capability::ClipboardOut);
+        }
+        if !prefs.is_some_and(|p| p.receive_files) || self.files_dir.is_none() {
+            granted = granted.without(Capability::FileIn);
+        }
+        granted = granted.without(Capability::FileOut);
         if granted.contains(Capability::Input) {
             match platform.input_injector() {
                 Ok(i) => conn.injector = Some(i),
@@ -349,6 +384,8 @@ impl Agent {
                     lost: None,
                     displays: Vec::new(),
                     displays_polled: Instant::now(),
+                    clipboard: None,
+                    files: None,
                 });
             }
         }
@@ -376,8 +413,25 @@ impl Agent {
                         kind: ChannelKind::Data,
                         payload,
                     } => {
-                        if let Some(v) = &mut conn.view {
+                        if is_clipboard_message(&payload) {
+                            if conn.granted.contains(Capability::ClipboardIn)
+                                && let Some(c) = &mut conn.clipboard
+                            {
+                                c.apply(platform, &payload);
+                            }
+                        } else if let Some(v) = &mut conn.view {
                             v.on_data(&payload);
+                        }
+                    }
+                    LinkEvent::Frame {
+                        kind: ChannelKind::File,
+                        payload,
+                    } => {
+                        if conn.granted.contains(Capability::FileIn)
+                            && let Some(rx) = &mut conn.files
+                            && let Some(ack) = rx.on_message(&payload)
+                        {
+                            let _ = conn.link.send(ChannelKind::Data, ack);
                         }
                     }
                     LinkEvent::Frame { .. } => {}
@@ -389,6 +443,13 @@ impl Agent {
             }
             let now = conn.now();
             conn.session.handle_timeout(now);
+            if conn.active
+                && conn.granted.contains(Capability::ClipboardOut)
+                && let Some(c) = &mut conn.clipboard
+                && let Some(msg) = c.poll(platform)
+            {
+                let _ = conn.link.send(ChannelKind::Data, msg);
+            }
             if conn.active && conn.displays_polled.elapsed() >= DISPLAY_POLL {
                 conn.displays_polled = Instant::now();
                 let screens = local_screens(platform);
@@ -403,8 +464,24 @@ impl Agent {
         self.pump(platform);
     }
 
-    fn pump(&mut self, _platform: &dyn PlatformBackend) {
+    fn pump(&mut self, platform: &dyn PlatformBackend) {
         self.drain_outputs();
+        // 会话刚激活：按授予的能力开始剪贴板同步与文件接收。
+        if let Some(conn) = &mut self.conn
+            && conn.active
+        {
+            let clip = conn.granted.contains(Capability::ClipboardIn)
+                || conn.granted.contains(Capability::ClipboardOut);
+            if clip && conn.clipboard.is_none() {
+                conn.clipboard = ClipboardSync::new(platform);
+            }
+            if conn.granted.contains(Capability::FileIn)
+                && conn.files.is_none()
+                && let Some(dir) = &self.files_dir
+            {
+                conn.files = Some(FileReceiver::new(dir.clone()));
+            }
+        }
     }
 
     fn drain_outputs(&mut self) {

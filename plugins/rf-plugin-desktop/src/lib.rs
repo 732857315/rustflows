@@ -77,11 +77,14 @@ pub(crate) const DEFAULT_PORT: u16 = 47802;
 const MAX_FIELD: usize = 256;
 const ACCOUNT_SYNC: Duration = Duration::from_secs(5 * 60);
 
-/// 远程桌面服务：必须能提供画面，键鼠视系统能力授予。
+/// 远程桌面服务：必须能提供画面，键鼠视系统能力授予；剪贴板与文件按本机偏好授予。
 const AGENT: AgentOptions = AgentOptions {
     grantable: CapabilitySet::EMPTY
         .with(Capability::View)
-        .with(Capability::Input),
+        .with(Capability::Input)
+        .with(Capability::ClipboardIn)
+        .with(Capability::ClipboardOut)
+        .with(Capability::FileIn),
     required: Capability::View,
     thread_name: "rf-desktop-listen",
 };
@@ -104,6 +107,8 @@ struct DesktopPlugin {
     viewer: Option<Viewer>,
     message: Option<String>,
     decoder: Option<DecoderFactory>,
+    /// 本机收到的文件（最新的在后）。
+    received: Vec<PathBuf>,
 }
 
 fn platform() -> impl PlatformBackend {
@@ -139,9 +144,14 @@ impl DesktopPlugin {
     fn new(data_dir: PathBuf, personal: Option<Personal>, media: Media) -> Self {
         let share_off = share_off_path(&data_dir).exists();
         let decoder = media.decoder.clone();
-        let agent = Agent::new(AGENT).with_view(Box::new(move |link, displays| {
-            stream::start(link, displays, media.clone())
-        }));
+        let agent = Agent::new(AGENT)
+            .with_view(Box::new(move |link, displays| {
+                stream::start(link, displays, media.clone())
+            }))
+            .with_transfers(
+                rf_session::prefs_path(&data_dir),
+                rf_session::downloads_dir(&data_dir),
+            );
         Self {
             known: KnownPeers::load(data_dir.join("devices").join("known.txt")),
             allowed: AllowedControllers::load(data_dir.join("devices").join("allowed.txt")),
@@ -160,6 +170,7 @@ impl DesktopPlugin {
             viewer: None,
             message: None,
             decoder,
+            received: Vec::new(),
         }
     }
 
@@ -358,10 +369,11 @@ impl DesktopPlugin {
         let Some(v) = &mut self.viewer else {
             return;
         };
+        let p = platform();
         while let Some(event) = v.link().try_recv() {
-            v.on_link(event);
+            v.on_link(event, &p);
         }
-        v.tick();
+        v.tick(&p);
         if v.active
             && let Some(addr) = self.session_addr.take()
             && let Err(e) = self.known.remember(&addr, v.link().peer_fingerprint())
@@ -421,6 +433,63 @@ impl DesktopPlugin {
         if let Some(m) = &self.agent.message {
             view = view.notice(Tone::Neutral, m.clone(), "", None, vec![]);
         }
+        if let Some(rx) = self.agent.conn.as_ref().and_then(|c| c.files.as_ref()) {
+            for (name, got, total) in rx.progress() {
+                let pct = (got * 100).checked_div(total).unwrap_or(100);
+                view = view.summary(
+                    Badge::new("接收中", Tone::Accent),
+                    format!("{name} · {pct}%"),
+                );
+            }
+        }
+        if let Some(last) = self.received.last() {
+            let name = last
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let more = if self.received.len() > 1 {
+                format!("等 {} 个文件", self.received.len())
+            } else {
+                String::new()
+            };
+            view = view.summary(
+                Badge::new("已收到", Tone::Positive),
+                format!("{name}{more} · 保存在 下载/RustFlows"),
+            );
+        }
+        view
+    }
+
+    /// 发送文件的进度与结果（最近 3 个）。
+    fn transfers(&self, mut view: View) -> View {
+        let Some(v) = &self.viewer else {
+            return view;
+        };
+        if v.can_send_files() {
+            view =
+                view.text("把文件拖到窗口中即可发送给对方，保存在对方的 下载/RustFlows 文件夹。");
+        }
+        let items: Vec<_> = v.outbox.items.iter().rev().take(3).collect();
+        for o in items.into_iter().rev() {
+            let (badge, text) = match (&o.result, o.error().as_ref()) {
+                (Some(Ok(saved)), _) => (
+                    Badge::new("已发送", Tone::Positive),
+                    format!("{} → {saved}", o.name),
+                ),
+                (Some(Err(e)), _) | (None, Some(e)) => (
+                    Badge::new("发送失败", Tone::Negative),
+                    format!("{}：{e}", o.name),
+                ),
+                (None, None) => {
+                    let pct = (o.sent() * 100).checked_div(o.size).unwrap_or(100);
+                    (
+                        Badge::new("发送中", Tone::Accent),
+                        format!("{} · {pct}%", o.name),
+                    )
+                }
+            };
+            view = view.summary(badge, text);
+        }
         view
     }
 
@@ -460,9 +529,8 @@ impl DesktopPlugin {
                         view = view.button(label, DISPLAY[i], v.display == Some(s.id));
                     }
                 }
-                view = view
-                    .button("断开", DISCONNECT, false)
-                    .video(v.surface.clone());
+                view = view.button("断开", DISCONNECT, false);
+                view = self.transfers(view).video(v.surface.clone());
             } else if v.awaiting_consent {
                 let own = self
                     .personal
@@ -637,11 +705,26 @@ impl Plugin for DesktopPlugin {
         }
         self.agent.tick(&platform());
         self.accept_own_device();
+        if let Some(rx) = self.agent.conn.as_mut().and_then(|c| c.files.as_mut()) {
+            self.received.append(&mut rx.saved);
+        }
         self.viewer_tick();
     }
 
     fn set_waker(&mut self, waker: Waker) {
         self.waker = Some(waker);
+    }
+
+    fn files_dropped(&mut self, _page: PageId, paths: Vec<PathBuf>) {
+        let Some(v) = &mut self.viewer else {
+            self.message = Some("连接到对方后，把文件拖到窗口中即可发送".to_owned());
+            return;
+        };
+        for p in paths {
+            if let Err(e) = v.send_file(&p) {
+                self.message = Some(format!("无法发送 {}：{e}", p.display()));
+            }
+        }
     }
 
     fn video_input(&mut self, _page: PageId, input: VideoInput) {
