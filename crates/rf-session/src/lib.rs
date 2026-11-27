@@ -10,6 +10,7 @@ mod agent;
 mod clipboard;
 mod connect;
 mod files;
+mod keys;
 mod prefs;
 mod screen;
 mod trust;
@@ -21,6 +22,7 @@ pub use connect::{Connecting, connect_in_background, normalize_addr};
 pub use files::{
     CHUNK, FileReceiver, MAX_FILE_BYTES, Outbox, Outgoing, downloads_dir, is_file_ack,
 };
+pub use keys::PeerKeys;
 pub use prefs::{Prefs, prefs_path};
 pub use screen::{Screen, local_screens};
 pub use trust::{AllowedControllers, KnownPeers, host_of};

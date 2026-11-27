@@ -2262,6 +2262,7 @@ name = "rf-sys-win"
 version = "0.0.0"
 dependencies = [
  "rf-platform-api",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

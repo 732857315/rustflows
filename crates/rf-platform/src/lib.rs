@@ -108,6 +108,27 @@ impl Os {
         }
     }
 
+    /// 线上标识，与 `std::env::consts::OS` 相同（握手中的 `platform` 字段）。
+    pub const fn id(self) -> &'static str {
+        match self {
+            Os::MacOs => "macos",
+            Os::Windows => "windows",
+            Os::Linux => "linux",
+            Os::Android => "android",
+            Os::Ios => "ios",
+        }
+    }
+
+    /// 由线上标识识别系统；未知或为空时为 None。
+    pub fn from_id(id: &str) -> Option<Os> {
+        Os::ALL.into_iter().find(|os| os.id() == id)
+    }
+
+    /// 是否为 Apple 系统：快捷键用 Command，而不是 Ctrl。
+    pub const fn is_apple(self) -> bool {
+        matches!(self, Os::MacOs | Os::Ios)
+    }
+
     /// 是否为移动平台。
     pub const fn is_mobile(self) -> bool {
         matches!(self, Os::Android | Os::Ios)
@@ -151,6 +172,29 @@ impl Os {
             AgentInput::None => all.without(Capability::Input),
             AgentInput::KeyboardAndPointer | AgentInput::GesturesOnly => all,
         }
+    }
+}
+
+/// 左 Ctrl、左 Command/Win、右 Ctrl、右 Command/Win 的 HID usage。
+const LEFT_CTRL: u16 = 0xE0;
+const LEFT_GUI: u16 = 0xE3;
+const RIGHT_CTRL: u16 = 0xE4;
+const RIGHT_GUI: u16 = 0xE7;
+
+/// 控制另一种系统时的快捷键修饰键：Apple 系统用 Command 做复制粘贴等快捷键，Windows、Linux
+/// 和 Android 用 Ctrl。两端一边是 Apple、一边不是时互换 Ctrl 与 Command/Win，这样在 Mac 上按
+/// ⌘C 控制 Windows 时对方收到 Ctrl+C，反过来在 Windows 上按 Ctrl+C 控制 Mac 时对方收到 ⌘C。
+/// 对方系统未知（旧版本）时不改变。
+pub fn shortcut_key(local: Os, peer: Option<Os>, usage: u16) -> u16 {
+    match peer {
+        Some(peer) if local.is_apple() != peer.is_apple() => match usage {
+            LEFT_CTRL => LEFT_GUI,
+            LEFT_GUI => LEFT_CTRL,
+            RIGHT_CTRL => RIGHT_GUI,
+            RIGHT_GUI => RIGHT_CTRL,
+            other => other,
+        },
+        _ => usage,
     }
 }
 
@@ -205,6 +249,27 @@ mod tests {
                 assert_eq!(l.agent_input, AgentInput::KeyboardAndPointer);
             }
         }
+    }
+
+    #[test]
+    fn ids_roundtrip_and_shortcut_modifiers_swap_across_families() {
+        for os in Os::ALL {
+            assert_eq!(Os::from_id(os.id()), Some(os));
+        }
+        assert_eq!(Os::current().id(), std::env::consts::OS);
+        assert_eq!(Os::from_id(""), None);
+        let mac = Os::MacOs;
+        assert_eq!(shortcut_key(mac, Some(Os::Windows), 0xE3), 0xE0, "⌘ → Ctrl");
+        assert_eq!(shortcut_key(Os::Windows, Some(mac), 0xE0), 0xE3, "Ctrl → ⌘");
+        assert_eq!(shortcut_key(mac, Some(Os::Linux), 0xE7), 0xE4);
+        assert_eq!(shortcut_key(mac, Some(Os::Windows), 0x06), 0x06, "C 不变");
+        assert_eq!(
+            shortcut_key(mac, Some(Os::Ios), 0xE3),
+            0xE3,
+            "同为 Apple 不变"
+        );
+        assert_eq!(shortcut_key(Os::Linux, Some(Os::Windows), 0xE0), 0xE0);
+        assert_eq!(shortcut_key(mac, None, 0xE3), 0xE3, "对方未知不变");
     }
 
     #[test]

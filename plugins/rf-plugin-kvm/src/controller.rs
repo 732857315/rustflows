@@ -22,7 +22,7 @@ use rf_proto::msg::{CloseReason, control_message::Body as Control};
 use rf_proto::{Capability, CapabilitySet};
 
 use rf_session::{
-    ClipboardSync, Outbox, Screen, close_text, is_clipboard_message, is_file_ack, wire,
+    ClipboardSync, Outbox, PeerKeys, Screen, close_text, is_clipboard_message, is_file_ack, wire,
 };
 
 use crate::layout::Arrangement;
@@ -110,6 +110,10 @@ pub(crate) struct ControllerCore {
     clipboard: Option<ClipboardSync>,
     /// 发给对方的文件。
     pub(crate) outbox: Outbox,
+    /// 对方系统与快捷键适配。
+    keys_for_peer: PeerKeys,
+    /// 控制另一种系统时互换 Ctrl 与 Command（本机偏好，会话激活前设置）。
+    pub(crate) swap_keys: bool,
 }
 
 impl ControllerCore {
@@ -157,6 +161,8 @@ impl ControllerCore {
             granted: CapabilitySet::EMPTY,
             clipboard: None,
             outbox: Outbox::default(),
+            keys_for_peer: PeerKeys::default(),
+            swap_keys: true,
         };
         core.pump();
         Some(core)
@@ -177,7 +183,11 @@ impl ControllerCore {
                 ControllerOutput::SendControl(m) => wire::send_control(&self.link, &m),
                 ControllerOutput::SendInput(m) => wire::send_input(&self.link, &m),
                 ControllerOutput::AwaitingConsent => self.awaiting_consent = true,
-                ControllerOutput::Activated { granted, .. } => {
+                ControllerOutput::Activated {
+                    granted,
+                    negotiated,
+                } => {
+                    self.keys_for_peer = PeerKeys::new(&negotiated.peer_platform, self.swap_keys);
                     self.awaiting_consent = false;
                     self.granted = granted;
                     self.active = granted.contains(Capability::Input);
@@ -447,7 +457,7 @@ impl ControllerCore {
                     },
                     None => continue,
                 },
-                other => other,
+                other => self.keys_for_peer.map(other),
             };
             if self.session.send_input(now, event).is_ok() {
                 self.forwarded += 1;

@@ -158,7 +158,7 @@ fn session(media: Media, decoder: Option<DecoderFactory>) -> (Agent, Viewer) {
     agent.start(&agent_id, None, 0);
     let port = agent.listening().unwrap().port();
     let link = rf_link::connect(&format!("127.0.0.1:{port}"), &viewer_id, None, None).unwrap();
-    (agent, Viewer::new(Arc::new(link), decoder))
+    (agent, Viewer::new(Arc::new(link), decoder, true))
 }
 
 fn mock_capture() -> Capture {
@@ -436,7 +436,7 @@ fn transfer_session(dir: &std::path::Path, prefs: rf_session::Prefs) -> (Agent, 
     agent.start(&agent_id, None, 0);
     let port = agent.listening().unwrap().port();
     let link = rf_link::connect(&format!("127.0.0.1:{port}"), &viewer_id, None, None).unwrap();
-    (agent, Viewer::new(Arc::new(link), None))
+    (agent, Viewer::new(Arc::new(link), None, true))
 }
 
 /// 会话中两端的剪贴板互通，拖入的文件保存到对方的接收目录。
@@ -505,6 +505,7 @@ fn clipboard_and_files_flow_during_a_session() {
     let off = rf_session::Prefs {
         clipboard: false,
         receive_files: false,
+        ..rf_session::Prefs::default()
     };
     let (mut agent, mut viewer) = transfer_session(&dir, off);
     assert!(pump2(&mut agent, &am, &mut viewer, &vm, |a, _| a

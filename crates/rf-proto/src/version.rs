@@ -49,6 +49,23 @@ impl LocalFeature {
     }
 }
 
+/// 平台标识长度上限。
+pub const MAX_PLATFORM_LEN: usize = 16;
+
+/// 本机操作系统标识（与 `std::env::consts::OS` 相同，例如 `macos`、`windows`）。
+pub fn local_platform() -> String {
+    std::env::consts::OS.to_owned()
+}
+
+/// 对端声明的平台标识：只接受短的小写 ASCII，其他一律视为未知（空）。
+fn peer_platform(raw: &str) -> String {
+    if raw.len() <= MAX_PLATFORM_LEN && raw.bytes().all(|b| b.is_ascii_lowercase()) {
+        raw.to_owned()
+    } else {
+        String::new()
+    }
+}
+
 /// 本地协议能力描述。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalProtocol {
@@ -56,6 +73,8 @@ pub struct LocalProtocol {
     pub major: u32,
     /// 小版本。
     pub minor: u32,
+    /// 本机操作系统标识，随 Hello / HelloReply 发给对方。
+    pub platform: String,
     /// 支持的特性。
     pub features: Vec<LocalFeature>,
 }
@@ -65,6 +84,7 @@ impl Default for LocalProtocol {
         Self {
             major: PROTOCOL_MAJOR,
             minor: PROTOCOL_MINOR,
+            platform: local_platform(),
             features: Vec::new(),
         }
     }
@@ -77,6 +97,10 @@ pub struct Negotiated {
     pub minor: u32,
     /// 双方都支持的特性。
     pub features: BTreeSet<String>,
+    /// 本机操作系统标识（被控端放进回复）。
+    pub local_platform: String,
+    /// 对端声明的操作系统标识；旧版本或无法识别时为空。
+    pub peer_platform: String,
 }
 
 impl Negotiated {
@@ -90,6 +114,7 @@ impl Negotiated {
         HelloReply {
             minor: self.minor,
             accepted_features: self.features.iter().cloned().collect(),
+            platform: self.local_platform.clone(),
             ..HelloReply::default()
         }
     }
@@ -178,6 +203,7 @@ impl LocalProtocol {
             minor: self.minor,
             features: self.offers(),
             requested_capabilities: requested.to_wire(),
+            platform: self.platform.clone(),
             ..Hello::default()
         }
     }
@@ -212,6 +238,8 @@ impl LocalProtocol {
         Ok(Negotiated {
             minor: self.minor.min(hello.minor),
             features: accepted,
+            local_platform: self.platform.clone(),
+            peer_platform: peer_platform(&hello.platform),
         })
     }
 
@@ -244,6 +272,8 @@ impl LocalProtocol {
         Ok(Negotiated {
             minor: reply.minor,
             features: accepted,
+            local_platform: self.platform.clone(),
+            peer_platform: peer_platform(&reply.platform),
         })
     }
 
@@ -267,8 +297,30 @@ mod tests {
         LocalProtocol {
             major: 1,
             minor,
+            platform: "macos".to_owned(),
             features,
         }
+    }
+
+    #[test]
+    fn platforms_travel_both_ways_and_junk_is_dropped() {
+        let ctl = proto(0, vec![]);
+        let mut agent = proto(0, vec![]);
+        agent.platform = "windows".to_owned();
+        let hello = ctl.hello(CapabilitySet::EMPTY);
+        assert_eq!(hello.platform, "macos");
+        let on_agent = agent.negotiate(&hello).unwrap();
+        assert_eq!(on_agent.peer_platform, "macos");
+        let reply = on_agent.reply();
+        assert_eq!(reply.platform, "windows");
+        assert_eq!(ctl.verify_reply(&reply).unwrap().peer_platform, "windows");
+        // 旧版本不带平台；异常值不被采纳。
+        for junk in ["", "Windows", "a-b", "x".repeat(17).as_str()] {
+            let mut h = hello.clone();
+            h.platform = junk.to_owned();
+            assert_eq!(agent.negotiate(&h).unwrap().peer_platform, "");
+        }
+        assert_eq!(LocalProtocol::default().platform, std::env::consts::OS);
     }
 
     #[test]

@@ -1,29 +1,119 @@
 //! Windows FFI 与平台能力
 //!
 //! 平台 unsafe 集中在本 crate，需维护所有权、线程、回调和生命周期说明（README §3、§5.2）。
-//! 本 crate 尚未实现；非 windows 目标上编译为空库。
-#![cfg(target_os = "windows")]
+//!
+//! 已实现：显示器枚举（每显示器 DPI 感知，物理像素换算为逻辑点）、屏幕采集（GDI）、
+//! 键鼠注入（SendInput，按扫描码）、全局键鼠捕获与拦截（低级钩子）、光标定位、剪贴板文字。
+//! 尚未实现：H.264 硬件编解码（Media Foundation）；远程桌面在 Windows 上使用图块编码。
+//!
+//! 与系统 API 无关的部分（键码表、坐标换算、换行与滚轮换算）在所有目标上编译并测试；
+//! 调用系统 API 的部分只在 Windows 上编译。
 
-/// 后端名称。
-pub const NAME: &str = "rf-sys-win";
+pub mod convert;
+pub mod keymap;
+pub mod layout;
 
-/// 平台层是否已实现。实现采集、注入、编解码等平台能力后改为 true。
-pub const IMPLEMENTED: bool = false;
+#[cfg(target_os = "windows")]
+mod clipboard;
+#[cfg(target_os = "windows")]
+mod display;
+#[cfg(target_os = "windows")]
+mod input;
+#[cfg(target_os = "windows")]
+mod screen;
 
-pub const INFO: rf_platform_api::BackendInfo = rf_platform_api::BackendInfo::unimplemented(NAME);
+#[cfg(target_os = "windows")]
+pub use backend::*;
 
-#[derive(Debug, Default)]
-pub struct Backend;
+#[cfg(target_os = "windows")]
+mod backend {
+    use rf_platform_api::{
+        BackendCapabilities, BackendInfo, CaptureHandler, DisplayDesc, InputCapture, InputInjector,
+        Permission, PermissionState, PlatformError, ScreenStream,
+    };
 
-impl rf_platform_api::PlatformBackend for Backend {
-    fn info(&self) -> rf_platform_api::BackendInfo {
-        INFO
-    }
+    use crate::{clipboard, display, input, screen};
 
-    fn permission(
-        &self,
-        _permission: rf_platform_api::Permission,
-    ) -> rf_platform_api::PermissionState {
-        rf_platform_api::PermissionState::Unsupported
+    /// 后端名称。
+    pub const NAME: &str = "rf-sys-win";
+
+    /// 平台层是否已完整实现（H.264 编解码尚未接入，因此为 false）。
+    pub const IMPLEMENTED: bool = false;
+
+    /// 后端信息与已实现的能力。
+    pub const INFO: BackendInfo = BackendInfo {
+        name: NAME,
+        implemented: IMPLEMENTED,
+        capabilities: BackendCapabilities {
+            capture: true,
+            inject_keyboard: true,
+            inject_pointer: true,
+            global_input_capture: true,
+            ..BackendCapabilities::NONE
+        },
+    };
+
+    /// Windows 后端。
+    #[derive(Debug, Default)]
+    pub struct Backend;
+
+    impl rf_platform_api::PlatformBackend for Backend {
+        fn info(&self) -> BackendInfo {
+            INFO
+        }
+
+        fn permission(&self, permission: Permission) -> PermissionState {
+            match permission {
+                // Windows 不需要用户单独授权屏幕采集与键鼠注入/捕获。
+                Permission::Accessibility
+                | Permission::ScreenCapture
+                | Permission::InputMonitoring => PermissionState::Granted,
+                _ => PermissionState::Unsupported,
+            }
+        }
+
+        fn clipboard_change_count(&self) -> Option<u64> {
+            Some(clipboard::change_count())
+        }
+
+        fn clipboard_text(&self) -> Option<String> {
+            clipboard::text()
+        }
+
+        fn set_clipboard_text(&self, text: &str) -> Result<(), PlatformError> {
+            clipboard::set_text(text)
+        }
+
+        fn screen_stream(
+            &self,
+            display: u32,
+            max_width: u32,
+        ) -> Result<Box<dyn ScreenStream>, PlatformError> {
+            screen::start(display, max_width)
+        }
+
+        fn displays(&self) -> Vec<DisplayDesc> {
+            display::layout().displays()
+        }
+
+        fn input_injector(&self) -> Result<Box<dyn InputInjector>, PlatformError> {
+            Ok(Box::new(input::WinInjector::new()))
+        }
+
+        fn capture_input(
+            &self,
+            handler: CaptureHandler,
+        ) -> Result<Box<dyn InputCapture>, PlatformError> {
+            Ok(Box::new(input::start_capture(handler)?))
+        }
+
+        fn warp_pointer(&self, x: f64, y: f64) -> Result<(), PlatformError> {
+            input::warp(x, y)
+        }
+
+        /// 转发到其他设备时，捕获回调拦截鼠标移动，系统光标本来就不会动，因此这里无需额外操作。
+        fn freeze_pointer(&self, _frozen: bool) -> Result<(), PlatformError> {
+            Ok(())
+        }
     }
 }
