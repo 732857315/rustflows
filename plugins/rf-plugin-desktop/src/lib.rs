@@ -348,7 +348,9 @@ impl DesktopPlugin {
                 Ok(Ok(link)) => {
                     self.session_addr = Some(pending.addr.clone()).filter(|a| !a.is_empty());
                     self.connecting = None;
-                    self.viewer = Some(Viewer::new(Arc::new(link), self.decoder.clone()));
+                    let swap = rf_session::Prefs::load(&rf_session::prefs_path(&self.data_dir))
+                        .swap_shortcut_keys;
+                    self.viewer = Some(Viewer::new(Arc::new(link), self.decoder.clone(), swap));
                 }
                 Ok(Err(LinkError::FingerprintMismatch)) if pending.addr.is_empty() => {
                     self.connecting = None;

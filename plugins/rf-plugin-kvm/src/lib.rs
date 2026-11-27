@@ -419,7 +419,13 @@ impl KvmPlugin {
                                 id.fingerprint(),
                                 saved,
                             ) {
-                                Some(core) => self.core = Some(Arc::new(Mutex::new(core))),
+                                Some(mut core) => {
+                                    core.swap_keys = rf_session::Prefs::load(
+                                        &rf_session::prefs_path(&self.data_dir),
+                                    )
+                                    .swap_shortcut_keys;
+                                    self.core = Some(Arc::new(Mutex::new(core)));
+                                }
                                 None => self.ctl_message = Some("无法建立屏幕拓扑".to_owned()),
                             }
                         }
@@ -628,8 +634,8 @@ impl Plugin for KvmPlugin {
 
     fn settings_act(&mut self, action: ActionId) {
         use crate::page::{
-            FORGET_GITEE, FORGET_GITHUB, TOGGLE_ACCOUNT, TOGGLE_AUTO, TOGGLE_SHARE, USE_GITEE,
-            USE_GITHUB,
+            FORGET_GITEE, FORGET_GITHUB, TOGGLE_ACCOUNT, TOGGLE_AUTO, TOGGLE_SHARE, TOGGLE_SWAP,
+            USE_GITEE, USE_GITHUB,
         };
         use rf_personal::AccountProvider;
         match action {
@@ -638,6 +644,14 @@ impl Plugin for KvmPlugin {
                     self.stop_sharing();
                 } else {
                     self.start_sharing();
+                }
+            }
+            TOGGLE_SWAP => {
+                let path = rf_session::prefs_path(&self.data_dir);
+                let mut prefs = rf_session::Prefs::load(&path);
+                prefs.swap_shortcut_keys = !prefs.swap_shortcut_keys;
+                if let Err(e) = prefs.save(&path) {
+                    self.ctl_message = Some(format!("无法保存设置：{e}"));
                 }
             }
             TOGGLE_AUTO => {

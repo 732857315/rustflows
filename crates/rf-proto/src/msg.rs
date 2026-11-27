@@ -45,6 +45,10 @@ pub struct Hello {
     /// 不可变密码 profile 标识，按本地偏好排序。
     #[prost(string, repeated, tag = "8")]
     pub crypto_profiles: Vec<String>,
+    /// 控制端的操作系统（`macos`、`windows`、`linux`、`android`、`ios`）；旧版本为空。
+    /// 只用于体验上的适配（例如快捷键修饰键），不参与任何安全决定。
+    #[prost(string, tag = "9")]
+    pub platform: String,
 }
 
 /// 被控端对 Hello 的回复：协商结果。之后进入同意等待。
@@ -62,6 +66,9 @@ pub struct HelloReply {
     /// 从 Hello.crypto_profiles 中选择的标准 profile。
     #[prost(string, tag = "4")]
     pub selected_crypto_profile: String,
+    /// 被控端的操作系统，取值同 `Hello.platform`；旧版本为空。
+    #[prost(string, tag = "5")]
+    pub platform: String,
 }
 
 /// 被控端用户同意后实际授予的能力。只有收到这条消息后会话才激活。

@@ -10,6 +10,8 @@ pub struct Prefs {
     pub clipboard: bool,
     /// 允许接收对方发来的文件。
     pub receive_files: bool,
+    /// 控制另一种系统（Mac 与 Windows/Linux 之间）时互换 Ctrl 与 Command。
+    pub swap_shortcut_keys: bool,
 }
 
 impl Default for Prefs {
@@ -17,6 +19,7 @@ impl Default for Prefs {
         Self {
             clipboard: true,
             receive_files: true,
+            swap_shortcut_keys: true,
         }
     }
 }
@@ -38,6 +41,7 @@ impl Prefs {
             match k.trim() {
                 "clipboard" => p.clipboard = on,
                 "receive_files" => p.receive_files = on,
+                "swap_shortcut_keys" => p.swap_shortcut_keys = on,
                 _ => {}
             }
         }
@@ -53,9 +57,10 @@ impl Prefs {
         std::fs::write(
             path,
             format!(
-                "clipboard={}\nreceive_files={}\n",
+                "clipboard={}\nreceive_files={}\nswap_shortcut_keys={}\n",
                 b(self.clipboard),
-                b(self.receive_files)
+                b(self.receive_files),
+                b(self.swap_shortcut_keys)
             ),
         )
     }
@@ -73,6 +78,7 @@ mod tests {
         let p = Prefs {
             clipboard: false,
             receive_files: true,
+            swap_shortcut_keys: false,
         };
         p.save(&path).unwrap();
         assert_eq!(Prefs::load(&path), p);

@@ -17,6 +17,7 @@ use crate::{
 /// 设置：允许其他设备连接本机。
 pub(crate) const TOGGLE_SHARE: ActionId = ActionId("kvm-share");
 /// 设置：我的设备可以直接控制本机。
+pub(crate) const TOGGLE_SWAP: ActionId = ActionId("kvm-swap-shortcut-keys");
 pub(crate) const TOGGLE_AUTO: ActionId = ActionId("kvm-auto-accept");
 /// 设置：用账号识别我的设备。
 pub(crate) const TOGGLE_ACCOUNT: ActionId = ActionId("kvm-account");
@@ -70,7 +71,7 @@ impl KvmPlugin {
                 FormFactor::Phone | FormFactor::Tablet => {
                     "手机和平板系统不允许应用捕获或注入全局键鼠。你可以在这里查看和管理自己的设备。"
                 }
-                FormFactor::Computer => "这个系统的键鼠捕获与注入尚未实现，目前只有 macOS 支持。",
+                FormFactor::Computer => "这个系统的键鼠捕获与注入尚未实现，目前支持 macOS 和 Windows。",
             };
             return view.notice(Tone::Neutral, "这台设备不能共享键鼠", detail, None, vec![]);
         }
@@ -394,6 +395,13 @@ impl KvmPlugin {
                 TOGGLE_SHARE,
             );
         }
+        let prefs = rf_session::Prefs::load(&rf_session::prefs_path(&self.data_dir));
+        view = view.toggle(
+            "在 Mac 与 Windows、Linux 之间互换 ⌘ 和 Ctrl",
+            "控制另一种系统时，按 ⌘C 就是对方的 Ctrl+C，反之亦然",
+            prefs.swap_shortcut_keys,
+            TOGGLE_SWAP,
+        );
         let Some(personal) = &self.personal else {
             return ("键鼠共享".to_owned(), view);
         };

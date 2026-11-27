@@ -17,7 +17,7 @@ use rf_plugin::{VideoInput, VideoSurface};
 use rf_proto::msg::{CloseReason, control_message::Body as Control};
 use rf_proto::{Capability, CapabilitySet};
 use rf_session::{
-    ClipboardSync, Outbox, Screen, close_text, is_clipboard_message, is_file_ack, wire,
+    ClipboardSync, Outbox, PeerKeys, Screen, close_text, is_clipboard_message, is_file_ack, wire,
 };
 
 use crate::stream::{
@@ -46,6 +46,9 @@ pub(crate) struct Viewer {
     pub(crate) granted: CapabilitySet,
     pub(crate) closed: Option<String>,
     lost: Option<String>,
+    /// 对方系统与快捷键适配。
+    keys_for_peer: PeerKeys,
+    swap_keys: bool,
     keys: BTreeSet<u16>,
     buttons: u8,
     pub(crate) frames: u64,
@@ -55,7 +58,8 @@ pub(crate) struct Viewer {
 }
 
 impl Viewer {
-    pub(crate) fn new(link: Arc<Link>, h264: Option<DecoderFactory>) -> Self {
+    /// `swap_keys`：控制另一种系统时互换 Ctrl 与 Command（本机偏好）。
+    pub(crate) fn new(link: Arc<Link>, h264: Option<DecoderFactory>, swap_keys: bool) -> Self {
         let session = ControllerSession::new(
             ControllerConfig {
                 requested: CapabilitySet::EMPTY
@@ -85,6 +89,8 @@ impl Viewer {
             granted: CapabilitySet::EMPTY,
             closed: None,
             lost: None,
+            keys_for_peer: PeerKeys::default(),
+            swap_keys,
             keys: BTreeSet::new(),
             buttons: 0,
             frames: 0,
@@ -109,7 +115,11 @@ impl Viewer {
                 ControllerOutput::SendControl(m) => wire::send_control(&self.link, &m),
                 ControllerOutput::SendInput(m) => wire::send_input(&self.link, &m),
                 ControllerOutput::AwaitingConsent => self.awaiting_consent = true,
-                ControllerOutput::Activated { granted, .. } => {
+                ControllerOutput::Activated {
+                    granted,
+                    negotiated,
+                } => {
+                    self.keys_for_peer = PeerKeys::new(&negotiated.peer_platform, self.swap_keys);
                     self.awaiting_consent = false;
                     self.granted = granted;
                     self.active = granted.contains(Capability::View);
@@ -333,6 +343,7 @@ impl Viewer {
     fn send(&mut self, event: InputEvent) {
         if self.active && self.granted.contains(Capability::Input) {
             let now = self.now();
+            let event = self.keys_for_peer.map(event);
             let _ = self.session.send_input(now, event);
             self.pump();
         }

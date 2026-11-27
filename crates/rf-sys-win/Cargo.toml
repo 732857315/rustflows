@@ -9,6 +9,19 @@ publish.workspace = true
 [dependencies]
 rf-platform-api.workspace = true
 
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_DataExchange",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Threading",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
 # 平台 FFI crate：允许 unsafe，但每个 unsafe 块必须有 SAFETY 注释（README §3）。
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

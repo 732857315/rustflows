@@ -96,7 +96,7 @@ mod tests {
             Prefs::load(&prefs_path(&dir)),
             Prefs {
                 clipboard: false,
-                receive_files: true
+                ..Prefs::default()
             }
         );
         p.settings_act(TOGGLE_FILES);

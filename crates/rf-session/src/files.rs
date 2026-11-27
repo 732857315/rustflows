@@ -392,6 +392,54 @@ impl std::fmt::Debug for FileReceiver {
     }
 }
 
+/// 把对方发来的文件名改成在所有系统上都能保存的名字：Windows 不允许的字符（`<>:"/\|?*`
+/// 与控制字符）换成 `_`，去掉结尾的点和空格，避开 `CON`、`COM1` 等保留名，并限制长度。
+/// 只会得到单个文件名，不会包含路径。
+pub(crate) fn portable_name(name: &str) -> String {
+    let mut out: String = name
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    while out.ends_with('.') || out.ends_with(' ') {
+        out.pop();
+    }
+    if out.is_empty() || out.chars().all(|c| c == '.') {
+        out = "文件".to_owned();
+    }
+    let stem = out.split('.').next().unwrap_or("").to_ascii_uppercase();
+    let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (stem.len() == 4
+            && (stem.starts_with("COM") || stem.starts_with("LPT"))
+            && stem.as_bytes()[3].is_ascii_digit()
+            && stem.as_bytes()[3] != b'0');
+    if reserved {
+        out.insert(0, '_');
+    }
+    // 多数文件系统限制单个文件名 255 字节；留出余量给重名序号与临时后缀。
+    const MAX: usize = 200;
+    if out.len() > MAX {
+        let ext = out
+            .rsplit_once('.')
+            .map(|(_, e)| e)
+            .filter(|e| !e.is_empty() && e.len() <= 16)
+            .map(|e| format!(".{e}"))
+            .unwrap_or_default();
+        let mut cut = MAX - ext.len();
+        while !out.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        out.truncate(cut);
+        out.push_str(&ext);
+    }
+    out
+}
+
 /// 同名文件存在时加序号：`a.txt` → `a (1).txt`。
 fn unique_path(dir: &Path, name: &str) -> PathBuf {
     let candidate = dir.join(name);
@@ -463,7 +511,7 @@ impl FileReceiver {
         let size = be_u64(rest.get(8..)?)?;
         let chunk = be_u32(rest.get(16..)?)?;
         let digest = digest_of(rest.get(20..)?)?;
-        let name = String::from_utf8_lossy(rest.get(52..)?).into_owned();
+        let name = portable_name(&String::from_utf8_lossy(rest.get(52..)?));
         // 只接受单个文件名。
         let dest = match validate_destination(&name) {
             Ok(d) if !name.contains('/') && !name.contains('\\') => d,
@@ -581,6 +629,28 @@ pub fn downloads_dir(fallback: &Path) -> PathBuf {
 mod tests {
     use super::*;
 
+    #[test]
+    fn names_from_other_systems_are_made_portable() {
+        assert_eq!(portable_name("截图 10:30.png"), "截图 10_30.png");
+        assert_eq!(portable_name("a<b>c|d?e*f\"g.txt"), "a_b_c_d_e_f_g.txt");
+        assert_eq!(portable_name("../../etc/passwd"), ".._.._etc_passwd");
+        assert_eq!(portable_name("dir\\x.txt"), "dir_x.txt");
+        assert_eq!(portable_name("notes. . "), "notes");
+        assert_eq!(portable_name("..."), "文件");
+        assert_eq!(portable_name(""), "文件");
+        assert_eq!(portable_name("CON.txt"), "_CON.txt");
+        assert_eq!(portable_name("com1"), "_com1");
+        assert_eq!(portable_name("COM0.txt"), "COM0.txt");
+        assert_eq!(portable_name("console.txt"), "console.txt");
+        assert_eq!(portable_name("tab\there"), "tab_here");
+        let long = format!("{}.pdf", "文".repeat(100));
+        let short = portable_name(&long);
+        assert!(short.len() <= 200 && short.ends_with(".pdf"), "{short}");
+        for n in ["截图 10:30.png", "CON", "a/b", "x. "] {
+            assert!(validate_destination(&portable_name(n)).is_ok(), "{n}");
+        }
+    }
+
     fn tmp(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("rf-files-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
@@ -649,19 +719,28 @@ mod tests {
     fn rejects_paths_and_corrupt_chunks() {
         let dst = tmp("bad");
         let mut rx = FileReceiver::new(dst.clone());
-        for bad in ["../evil", "a/b.txt", "", "CON", "x\u{0}y"] {
+        // 路径、保留名与控制字符被改写成接收目录里的单个文件名，不会写到目录之外。
+        let renamed = tmp("renamed");
+        let mut rx0 = FileReceiver::new(renamed.clone());
+        for (i, bad) in ["../evil", "a/b.txt", "", "CON", "x\u{0}y"]
+            .iter()
+            .enumerate()
+        {
             let mut offer = OFFER.to_vec();
-            offer.extend_from_slice(&1u64.to_be_bytes());
+            offer.extend_from_slice(&(10 + i as u64).to_be_bytes());
             offer.extend_from_slice(&3u64.to_be_bytes());
             offer.extend_from_slice(&CHUNK.to_be_bytes());
             offer.extend_from_slice(Sha256Digest::of(b"abc").as_bytes());
             offer.extend_from_slice(bad.as_bytes());
-            let a = rx.on_message(&offer).unwrap();
-            assert!(
-                matches!(parse_ack(&a), Some((1, Err(_)))),
-                "{bad:?} 应被拒绝"
-            );
+            assert!(rx0.on_message(&offer).is_none(), "{bad:?} 应改名后接收");
         }
+        assert!(!renamed.parent().unwrap().join("evil").exists());
+        for entry in std::fs::read_dir(&renamed).unwrap() {
+            let path = entry.unwrap().path();
+            assert_eq!(path.parent(), Some(renamed.as_path()));
+        }
+        drop(rx0);
+        let _ = std::fs::remove_dir_all(renamed);
         // 数据块摘要不符：失败并删除部分文件。
         let mut offer = OFFER.to_vec();
         offer.extend_from_slice(&2u64.to_be_bytes());
