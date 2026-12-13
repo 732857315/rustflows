@@ -3,6 +3,8 @@
 //! 注入和捕获都用扫描码而不是虚拟键码：扫描码对应物理键位，与当前键盘布局无关，
 //! 这和 HID usage 的含义一致（对方按下的是哪个键，这边就按下同一个位置的键）。
 
+use std::collections::VecDeque;
+
 /// 扫描码与是否为扩展键（E0 前缀）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ScanCode {
@@ -267,6 +269,145 @@ pub fn hook_key_to_hid(vk: u32, scan: u32, extended: bool) -> Option<u16> {
     scan_to_hid(scan, extended).or_else(|| (scan <= 0xFF).then(|| vk_to_hid(vk)).flatten())
 }
 
+/// Raw Input `RAWKEYBOARD.Flags` 位定义。
+pub const RI_KEY_BREAK: u16 = 0x0001;
+pub const RI_KEY_E0: u16 = 0x0002;
+pub const RI_KEY_E1: u16 = 0x0004;
+
+/// Windows Raw Input 键盘包（`RAWKEYBOARD`）转换为 `(HID usage, pressed)`。
+///
+/// 过滤 `VKey == 0xFF`（NumLock 假扩展前缀 / Pause 拆包次包 / 键盘溢出码），确保与 `WH_KEYBOARD_LL` 语义一致。
+pub fn raw_key_to_hid(make_code: u16, flags: u16, vkey: u16) -> Option<(u16, bool)> {
+    if vkey == 0xFF {
+        return None;
+    }
+    let pressed = (flags & RI_KEY_BREAK) == 0;
+    if (flags & RI_KEY_E1) != 0 || vkey == 0x13 {
+        return Some((HID_PAUSE, pressed));
+    }
+    let extended = (flags & RI_KEY_E0) != 0;
+    let usage = hook_key_to_hid(u32::from(vkey), u32::from(make_code), extended)?;
+    Some((usage, pressed))
+}
+
+/// `WH_KEYBOARD_LL` 收到按键时经去重器后的处理决定。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HookKeyAction {
+    /// 正常转发给上层并按上层判定拦截。
+    Dispatch,
+    /// 同一次按键已由 Raw Input 兜底在极短窗口内发往远端：直接在本机吞掉即可，不重复发送。
+    SwallowDuplicate,
+}
+
+/// `WH_KEYBOARD_LL` 与 `WM_INPUT`（Raw Input 键盘）协同去重器：
+///
+/// - 正常情况下 `WH_KEYBOARD_LL` 以 0ms 延迟处理并吞掉本机按键，同时抵消对应的 Raw Input 包，绝不重发；
+/// - 当 Windows 前台为管理员窗口（UIPI 隔离）、系统菜单或钩子刚被系统静默移除导致 `WH_KEYBOARD_LL` 未触发时，
+///   `WM_INPUT` 仍能收到物理键盘事件，等待 `FALLBACK_DELAY_MS`（15ms）确认钩子未到后立刻兜底转发，
+///   确保越边后的**第一拍按键**也能立即生效。
+#[derive(Debug, Default)]
+pub struct KbdCoalescer {
+    recent_hook: VecDeque<(u64, u16, bool)>,
+    pending_raw: VecDeque<(u64, u16, bool)>,
+    recent_fallback: VecDeque<(u64, u16, bool)>,
+}
+
+impl KbdCoalescer {
+    /// Raw Input 确认 `WH_KEYBOARD_LL` 未触发前等待的毫秒数。
+    pub const FALLBACK_DELAY_MS: u64 = 15;
+    /// 与最近一次已处理事件配对抵消的最大时间差（毫秒）。
+    const MATCH_WINDOW_MS: u64 = 60;
+
+    fn prune(&mut self, now_ms: u64) {
+        while self
+            .recent_hook
+            .front()
+            .is_some_and(|(t, _, _)| now_ms.saturating_sub(*t) > Self::MATCH_WINDOW_MS)
+        {
+            self.recent_hook.pop_front();
+        }
+        while self
+            .recent_fallback
+            .front()
+            .is_some_and(|(t, _, _)| now_ms.saturating_sub(*t) > Self::MATCH_WINDOW_MS)
+        {
+            self.recent_fallback.pop_front();
+        }
+    }
+
+    fn take_matching(q: &mut VecDeque<(u64, u16, bool)>, usage: u16, pressed: bool) -> bool {
+        if let Some(pos) = q.iter().position(|(_, u, p)| *u == usage && *p == pressed) {
+            let _ = q.remove(pos);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// `WH_KEYBOARD_LL` 捕获到按键（仅在需要转发到远端或通用记录时调用）。
+    pub fn on_hook(&mut self, now_ms: u64, usage: u16, pressed: bool, frozen: bool) -> HookKeyAction {
+        self.prune(now_ms);
+        // 抵消可能抢先到达队列的同一 Raw Input 包。
+        let _ = Self::take_matching(&mut self.pending_raw, usage, pressed);
+        if frozen && Self::take_matching(&mut self.recent_fallback, usage, pressed) {
+            return HookKeyAction::SwallowDuplicate;
+        }
+        if frozen {
+            if self.recent_hook.len() >= 32 {
+                self.recent_hook.pop_front();
+            }
+            self.recent_hook.push_back((now_ms, usage, pressed));
+        }
+        HookKeyAction::Dispatch
+    }
+
+    /// `WM_INPUT`（`RIM_TYPEKEYBOARD`）在 `FROZEN == true` 时收到按键。
+    /// 返回是否需要在 `FALLBACK_DELAY_MS` 后唤醒定时器检查兜底转发。
+    pub fn on_raw(&mut self, now_ms: u64, usage: u16, pressed: bool) -> bool {
+        self.prune(now_ms);
+        if Self::take_matching(&mut self.recent_hook, usage, pressed) {
+            return false;
+        }
+        if self.pending_raw.len() >= 64 {
+            self.pending_raw.pop_front();
+        }
+        self.pending_raw.push_back((now_ms, usage, pressed));
+        true
+    }
+
+    /// 取出等待超过 `FALLBACK_DELAY_MS` 仍未被 `WH_KEYBOARD_LL` 认领的按键，供立即兜底转发。
+    pub fn flush_expired(&mut self, now_ms: u64) -> Vec<(u16, bool)> {
+        self.prune(now_ms);
+        let mut out = Vec::new();
+        while self
+            .pending_raw
+            .front()
+            .is_some_and(|(t, _, _)| now_ms.saturating_sub(*t) >= Self::FALLBACK_DELAY_MS)
+        {
+            if let Some((_, usage, pressed)) = self.pending_raw.pop_front() {
+                if self.recent_fallback.len() >= 32 {
+                    self.recent_fallback.pop_front();
+                }
+                self.recent_fallback.push_back((now_ms, usage, pressed));
+                out.push((usage, pressed));
+            }
+        }
+        out
+    }
+
+    /// 是否仍有待定 Raw Input 按键等待定时器检查。
+    pub fn has_pending(&self) -> bool {
+        !self.pending_raw.is_empty()
+    }
+
+    /// 切回本机时清空全部待定与历史记录。
+    pub fn clear(&mut self) {
+        self.recent_hook.clear();
+        self.pending_raw.clear();
+        self.recent_fallback.clear();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -299,6 +440,48 @@ mod tests {
         assert_eq!(hook_key_to_hid(0x0D, 0, false), Some(0x28));
         assert_eq!(hook_key_to_hid(0xA2, 0x21D, false), None);
         assert_eq!(hook_key_to_hid(0xA0, 0x2A, true), None);
+        // Raw Input 键盘转换：支持普通键、扩展键、Pause，忽略 VKey == 0xFF 假前缀包。
+        assert_eq!(raw_key_to_hid(0x1E, 0, 0x41), Some((0x04, true)));
+        assert_eq!(raw_key_to_hid(0x1E, RI_KEY_BREAK, 0x41), Some((0x04, false)));
+        assert_eq!(raw_key_to_hid(0x48, RI_KEY_E0, 0x26), Some((0x52, true)));
+        assert_eq!(raw_key_to_hid(0x1D, RI_KEY_E1, 0x13), Some((HID_PAUSE, true)));
+        assert_eq!(raw_key_to_hid(0x2A, RI_KEY_E0, 0xFF), None);
+    }
+
+    #[test]
+    fn coalescer_dedups_both_orders_and_falls_back_when_hook_blocked() {
+        let mut c = KbdCoalescer::default();
+        // 1. 正常顺序：钩子先到，Raw Input 1ms 后到 → 仅钩子转发一次，无兜底重复。
+        assert_eq!(c.on_hook(100, 0x04, true, true), HookKeyAction::Dispatch);
+        assert!(!c.on_raw(101, 0x04, true));
+        assert!(c.flush_expired(130).is_empty());
+
+        // 2. 反序竞态：Raw Input 先到，钩子 2ms 后到 → 钩子抵消待定队列并转发一次，无重复。
+        assert!(c.on_raw(200, 0x05, true));
+        assert_eq!(c.on_hook(202, 0x05, true, true), HookKeyAction::Dispatch);
+        assert!(!c.has_pending());
+        assert!(c.flush_expired(230).is_empty());
+
+        // 3. 钩子被 UIPI 屏蔽：仅 Raw Input 到达 → 15ms 后自动兜底转发按下与松开。
+        assert!(c.on_raw(300, 0x06, true));
+        assert!(c.on_raw(305, 0x06, false));
+        assert!(c.flush_expired(310).is_empty());
+        assert_eq!(c.flush_expired(315), vec![(0x06, true)]);
+        assert_eq!(c.flush_expired(320), vec![(0x06, false)]);
+
+        // 4. 极端迟到钩子：在兜底刚发完后到达 → 仅吞掉，不再重复转发。
+        assert!(c.on_raw(400, 0x07, true));
+        assert_eq!(c.flush_expired(416), vec![(0x07, true)]);
+        assert_eq!(
+            c.on_hook(425, 0x07, true, true),
+            HookKeyAction::SwallowDuplicate
+        );
+
+        // 5. 切回本机清空未到期队列。
+        assert!(c.on_raw(500, 0x08, true));
+        c.clear();
+        assert!(!c.has_pending());
+        assert!(c.flush_expired(600).is_empty());
     }
 
     #[test]
