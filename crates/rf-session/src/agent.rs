@@ -780,6 +780,11 @@ impl Agent {
                         if let Some(inj) = &mut conn.injector {
                             inject(inj.as_mut(), event);
                             conn.injected += 1;
+                            if let Some(err) = inj.last_error() {
+                                self.message = Some(err);
+                                self.message_expires =
+                                    Some(Instant::now() + Duration::from_secs(8));
+                            }
                         }
                     }
                     AgentOutput::ReturnLease(lease) => {

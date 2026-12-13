@@ -799,7 +799,8 @@ impl KvmPlugin {
         if let Some(reason) = closed {
             self.capture = None;
             self.core = None;
-            self.ctl_message = Some(reason);
+            self.ctl_message = None;
+            self.bus.toast(reason);
             return;
         }
         if active && self.capture.is_none() {

@@ -111,8 +111,13 @@ pub(crate) fn save_recent(data_dir: &Path, items: &[String]) {
 }
 
 /// 读取用户本机 `~/.ssh/config`（若存在）中的具体主机别名。
+/// Windows 优先使用 `USERPROFILE`，避免外部软件设置的 `HOME` 导致找不到 `~/.ssh/config`。
 pub(crate) fn load_user_ssh_config() -> Vec<SshConfigHost> {
-    let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) else {
+    #[cfg(target_os = "windows")]
+    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"));
+    #[cfg(not(target_os = "windows"))]
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+    let Some(home) = home else {
         return Vec::new();
     };
     let path = PathBuf::from(home).join(".ssh").join("config");

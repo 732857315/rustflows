@@ -153,12 +153,19 @@ pub fn decode_file_browser(payload: &[u8]) -> Option<FileBrowserMsg> {
     }
 }
 
+/// 返回当前用户的系统主目录：Windows 优先 `USERPROFILE`（避免 Cadence/EDA/Git 等软件改写 `HOME`），
+/// Unix 优先 `HOME`。
+pub(crate) fn user_home_dir() -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    let raw = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"));
+    #[cfg(not(target_os = "windows"))]
+    let raw = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+    raw.map(PathBuf::from).filter(|p| p.is_dir())
+}
+
 /// 默认起始目录（用户主目录，找不到时回退当前目录）。
 pub fn default_browse_dir() -> PathBuf {
-    std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
-        .filter(|p| p.is_dir())
+    user_home_dir()
         .or_else(|| std::env::current_dir().ok())
         .unwrap_or_else(|| PathBuf::from("/"))
 }

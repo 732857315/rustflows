@@ -552,7 +552,9 @@ impl KvmPlugin {
                 vec![("重新验证".to_owned(), REVERIFY, false)],
             );
         }
-        if let Some(m) = &self.ctl_message {
+        if let Some(m) = &self.ctl_message
+            && self.agent.message.as_deref() != Some(m.as_str())
+        {
             view = view.notice(Tone::Neutral, m.clone(), "", None, vec![]);
         }
         (view, connected)

@@ -615,7 +615,11 @@ impl Drop for FileReceiver {
 }
 
 /// 接收文件的默认目录：用户“下载”文件夹下的 RustFlows。
+/// Windows 优先使用 `USERPROFILE`，避免外部工程软件（如 Cadence/EDA/MSYS）设置的 `HOME` 劫持下载目录。
 pub fn downloads_dir(fallback: &Path) -> PathBuf {
+    #[cfg(target_os = "windows")]
+    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"));
+    #[cfg(not(target_os = "windows"))]
     let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
     match home {
         Some(h) if cfg!(not(any(target_os = "android", target_os = "ios"))) => {

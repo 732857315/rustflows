@@ -120,6 +120,11 @@ pub trait InputInjector: Send {
     fn wheel(&mut self, dx: i32, dy: i32);
     /// 物理键按下或松开。
     fn key(&mut self, usage: u16, pressed: bool);
+    /// 最近一次输入注入被系统拦截或失败的原因（如 Windows UIPI 管理员窗口权限隔离）；
+    /// 正常注入成功时返回 `None`。
+    fn last_error(&self) -> Option<String> {
+        None
+    }
 }
 
 /// 平台调用失败。

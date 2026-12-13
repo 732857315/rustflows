@@ -16,7 +16,9 @@ use std::thread::{self, JoinHandle};
 use rf_platform_api::{
     CaptureHandler, CaptureVerdict, CapturedInput, InputCapture, InputInjector, PlatformError,
 };
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows_sys::Win32::Foundation::{
+    ERROR_ACCESS_DENIED, GetLastError, HWND, LPARAM, LRESULT, POINT, WPARAM,
+};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
@@ -51,18 +53,32 @@ const RAW_MOUSE_MOVE_ABSOLUTE: u16 = 0x0001;
 /// 正在向远端转发输入（系统指针停泊在主屏中心，避免贴边被 Windows 钳位丢方向）。
 static FROZEN: AtomicBool = AtomicBool::new(false);
 
-fn send(inputs: &[INPUT]) {
+fn send(inputs: &[INPUT]) -> Result<(), u32> {
     if inputs.is_empty() {
-        return;
+        return Ok(());
     }
     // SAFETY: inputs 是有效的 INPUT 数组，长度与结构大小如实传入。
-    unsafe {
+    let sent = unsafe {
         SendInput(
             inputs.len() as u32,
             inputs.as_ptr(),
             std::mem::size_of::<INPUT>() as i32,
         )
     };
+    if sent == inputs.len() as u32 {
+        Ok(())
+    } else {
+        // SAFETY: 读取本线程最近一次 Win32 错误码。
+        Err(unsafe { GetLastError() })
+    }
+}
+
+fn format_inject_error(code: u32) -> String {
+    if code == ERROR_ACCESS_DENIED || code == 0 {
+        "Windows 拦截了远端键鼠注入（UIPI 权限隔离或安全软件限制）：请以「管理员身份运行」RustFlows，或将前景窗口切回普通权限窗口".to_owned()
+    } else {
+        format!("Windows 键鼠注入被拒绝（SendInput 错误码 {code}）")
+    }
 }
 
 fn mouse(flags: u32, dx: i32, dy: i32, data: i32) -> INPUT {
@@ -111,6 +127,8 @@ pub(crate) struct WinInjector {
     buttons: u8,
     /// 已按住的键（HID usage）。
     keys: Vec<u16>,
+    /// 最近一次被系统拦截的注入错误（成功后自动清空）。
+    last_err: Option<String>,
 }
 
 impl WinInjector {
@@ -119,14 +137,32 @@ impl WinInjector {
         Self::default()
     }
 
-    fn move_physical(x: i32, y: i32) {
+    fn send_checked(&mut self, inputs: &[INPUT]) -> bool {
+        match send(inputs) {
+            Ok(()) => {
+                self.last_err = None;
+                true
+            }
+            Err(code) => {
+                self.last_err = Some(format_inject_error(code));
+                false
+            }
+        }
+    }
+
+    fn move_physical(&mut self, x: i32, y: i32) {
         let (nx, ny) = layout().normalize(x, y);
-        send(&[mouse(
+        let ok = self.send_checked(&[mouse(
             MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
             nx,
             ny,
             0,
         )]);
+        if !ok {
+            // SendInput 被系统或安全软件拦截时，尝试 SetCursorPos 兜底移动指针，同时保留报错提示。
+            // SAFETY: 物理屏幕坐标。
+            let _ = unsafe { SetCursorPos(x, y) };
+        }
     }
 }
 
@@ -138,7 +174,7 @@ impl InputInjector for WinInjector {
         };
         let px = m.x + (f64::from(x) / 65535.0 * f64::from(m.width - 1)).round() as i32;
         let py = m.y + (f64::from(y) / 65535.0 * f64::from(m.height - 1)).round() as i32;
-        Self::move_physical(px, py);
+        self.move_physical(px, py);
     }
 
     fn pointer_relative(&mut self, dx: i32, dy: i32) {
@@ -151,7 +187,7 @@ impl InputInjector for WinInjector {
             from.1 + (f64::from(dy) * scale).round() as i32,
         );
         let (x, y) = l.clamp_physical(from, to);
-        Self::move_physical(x, y);
+        self.move_physical(x, y);
     }
 
     fn button(&mut self, button: u8, pressed: bool) {
@@ -174,7 +210,7 @@ impl InputInjector for WinInjector {
             (_, true) => (MOUSEEVENTF_XDOWN, i32::from(XBUTTON2)),
             (_, false) => (MOUSEEVENTF_XUP, i32::from(XBUTTON2)),
         };
-        send(&[mouse(flags, 0, 0, data)]);
+        let _ = self.send_checked(&[mouse(flags, 0, 0, data)]);
         self.buttons ^= bit;
     }
 
@@ -187,7 +223,7 @@ impl InputInjector for WinInjector {
         if h != 0 {
             inputs.push(mouse(MOUSEEVENTF_HWHEEL, 0, 0, h));
         }
-        send(&inputs);
+        let _ = self.send_checked(&inputs);
     }
 
     fn key(&mut self, usage: u16, pressed: bool) {
@@ -200,7 +236,7 @@ impl InputInjector for WinInjector {
         } else {
             return;
         };
-        send(&[input]);
+        let _ = self.send_checked(&[input]);
         if pressed {
             if !self.keys.contains(&usage) {
                 self.keys.push(usage);
@@ -208,6 +244,10 @@ impl InputInjector for WinInjector {
         } else {
             self.keys.retain(|k| *k != usage);
         }
+    }
+
+    fn last_error(&self) -> Option<String> {
+        self.last_err.clone()
     }
 }
 
