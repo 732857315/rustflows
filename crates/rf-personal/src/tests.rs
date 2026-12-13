@@ -123,6 +123,7 @@ fn same_account_devices_recognize_each_other_without_pairing() {
         os: "x".to_owned(),
         addrs: vec![],
         services: BTreeMap::new(),
+        relay: None,
         updated: 0,
     };
     hub.files.lock().unwrap().insert(
@@ -181,4 +182,45 @@ fn pasted_token_is_private_and_used() {
     settle(&a);
     assert!(a.view().error.is_some_and(|e| e.contains("登录已失效")));
     let _ = std::fs::remove_dir_all(da);
+}
+
+#[test]
+fn custom_self_hosted_git_and_relay_sync() {
+    let hub = FakeHub::default();
+    let dir_a = std::env::temp_dir().join(format!("rf-personal-custom-a-{}", std::process::id()));
+    let dir_b = std::env::temp_dir().join(format!("rf-personal-custom-b-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir_a);
+    let _ = std::fs::remove_dir_all(&dir_b);
+    let make = |dir: &Path, hub: FakeHub| {
+        Personal::with_custom_backend(
+            dir,
+            "Linux",
+            Box::new(|_| None),
+            Box::new(move |_, _, token| {
+                Box::new(FakeRepo {
+                    hub: hub.clone(),
+                    token,
+                }) as Box<dyn RepoApi>
+            }),
+        )
+    };
+    let a = make(&dir_a, hub.clone());
+    let b = make(&dir_b, hub);
+    a.set_relay(Some("relay.corp.local:47800"));
+    a.use_custom_token(Provider::Gitea, "https://git.corp.local", "alice");
+    settle(&a);
+    b.use_custom_token(Provider::Gitea, "https://git.corp.local", "alice");
+    settle(&b);
+    let v = b.view();
+    assert_eq!(v.accounts.len(), 1);
+    assert_eq!(v.accounts[0].provider, Provider::Gitea);
+    assert_eq!(v.accounts[0].host.as_deref(), Some("https://git.corp.local"));
+    let peer = b.same_account(fp(&dir_a)).unwrap();
+    assert_eq!(peer.relay.as_deref(), Some("relay.corp.local:47800"));
+
+    a.forget_custom();
+    settle(&a);
+    assert!(a.view().accounts.is_empty());
+    let _ = std::fs::remove_dir_all(dir_a);
+    let _ = std::fs::remove_dir_all(dir_b);
 }

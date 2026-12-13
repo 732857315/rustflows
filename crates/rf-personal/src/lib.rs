@@ -53,6 +53,9 @@ pub struct DeviceRecord {
     /// 正在提供的服务及端口，例如 `"kvm": 47801`。
     #[serde(default)]
     pub services: BTreeMap<String, u16>,
+    /// 本机登记的密文中继地址（如 `relay.example.com:47800`）；不含访问口令。
+    #[serde(default)]
+    pub relay: Option<String>,
     /// 最后更新时间（Unix 秒）。
     #[serde(default)]
     pub updated: u64,
@@ -124,6 +127,13 @@ fn unix_now() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
+/// 自建 Git 实例（Gitea / Forgejo / 自建 GitLab）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct CustomGit {
+    provider: String,
+    base_url: String,
+}
+
 /// 本机设置。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Settings {
@@ -136,6 +146,9 @@ struct Settings {
     /// 用户选择不使用的平台（即使本机 git 已登录）。
     #[serde(default)]
     ignored: Vec<String>,
+    /// 可选的自建 Git 实例配置。
+    #[serde(default)]
+    custom: Option<CustomGit>,
 }
 
 impl Default for Settings {
@@ -144,6 +157,7 @@ impl Default for Settings {
             enabled: true,
             auto_accept: true,
             ignored: Vec::new(),
+            custom: None,
         }
     }
 }
@@ -174,6 +188,8 @@ struct Cache {
 pub struct AccountInfo {
     /// 平台。
     pub provider: Provider,
+    /// 自建实例地址（公共平台为 None）。
+    pub host: Option<String>,
     /// 登录名。
     pub login: String,
     /// 使用的是本机已有的 git 登录。
@@ -253,18 +269,22 @@ fn write_private(path: &Path, text: &str) -> io::Result<()> {
     std::fs::rename(&tmp, path)
 }
 
-fn token_path(dir: &Path, provider: Provider) -> PathBuf {
-    dir.join(format!("token-{}", provider.key()))
+const CUSTOM_KEY: &str = "custom";
+
+fn token_path(dir: &Path, key: &str) -> PathBuf {
+    dir.join(format!("token-{key}"))
 }
 
 enum Cmd {
     Sync,
     UseToken(Provider, String),
+    UseCustomToken(Provider, String, String),
     Forget(Provider),
+    ForgetCustom,
 }
 
 type Discover = dyn Fn(Provider) -> Option<String> + Send;
-type MakeApi = dyn Fn(Provider, String) -> Box<dyn RepoApi> + Send;
+type MakeApi = dyn Fn(Provider, Option<&str>, String) -> Box<dyn RepoApi> + Send;
 
 /// 个人设备目录服务。可克隆，在插件之间共享。
 #[derive(Clone)]
@@ -285,7 +305,7 @@ impl Personal {
     /// 环境变量 `RUSTFLOWS_ACCOUNT_DISCOVERY=0` 时不读取本机的 git 登录（测试或用户不希望时）。
     pub fn open(data_dir: &Path, os: &str) -> Self {
         let discovery = std::env::var("RUSTFLOWS_ACCOUNT_DISCOVERY").map_or(true, |v| v != "0");
-        Self::with_backend(
+        Self::with_custom_backend(
             data_dir,
             os,
             Box::new(move |p| {
@@ -295,12 +315,27 @@ impl Personal {
                     None
                 }
             }),
-            Box::new(|p, t| Box::new(HttpRepo::new(p, t)) as Box<dyn RepoApi>),
+            Box::new(|p, base, t| Box::new(HttpRepo::with_base(p, base, t)) as Box<dyn RepoApi>),
         )
     }
 
     /// 使用自定义的凭据发现与仓库接口（测试用）。
     pub fn with_backend(
+        data_dir: &Path,
+        os: &str,
+        discover: Box<Discover>,
+        make: Box<dyn Fn(Provider, String) -> Box<dyn RepoApi> + Send>,
+    ) -> Self {
+        Self::with_custom_backend(
+            data_dir,
+            os,
+            discover,
+            Box::new(move |p, _base, t| make(p, t)),
+        )
+    }
+
+    /// 使用支持自建实例的仓库接口工厂（测试与主程序共用）。
+    pub fn with_custom_backend(
         data_dir: &Path,
         os: &str,
         discover: Box<Discover>,
@@ -323,6 +358,7 @@ impl Personal {
             os: os.to_owned(),
             addrs: lan_addresses(),
             services: BTreeMap::new(),
+            relay: None,
             updated: 0,
         };
         let state = Arc::new(Mutex::new(State {
@@ -382,11 +418,23 @@ impl Personal {
         let mut accounts = Vec::new();
         let mut devices: BTreeMap<String, DeviceRecord> = BTreeMap::new();
         for (key, acc) in &s.cache.accounts {
-            let Some(provider) = Provider::from_key(key) else {
-                continue;
+            let (provider, host) = if key == CUSTOM_KEY {
+                let Some(c) = &s.settings.custom else {
+                    continue;
+                };
+                let Some(p) = Provider::from_key(&c.provider) else {
+                    continue;
+                };
+                (p, Some(c.base_url.clone()))
+            } else {
+                let Some(p) = Provider::from_key(key) else {
+                    continue;
+                };
+                (p, None)
             };
             accounts.push(AccountInfo {
                 provider,
+                host,
                 login: acc.login.clone(),
                 from_git: acc.source == "git",
             });
@@ -456,9 +504,43 @@ impl Personal {
         }
     }
 
+    /// 登录自建 Git 实例（Gitea / Forgejo / 自建 GitLab）。
+    pub fn use_custom_token(&self, provider: Provider, base_url: &str, token: &str) {
+        let base = base_url.trim().to_owned();
+        let token = token.trim().to_owned();
+        if !base.is_empty() && !token.is_empty() {
+            self.send(Cmd::UseCustomToken(provider, base, token));
+        }
+    }
+
     /// 不再使用某个账号：删除手动令牌并从该账号中移除本机。
     pub fn forget(&self, provider: Provider) {
         self.send(Cmd::Forget(provider));
+    }
+
+    /// 不再使用自建 Git 实例账号。
+    pub fn forget_custom(&self) {
+        self.send(Cmd::ForgetCustom);
+    }
+
+    /// 设置本机登记的中继服务器地址（不含口令）；变化时同步到账号设备目录。
+    pub fn set_relay(&self, relay: Option<&str>) {
+        let next = relay
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let changed = {
+            let mut s = self.lock();
+            if s.me.relay == next {
+                false
+            } else {
+                s.me.relay = next;
+                true
+            }
+        };
+        if changed {
+            self.sync();
+        }
     }
 
     /// 本机正在提供的服务（例如 `kvm` 的监听端口）。变化时同步到账号。
@@ -537,12 +619,28 @@ fn worker(
                     s.save_settings();
                     s.dir.clone()
                 };
-                match write_private(&token_path(&dir, p), &t) {
+                match write_private(&token_path(&dir, p.key()), &t) {
+                    Ok(()) => sync_all(&state, &*discover, &*make),
+                    Err(e) => Some(format!("无法保存令牌：{e}")),
+                }
+            }
+            Cmd::UseCustomToken(p, base_url, t) => {
+                let dir = {
+                    let mut s = lock();
+                    s.settings.custom = Some(CustomGit {
+                        provider: p.key().to_owned(),
+                        base_url,
+                    });
+                    s.save_settings();
+                    s.dir.clone()
+                };
+                match write_private(&token_path(&dir, CUSTOM_KEY), &t) {
                     Ok(()) => sync_all(&state, &*discover, &*make),
                     Err(e) => Some(format!("无法保存令牌：{e}")),
                 }
             }
             Cmd::Forget(p) => forget(&state, &*discover, &*make, p),
+            Cmd::ForgetCustom => forget_custom(&state, &*make),
         };
         let mut s = lock();
         s.busy = false;
@@ -566,7 +664,7 @@ fn token_for(
     if ignored {
         return None;
     }
-    if let Some(t) = std::fs::read_to_string(token_path(&dir, p))
+    if let Some(t) = std::fs::read_to_string(token_path(&dir, p.key()))
         .ok()
         .map(|t| t.trim().to_owned())
         .filter(|t| !t.is_empty())
@@ -576,7 +674,7 @@ fn token_for(
     discover(p).map(|t| (t, "git"))
 }
 
-/// 同步全部平台。返回需要提示的错误。
+/// 同步全部平台（含可选的自建 Git 实例）。返回需要提示的错误。
 fn sync_all(state: &Arc<Mutex<State>>, discover: &Discover, make: &MakeApi) -> Option<String> {
     let mut errors = Vec::new();
     for p in Provider::ALL {
@@ -588,7 +686,7 @@ fn sync_all(state: &Arc<Mutex<State>>, discover: &Discover, make: &MakeApi) -> O
             }
             continue;
         };
-        match sync_one(state, &*make(p, token), p, source) {
+        match sync_one(state, &*make(p, None, token), p.key(), source) {
             Ok(()) => {}
             Err(ProviderError::Unauthorized) if source == "git" => {
                 // 本机的 git 登录不能用于接口（例如 Gitee 保存的是账号密码）：忽略该平台。
@@ -598,6 +696,25 @@ fn sync_all(state: &Arc<Mutex<State>>, discover: &Discover, make: &MakeApi) -> O
                 }
             }
             Err(e) => errors.push(format!("{}：{e}", p.label())),
+        }
+    }
+    // 同步自建 Git 实例（Gitea / Forgejo / 自建 GitLab）。
+    let custom = {
+        let s = state.lock().unwrap_or_else(PoisonError::into_inner);
+        (s.dir.clone(), s.settings.custom.clone())
+    };
+    if let (dir, Some(c)) = custom
+        && let Some(p) = Provider::from_key(&c.provider)
+    {
+        let token = std::fs::read_to_string(token_path(&dir, CUSTOM_KEY))
+            .ok()
+            .map(|t| t.trim().to_owned())
+            .filter(|t| !t.is_empty());
+        if let Some(token) = token
+            && let Err(e) =
+                sync_one(state, &*make(p, Some(&c.base_url), token), CUSTOM_KEY, "token")
+        {
+            errors.push(format!("{}（{}）：{e}", p.label(), c.base_url));
         }
     }
     let mut s = state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -612,7 +729,7 @@ fn own_path(fp: &str) -> String {
 fn sync_one(
     state: &Arc<Mutex<State>>,
     api: &dyn RepoApi,
-    p: Provider,
+    cache_key: &str,
     source: &str,
 ) -> Result<(), ProviderError> {
     let lock = || state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -623,7 +740,7 @@ fn sync_one(
         let prev = s
             .cache
             .accounts
-            .get(p.key())
+            .get(cache_key)
             .filter(|a| a.login == login)
             .cloned()
             .unwrap_or_default();
@@ -690,7 +807,7 @@ fn sync_one(
 
     let mut s = lock();
     s.cache.accounts.insert(
-        p.key().to_owned(),
+        cache_key.to_owned(),
         CachedAccount {
             login,
             source: source.to_owned(),
@@ -711,7 +828,7 @@ fn forget(
     let lock = || state.lock().unwrap_or_else(PoisonError::into_inner);
     let mut error = None;
     if let Some((token, _)) = token_for(state, discover, p) {
-        let api = make(p, token);
+        let api = make(p, None, token);
         let fp = lock().me.fingerprint.clone();
         let result = api.login().and_then(|login| {
             let files = api.list(&login, REPO, DEVICES_DIR)?;
@@ -725,13 +842,46 @@ fn forget(
         }
     }
     let mut s = lock();
-    let _ = std::fs::remove_file(token_path(&s.dir, p));
+    let _ = std::fs::remove_file(token_path(&s.dir, p.key()));
     s.cache.accounts.remove(p.key());
     s.save_cache();
     // 不再自动使用本机 git 对该平台的登录，直到用户重新登录。
     if !s.settings.ignored.iter().any(|k| k == p.key()) {
         s.settings.ignored.push(p.key().to_owned());
     }
+    s.save_settings();
+    error
+}
+
+fn forget_custom(state: &Arc<Mutex<State>>, make: &MakeApi) -> Option<String> {
+    let lock = || state.lock().unwrap_or_else(PoisonError::into_inner);
+    let (dir, custom, fp) = {
+        let s = lock();
+        (s.dir.clone(), s.settings.custom.clone(), s.me.fingerprint.clone())
+    };
+    let mut error = None;
+    if let Some(c) = &custom
+        && let Some(p) = Provider::from_key(&c.provider)
+        && let Ok(token) = std::fs::read_to_string(token_path(&dir, CUSTOM_KEY))
+        && !token.trim().is_empty()
+    {
+        let api = make(p, Some(&c.base_url), token.trim().to_owned());
+        let result = api.login().and_then(|login| {
+            let files = api.list(&login, REPO, DEVICES_DIR)?;
+            if let Some(f) = files.iter().find(|f| f.name == format!("{fp}.json")) {
+                api.delete(&login, REPO, &own_path(&fp), &f.sha, "移除设备")?;
+            }
+            Ok(())
+        });
+        if let Err(e) = result {
+            error = Some(format!("没能从 {} 移除本机：{e}", c.base_url));
+        }
+    }
+    let mut s = lock();
+    let _ = std::fs::remove_file(token_path(&s.dir, CUSTOM_KEY));
+    s.settings.custom = None;
+    s.cache.accounts.remove(CUSTOM_KEY);
+    s.save_cache();
     s.save_settings();
     error
 }

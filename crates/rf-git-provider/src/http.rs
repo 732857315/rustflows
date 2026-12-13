@@ -1,4 +1,4 @@
-//! GitHub REST v3 与 Gitee API v5 的仓库内容接口。
+//! GitHub REST v3、Gitee API v5、Gitea/Forgejo API v1 与 GitLab API v4 仓库内容接口。
 
 use std::time::Duration;
 
@@ -28,7 +28,12 @@ pub(crate) fn net(e: ureq::Error) -> ProviderError {
 fn message_of(body: &str) -> String {
     serde_json::from_str::<Value>(body)
         .ok()
-        .and_then(|v| v.get("message").and_then(Value::as_str).map(str::to_owned))
+        .and_then(|v| {
+            v.get("message")
+                .or_else(|| v.get("error"))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
         .unwrap_or_else(|| body.to_owned())
         .chars()
         .take(160)
@@ -40,7 +45,9 @@ pub(crate) fn status_error(status: u16, body: &str) -> ProviderError {
         401 => ProviderError::Unauthorized,
         403 => ProviderError::Forbidden(message_of(body)),
         404 => ProviderError::NotFound,
-        409 | 422 if body.contains("sha") => ProviderError::Conflict,
+        409 | 422 if body.contains("sha") || body.contains("already exists") => {
+            ProviderError::Conflict
+        }
         409 => ProviderError::Conflict,
         _ => ProviderError::Service(format!("HTTP {status}：{}", message_of(body))),
     }
@@ -64,9 +71,58 @@ fn safe_path(path: &str) -> Result<&str, ProviderError> {
     }
 }
 
-/// 通过 HTTPS 访问 GitHub / Gitee 的仓库。
+/// 规范化自建实例根地址（例如 `git.example.com` → `https://git.example.com`），只允许 http/https。
+fn normalize_base(provider: Provider, custom_base: Option<&str>) -> String {
+    if let Some(raw) = custom_base.map(str::trim).filter(|s| !s.is_empty()) {
+        let trimmed = raw.trim_end_matches('/');
+        let origin = if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+            trimmed.to_owned()
+        } else {
+            format!("https://{trimmed}")
+        };
+        return match provider {
+            Provider::GitHub => {
+                if origin.ends_with("/api/v3") || origin.contains("api.github.com") {
+                    origin
+                } else {
+                    format!("{origin}/api/v3")
+                }
+            }
+            Provider::Gitee => {
+                if origin.ends_with("/api/v5") {
+                    origin
+                } else {
+                    format!("{origin}/api/v5")
+                }
+            }
+            Provider::Gitea => {
+                if origin.ends_with("/api/v1") {
+                    origin
+                } else {
+                    format!("{origin}/api/v1")
+                }
+            }
+            Provider::GitLab => {
+                if origin.ends_with("/api/v4") {
+                    origin
+                } else {
+                    format!("{origin}/api/v4")
+                }
+            }
+        };
+    }
+    match provider {
+        Provider::GitHub => "https://api.github.com".to_owned(),
+        Provider::Gitee => "https://gitee.com/api/v5".to_owned(),
+        Provider::Gitea => "https://codeberg.org/api/v1".to_owned(),
+        Provider::GitLab => "https://gitlab.com/api/v4".to_owned(),
+    }
+}
+
+/// 通过 HTTPS 访问 GitHub / Gitee / Gitea(Forgejo) / GitLab 仓库。
 pub struct HttpRepo {
     provider: Provider,
+    api_base: String,
     token: String,
     agent: ureq::Agent,
 }
@@ -75,6 +131,7 @@ impl std::fmt::Debug for HttpRepo {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("HttpRepo")
             .field("provider", &self.provider)
+            .field("api_base", &self.api_base)
             .finish_non_exhaustive()
     }
 }
@@ -87,79 +144,83 @@ enum Method {
 }
 
 impl HttpRepo {
-    /// 使用令牌访问。
+    /// 使用平台默认地址访问。
     pub fn new(provider: Provider, token: String) -> Self {
+        Self::with_base(provider, None, token)
+    }
+
+    /// 访问指定实例（支持自建 Gitea / Forgejo / GitLab / GitHub Enterprise）。
+    pub fn with_base(provider: Provider, base_url: Option<&str>, token: String) -> Self {
         Self {
             provider,
+            api_base: normalize_base(provider, base_url),
             token,
             agent: agent(),
         }
     }
 
-    fn github(&self) -> bool {
-        self.provider == Provider::GitHub
-    }
-
-    /// GitHub 用请求头携带令牌；Gitee 放在查询串或正文中（见 [`HttpRepo::url`]）。
     fn auth<B>(&self, req: ureq::RequestBuilder<B>) -> ureq::RequestBuilder<B> {
-        if self.github() {
-            req.header("Authorization", format!("Bearer {}", self.token))
-                .header("Accept", "application/vnd.github+json")
-        } else {
-            req
+        match self.provider {
+            Provider::GitHub => req
+                .header("Authorization", format!("Bearer {}", self.token))
+                .header("Accept", "application/vnd.github+json"),
+            Provider::Gitea => req
+                .header("Authorization", format!("token {}", self.token))
+                .header("Accept", "application/json"),
+            Provider::GitLab => req
+                .header("PRIVATE-TOKEN", &self.token)
+                .header("Accept", "application/json"),
+            Provider::Gitee => req,
         }
     }
 
     fn url(&self, path: &str, query: &[(&str, &str)]) -> String {
-        let base = match self.provider {
-            Provider::GitHub => "https://api.github.com",
-            Provider::Gitee => "https://gitee.com/api/v5",
-        };
         let mut pairs: Vec<(String, String)> = query
             .iter()
             .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
             .collect();
-        if !self.github() {
+        if self.provider == Provider::Gitee {
             pairs.push(("access_token".to_owned(), self.token.clone()));
         }
         if pairs.is_empty() {
-            return format!("{base}{path}");
+            return format!("{}{path}", self.api_base);
         }
         let q: Vec<String> = pairs
             .iter()
             .map(|(k, v)| format!("{k}={}", encode(v)))
             .collect();
-        format!("{base}{path}?{}", q.join("&"))
+        format!("{}{path}?{}", self.api_base, q.join("&"))
     }
 
     fn call(
         &self,
         method: Method,
         path: &str,
+        query: &[(&str, &str)],
         body: Option<Value>,
     ) -> Result<Value, ProviderError> {
-        // Gitee 的 DELETE 参数放在查询串中。
-        let (path_q, body) = match (&method, body, self.github()) {
-            (Method::Delete, Some(b), false) => {
-                let pairs: Vec<(String, String)> = b
-                    .as_object()
-                    .map(|o| {
-                        o.iter()
-                            .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_owned())))
-                            .collect()
-                    })
-                    .unwrap_or_default();
+        let (url, mut body) = match (&method, body, self.provider) {
+            (Method::Delete, Some(b), Provider::Gitee) => {
+                let mut pairs: Vec<(String, String)> = query
+                    .iter()
+                    .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                    .collect();
+                if let Some(obj) = b.as_object() {
+                    for (k, v) in obj {
+                        if let Some(s) = v.as_str() {
+                            pairs.push((k.clone(), s.to_owned()));
+                        }
+                    }
+                }
                 let refs: Vec<(&str, &str)> = pairs
                     .iter()
                     .map(|(k, v)| (k.as_str(), v.as_str()))
                     .collect();
                 (self.url(path, &refs), None)
             }
-            (_, b, _) => (self.url(path, &[]), b),
+            (_, b, _) => (self.url(path, query), b),
         };
-        let url = path_q;
-        let mut body = body;
-        if !self.github()
+        if self.provider == Provider::Gitee
             && let Some(obj) = body.as_mut().and_then(Value::as_object_mut)
         {
             obj.insert("access_token".to_owned(), Value::String(self.token.clone()));
@@ -201,6 +262,20 @@ impl HttpRepo {
         serde_json::from_str(&text)
             .map_err(|e| ProviderError::Service(format!("无法解析回应：{e}")))
     }
+
+    fn gitlab_project(&self, owner: &str, repo: &str) -> Result<String, ProviderError> {
+        let (owner, repo) = (safe_path(owner)?, safe_path(repo)?);
+        Ok(encode(&format!("{owner}/{repo}")))
+    }
+
+    fn gitlab_default_branch(&self, project: &str) -> Result<String, ProviderError> {
+        let v = self.call(Method::Get, &format!("/projects/{project}"), &[], None)?;
+        Ok(v.get("default_branch")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("main")
+            .to_owned())
+    }
 }
 
 fn encode(v: &str) -> String {
@@ -215,11 +290,30 @@ fn encode(v: &str) -> String {
         .collect()
 }
 
+fn decode_base64_field(v: &Value) -> Result<Vec<u8>, ProviderError> {
+    let b64: String = v
+        .get("content")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    STANDARD
+        .decode(b64)
+        .map_err(|e| ProviderError::Service(format!("内容编码错误：{e}")))
+}
+
 impl RepoApi for HttpRepo {
     fn login(&self) -> Result<String, ProviderError> {
-        self.call(Method::Get, "/user", None)?
-            .get("login")
+        let v = self.call(Method::Get, "/user", &[], None)?;
+        let field = match self.provider {
+            Provider::GitLab => v.get("username"),
+            Provider::Gitea => v.get("login").or_else(|| v.get("username")),
+            Provider::GitHub | Provider::Gitee => v.get("login"),
+        };
+        field
             .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
             .map(str::to_owned)
             .ok_or_else(|| ProviderError::Service("回应中没有登录名".to_owned()))
     }
@@ -230,13 +324,36 @@ impl RepoApi for HttpRepo {
         repo: &str,
         description: &str,
     ) -> Result<bool, ProviderError> {
+        if self.provider == Provider::GitLab {
+            let project = self.gitlab_project(owner, repo)?;
+            return match self.call(Method::Get, &format!("/projects/{project}"), &[], None) {
+                Ok(_) => Ok(false),
+                Err(ProviderError::NotFound) => {
+                    self.call(
+                        Method::Post,
+                        "/projects",
+                        &[],
+                        Some(json!({
+                            "name": safe_path(repo)?,
+                            "description": description,
+                            "visibility": "private",
+                            "initialize_with_readme": true,
+                        })),
+                    )?;
+                    Ok(true)
+                }
+                Err(e) => Err(e),
+            };
+        }
+
         let (owner, repo) = (safe_path(owner)?, safe_path(repo)?);
-        match self.call(Method::Get, &format!("/repos/{owner}/{repo}"), None) {
+        match self.call(Method::Get, &format!("/repos/{owner}/{repo}"), &[], None) {
             Ok(_) => Ok(false),
             Err(ProviderError::NotFound) => {
                 self.call(
                     Method::Post,
                     "/user/repos",
+                    &[],
                     Some(json!({
                         "name": repo,
                         "description": description,
@@ -251,13 +368,42 @@ impl RepoApi for HttpRepo {
     }
 
     fn list(&self, owner: &str, repo: &str, dir: &str) -> Result<Vec<RepoFile>, ProviderError> {
+        if self.provider == Provider::GitLab {
+            let project = self.gitlab_project(owner, repo)?;
+            let dir = safe_path(dir)?;
+            let v = match self.call(
+                Method::Get,
+                &format!("/projects/{project}/repository/tree"),
+                &[("path", dir), ("per_page", "100")],
+                None,
+            ) {
+                Err(ProviderError::NotFound) => return Ok(Vec::new()),
+                other => other?,
+            };
+            return Ok(v
+                .as_array()
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter(|i| i.get("type").and_then(Value::as_str) == Some("blob"))
+                        .filter_map(|i| {
+                            Some(RepoFile {
+                                name: i.get("name")?.as_str()?.to_owned(),
+                                sha: i.get("id")?.as_str()?.to_owned(),
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default());
+        }
+
         let path = format!(
             "/repos/{}/{}/contents/{}",
             safe_path(owner)?,
             safe_path(repo)?,
             safe_path(dir)?
         );
-        let v = match self.call(Method::Get, &path, None) {
+        let v = match self.call(Method::Get, &path, &[], None) {
             Err(ProviderError::NotFound) => return Ok(Vec::new()),
             other => other?,
         };
@@ -283,29 +429,38 @@ impl RepoApi for HttpRepo {
         repo: &str,
         path: &str,
     ) -> Result<(Vec<u8>, String), ProviderError> {
+        if self.provider == Provider::GitLab {
+            let project = self.gitlab_project(owner, repo)?;
+            let branch = self.gitlab_default_branch(&project)?;
+            let encoded = encode(safe_path(path)?);
+            let v = self.call(
+                Method::Get,
+                &format!("/projects/{project}/repository/files/{encoded}"),
+                &[("ref", &branch)],
+                None,
+            )?;
+            let sha = v
+                .get("blob_id")
+                .or_else(|| v.get("commit_id"))
+                .and_then(Value::as_str)
+                .ok_or_else(|| ProviderError::Service("回应中没有 blob_id".to_owned()))?
+                .to_owned();
+            return Ok((decode_base64_field(&v)?, sha));
+        }
+
         let url = format!(
             "/repos/{}/{}/contents/{}",
             safe_path(owner)?,
             safe_path(repo)?,
             safe_path(path)?
         );
-        let v = self.call(Method::Get, &url, None)?;
+        let v = self.call(Method::Get, &url, &[], None)?;
         let sha = v
             .get("sha")
             .and_then(Value::as_str)
             .ok_or_else(|| ProviderError::Service("回应中没有 sha".to_owned()))?
             .to_owned();
-        let b64: String = v
-            .get("content")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .chars()
-            .filter(|c| !c.is_whitespace())
-            .collect();
-        let bytes = STANDARD
-            .decode(b64)
-            .map_err(|e| ProviderError::Service(format!("内容编码错误：{e}")))?;
-        Ok((bytes, sha))
+        Ok((decode_base64_field(&v)?, sha))
     }
 
     fn write(
@@ -317,6 +472,25 @@ impl RepoApi for HttpRepo {
         sha: Option<&str>,
         message: &str,
     ) -> Result<(), ProviderError> {
+        if self.provider == Provider::GitLab {
+            let project = self.gitlab_project(owner, repo)?;
+            let branch = self.gitlab_default_branch(&project)?;
+            let encoded = encode(safe_path(path)?);
+            let url = format!("/projects/{project}/repository/files/{encoded}");
+            let body = json!({
+                "branch": branch,
+                "commit_message": message,
+                "content": STANDARD.encode(content),
+                "encoding": "base64",
+            });
+            let method = if sha.is_some() {
+                Method::Put
+            } else {
+                Method::Post
+            };
+            return self.call(method, &url, &[], Some(body)).map(|_| ());
+        }
+
         let url = format!(
             "/repos/{}/{}/contents/{}",
             safe_path(owner)?,
@@ -327,13 +501,13 @@ impl RepoApi for HttpRepo {
         if let Some(sha) = sha {
             body["sha"] = Value::String(sha.to_owned());
         }
-        // GitHub 新建与更新都用 PUT；Gitee 新建用 POST、更新用 PUT。
-        let method = if self.github() || sha.is_some() {
+        // GitHub 新建与更新都用 PUT；Gitee / Gitea 新建用 POST、更新用 PUT。
+        let method = if self.provider == Provider::GitHub || sha.is_some() {
             Method::Put
         } else {
             Method::Post
         };
-        self.call(method, &url, Some(body)).map(|_| ())
+        self.call(method, &url, &[], Some(body)).map(|_| ())
     }
 
     fn delete(
@@ -344,6 +518,21 @@ impl RepoApi for HttpRepo {
         sha: &str,
         message: &str,
     ) -> Result<(), ProviderError> {
+        if self.provider == Provider::GitLab {
+            let project = self.gitlab_project(owner, repo)?;
+            let branch = self.gitlab_default_branch(&project)?;
+            let encoded = encode(safe_path(path)?);
+            let url = format!("/projects/{project}/repository/files/{encoded}");
+            return self
+                .call(
+                    Method::Delete,
+                    &url,
+                    &[],
+                    Some(json!({ "branch": branch, "commit_message": message })),
+                )
+                .map(|_| ());
+        }
+
         let url = format!(
             "/repos/{}/{}/contents/{}",
             safe_path(owner)?,
@@ -353,6 +542,7 @@ impl RepoApi for HttpRepo {
         self.call(
             Method::Delete,
             &url,
+            &[],
             Some(json!({ "message": message, "sha": sha })),
         )
         .map(|_| ())
@@ -373,7 +563,7 @@ mod tests {
     }
 
     #[test]
-    fn gitee_token_goes_into_query_and_is_encoded() {
+    fn provider_urls_and_custom_bases() {
         let r = HttpRepo::new(Provider::Gitee, "t+k/1".to_owned());
         assert_eq!(
             r.url("/user", &[]),
@@ -382,6 +572,28 @@ mod tests {
         let g = HttpRepo::new(Provider::GitHub, "secret".to_owned());
         assert_eq!(g.url("/user", &[]), "https://api.github.com/user");
         assert!(!format!("{g:?}").contains("secret"), "调试输出不应包含令牌");
+
+        let gitea = HttpRepo::with_base(
+            Provider::Gitea,
+            Some("git.corp.internal/"),
+            "gitea-secret".to_owned(),
+        );
+        assert_eq!(gitea.url("/user", &[]), "https://git.corp.internal/api/v1/user");
+        assert!(!format!("{gitea:?}").contains("gitea-secret"));
+
+        let gl = HttpRepo::with_base(
+            Provider::GitLab,
+            Some("https://gitlab.corp.local"),
+            "gl-secret".to_owned(),
+        );
+        assert_eq!(
+            gl.url("/projects/alice%2Frustflows-account/repository/tree", &[("path", "devices")]),
+            "https://gitlab.corp.local/api/v4/projects/alice%2Frustflows-account/repository/tree?path=devices"
+        );
+        assert_eq!(
+            gl.gitlab_project("alice", "rustflows-account").unwrap(),
+            "alice%2Frustflows-account"
+        );
     }
 
     #[test]

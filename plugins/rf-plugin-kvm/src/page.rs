@@ -24,14 +24,23 @@ pub(crate) const TOGGLE_ACCOUNT: ActionId = ActionId("kvm-account");
 
 /// 设置：令牌输入框。
 pub(crate) const TOKEN: FieldId = FieldId("kvm-token");
-/// 设置：用令牌登录 GitHub / Gitee。
+/// 设置：自建 Git 实例地址输入框。
+pub(crate) const CUSTOM_GIT_URL: FieldId = FieldId("kvm-custom-git-url");
+/// 设置：中继服务器地址与访问口令。
+pub(crate) const RELAY_ADDR: FieldId = FieldId("kvm-relay-addr");
+pub(crate) const RELAY_TOKEN: FieldId = FieldId("kvm-relay-token");
+pub(crate) const SAVE_RELAY: ActionId = ActionId("kvm-relay-save");
+/// 设置：用令牌登录 GitHub / Gitee / GitLab / 自建实例。
 pub(crate) const USE_GITHUB: ActionId = ActionId("kvm-token-github");
-/// 设置：用令牌登录 Gitee。
 pub(crate) const USE_GITEE: ActionId = ActionId("kvm-token-gitee");
-/// 设置：不再使用 GitHub / Gitee 账号。
+pub(crate) const USE_GITLAB: ActionId = ActionId("kvm-token-gitlab");
+pub(crate) const USE_CUSTOM_GITEA: ActionId = ActionId("kvm-token-custom-gitea");
+pub(crate) const USE_CUSTOM_GITLAB: ActionId = ActionId("kvm-token-custom-gitlab");
+/// 设置：不再使用某个账号。
 pub(crate) const FORGET_GITHUB: ActionId = ActionId("kvm-forget-github");
-/// 设置：不再使用 Gitee 账号。
 pub(crate) const FORGET_GITEE: ActionId = ActionId("kvm-forget-gitee");
+pub(crate) const FORGET_GITLAB: ActionId = ActionId("kvm-forget-gitlab");
+pub(crate) const FORGET_CUSTOM: ActionId = ActionId("kvm-forget-custom");
 
 /// 本机能否控制其他设备（需要全局捕获本机键鼠）。
 pub(crate) fn can_control() -> bool {
@@ -198,12 +207,13 @@ impl KvmPlugin {
                     c.link().verification_code(),
                     c.link().peer_fingerprint(),
                     c.link().remote_addr().ip().to_string(),
+                    c.link().path_kind().label(),
                 )
             })
         });
         let mut connected = false;
         match state {
-            Some((true, _, remote, arrangement, layout_error, _, peer, ip)) => {
+            Some((true, _, remote, arrangement, layout_error, _, peer, ip, path)) => {
                 connected = true;
                 let name = self
                     .personal
@@ -222,7 +232,7 @@ impl KvmPlugin {
                 };
                 view = view.notice(
                     Tone::Positive,
-                    format!("已连接 {name} · {now}"),
+                    format!("已连接 {name} · {path} · {now}"),
                     format!("把鼠标移出与对方屏幕相邻的边缘即可控制对方；按 {escape_hint} 立即回到这台电脑。"),
                     None,
                     vec![("断开".to_owned(), DISCONNECT, false)],
@@ -241,7 +251,7 @@ impl KvmPlugin {
                     view = view.notice(Tone::Negative, e, "", None, vec![]);
                 }
             }
-            Some((false, true, .., code, peer, ip)) => {
+            Some((false, true, .., code, peer, ip, _)) => {
                 let own = self.personal.as_ref().and_then(|p| p.same_account(peer));
                 let (title, detail, code) = match own {
                     Some(d) => (format!("正在连接 {}", d.name), String::new(), None),
@@ -306,11 +316,13 @@ impl KvmPlugin {
             title: me
                 .as_ref()
                 .map_or_else(|| "这台电脑".to_owned(), |m| m.name.clone()),
-            detail: match (ip.is_empty(), sharing) {
-                (true, true) => "允许连接".to_owned(),
-                (true, false) => "不允许连接".to_owned(),
-                (false, true) => format!("{ip} · 允许连接"),
-                (false, false) => format!("{ip} · 不允许连接"),
+            detail: match (ip.is_empty(), sharing, self.agent.relay_connected()) {
+                (true, true, true) => "允许连接 · 中继已就绪".to_owned(),
+                (true, true, false) => "允许连接".to_owned(),
+                (true, false, _) => "不允许连接".to_owned(),
+                (false, true, true) => format!("{ip} · 允许连接 · 中继已就绪"),
+                (false, true, false) => format!("{ip} · 允许连接"),
+                (false, false, _) => format!("{ip} · 不允许连接"),
             },
             online: None,
             badge: Some(Badge::new("这台电脑", Tone::Accent)),
@@ -401,12 +413,35 @@ impl KvmPlugin {
             );
         }
         let prefs = rf_session::Prefs::load(&rf_session::prefs_path(&self.data_dir));
-        view = view.toggle(
-            "在 Mac 与 Windows、Linux 之间互换 ⌘ 和 Ctrl",
-            "控制另一种系统时，按 ⌘C 就是对方的 Ctrl+C，反之亦然",
-            prefs.swap_shortcut_keys,
-            TOGGLE_SWAP,
-        );
+        view = view
+            .toggle(
+                "在 Mac 与 Windows、Linux 之间互换 ⌘ 和 Ctrl",
+                "控制另一种系统时，按 ⌘C 就是对方的 Ctrl+C，反之亦然",
+                prefs.swap_shortcut_keys,
+                TOGGLE_SWAP,
+            )
+            .section("跨网中继（可选）")
+            .field(
+                RELAY_ADDR,
+                "中继服务器",
+                self.relay_addr.clone(),
+                "例如 relay.example.com:47800（留空仅局域网直连）",
+                Some(SAVE_RELAY),
+            )
+            .secret_field(
+                RELAY_TOKEN,
+                "访问口令（可选）",
+                self.relay_token.clone(),
+                "与 rustflows server --token 一致，仅保存在本机",
+                Some(SAVE_RELAY),
+            )
+            .button("保存中继设置", SAVE_RELAY, false);
+        if self.agent.relay_connected() {
+            view = view.summary(
+                Badge::new("中继已就绪", Tone::Positive),
+                "局域网不通时自动走端到端加密中继",
+            );
+        }
         let Some(personal) = &self.personal else {
             return ("键鼠共享".to_owned(), view);
         };
@@ -420,7 +455,7 @@ impl KvmPlugin {
             );
         }
         view = view.toggle(
-            "用 GitHub / Gitee 账号识别我的设备",
+            "用 Git 账号识别我的设备（GitHub / Gitee / GitLab / Gitea）",
             "设备列表保存在账号的私有仓库 rustflows-account 中",
             v.enabled,
             TOGGLE_ACCOUNT,
@@ -432,28 +467,45 @@ impl KvmPlugin {
                 } else {
                     "使用令牌"
                 };
+                let label = match &a.host {
+                    Some(h) => format!("{} ({h})", a.provider.label()),
+                    None => a.provider.label().to_owned(),
+                };
                 view = view.summary(
-                    Badge::new(a.provider.label(), Tone::Positive),
+                    Badge::new(label, Tone::Positive),
                     format!("{} · {how}", a.login),
                 );
             }
             if v.accounts.is_empty() && v.synced {
                 view = view
-                    .text("没有检测到这台电脑上的 GitHub / Gitee 登录。没有 git 的设备可以用令牌登录（只需要仓库权限）。")
-                    .secret_field(TOKEN, "令牌", self.token.clone(), "粘贴令牌", None)
+                    .text("没有检测到这台电脑上的 GitHub / Gitee / GitLab 登录。也可以直接粘贴令牌，或接入自建 Gitea / Forgejo / GitLab。")
+                    .secret_field(TOKEN, "访问令牌", self.token.clone(), "粘贴个人访问令牌（仅需仓库权限）", None)
                     .button("用 GitHub 令牌登录", USE_GITHUB, true)
-                    .button("用 Gitee 令牌登录", USE_GITEE, false);
+                    .button("用 Gitee 令牌登录", USE_GITEE, false)
+                    .button("用 GitLab 令牌登录", USE_GITLAB, false)
+                    .field(
+                        CUSTOM_GIT_URL,
+                        "自建 Git 地址（可选）",
+                        self.custom_git_url.clone(),
+                        "例如 https://git.example.com",
+                        None,
+                    )
+                    .button("接入自建 Gitea / Forgejo", USE_CUSTOM_GITEA, false)
+                    .button("接入自建 GitLab", USE_CUSTOM_GITLAB, false);
             }
             for a in &v.accounts {
-                let action = match a.provider {
-                    rf_personal::AccountProvider::GitHub => FORGET_GITHUB,
-                    rf_personal::AccountProvider::Gitee => FORGET_GITEE,
+                let (label, action) = if let Some(h) = &a.host {
+                    (format!("{} ({h})", a.provider.label()), FORGET_CUSTOM)
+                } else {
+                    let act = match a.provider {
+                        rf_personal::AccountProvider::GitHub => FORGET_GITHUB,
+                        rf_personal::AccountProvider::Gitee => FORGET_GITEE,
+                        rf_personal::AccountProvider::GitLab => FORGET_GITLAB,
+                        rf_personal::AccountProvider::Gitea => FORGET_CUSTOM,
+                    };
+                    (a.provider.label().to_owned(), act)
                 };
-                view = view.button(
-                    format!("这台电脑不再使用 {}", a.provider.label()),
-                    action,
-                    false,
-                );
+                view = view.button(format!("这台电脑不再使用 {label}"), action, false);
             }
             if let Some(e) = &v.error {
                 view = view.notice(Tone::Negative, "同步设备列表失败", e.clone(), None, vec![]);

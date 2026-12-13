@@ -19,7 +19,7 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use rf_link::{Fingerprint, Identity, LinkError};
+use rf_link::{Fingerprint, Identity, LinkError, RelayService};
 use rf_personal::{DeviceRecord, Personal};
 use rf_platform::{CaptureVerdict, InputCapture, Os, PlatformBackend};
 use rf_plugin::{
@@ -29,8 +29,8 @@ use rf_plugin::{
 
 use crate::controller::ControllerCore;
 use rf_session::{
-    Agent, AgentOptions, AllowedControllers, Connecting, KnownPeers, connect_in_background,
-    local_screens, normalize_addr,
+    Agent, AgentOptions, AllowedControllers, Connecting, KnownPeers, Prefs, RelayTarget,
+    connect_in_background, connect_with_relay, local_screens, normalize_addr, prefs_path,
 };
 
 const SUPPORTED: bool = cfg!(any(target_os = "macos", target_os = "windows"));
@@ -123,6 +123,11 @@ struct KvmPlugin {
     probe_updated: Option<u64>,
     /// 设置页中输入的令牌（只在内存中，登录后清空）。
     token: String,
+    /// 设置页中输入的自建 Git 实例地址。
+    custom_git_url: String,
+    /// 设置页中编辑中的中继服务器地址与访问口令。
+    relay_addr: String,
+    relay_token: String,
 }
 
 /// 键鼠共享的默认监听端口。
@@ -147,6 +152,7 @@ fn share_off_path(data_dir: &Path) -> PathBuf {
 /// 同一 GitHub/Gitee 账号的设备之间不需要验证码或确认即可直接控制。
 pub fn plugin(data_dir: PathBuf, personal: Option<Personal>) -> Box<dyn Plugin> {
     let share_off = share_off_path(&data_dir).exists();
+    let prefs = Prefs::load(&prefs_path(&data_dir));
     Box::new(KvmPlugin {
         personal,
         share_off,
@@ -154,6 +160,9 @@ pub fn plugin(data_dir: PathBuf, personal: Option<Personal>) -> Box<dyn Plugin> 
         prober: probe::Prober::default(),
         probe_updated: None,
         token: String::new(),
+        custom_git_url: String::new(),
+        relay_addr: prefs.relay,
+        relay_token: prefs.relay_token,
         data_dir: data_dir.clone(),
         identity: None,
         identity_error: None,
@@ -294,6 +303,7 @@ impl KvmPlugin {
             self.agent.start(&id, self.waker.clone(), 0);
         }
         if let Some(addr) = self.agent.listening() {
+            self.sync_relay(&id);
             if let Some(p) = &self.personal {
                 p.set_service("kvm", Some(addr.port()));
             }
@@ -301,6 +311,24 @@ impl KvmPlugin {
                 self.share_off = false;
                 let _ = std::fs::remove_file(share_off_path(&self.data_dir));
             }
+        }
+    }
+
+    fn sync_relay(&mut self, id: &Arc<Identity>) {
+        let prefs = Prefs::load(&prefs_path(&self.data_dir));
+        let relay = prefs.relay_addr();
+        let token = prefs.relay_secret();
+        if let Some(p) = &self.personal {
+            p.set_relay(relay.as_deref());
+        }
+        if self.agent.listening().is_some() {
+            self.agent.sync_relay(
+                id.clone(),
+                self.waker.clone(),
+                RelayService::Kvm,
+                relay,
+                token,
+            );
         }
     }
 
@@ -354,16 +382,21 @@ impl KvmPlugin {
         self.prober.set_targets(targets);
     }
 
-    /// 连接我的某台设备：按账号中的公钥指纹核对身份，不需要验证码；依次尝试它的各个地址。
+    /// 连接我的某台设备：按账号中的公钥指纹核对身份，不需要验证码；优先直连局域网，失败时走密文中继。
     fn connect_device(&mut self, index: usize) {
         if self.core.is_some() || self.connecting.is_some() {
             return;
         }
+        let prefs = Prefs::load(&prefs_path(&self.data_dir));
+        let local_relay = prefs.relay_addr();
         let Some(device) = self
             .my_devices()
             .into_iter()
             .nth(index)
-            .filter(|d| d.services.contains_key("kvm") && !d.addrs.is_empty())
+            .filter(|d| {
+                d.services.contains_key("kvm")
+                    && (!d.addrs.is_empty() || d.relay.is_some() || local_relay.is_some())
+            })
         else {
             return;
         };
@@ -377,8 +410,19 @@ impl KvmPlugin {
             .iter()
             .filter_map(|a| normalize_addr(&format!("{a}:{port}"), DEFAULT_PORT))
             .collect();
-        match connect_in_background(
+        let relay = device
+            .relay
+            .as_deref()
+            .and_then(|r| normalize_addr(r, rf_link::DEFAULT_RELAY_PORT))
+            .or(local_relay)
+            .map(|addr| RelayTarget {
+                addr,
+                service: RelayService::Kvm,
+                token: prefs.relay_secret(),
+            });
+        match connect_with_relay(
             targets,
+            relay,
             identity,
             Some(fp),
             self.waker.clone(),
@@ -560,6 +604,9 @@ impl Plugin for KvmPlugin {
         if std::mem::take(&mut self.auto_share) {
             self.start_sharing();
         }
+        if let Some(id) = self.identity.clone() {
+            self.sync_relay(&id);
+        }
         if let Some(p) = &self.personal {
             p.sync_if_stale(ACCOUNT_SYNC);
         }
@@ -634,8 +681,9 @@ impl Plugin for KvmPlugin {
 
     fn settings_act(&mut self, action: ActionId) {
         use crate::page::{
-            FORGET_GITEE, FORGET_GITHUB, TOGGLE_ACCOUNT, TOGGLE_AUTO, TOGGLE_SHARE, TOGGLE_SWAP,
-            USE_GITEE, USE_GITHUB,
+            FORGET_CUSTOM, FORGET_GITEE, FORGET_GITHUB, FORGET_GITLAB, SAVE_RELAY, TOGGLE_ACCOUNT,
+            TOGGLE_AUTO, TOGGLE_SHARE, TOGGLE_SWAP, USE_CUSTOM_GITEA, USE_CUSTOM_GITLAB,
+            USE_GITEE, USE_GITHUB, USE_GITLAB,
         };
         use rf_personal::AccountProvider;
         match action {
@@ -647,11 +695,25 @@ impl Plugin for KvmPlugin {
                 }
             }
             TOGGLE_SWAP => {
-                let path = rf_session::prefs_path(&self.data_dir);
-                let mut prefs = rf_session::Prefs::load(&path);
+                let path = prefs_path(&self.data_dir);
+                let mut prefs = Prefs::load(&path);
                 prefs.swap_shortcut_keys = !prefs.swap_shortcut_keys;
                 if let Err(e) = prefs.save(&path) {
                     self.ctl_message = Some(format!("无法保存设置：{e}"));
+                }
+            }
+            SAVE_RELAY => {
+                let path = prefs_path(&self.data_dir);
+                let mut prefs = Prefs::load(&path);
+                prefs.relay = self.relay_addr.trim().to_owned();
+                prefs.relay_token = self.relay_token.trim().to_owned();
+                match prefs.save(&path) {
+                    Ok(()) => {
+                        if let Some(id) = self.identity() {
+                            self.sync_relay(&id);
+                        }
+                    }
+                    Err(e) => self.ctl_message = Some(format!("无法保存中继设置：{e}")),
                 }
             }
             TOGGLE_AUTO => {
@@ -664,24 +726,47 @@ impl Plugin for KvmPlugin {
                     p.set_enabled(!p.view().enabled);
                 }
             }
-            USE_GITHUB | USE_GITEE => {
+            USE_GITHUB | USE_GITEE | USE_GITLAB => {
                 let provider = if action == USE_GITHUB {
                     AccountProvider::GitHub
-                } else {
+                } else if action == USE_GITEE {
                     AccountProvider::Gitee
+                } else {
+                    AccountProvider::GitLab
                 };
                 if let Some(p) = &self.personal {
                     p.use_token(provider, &std::mem::take(&mut self.token));
                 }
             }
-            FORGET_GITHUB | FORGET_GITEE => {
+            USE_CUSTOM_GITEA | USE_CUSTOM_GITLAB => {
+                let provider = if action == USE_CUSTOM_GITEA {
+                    AccountProvider::Gitea
+                } else {
+                    AccountProvider::GitLab
+                };
+                if let Some(p) = &self.personal {
+                    p.use_custom_token(
+                        provider,
+                        &self.custom_git_url,
+                        &std::mem::take(&mut self.token),
+                    );
+                }
+            }
+            FORGET_GITHUB | FORGET_GITEE | FORGET_GITLAB => {
                 let provider = if action == FORGET_GITHUB {
                     AccountProvider::GitHub
-                } else {
+                } else if action == FORGET_GITEE {
                     AccountProvider::Gitee
+                } else {
+                    AccountProvider::GitLab
                 };
                 if let Some(p) = &self.personal {
                     p.forget(provider);
+                }
+            }
+            FORGET_CUSTOM => {
+                if let Some(p) = &self.personal {
+                    p.forget_custom();
                 }
             }
             _ => {}
@@ -689,8 +774,13 @@ impl Plugin for KvmPlugin {
     }
 
     fn settings_field(&mut self, field: FieldId, value: String) {
-        if field == crate::page::TOKEN {
-            self.token = value.trim().chars().take(MAX_FIELD).collect();
+        let trimmed: String = value.trim().chars().take(MAX_FIELD).collect();
+        match field {
+            f if f == crate::page::TOKEN => self.token = trimmed,
+            f if f == crate::page::CUSTOM_GIT_URL => self.custom_git_url = trimmed,
+            f if f == crate::page::RELAY_ADDR => self.relay_addr = trimmed,
+            f if f == crate::page::RELAY_TOKEN => self.relay_token = trimmed,
+            _ => {}
         }
     }
 

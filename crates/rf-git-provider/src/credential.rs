@@ -32,6 +32,19 @@ pub fn discover_token(provider: Provider) -> Option<String> {
     }
 }
 
+/// 查找本机对指定 Git 主机（如自建 Gitea/GitLab）已有的凭据令牌。
+pub fn discover_token_for_host(host: &str) -> Option<String> {
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let _ = host;
+        None
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        desktop::discover_host(host)
+    }
+}
+
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 mod desktop {
     use std::io::{Read, Write};
@@ -119,10 +132,18 @@ mod desktop {
                 return Some(token);
             }
         }
+        discover_host(provider.host())
+    }
+
+    pub(super) fn discover_host(host: &str) -> Option<String> {
+        let host = host.trim();
+        if host.is_empty() || host.contains('\n') || host.contains('\r') {
+            return None;
+        }
         let git = find("git")?;
         let mut cmd = Command::new(git);
         cmd.args(["credential", "fill"]);
-        let input = format!("protocol=https\nhost={}\n\n", provider.host());
+        let input = format!("protocol=https\nhost={host}\n\n");
         run(cmd, &input).and_then(|out| parse_credential_output(&out))
     }
 }

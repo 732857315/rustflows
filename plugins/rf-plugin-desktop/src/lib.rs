@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::sync::mpsc;
 use std::time::Duration;
 
-use rf_link::{Fingerprint, Identity, LinkError};
+use rf_link::{Fingerprint, Identity, LinkError, RelayService};
 use rf_personal::{DeviceRecord, Personal, lan_addresses};
 use rf_platform::{FormFactor, PlatformBackend};
 use rf_plugin::{
@@ -22,8 +22,8 @@ use rf_plugin::{
     PageId, PageSpec, Plugin, Tile, Tone, VideoInput, View, Waker,
 };
 use rf_session::{
-    Agent, AgentOptions, AllowedControllers, Connecting, KnownPeers, connect_in_background,
-    normalize_addr,
+    Agent, AgentOptions, AllowedControllers, Connecting, KnownPeers, Prefs, RelayTarget,
+    connect_in_background, connect_with_relay, normalize_addr, prefs_path,
 };
 
 use crate::stream::{DecoderFactory, Media};
@@ -197,6 +197,7 @@ impl DesktopPlugin {
             self.agent.start(&id, self.waker.clone(), 0);
         }
         if let Some(addr) = self.agent.listening() {
+            self.sync_relay(&id);
             if let Some(p) = &self.personal {
                 p.set_service("desktop", Some(addr.port()));
             }
@@ -204,6 +205,24 @@ impl DesktopPlugin {
                 self.share_off = false;
                 let _ = std::fs::remove_file(share_off_path(&self.data_dir));
             }
+        }
+    }
+
+    fn sync_relay(&mut self, id: &Arc<Identity>) {
+        let prefs = Prefs::load(&prefs_path(&self.data_dir));
+        let relay = prefs.relay_addr();
+        let token = prefs.relay_secret();
+        if let Some(p) = &self.personal {
+            p.set_relay(relay.as_deref());
+        }
+        if self.agent.listening().is_some() {
+            self.agent.sync_relay(
+                id.clone(),
+                self.waker.clone(),
+                RelayService::Desktop,
+                relay,
+                token,
+            );
         }
     }
 
@@ -222,13 +241,17 @@ impl DesktopPlugin {
 
     /// 同一账号中提供远程桌面的设备。
     fn my_devices(&self) -> Vec<DeviceRecord> {
+        let local_relay = Prefs::load(&prefs_path(&self.data_dir)).relay_addr();
         let mut d: Vec<DeviceRecord> = self
             .personal
             .as_ref()
             .map(|p| p.view().devices)
             .unwrap_or_default()
             .into_iter()
-            .filter(|d| d.services.contains_key("desktop") && !d.addrs.is_empty())
+            .filter(|d| {
+                d.services.contains_key("desktop")
+                    && (!d.addrs.is_empty() || d.relay.is_some() || local_relay.is_some())
+            })
             .collect();
         d.truncate(VIEW_DEVICE.len());
         d
@@ -286,13 +309,25 @@ impl DesktopPlugin {
             .get("desktop")
             .copied()
             .unwrap_or(DEFAULT_PORT);
+        let prefs = Prefs::load(&prefs_path(&self.data_dir));
         let targets = device
             .addrs
             .iter()
             .filter_map(|a| normalize_addr(&format!("{a}:{port}"), DEFAULT_PORT))
             .collect();
-        match connect_in_background(
+        let relay = device
+            .relay
+            .as_deref()
+            .and_then(|r| normalize_addr(r, rf_link::DEFAULT_RELAY_PORT))
+            .or_else(|| prefs.relay_addr())
+            .map(|addr| RelayTarget {
+                addr,
+                service: RelayService::Desktop,
+                token: prefs.relay_secret(),
+            });
+        match connect_with_relay(
             targets,
+            relay,
             identity,
             Some(fp),
             self.waker.clone(),
@@ -517,8 +552,9 @@ impl DesktopPlugin {
                 } else {
                     "图块编码"
                 };
+                let path = v.link().path_kind().label();
                 view = view.summary(
-                    Badge::new("已连接", Tone::Positive),
+                    Badge::new(format!("已连接 · {path}"), Tone::Positive),
                     format!("{name} · {codec} · {hint}"),
                 );
                 if v.displays.len() > 1 {
@@ -701,6 +737,9 @@ impl Plugin for DesktopPlugin {
     fn tick(&mut self, _now_ms: u64) {
         if std::mem::take(&mut self.auto_share) {
             self.start_sharing();
+        }
+        if let Some(id) = self.identity.clone() {
+            self.sync_relay(&id);
         }
         if let Some(p) = &self.personal {
             p.sync_if_stale(ACCOUNT_SYNC);

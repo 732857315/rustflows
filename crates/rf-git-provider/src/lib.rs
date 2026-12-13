@@ -1,41 +1,54 @@
-//! GitHub / Gitee 适配器（README §8.2：提供商 API 差异由独立适配器处理）。
+//! 代码托管平台适配器（GitHub / Gitee / GitLab / 自建 Gitea & Forgejo）。
 //!
-//! - [`discover_token`]：使用本机已经登录的 GitHub/Gitee（`gh` 命令行或 git 凭据管理器），
-//!   用户不需要在 RustFlows 里再登录一次。令牌每次现取，本 crate 不保存；
-//! - [`HttpRepo`]：通过仓库内容接口读写私有仓库中的文件（带 sha 的乐观并发）；
-//! - [`github_device_start`] / [`github_device_poll`]：没有 git 的设备（手机、头显）
-//!   通过浏览器授权登录 GitHub，需要构建时配置 OAuth 应用。
+//! - [`discover_token`] / [`discover_token_for_host`]：复用本机已有的 `gh`、`glab` 或
+//!   `git credential fill` 登录，用户不需要重复登录；
+//! - [`HttpRepo`]：通过仓库内容 REST 接口读写私有仓库 `rustflows-account` 中的文件；
+//! - [`github_device_start`] / [`github_device_poll`]：无 git 设备通过浏览器授权登录 GitHub。
 //!
-//! 只访问一个私有仓库，不读写其他仓库。
+//! 只访问账号下的单个私有设备目录仓库，不读写其他仓库。
 
 mod credential;
 mod device_flow;
 mod http;
 
-pub use credential::{discover_token, parse_credential_output};
+pub use credential::{discover_token, discover_token_for_host, parse_credential_output};
 pub use device_flow::{
     DeviceCode, DevicePoll, GITHUB_CLIENT_ID, github_device_poll, github_device_start,
 };
 pub use http::HttpRepo;
 
-/// 代码托管平台。
+/// 代码托管平台类型。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Provider {
-    /// github.com
+    /// GitHub（含 GitHub Enterprise）。
     GitHub,
-    /// gitee.com
+    /// Gitee（码云）。
     Gitee,
+    /// GitLab（gitlab.com 或自建 GitLab）。
+    GitLab,
+    /// Gitea / Forgejo（含 Codeberg 与自建实例）。
+    Gitea,
 }
 
 impl Provider {
-    /// 全部平台。
-    pub const ALL: [Provider; 2] = [Provider::GitHub, Provider::Gitee];
+    /// 支持自动发现本机 git 登录的公共平台。
+    pub const ALL: [Provider; 3] = [Provider::GitHub, Provider::Gitee, Provider::GitLab];
+
+    /// 全部平台类型（含自建 Gitea/Forgejo）。
+    pub const ALL_KINDS: [Provider; 4] = [
+        Provider::GitHub,
+        Provider::Gitee,
+        Provider::GitLab,
+        Provider::Gitea,
+    ];
 
     /// 显示名称。
     pub fn label(self) -> &'static str {
         match self {
             Provider::GitHub => "GitHub",
             Provider::Gitee => "Gitee",
+            Provider::GitLab => "GitLab",
+            Provider::Gitea => "Gitea / Forgejo",
         }
     }
 
@@ -44,19 +57,23 @@ impl Provider {
         match self {
             Provider::GitHub => "github",
             Provider::Gitee => "gitee",
+            Provider::GitLab => "gitlab",
+            Provider::Gitea => "gitea",
         }
     }
 
     /// 由保存的标识解析。
     pub fn from_key(key: &str) -> Option<Self> {
-        Provider::ALL.into_iter().find(|p| p.key() == key)
+        Provider::ALL_KINDS.into_iter().find(|p| p.key() == key)
     }
 
-    /// git 使用的主机名。
+    /// 默认主机名。
     pub fn host(self) -> &'static str {
         match self {
             Provider::GitHub => "github.com",
             Provider::Gitee => "gitee.com",
+            Provider::GitLab => "gitlab.com",
+            Provider::Gitea => "codeberg.org",
         }
     }
 
@@ -67,6 +84,8 @@ impl Provider {
                 "GitHub → Settings → Developer settings → Personal access tokens，勾选 repo 权限"
             }
             Provider::Gitee => "Gitee → 设置 → 私人令牌，勾选 projects 权限",
+            Provider::GitLab => "GitLab → Preferences → Access Tokens，勾选 api 权限",
+            Provider::Gitea => "Gitea/Forgejo → 设置 → 应用 → 生成新令牌，勾选 repository 读写权限",
         }
     }
 }
