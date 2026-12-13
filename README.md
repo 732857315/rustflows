@@ -1,6 +1,6 @@
 # RustFlows 最终产品架构说明
 
-RustFlows 是一个使用 Rust 实现的跨平台设备协作、远程控制与多计算机管理系统。macOS、Windows、Linux、Android、iOS 以及 Meta Quest 等运行 Horizon OS 的头显共用同一个程序，平台之间只有编译选项不同（§3.1）。它在统一帐号、权限和路由体系中提供：
+RustFlows 是一个使用 Rust 实现的跨平台设备协作、远程控制与多计算机管理系统。macOS、Windows、Linux、Android、iOS 以及 Meta Quest 运行 Horizon OS 的头显）等共用同一个程序，平台之间只有编译选项不同（§3.1）。它在统一帐号、权限和路由体系中提供：
 
 - RustDesk 类远程桌面。
 - Deskflow 类软件 KVM。
