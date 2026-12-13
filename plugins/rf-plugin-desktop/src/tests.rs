@@ -520,3 +520,99 @@ fn clipboard_and_files_flow_during_a_session() {
     agent.stop();
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// 多设备宫格模式：两路并发远端桌面同时呈现，仅活动图块接收输入，切换焦点时释放上一个图块的按键。
+#[test]
+fn multi_device_grid_routes_input_only_to_active_tile() {
+    let dir = std::env::temp_dir().join(format!("rf-desktop-grid-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mock1 = Mock::default();
+    let mock2 = Mock::default();
+    let media = || Media {
+        capture: mock_capture(),
+        encoder: None,
+        decoder: None,
+    };
+    let (mut agent1, mut viewer1) = session(media(), None);
+    let (mut agent2, mut viewer2) = session(media(), None);
+
+    assert!(pump(&mut agent1, &mut viewer1, &mock1, |a, _| a
+        .conn
+        .as_ref()
+        .is_some_and(|c| c.prompt.is_some())));
+    agent1.decide(true, &mock1);
+    assert!(pump(&mut agent1, &mut viewer1, &mock1, |_, v| v.active));
+
+    assert!(pump(&mut agent2, &mut viewer2, &mock2, |a, _| a
+        .conn
+        .as_ref()
+        .is_some_and(|c| c.prompt.is_some())));
+    agent2.decide(true, &mock2);
+    assert!(pump(&mut agent2, &mut viewer2, &mock2, |_, v| v.active));
+
+    let mut plugin = DesktopPlugin::new(dir.clone(), None, media());
+    plugin.viewers.push(viewer1);
+    plugin.viewers.push(viewer2);
+    plugin.active_viewer = 0;
+    plugin.grid_mode = true;
+
+    // 宫格视图渲染出 2 个图块，仅第 0 个为活动状态。
+    let view = plugin.home();
+    let grid = view.blocks.iter().find_map(|b| match b {
+        rf_plugin::Block::VideoGrid(tiles) => Some(tiles),
+        _ => None,
+    });
+    let tiles = grid.expect("应渲染多设备宫格");
+    assert_eq!(tiles.len(), 2);
+    assert!(tiles[0].active && !tiles[1].active);
+
+    // 向当前活动图块 0 发送按键按下，然后切换到图块 1：图块 0 必须自动释放按键，新按键只落到图块 1。
+    plugin.video_input(
+        PAGE,
+        VideoInput::Key {
+            usage: 0x04,
+            pressed: true,
+        },
+    );
+    plugin.act(PAGE, SELECT_VIEWER[1]);
+    plugin.video_input(
+        PAGE,
+        VideoInput::Key {
+            usage: 0x05,
+            pressed: true,
+        },
+    );
+
+    let mut ok = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        agent1.tick(&mock1);
+        agent2.tick(&mock2);
+        let a1 = mock1.injected.lock().unwrap();
+        let a2 = mock2.injected.lock().unwrap();
+        if a1.contains(&Injected::Key(0x04, true))
+            && a1.contains(&Injected::Key(0x04, false))
+            && a2.contains(&Injected::Key(0x05, true))
+        {
+            assert!(
+                !a1.contains(&Injected::Key(0x05, true)),
+                "非活动图块 0 不应收到图块 1 的按键"
+            );
+            assert!(
+                !a2.contains(&Injected::Key(0x04, true)),
+                "非活动图块 1 不应收到图块 0 的按键"
+            );
+            ok = true;
+            break;
+        }
+        drop(a1);
+        drop(a2);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(ok, "多设备宫格焦点切换与输入隔离未生效");
+
+    plugin.disconnect_all();
+    agent1.stop();
+    agent2.stop();
+    let _ = std::fs::remove_dir_all(dir);
+}

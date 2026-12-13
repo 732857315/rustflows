@@ -131,55 +131,39 @@ rustflows/
 ├── rust-toolchain.toml
 ├── deny.toml
 ├── crates/
-│   ├── rf-proto/             # 完整线格式、能力、版本、帧与终端元数据
-│   ├── rf-core/              # sans-IO 会话、授权、租约和状态机
-│   ├── rf-account/           # 帐号、管理员、设备、组、策略版本与撤销
-│   ├── rf-git-control/       # GitHub/Gitee/本地 Git 控制面适配
-│   ├── rf-git-provider/      # GitHub/Gitee API、本机 git/gh 登录复用与浏览器授权
-│   ├── rf-personal/          # 个人模式：同账号设备目录与免确认互信
-│   ├── rf-crypto-policy/     # INTL、CN、混合 profile 与抗降级策略
-│   ├── rf-net/               # QUIC、TLS、TCP 承载和连接抽象
-│   ├── rf-link/              # TLS 1.3 设备连接、指纹固定、验证码与优先级通道
-│   ├── rf-route/             # 候选、探测、测量、调度和路径迁移
-│   ├── rf-input/             # HID、键盘布局、按键账本和输入路由
-│   ├── rf-kvm/               # 全局捕获、桌面拓扑和越边状态机
-│   ├── rf-capture/           # 多显示器与变化区域采集
-│   ├── rf-codec/             # H.264/HEVC/AV1 和硬件/软件编解码
-│   ├── rf-media/             # 帧节奏、码控、订阅、音频和背压
-│   ├── rf-render/            # CPU/GPU VideoPresenter 和纹理互操作
-│   ├── rf-terminal/          # VT 网格、转义解析和有界滚动缓冲区
-│   ├── rf-ssh/               # OpenSSH/PTY 或经过审查的 SSH 实现
-│   ├── rf-transfer/          # 剪贴板、文件和传输授权
-│   ├── rf-platform-api/      # 后端能力、权限和生命周期的轻量公共类型
-│   ├── rf-platform/          # 按编译目标选择 rf-sys-* 后端，操作系统能力边界
-│   ├── rf-sys-win/           # Windows FFI 与平台能力
-│   ├── rf-sys-mac/           # macOS FFI 与平台能力
-│   ├── rf-sys-linux/         # Linux FFI 与平台能力
-│   ├── rf-sys-android/       # Android JNI/NDK 与平台能力
-│   ├── rf-sys-ios/           # iOS FFI 与平台能力
-│   ├── rf-ui-core/           # 与渲染器无关的页面、操作和导航模型
-│   ├── rf-ui/                # 统一 winit + wgpu + glyphon UI
-│   ├── rf-plugin/            # 插件清单、页面/命令路由与生命周期
-│   └── rf-testkit/           # 协议、网络、终端、帐号和媒体测试工具
+│   ├── rf-proto/             # 线格式、能力、版本、帧与终端元数据（sans-IO）
+│   ├── rf-core/              # 会话、授权、租约、看门狗和状态机（sans-IO）
+│   ├── rf-input/             # HID、键盘布局、按键账本和输入路由（sans-IO）
+│   ├── rf-kvm/               # 桌面拓扑、屏幕吸附和越边状态机（sans-IO）
+│   ├── rf-codec/             # 64×64 增量图块 + LZ4 无损编解码（sans-IO）
+│   ├── rf-terminal/          # VT 网格、转义解析和有界滚动缓冲区（sans-IO）
+│   ├── rf-ssh/               # SSH 端点验证、参数数组命令构造与信任模型（sans-IO）
+│   ├── rf-transfer/          # 剪贴板与文件分块/校验规则（sans-IO）
+│   ├── rf-link/              # TLS 1.3 直连、零信任密文中继与会合（RelayServer/RelayStandby）、6 位验证码
+│   ├── rf-session/           # 被控端/控制端会话、直连优先/中继回退、剪贴板/文件与受限 SSH 回环隧道
+│   ├── rf-git-provider/      # GitHub / Gitee / GitLab / 自建 Gitea & Forgejo 适配器与本机凭据复用
+│   ├── rf-personal/          # 个人模式：私有仓库设备目录、中继发现与同账号免确认互信
+│   ├── rf-platform-api/      # 平台能力、权限、采集/编解码/输入抽象
+│   ├── rf-platform/          # 按编译目标选择 rf-sys-* 后端与跨系统快捷键适配
+│   ├── rf-sys-mac/           # macOS FFI（CGDisplayStream、VideoToolbox H.264、CGEventTap/Post、NSPasteboard）
+│   ├── rf-sys-win/           # Windows FFI（DPI 多屏、GDI 采集、SendInput、低级钩子、剪贴板）
+│   ├── rf-sys-linux/         # Linux 动态加载 X11（XRandR、XGetImage、XTest、全局捕获）与 X11/Wayland 剪贴板
+│   ├── rf-sys-android/       # Android / Meta Quest（Horizon OS）设备识别与 NDK 能力边界
+│   ├── rf-sys-ios/           # iOS / iPadOS（VideoToolbox H.264 硬解、UIPasteboard 剪贴板）
+│   ├── rf-ui-core/           # 与渲染器无关的声明式 View（含视频宫格与终端模型）
+│   ├── rf-ui/                # 统一 winit + wgpu + glyphon UI（深色模式、多设备宫格、全屏与离屏截图）
+│   ├── rf-plugin/            # 静态插件宿主、页面/设置/命令路由与生命周期
+│   └── rf-testkit/           # 协议分帧测试工具
 ├── apps/
-│   └── rustflows/            # 唯一程序：控制端、被控端、服务器、命令行按 feature 组合
+│   └── rustflows/            # 唯一程序：controller、agent（独立无界面）、server（密文中继）、cli 按 feature 组合
 ├── plugins/                  # 静态装配的产品功能插件
-│   ├── rf-plugin-desktop/
-│   ├── rf-plugin-kvm/
-│   ├── rf-plugin-terminal/
-│   ├── rf-plugin-transfer/
-│   ├── rf-plugin-audio/
-│   └── rf-plugin-diagnostics/
-├── docs/
-│   ├── protocol/
-│   ├── threat-model/
-│   ├── account-git/
-│   ├── routing/
-│   └── adr/
-├── fuzz/
-├── tests/
+│   ├── rf-plugin-desktop/    # 远程桌面（单屏放大 + 最多 4 路并发宫格视图）
+│   ├── rf-plugin-kvm/        # 软件 KVM、屏幕拖拽排列与中继/Git 账号设置
+│   ├── rf-plugin-terminal/   # SSH 终端（标准直连 + 经 RustFlows 隧道 user@rf://）
+│   ├── rf-plugin-transfer/   # 剪贴板与文件接收开关
+│   └── rf-plugin-diagnostics/# 协议核心自检与诊断页
 ├── packaging/                # Android/Quest 清单、iOS 入口与 XcodeGen 模板等 App 外壳
-└── xtask/                    # 平台编译预设、交叉检查与不变量检查
+└── xtask/                    # 平台编译预设、交叉检查、打包与不变量检查
 ```
 
 纯逻辑 crate 禁止 unsafe。平台 unsafe 集中于 `rf-sys-*`，并维护所有权、线程、回调和生命周期说明。唯一例外是 `apps/rustflows/src/ffi.rs`：移动端 App 外壳调用的 C ABI 与 JNI 入口需要 `#[unsafe(no_mangle)]`，该模块只做字符串跨边界转换。产品业务代码不进入 UI 渲染层或插件宿主，也不直接依赖 GitHub/Gitee API 类型。
@@ -272,17 +256,15 @@ App 外壳只负责打包和调用库入口，不包含产品逻辑。外壳源�
 | 部分 | 状态 |
 |---|---|
 | rf-proto、rf-input、rf-core、rf-kvm | 纯逻辑与测试已实现：分帧、能力、版本协商、HID、按键账本、输入路由、看门狗、会话状态机、多显示器拓扑与越边 |
-| rf-platform、rustflows、xtask | 单一程序、平台选择与运行时设备识别（含 Horizon OS）、编译预设、不变量检查、自检、移动端入口和全平台打包已实现 |
-| rf-plugin、rf-ui-core、rf-ui | 静态插件宿主与统一 UI（winit + wgpu + glyphon）已实现：侧栏/标签栏导航、设备卡片、通知、设置、终端网格、屏幕排列、深色模式、离屏截图 |
-| rf-link | TLS 1.3 设备连接、公钥指纹固定、首次连接的 6 位验证码（导出密钥 + 承诺交换）、带优先级的逻辑通道已实现 |
-| rf-git-provider、rf-personal | 个人模式已实现：复用本机 git/gh 登录，私有仓库设备目录，同账号设备免确认互控（§8.2.1）；未用真实 GitHub/Gitee 账号联调 |
-| 软件 KVM（rf-plugin-kvm、rf-sys-mac） | macOS 全局捕获与注入、多屏排列与吸附、按显示器注入已实现，经真实 TLS 与模拟平台的端到端测试；其他平台的捕获与注入尚未实现 |
-| SSH 终端（rf-plugin-terminal、rf-ssh、rf-terminal） | 桌面平台通过系统 OpenSSH 与 PTY 实现，已对真实 sshd 测试；移动端需要内置 SSH，尚未实现 |
-| 远程桌面（rf-plugin-desktop、rf-session、rf-codec 图块编码） | 观看端在所有平台可用（统一 UI 视频画面、画面内键鼠、多显示器切换）；被控端在 macOS 上用 CGDisplayStream 采集；编码按双方能力协商：都支持时用 VideoToolbox 硬件 H.264（macOS 观看端硬件解码），否则用图块 + LZ4 无损编码；经真实 TLS 端到端测试并在本机实测；其他平台的 H.264 解码、HEVC/AV1 与码率自适应尚未接入 |
-| 剪贴板与文件（rf-session、rf-transfer、rf-plugin-transfer） | 键鼠共享与远程桌面会话中双向同步文字剪贴板（只同步新复制，不回声）；拖入窗口的文件分块发送，逐块与整文件 SHA-256 校验，保存到对方的 下载/RustFlows，不覆盖已有文件；剪贴板与接收文件按本机开关授予；macOS 剪贴板已实现，经真实 TLS 端到端测试 |
-| Windows 平台层（rf-sys-win） | 显示器枚举（每显示器 DPI 感知，物理像素换算为逻辑点）、GDI 屏幕采集（含指针）、SendInput 按扫描码注入、低级钩子全局键鼠捕获与拦截、光标定位、剪贴板文字（`\r\n` 换行转换）；键码表、坐标与滚轮换算在所有平台上单元测试，系统调用部分通过 windows-gnu 交叉编译与 clippy，**尚未在 Windows 真机上运行**；H.264（Media Foundation）未接入，远程桌面使用图块编码；普通权限进程不能控制管理员窗口与安全桌面（锁屏、UAC） |
-| 跨系统互通 | 握手携带双方系统类型（Hello/HelloReply 新增字段，旧版本为空）；Mac 与 Windows/Linux 之间默认互换 ⌘ 与 Ctrl（键鼠共享设置中可关闭）；接收文件时把其他系统允许、本机不允许的文件名改写成安全的名字 |
-| P2P/Relay、音频、图片/文件剪贴板、Linux/Android/iOS 的采集、注入与剪贴板 | 尚未实现 |
+| rf-platform、rustflows、xtask | 单一程序三大角色（`controller` / `agent` / `server`）均已实现；平台选择与运行时设备识别（含 Horizon OS）、编译预设、不变量检查、自检、移动端入口和全平台打包已实现 |
+| rf-plugin、rf-ui-core、rf-ui | 静态插件宿主与统一 UI（winit + wgpu + glyphon）已实现：侧栏/标签栏导航、设备卡片、通知、设置、终端网格、屏幕排列、**多设备视频宫格（`VideoGrid`）**、**全屏切换（`Ctrl+Alt+F` / `F11`）**、深色模式、离屏截图 |
+| rf-link（直连 + 密文中继） | TLS 1.3 设备连接、公钥指纹固定、首次连接 6 位验证码（导出密钥 + 承诺交换）、带优先级的逻辑通道，以及**零信任盲密文中继服务器（`rustflows server`）与直连优先/中继自动回退**（经端到端及恶意中继冒充拒绝测试） |
+| rf-git-provider、rf-personal | 支持 **GitHub、Gitee、GitLab 及自建 Gitea / Forgejo / GitLab**；复用本机 git/gh 登录，私有仓库 `rustflows-account` 同步设备目录与中继地址（不含口令），同账号免确认互控；未用真实外部账号联调 |
+| 独立被控端与受限 SSH 隧道 | `rustflows agent` 可在无图形 Linux（`linux-headless` musl 静态构建，零 UI 依赖）独立运行，支持直连+中继、同账号/白名单/显式 `--unattended` 审计，以及仅限本机回环（`127.0.0.1`/`::1`）的 `--ssh-forward` 转发；桌面终端页支持标准 SSH 与 `user@rf://地址或指纹`，均由 OpenSSH 独立校验 `known_hosts` |
+| 远程桌面（rf-plugin-desktop、rf-session、rf-codec） | 支持**单屏放大与最多 4 路并发宫格视图**（仅活动图块接收键鼠输入，切换时自动释放按键，其余只读）；macOS（VideoToolbox H.264 + 图块）、Windows（GDI + 图块）、Linux X11（XGetImage + 图块）、iOS（VideoToolbox H.264 硬解观看）已接入；Windows/Linux 硬件编解码、HEVC/AV1 与码率自适应尚未接入 |
+| 软件 KVM（rf-plugin-kvm） | macOS（CGEventTap/Post）、Windows（SendInput/低级钩子）、Linux X11（动态加载 XTest/XGrab）均已实现，支持多屏拖拽排列、越边、跨系统 ⌘/Ctrl 互换、直连+中继；Windows 与 Linux 后端通过跨平台单测与交叉 clippy，**尚未在真机运行** |
+| 剪贴板与文件（rf-session、rf-transfer、rf-plugin-transfer） | 会话中双向同步文本剪贴板（macOS、Windows、Linux X11/Wayland、iOS UIPasteboard）；拖入窗口文件分块发送并做 SHA-256 校验与跨系统文件名清洗 |
+| 尚未实现的能力 | UDP P2P 打洞/QUIC 传输、国密 TLCP/SM2/SM3/SM4、远程音频、图片/文件剪贴板、Wayland Portal 采集注入、Android 录屏与无障碍手势、移动端内置 SSH、多机真机联调与外部安全审计 |
 | 全平台产物 | 2026-11-22 在 Intel Mac（macOS 15.8.1）上用 `cargo xtask dist` 生成了全部六类产物，验证情况见下表 |
 
 | 产物 | 验证方式 | 是否在目标系统上运行过 |

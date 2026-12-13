@@ -7,7 +7,7 @@
 
 use rf_ui_core::{
     Action, ActionId, ArrangeView, Badge, Block, DeviceKind, FieldId, Item, PageIcon, PageId,
-    PageSpec, TerminalView, Tile, Tone, VideoSurface, VideoView, View,
+    PageSpec, TerminalView, Tile, Tone, VideoGridTile, VideoSurface, VideoView, View,
 };
 
 use crate::text::{Laid, Style, TextEngine};
@@ -1175,6 +1175,9 @@ fn render_view(b: &mut Builder<'_>, f: &Frame<'_>, x: f32, y: f32, w: f32, wide:
             Block::Video(view) => {
                 y += video(b, f, page.id, view, x, y, w) + gap;
             }
+            Block::VideoGrid(tiles) => {
+                y += video_grid(b, f, page.id, tiles, x, y, w) + gap;
+            }
             Block::Terminal(term) => {
                 y += terminal(b, f, page.id, term, x, y, w) + gap;
             }
@@ -1358,6 +1361,127 @@ fn video(
     let clip = b.clip;
     b.videos.push((rect, page, clip));
     vh + t
+}
+
+/// 多设备视频宫格：桌面宽屏 2 列，窄屏 1 列；只有活动图块绑定视频输入，非活动图块只读且点击切换焦点。
+fn video_grid(
+    b: &mut Builder<'_>,
+    f: &Frame<'_>,
+    page: PageId,
+    tiles: &[VideoGridTile],
+    x: f32,
+    y: f32,
+    w: f32,
+) -> f32 {
+    if tiles.is_empty() {
+        return 0.0;
+    }
+    let s = b.s;
+    let th = f.theme;
+    let cols = if w >= 560.0 * s && tiles.len() > 1 {
+        2usize
+    } else {
+        1usize
+    };
+    let gutter = 12.0 * s;
+    let cell_w = ((w - gutter * (cols as f32 - 1.0)) / cols as f32).floor();
+    let header_h = 28.0 * s;
+    let vid_h = (cell_w * 9.0 / 16.0).clamp(160.0 * s, 320.0 * s).round();
+    let cell_h = header_h + vid_h + 10.0 * s;
+    let clip = b.clip;
+
+    for (idx, tile) in tiles.iter().enumerate() {
+        let col = idx % cols;
+        let row = idx / cols;
+        let cx = x + col as f32 * (cell_w + gutter);
+        let cy = y + row as f32 * (cell_h + gutter);
+        let card_rect = Rect::new(cx, cy, cell_w, cell_h);
+
+        let focused = tile.active && f.focus == Some(Focus::Video(page));
+        let border_w = if tile.active {
+            2.0 * s
+        } else {
+            s.max(1.0).round()
+        };
+        let border_color = if focused || tile.active {
+            th.accent
+        } else {
+            th.border
+        };
+        b.rect(
+            Rect::new(
+                card_rect.x - border_w,
+                card_rect.y - border_w,
+                card_rect.w + 2.0 * border_w,
+                card_rect.h + 2.0 * border_w,
+            ),
+            border_color,
+            8.0 * s,
+        );
+        b.rect(card_rect, th.surface, 6.0 * s);
+
+        let pad_x = 10.0 * s;
+        let title_text = format!("{} · {}", tile.title, tile.subtitle);
+        let title = b.layout(
+            &title_text,
+            Style::Small,
+            Some((cell_w - 2.0 * pad_x).max(40.0 * s)),
+            false,
+        );
+        let ty = cy + ((header_h - title.height) / 2.0).max(2.0 * s);
+        b.place(
+            title,
+            cx + pad_x,
+            ty,
+            if tile.active { th.accent } else { th.muted },
+        );
+
+        let v_box = Rect::new(cx + 5.0 * s, cy + header_h, cell_w - 10.0 * s, vid_h);
+        b.rect(v_box, th.term_bg, 3.0 * s);
+
+        let aspect = if tile.width > 0 && tile.height > 0 {
+            tile.height as f32 / tile.width as f32
+        } else {
+            9.0 / 16.0
+        };
+        let (mut vw, mut vh) = (v_box.w, v_box.w * aspect);
+        if vh > v_box.h {
+            vh = v_box.h;
+            vw = vh / aspect;
+        }
+        let img_rect = Rect::new(
+            (v_box.x + (v_box.w - vw) / 2.0).round(),
+            (v_box.y + (v_box.h - vh) / 2.0).round(),
+            vw.round(),
+            vh.round(),
+        );
+        if tile.width == 0 {
+            let waiting = b.layout("等待画面…", Style::Small, None, false);
+            let (lw, lh) = (waiting.width, waiting.height);
+            b.place(
+                waiting,
+                v_box.x + (v_box.w - lw) / 2.0,
+                v_box.y + (v_box.h - lh) / 2.0,
+                th.term_fg,
+            );
+        } else {
+            b.images.push(ImageQuad {
+                rect: img_rect,
+                clip,
+                surface: tile.surface.clone(),
+            });
+        }
+
+        if tile.active {
+            b.focus_area(img_rect, Focus::Video(page));
+            b.videos.push((img_rect, page, clip));
+        } else {
+            b.hit(card_rect, Action::Invoke(page, tile.select));
+        }
+    }
+
+    let rows = tiles.len().div_ceil(cols);
+    rows as f32 * cell_h + (rows.saturating_sub(1)) as f32 * gutter + 2.0 * s
 }
 
 /// 屏幕排列：按比例画出全部屏幕，可拖动的组注册拖动区域。返回高度。

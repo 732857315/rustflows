@@ -19,7 +19,7 @@ use winit::event::{ElementState, MouseButton, MouseScrollDelta, Touch, TouchPhas
 use winit::event::{Ime, KeyEvent, StartCause};
 use winit::event_loop::{ActiveEventLoop, ControlFlow};
 use winit::keyboard::{Key as WinitKey, ModifiersState, NamedKey, PhysicalKey};
-use winit::window::{Theme as WindowTheme, Window, WindowId};
+use winit::window::{Fullscreen, Theme as WindowTheme, Window, WindowId};
 
 use crate::UiError;
 use crate::render::{RenderTarget, Renderer};
@@ -429,7 +429,36 @@ impl App {
         }
     }
 
+    fn toggle_fullscreen(&mut self) {
+        if let Some(Focus::Video(page)) = self.focus {
+            self.host.video_input(page, VideoInput::FocusLost);
+        }
+        if let Some(gfx) = &self.gfx {
+            let next = if gfx.window.fullscreen().is_some() {
+                None
+            } else {
+                Some(Fullscreen::Borderless(None))
+            };
+            gfx.window.set_fullscreen(next);
+            self.request_redraw();
+        }
+    }
+
     fn keyboard(&mut self, event: &KeyEvent) {
+        let mods = to_modifiers(self.modifiers);
+        // Ctrl+Alt+F（在任何焦点下）或 F11（非文字/视频焦点下）切换无边框全屏。
+        if event.state == ElementState::Pressed && !event.repeat {
+            let ctrl_alt_f = mods.ctrl
+                && mods.alt
+                && !mods.meta
+                && matches!(&event.logical_key, WinitKey::Character(s) if s.eq_ignore_ascii_case("f"));
+            let plain_f11 = !matches!(self.focus, Some(Focus::Video(_) | Focus::Field(_, _)))
+                && matches!(&event.logical_key, WinitKey::Named(NamedKey::F11));
+            if ctrl_alt_f || plain_f11 {
+                self.toggle_fullscreen();
+                return;
+            }
+        }
         // 视频画面获得焦点时按物理键发送按下与松开（包括 Command 组合键），由对方系统解释。
         if let Some(Focus::Video(page)) = self.focus {
             if !event.repeat
@@ -941,7 +970,7 @@ fn focus_targets(page: PageId, view: &View) -> Vec<Focus> {
         .filter_map(|b| match b {
             Block::Field { id, .. } => Some(Focus::Field(page, *id)),
             Block::Terminal(_) => Some(Focus::Terminal(page)),
-            Block::Video(_) => Some(Focus::Video(page)),
+            Block::Video(_) | Block::VideoGrid(_) => Some(Focus::Video(page)),
             _ => None,
         })
         .collect()

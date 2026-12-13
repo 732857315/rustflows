@@ -19,8 +19,8 @@ pub use rf_platform::Os;
 pub use rf_proto::{Capability, CapabilitySet};
 pub use rf_ui_core::{
     ActionId, ArrangeScreen, ArrangeView, Badge, Block, DeviceKind, FieldId, Item, Key, KeyInput,
-    Modifiers, PageIcon, PageId, PageSpec, TermRun, TerminalView, Tile, Tone, UiHost, VideoInput,
-    VideoSurface, View, Waker,
+    Modifiers, PageIcon, PageId, PageSpec, TermRun, TerminalView, Tile, Tone, UiHost,
+    VideoGridTile, VideoInput, VideoSurface, View, Waker,
 };
 
 /// 插件的实现状态。

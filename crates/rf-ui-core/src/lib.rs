@@ -477,6 +477,55 @@ pub enum Block {
     /// 视频画面（例如远程桌面）。点击后获得键盘焦点，输入通过 [`UiHost::video_input`] 送给插件。
     /// 每页最多一个。
     Video(VideoView),
+    /// 多设备视频宫格：所有连接同时呈现，仅活动图块接收键鼠输入，点击其他图块切换焦点。
+    VideoGrid(Vec<VideoGridTile>),
+}
+
+/// 视频宫格中的一个设备图块（README §5.4：同一时刻仅一个活动图块接收输入，其余只读）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct VideoGridTile {
+    /// 设备标题。
+    pub title: String,
+    /// 状态说明（路径、编码或只读提示）。
+    pub subtitle: String,
+    /// 画面缓冲。
+    pub surface: VideoSurface,
+    /// 最新帧序号（用于判断变化）。
+    pub seq: u64,
+    /// 画面宽。
+    pub width: u32,
+    /// 画面高。
+    pub height: u32,
+    /// 是否为当前接收输入的活动图块。
+    pub active: bool,
+    /// 点击非活动图块时触发的选择操作。
+    pub select: ActionId,
+}
+
+impl VideoGridTile {
+    /// 从视频表面构造宫格图块。
+    pub fn new(
+        title: impl Into<String>,
+        subtitle: impl Into<String>,
+        surface: VideoSurface,
+        active: bool,
+        select: ActionId,
+    ) -> Self {
+        let (seq, width, height) = {
+            let b = surface.lock();
+            (b.seq, b.width, b.height)
+        };
+        Self {
+            title: title.into(),
+            subtitle: subtitle.into(),
+            surface,
+            seq,
+            width,
+            height,
+            active,
+            select,
+        }
+    }
 }
 
 /// 一个页面的内容。
@@ -689,6 +738,13 @@ impl View {
         self
     }
 
+    /// 追加多设备视频宫格。
+    #[must_use]
+    pub fn video_grid(mut self, tiles: Vec<VideoGridTile>) -> Self {
+        self.blocks.push(Block::VideoGrid(tiles));
+        self
+    }
+
     /// 追加终端。
     #[must_use]
     pub fn terminal(mut self, view: TerminalView) -> Self {
@@ -723,6 +779,9 @@ impl View {
                             .iter()
                             .filter_map(|t| t.action.as_ref().map(|(_, a)| *a)),
                     );
+                }
+                Block::VideoGrid(tiles) => {
+                    out.extend(tiles.iter().map(|t| t.select));
                 }
                 _ => {}
             }
