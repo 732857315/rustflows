@@ -124,6 +124,10 @@ struct ActiveTerminal {
 
 #[derive(Default)]
 struct TerminalPlugin {
+    #[cfg_attr(
+        not(any(target_os = "macos", target_os = "linux", target_os = "windows")),
+        allow(dead_code)
+    )]
     data_dir: Option<PathBuf>,
     target: String,
     error: Option<String>,
