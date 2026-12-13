@@ -9,9 +9,8 @@
 
 use std::cell::RefCell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -39,14 +38,15 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetCursorPos, GetMessageW, HC_ACTION, HHOOK, HWND_MESSAGE, KBDLLHOOKSTRUCT, LLKHF_EXTENDED,
     LLKHF_UP, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE, PeekMessageW, PostThreadMessageW, RegisterClassW,
     SPI_GETMOUSESPEED, SetCursorPos, SetWindowsHookExW, SystemParametersInfoW, TranslateMessage,
-    UnhookWindowsHookEx, UnregisterClassW, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_INPUT, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
-    WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN,
-    WM_RBUTTONUP, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW, XBUTTON1, XBUTTON2,
+    UnhookWindowsHookEx, UnregisterClassW, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP, WM_INPUT,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW,
+    XBUTTON1, XBUTTON2,
 };
 
 use crate::convert::{hwheel_from_windows, wheel_from_windows, wheel_to_windows};
 use crate::display::{ensure_dpi_aware, layout};
-use crate::keymap::{HID_PAUSE, ScanCode, hid_to_scan, scan_to_hid, vk_to_hid};
+use crate::keymap::{HID_PAUSE, ScanCode, hid_to_scan, hook_key_to_hid};
 
 /// 本程序注入事件的标记（`dwExtraInfo`）。
 const INJECT_MARK: usize = 0x5246_4C57; // "RFLW"
@@ -61,6 +61,14 @@ static RAW_INPUT_SEEN: AtomicBool = AtomicBool::new(false);
 static WARP_SUPPRESS_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
 /// 最近一次本程序调用 `SendInput` 的时间戳（毫秒），用于过滤 `hDevice == null` 的自身回声。
 static LAST_SELF_INJECT_MS: AtomicU64 = AtomicU64::new(0);
+/// 当前全局钩子线程编号（用于在 Windows 静默卸载低级键盘钩子后按需重新挂载）。
+static HOOK_THREAD_ID: AtomicU32 = AtomicU32::new(0);
+/// 最近一次 `WH_KEYBOARD_LL` 收到系统回调的时间戳（毫秒）。
+static LAST_KBD_HOOK_MS: AtomicU64 = AtomicU64::new(0);
+/// 最近一次请求重挂键盘钩子的时间戳（毫秒），避免高频越边重复触发。
+static LAST_REARM_MS: AtomicU64 = AtomicU64::new(0);
+/// 通知钩子线程无缝重挂 `WH_KEYBOARD_LL` 的私有线程消息。
+const WM_REARM_KBD_HOOK: u32 = WM_APP + 1;
 /// 连续相对注入时沿用软件追踪坐标的窗口，规避 `SendInput` 异步导致 `GetCursorPos` 读旧值漂移。
 const TRACKED_POS_TTL: Duration = Duration::from_millis(250);
 
@@ -75,35 +83,48 @@ fn suppress_warp_window(ms: u64) {
 }
 
 /// 读取 Windows 系统鼠标速度设置（1..=20，默认 10 对应 1.0x）以校准 Raw Input 硬件位移手感。
+/// 结果缓存 2 秒，避免高回报率鼠标（1000Hz）每次 `WM_INPUT` 都调用 `SystemParametersInfoW` 拖慢钩子线程。
 fn windows_mouse_gain() -> f64 {
+    static CACHE: Mutex<Option<(Instant, f64)>> = Mutex::new(None);
+    if let Ok(guard) = CACHE.lock()
+        && let Some((at, gain)) = *guard
+        && at.elapsed() < Duration::from_secs(2)
+    {
+        return gain;
+    }
     let mut speed: u32 = 10;
     // SAFETY: SPI_GETMOUSESPEED 写入单个 u32，指针有效。
     let ok = unsafe { SystemParametersInfoW(SPI_GETMOUSESPEED, 0, (&raw mut speed).cast(), 0) };
-    if ok == 0 {
-        return 1.0;
+    let gain = if ok == 0 {
+        1.0
+    } else {
+        match speed.clamp(1, 20) {
+            1 => 1.0 / 32.0,
+            2 => 1.0 / 16.0,
+            3 => 1.0 / 4.0,
+            4 => 0.5,
+            5 => 0.625,
+            6 => 0.75,
+            7 => 0.875,
+            8 => 0.9375,
+            9 => 0.96875,
+            10 => 1.0,
+            11 => 1.15,
+            12 => 1.3,
+            13 => 1.5,
+            14 => 1.7,
+            15 => 1.9,
+            16 => 2.1,
+            17 => 2.35,
+            18 => 2.6,
+            19 => 3.0,
+            _ => 3.5,
+        }
+    };
+    if let Ok(mut guard) = CACHE.lock() {
+        *guard = Some((Instant::now(), gain));
     }
-    match speed.clamp(1, 20) {
-        1 => 1.0 / 32.0,
-        2 => 1.0 / 16.0,
-        3 => 1.0 / 4.0,
-        4 => 0.5,
-        5 => 0.625,
-        6 => 0.75,
-        7 => 0.875,
-        8 => 0.9375,
-        9 => 0.96875,
-        10 => 1.0,
-        11 => 1.15,
-        12 => 1.3,
-        13 => 1.5,
-        14 => 1.7,
-        15 => 1.9,
-        16 => 2.1,
-        17 => 2.35,
-        18 => 2.6,
-        19 => 3.0,
-        _ => 3.5,
-    }
+    gain
 }
 
 fn send(inputs: &[INPUT]) -> Result<(), u32> {
@@ -303,9 +324,9 @@ impl InputInjector for WinInjector {
         } else {
             return;
         };
-        let _ = self.send_checked(&[input]);
+        let ok = self.send_checked(&[input]);
         if pressed {
-            if !self.keys.contains(&usage) {
+            if ok && !self.keys.contains(&usage) {
                 self.keys.push(usage);
             }
         } else {
@@ -450,13 +471,10 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
 
 unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 {
+        LAST_KBD_HOOK_MS.store(mono_ms(), Ordering::Relaxed);
         // SAFETY: HC_ACTION 时 lparam 指向回调期间有效的 KBDLLHOOKSTRUCT。
         let info = unsafe { *(lparam as *const KBDLLHOOKSTRUCT) };
-        let usage = if info.vkCode == u32::from(VK_PAUSE) || info.scanCode == 0 {
-            vk_to_hid(info.vkCode)
-        } else {
-            scan_to_hid(info.scanCode, info.flags & LLKHF_EXTENDED != 0)
-        };
+        let usage = hook_key_to_hid(info.vkCode, info.scanCode, info.flags & LLKHF_EXTENDED != 0);
         if info.dwExtraInfo != INJECT_MARK
             && let Some(usage) = usage
             && dispatch(CapturedInput::Key {
@@ -653,7 +671,7 @@ fn hook_thread(handler: CaptureHandler, ready: &mpsc::Sender<Result<u32, Platfor
     // SAFETY: 回调是本模块中的函数；钩子在本线程卸载。
     let mouse_hook: HHOOK = unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), module, 0) };
     // SAFETY: 同上。
-    let key_hook: HHOOK =
+    let mut key_hook: HHOOK =
         unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_proc), module, 0) };
     if mouse_hook.is_null() || key_hook.is_null() {
         for h in [mouse_hook, key_hook] {
@@ -672,15 +690,31 @@ fn hook_thread(handler: CaptureHandler, ready: &mpsc::Sender<Result<u32, Platfor
         return;
     }
     // SAFETY: 无参数。
-    let _ = ready.send(Ok(unsafe { GetCurrentThreadId() }));
+    let tid = unsafe { GetCurrentThreadId() };
+    HOOK_THREAD_ID.store(tid, Ordering::Release);
+    LAST_KBD_HOOK_MS.store(mono_ms(), Ordering::Relaxed);
+    let _ = ready.send(Ok(tid));
     // 低级钩子与 Raw Input（WM_INPUT）均在本线程的消息循环中分发；收到 WM_QUIT 时退出。
     // SAFETY: msg 是有效的输出参数。
     while unsafe { GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) } > 0 {
+        if msg.message == WM_REARM_KBD_HOOK && msg.hwnd.is_null() {
+            // 若 Windows 因 UAC/安全桌面/短时卡顿静默移除了 WH_KEYBOARD_LL，先挂载新钩子再卸载旧句柄，零空窗自愈。
+            // SAFETY: 回调是本模块中的函数，钩子归本线程管理。
+            let fresh = unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_proc), module, 0) };
+            if !fresh.is_null() {
+                // SAFETY: key_hook 是本线程此前挂载的钩子句柄。
+                unsafe { UnhookWindowsHookEx(key_hook) };
+                key_hook = fresh;
+                LAST_KBD_HOOK_MS.store(mono_ms(), Ordering::Relaxed);
+            }
+            continue;
+        }
         // SAFETY: msg 由 GetMessageW 填充。
         unsafe { TranslateMessage(&msg) };
         // SAFETY: msg 由 GetMessageW 填充。
         unsafe { DispatchMessageW(&msg) };
     }
+    HOOK_THREAD_ID.store(0, Ordering::Release);
     // SAFETY: 本线程安装的钩子。
     unsafe { UnhookWindowsHookEx(mouse_hook) };
     // SAFETY: 本线程安装的钩子。
@@ -721,8 +755,20 @@ pub(crate) fn start_capture(handler: CaptureHandler) -> Result<WinCapture, Platf
 ///   避免屏幕边缘残留可见光标或误触任务栏悬停，且绝不修改全局系统光标资源；
 /// - 若系统环境未收到 Raw Input（极少数虚拟指针设备），回退为停泊到主屏中心并短暂屏蔽合成位移。
 pub(crate) fn set_frozen(frozen: bool) -> Result<(), PlatformError> {
-    FROZEN.store(frozen, Ordering::SeqCst);
+    let was_frozen = FROZEN.swap(frozen, Ordering::SeqCst);
     if frozen {
+        if !was_frozen {
+            let now = mono_ms();
+            let tid = HOOK_THREAD_ID.load(Ordering::Acquire);
+            if tid != 0
+                && now.saturating_sub(LAST_KBD_HOOK_MS.load(Ordering::Relaxed)) > 4_000
+                && now.saturating_sub(LAST_REARM_MS.load(Ordering::Relaxed)) > 3_000
+            {
+                LAST_REARM_MS.store(now, Ordering::Relaxed);
+                // SAFETY: tid 为当前存活的钩子线程编号，消息队列已创建。
+                unsafe { PostThreadMessageW(tid, WM_REARM_KBD_HOOK, 0, 0) };
+            }
+        }
         let target = if RAW_INPUT_SEEN.load(Ordering::Acquire) {
             layout()
                 .primary()

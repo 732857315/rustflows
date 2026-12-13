@@ -196,6 +196,77 @@ pub fn vk_to_hid(vk: u32) -> Option<u16> {
     }
 }
 
+/// 扫描码为 0（如蓝牙/虚拟键盘或输入法转发键）时的完整虚拟键码回退映射。
+fn vk_to_hid_fallback(vk: u32) -> Option<u16> {
+    match vk {
+        0x41..=0x5A => Some(0x04 + (vk - 0x41) as u16),
+        0x31..=0x39 => Some(0x1E + (vk - 0x31) as u16),
+        0x30 => Some(0x27),
+        0x0D => Some(0x28),
+        0x1B => Some(0x29),
+        0x08 => Some(0x2A),
+        0x09 => Some(0x2B),
+        0x20 => Some(0x2C),
+        0xBD => Some(0x2D),
+        0xBB => Some(0x2E),
+        0xDB => Some(0x2F),
+        0xDD => Some(0x30),
+        0xDC => Some(0x31),
+        0xBA => Some(0x33),
+        0xDE => Some(0x34),
+        0xC0 => Some(0x35),
+        0xBC => Some(0x36),
+        0xBE => Some(0x37),
+        0xBF => Some(0x38),
+        0x14 => Some(0x39),
+        0x70..=0x7B => Some(0x3A + (vk - 0x70) as u16),
+        0x2C => Some(0x46),
+        0x91 => Some(0x47),
+        0x13 => Some(HID_PAUSE),
+        0x2D => Some(0x49),
+        0x24 => Some(0x4A),
+        0x21 => Some(0x4B),
+        0x2E => Some(0x4C),
+        0x23 => Some(0x4D),
+        0x22 => Some(0x4E),
+        0x27 => Some(0x4F),
+        0x25 => Some(0x50),
+        0x28 => Some(0x51),
+        0x26 => Some(0x52),
+        0x90 => Some(0x53),
+        0xAD => Some(0x7F),
+        0xAE => Some(0x81),
+        0xAF => Some(0x80),
+        0xA2 | 0x11 => Some(0xE0),
+        0xA0 | 0x10 => Some(0xE1),
+        0xA4 | 0x12 => Some(0xE2),
+        0x5B => Some(0xE3),
+        0xA3 => Some(0xE4),
+        0xA1 => Some(0xE5),
+        0xA5 => Some(0xE6),
+        0x5C => Some(0xE7),
+        _ => None,
+    }
+}
+
+/// Windows 低级键盘钩子事件转换为 HID usage：
+/// - 优先按物理扫描码识别（布局无关）；
+/// - 兼容部分 Windows 版本给右 Shift（扫描码 `0x36`）带 `LLKHF_EXTENDED` 标志位的行为；
+/// - 严格继续忽略 AltGr 假左 Ctrl（`scan > 0xFF`）与 NumLock 假扩展左 Shift（`0x2A, extended`）；
+/// - 扫描码为 0 时回退至完整虚拟键码映射。
+pub fn hook_key_to_hid(vk: u32, scan: u32, extended: bool) -> Option<u16> {
+    if vk == 0x13 {
+        return Some(HID_PAUSE);
+    }
+    if scan == 0 {
+        return vk_to_hid_fallback(vk);
+    }
+    if scan == 0x36 {
+        return Some(0xE5);
+    }
+    scan_to_hid(scan, extended).or_else(|| (scan <= 0xFF).then(|| vk_to_hid(vk)).flatten())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -221,6 +292,13 @@ mod tests {
         assert_eq!(hid_to_scan(0x01), None);
         assert_eq!(vk_to_hid(0xAF), Some(0x80));
         assert_eq!(vk_to_hid(0x41), None);
+        // 低级钩子转换：兼容右 Shift 带扩展位、无扫描码回退，同时继续拦截 AltGr / NumLock 假键。
+        assert_eq!(hook_key_to_hid(0xA1, 0x36, true), Some(0xE5));
+        assert_eq!(hook_key_to_hid(0xA1, 0x36, false), Some(0xE5));
+        assert_eq!(hook_key_to_hid(0x41, 0, false), Some(0x04));
+        assert_eq!(hook_key_to_hid(0x0D, 0, false), Some(0x28));
+        assert_eq!(hook_key_to_hid(0xA2, 0x21D, false), None);
+        assert_eq!(hook_key_to_hid(0xA0, 0x2A, true), None);
     }
 
     #[test]

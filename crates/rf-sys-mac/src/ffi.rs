@@ -46,6 +46,8 @@ pub(crate) const HID_EVENT_TAP: u32 = 0;
 pub(crate) const SESSION_EVENT_TAP: u32 = 1;
 pub(crate) const HEAD_INSERT: u32 = 0;
 pub(crate) const TAP_OPTION_DEFAULT: u32 = 0;
+/// 独立隔离的 CGEventSource（`kCGEventSourceStatePrivate = -1`），避免远端注入受到本机残留修饰键状态干扰。
+pub(crate) const EVENT_SOURCE_STATE_PRIVATE: i32 = -1;
 
 // 事件类型。
 pub(crate) const LEFT_DOWN: u32 = 1;
@@ -81,6 +83,7 @@ unsafe extern "C" {
     fn CGMainDisplayID() -> u32;
     fn CGDisplayBounds(display: u32) -> CGRect;
     fn CGGetActiveDisplayList(max: u32, displays: *mut u32, count: *mut u32) -> i32;
+    fn CGEventSourceCreate(state_id: i32) -> *mut c_void;
     fn CGEventCreate(source: *mut c_void) -> CGEventRef;
     fn CGEventGetLocation(event: CGEventRef) -> CGPoint;
     fn CGEventCreateMouseEvent(
@@ -90,6 +93,7 @@ unsafe extern "C" {
         button: u32,
     ) -> CGEventRef;
     fn CGEventCreateKeyboardEvent(source: *mut c_void, keycode: u16, down: bool) -> CGEventRef;
+    fn CGEventSetType(event: CGEventRef, kind: u32);
     fn CGEventCreateScrollWheelEvent2(
         source: *mut c_void,
         units: u32,
@@ -144,6 +148,12 @@ unsafe extern "C" {}
 
 /// 持有一个 CoreFoundation 对象，丢弃时 CFRelease。
 pub(crate) struct Owned(NonNull<c_void>);
+
+impl std::fmt::Debug for Owned {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Owned").field(&self.0).finish()
+    }
+}
 
 impl Owned {
     fn new(ptr: *mut c_void) -> Option<Self> {
@@ -205,20 +215,42 @@ pub(crate) fn cursor_location() -> CGPoint {
     }
 }
 
-pub(crate) fn mouse_event(kind: u32, pos: CGPoint, button: u32) -> Option<Owned> {
-    // SAFETY: 空 source 合法；kind/button 为文档常量。
-    Owned::new(unsafe { CGEventCreateMouseEvent(std::ptr::null_mut(), kind, pos, button) })
+pub(crate) fn private_event_source() -> Option<Owned> {
+    // SAFETY: kCGEventSourceStatePrivate (-1) 是 CoreGraphics 文档常量，返回需 CFRelease 的事件源。
+    Owned::new(unsafe { CGEventSourceCreate(EVENT_SOURCE_STATE_PRIVATE) })
 }
 
-pub(crate) fn keyboard_event(keycode: u16, down: bool) -> Option<Owned> {
-    // SAFETY: 空 source 合法。
-    Owned::new(unsafe { CGEventCreateKeyboardEvent(std::ptr::null_mut(), keycode, down) })
+pub(crate) fn mouse_event(
+    source: Option<&Owned>,
+    kind: u32,
+    pos: CGPoint,
+    button: u32,
+) -> Option<Owned> {
+    let src = source.map_or(std::ptr::null_mut(), Owned::as_ptr);
+    // SAFETY: src 为空或有效 CGEventSourceRef；kind/button 为文档常量。
+    Owned::new(unsafe { CGEventCreateMouseEvent(src, kind, pos, button) })
 }
 
-pub(crate) fn scroll_event(dy: i32, dx: i32) -> Option<Owned> {
-    // SAFETY: 空 source 合法；两个滚轮轴，单位为像素。
+pub(crate) fn keyboard_event(
+    source: Option<&Owned>,
+    keycode: u16,
+    down: bool,
+) -> Option<Owned> {
+    let src = source.map_or(std::ptr::null_mut(), Owned::as_ptr);
+    // SAFETY: src 为空或有效 CGEventSourceRef。
+    Owned::new(unsafe { CGEventCreateKeyboardEvent(src, keycode, down) })
+}
+
+pub(crate) fn set_type(event: &Owned, kind: u32) {
+    // SAFETY: event 有效，kind 为文档事件类型常量。
+    unsafe { CGEventSetType(event.as_ptr(), kind) };
+}
+
+pub(crate) fn scroll_event(source: Option<&Owned>, dy: i32, dx: i32) -> Option<Owned> {
+    let src = source.map_or(std::ptr::null_mut(), Owned::as_ptr);
+    // SAFETY: src 为空或有效 CGEventSourceRef；两个滚轮轴，单位为像素。
     Owned::new(unsafe {
-        CGEventCreateScrollWheelEvent2(std::ptr::null_mut(), SCROLL_UNIT_PIXEL, 2, dy, dx, 0)
+        CGEventCreateScrollWheelEvent2(src, SCROLL_UNIT_PIXEL, 2, dy, dx, 0)
     })
 }
 

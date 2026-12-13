@@ -78,17 +78,21 @@ pub fn controller_config_for(path: PathKind, requested: CapabilitySet) -> Contro
 }
 
 /// 按传输路径生成合适的被控端会话超时与看门狗参数。
+///
+/// 桌面直连 / 中继看门狗放宽至 3 秒（心跳 250ms，12 倍余量），防止窗口在后台被系统节流定时
+/// 引发误触发 InputReset 导致首拍按键丢弃，同时断联时仍迅速释放所有按住按键。
 pub fn agent_config_for(path: PathKind, capability_ceiling: CapabilitySet) -> AgentConfig {
     match path {
         PathKind::Direct | PathKind::Relay => AgentConfig {
             capability_ceiling,
+            watchdog_timeout_ms: 3_000,
             ..AgentConfig::default()
         },
         PathKind::P2p => AgentConfig {
             capability_ceiling,
             hello_timeout_ms: 15_000,
             consent_timeout_ms: 35_000,
-            watchdog_timeout_ms: 2_000,
+            watchdog_timeout_ms: 4_000,
             ..AgentConfig::default()
         },
         PathKind::Git => AgentConfig {

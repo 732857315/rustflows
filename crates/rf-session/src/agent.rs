@@ -43,6 +43,15 @@ use crate::wire;
 /// 被控期间检查本机显示器变化的间隔。
 const DISPLAY_POLL: Duration = Duration::from_secs(2);
 
+/// 控制端完全无任何入站帧（包括心跳 / PING）超过该时长后判定为半开死连接并自动释放被控租约。
+fn dead_peer_timeout(path: PathKind) -> Duration {
+    match path {
+        PathKind::Direct | PathKind::Relay => Duration::from_secs(12),
+        PathKind::P2p => Duration::from_secs(20),
+        PathKind::Git => Duration::from_secs(90),
+    }
+}
+
 /// 正在向控制端推送的画面。丢弃即停止。
 pub trait ViewStream: Send {
     /// 控制端在数据通道上发来的消息（例如切换显示器）。
@@ -106,6 +115,8 @@ pub struct AgentConn {
     pub same_account: bool,
     /// 承载断开的原因，用于提示。
     lost: Option<String>,
+    /// 最近一次收到对端任意帧（含心跳 / PING）或会话激活的时刻，用于自动回收半开僵尸连接。
+    last_peer_rx: Instant,
     /// 本机全部显示器。
     displays: Vec<Screen>,
     displays_polled: Instant,
@@ -503,6 +514,20 @@ impl Agent {
         }
     }
 
+    /// 同设备重新建连时回收旧的僵尸/残留连接：释放所有按住的键、归还输入租约并关闭旧链路。
+    fn preempt_current(&mut self) {
+        if let Some(conn) = &mut self.conn {
+            conn.view = None;
+            conn.ssh = None;
+            conn.lost = Some("同一设备重新连接，已替换旧会话".to_owned());
+            conn.session.transport_lost();
+        }
+        self.drain_outputs();
+        if let Some(conn) = self.conn.take() {
+            conn.link.close();
+        }
+    }
+
     /// 新的同意请求出现过（只返回一次）。
     pub fn take_attention(&mut self) -> bool {
         std::mem::take(&mut self.attention)
@@ -526,10 +551,20 @@ impl Agent {
             }
         }
         for link in arrived {
-            if self.conn.is_some() {
-                // 已有控制端：直接关闭新的连接。
+            if link.is_closed() {
                 link.close();
                 continue;
+            }
+            if let Some(existing) = &self.conn {
+                if existing.link.peer_fingerprint() == link.peer_fingerprint() {
+                    // 同一认证设备重连（例如断网恢复或更新重启后旧 TCP 仍处于半开状态）：
+                    // 先安全释放旧会话按键与输入租约，再立即接管新连接，防止被控端永久卡在「被控中」。
+                    self.preempt_current();
+                } else {
+                    // 已有其他控制端：严格保持单控制端独占，直接关闭新的连接。
+                    link.close();
+                    continue;
+                }
             }
             self.next_session += 1;
             self.message = None;
@@ -539,10 +574,11 @@ impl Agent {
                     .agent_capability_ceiling()
                     .intersection(self.options.grantable),
             );
+            let now_inst = Instant::now();
             self.conn = Some(AgentConn {
                 link: Arc::new(link),
                 session: AgentSession::new(SessionId(self.next_session), config, 0),
-                start: Instant::now(),
+                start: now_inst,
                 injector: None,
                 view: None,
                 prompt: None,
@@ -552,8 +588,9 @@ impl Agent {
                 trusted: None,
                 same_account: false,
                 lost: None,
+                last_peer_rx: now_inst,
                 displays: Vec::new(),
-                displays_polled: Instant::now(),
+                displays_polled: now_inst,
                 clipboard: None,
                 files: None,
                 outbox: Outbox::default(),
@@ -563,6 +600,9 @@ impl Agent {
         if let Some(conn) = &mut self.conn {
             while let Some(event) = conn.link.try_recv() {
                 let now = conn.now();
+                if matches!(event, LinkEvent::Frame { .. }) {
+                    conn.last_peer_rx = Instant::now();
+                }
                 match event {
                     LinkEvent::Frame {
                         kind: ChannelKind::Control,
@@ -692,6 +732,15 @@ impl Agent {
             }
             let now = conn.now();
             conn.session.handle_timeout(now);
+            let tracks_liveness = conn.granted.contains(Capability::Input)
+                || conn.granted.contains(Capability::View);
+            if conn.active
+                && tracks_liveness
+                && conn.last_peer_rx.elapsed() >= dead_peer_timeout(conn.link.path_kind())
+            {
+                conn.lost = Some("控制端心跳超时，已自动释放被控状态".to_owned());
+                conn.session.transport_lost();
+            }
             if conn.active
                 && conn.granted.contains(Capability::ClipboardOut)
                 && let Some(c) = &mut conn.clipboard
@@ -758,6 +807,7 @@ impl Agent {
                     AgentOutput::DismissConsent => conn.prompt = None,
                     AgentOutput::Activated { .. } => {
                         conn.active = true;
+                        conn.last_peer_rx = Instant::now();
                         self.message = None;
                         if !conn.displays.is_empty() {
                             let _ = conn
@@ -817,5 +867,258 @@ fn inject(inj: &mut dyn InputInjector, event: InputEvent) {
         InputEvent::PointerAbsolute { display, x, y } => inj.pointer_absolute(display.0, x, y),
         InputEvent::PointerRelative { dx, dy } => inj.pointer_relative(dx, dy),
         InputEvent::Wheel { dx, dy } => inj.wheel(dx, dy),
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use std::sync::Mutex;
+
+    use rf_core::{ControllerConfig, ControllerOutput, ControllerSession};
+    use rf_input::HidUsage;
+    use rf_platform::{BackendInfo, Permission, PermissionState, PlatformError};
+
+    use super::*;
+
+    #[derive(Default)]
+    struct DummyInjector(Arc<Mutex<Vec<(u16, bool)>>>);
+
+    impl InputInjector for DummyInjector {
+        fn pointer_absolute(&mut self, _display: u32, _x: u16, _y: u16) {}
+        fn pointer_relative(&mut self, _dx: i32, _dy: i32) {}
+        fn button(&mut self, _button: u8, _pressed: bool) {}
+        fn wheel(&mut self, _dx: i32, _dy: i32) {}
+        fn key(&mut self, usage: u16, pressed: bool) {
+            if let Ok(mut g) = self.0.lock() {
+                g.push((usage, pressed));
+            }
+        }
+    }
+
+    #[derive(Default)]
+    struct MockPlatform {
+        keys: Arc<Mutex<Vec<(u16, bool)>>>,
+    }
+
+    impl PlatformBackend for MockPlatform {
+        fn info(&self) -> BackendInfo {
+            BackendInfo::unimplemented("mock")
+        }
+        fn permission(&self, _p: Permission) -> PermissionState {
+            PermissionState::Granted
+        }
+        fn input_injector(&self) -> Result<Box<dyn InputInjector>, PlatformError> {
+            Ok(Box::new(DummyInjector(self.keys.clone())))
+        }
+    }
+
+    fn kvm_agent() -> Agent {
+        Agent::new(AgentOptions {
+            grantable: CapabilitySet::EMPTY.with(Capability::Input),
+            required: Capability::Input,
+            thread_name: "rf-agent-test",
+        })
+    }
+
+    fn drive_controller(ctl: &mut ControllerSession, link: &Link) -> bool {
+        while let Some(ev) = link.try_recv() {
+            if let LinkEvent::Frame {
+                kind: ChannelKind::Control,
+                payload,
+            } = ev
+                && let Some(m) = wire::decode_control(&payload)
+            {
+                ctl.handle_control(0, m);
+            }
+        }
+        while let Some(out) = ctl.poll_output() {
+            match out {
+                ControllerOutput::SendControl(m) => wire::send_control(link, &m),
+                ControllerOutput::SendInput(m) => wire::send_input(link, &m),
+                _ => {}
+            }
+        }
+        ctl.is_active()
+    }
+
+    #[test]
+    fn same_peer_reconnect_preempts_stale_active_session_and_releases_keys() {
+        let p = MockPlatform::default();
+        let agent_id = Identity::generate().unwrap();
+        let ctl_id = Identity::generate().unwrap();
+        let mut agent = kvm_agent();
+        agent.start(&agent_id, None, 0);
+        let port = agent.listening().unwrap().port();
+
+        // 第一次连接并激活，按下 A 键（模拟旧连接半开卡住、尚未松键）。
+        let link1 =
+            rf_link::connect(&format!("127.0.0.1:{port}"), &ctl_id, None, None).unwrap();
+        let mut ctl1 = ControllerSession::new(
+            ControllerConfig {
+                requested: CapabilitySet::EMPTY.with(Capability::Input),
+                ..ControllerConfig::default()
+            },
+            0,
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            drive_controller(&mut ctl1, &link1);
+            agent.tick(&p);
+            if agent.conn.as_ref().is_some_and(|c| c.prompt.is_some()) {
+                agent.decide(true, &p);
+            }
+            if ctl1.is_active() && agent.conn.as_ref().is_some_and(|c| c.active) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(ctl1.is_active());
+        ctl1.send_input(10, InputEvent::key_down(HidUsage::A))
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            drive_controller(&mut ctl1, &link1);
+            agent.tick(&p);
+            if p.keys.lock().unwrap().contains(&(HidUsage::A.get(), true)) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(p.keys.lock().unwrap().contains(&(HidUsage::A.get(), true)));
+
+        // 不关闭 link1（模拟网络半开僵尸连接），同一设备发起新连接 link2。
+        let link2 =
+            rf_link::connect(&format!("127.0.0.1:{port}"), &ctl_id, None, None).unwrap();
+        let mut ctl2 = ControllerSession::new(
+            ControllerConfig {
+                requested: CapabilitySet::EMPTY.with(Capability::Input),
+                ..ControllerConfig::default()
+            },
+            0,
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            drive_controller(&mut ctl2, &link2);
+            agent.tick(&p);
+            if agent.conn.as_ref().is_some_and(|c| c.prompt.is_some()) {
+                agent.decide(true, &p);
+            }
+            if ctl2.is_active() && agent.conn.as_ref().is_some_and(|c| c.active) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(ctl2.is_active(), "同一设备重连应无缝接管被控端");
+        assert!(
+            p.keys.lock().unwrap().contains(&(HidUsage::A.get(), false)),
+            "替换旧会话时必须先释放按住的键"
+        );
+        link1.close();
+        link2.close();
+        agent.stop();
+    }
+
+    #[test]
+    fn different_peer_still_rejected_while_active() {
+        let p = MockPlatform::default();
+        let agent_id = Identity::generate().unwrap();
+        let ctl1_id = Identity::generate().unwrap();
+        let ctl2_id = Identity::generate().unwrap();
+        let mut agent = kvm_agent();
+        agent.start(&agent_id, None, 0);
+        let port = agent.listening().unwrap().port();
+
+        let link1 =
+            rf_link::connect(&format!("127.0.0.1:{port}"), &ctl1_id, None, None).unwrap();
+        let mut ctl1 = ControllerSession::new(
+            ControllerConfig {
+                requested: CapabilitySet::EMPTY.with(Capability::Input),
+                ..ControllerConfig::default()
+            },
+            0,
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            drive_controller(&mut ctl1, &link1);
+            agent.tick(&p);
+            if agent.conn.as_ref().is_some_and(|c| c.prompt.is_some()) {
+                agent.decide(true, &p);
+            }
+            if ctl1.is_active() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(ctl1.is_active());
+
+        // 另一台不同设备尝试连接：必须被拒绝，原有会话不受影响。
+        let link2 =
+            rf_link::connect(&format!("127.0.0.1:{port}"), &ctl2_id, None, None).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut closed = false;
+        while Instant::now() < deadline {
+            agent.tick(&p);
+            if matches!(link2.try_recv(), Some(LinkEvent::Closed(_))) || link2.is_closed() {
+                closed = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(closed, "已有其他控制端时，第三方设备连接必须被关闭");
+        assert_eq!(
+            agent.conn.as_ref().map(|c| c.peer_fingerprint()),
+            Some(ctl1_id.fingerprint())
+        );
+        link1.close();
+        agent.stop();
+    }
+
+    #[test]
+    fn silent_dead_peer_auto_releases_agent_session() {
+        let p = MockPlatform::default();
+        let agent_id = Identity::generate().unwrap();
+        let ctl_id = Identity::generate().unwrap();
+        let mut agent = kvm_agent();
+        agent.start(&agent_id, None, 0);
+        let port = agent.listening().unwrap().port();
+
+        let link =
+            rf_link::connect(&format!("127.0.0.1:{port}"), &ctl_id, None, None).unwrap();
+        let mut ctl = ControllerSession::new(
+            ControllerConfig {
+                requested: CapabilitySet::EMPTY.with(Capability::Input),
+                ..ControllerConfig::default()
+            },
+            0,
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            drive_controller(&mut ctl, &link);
+            agent.tick(&p);
+            if agent.conn.as_ref().is_some_and(|c| c.prompt.is_some()) {
+                agent.decide(true, &p);
+            }
+            if ctl.is_active() && agent.conn.as_ref().is_some_and(|c| c.active) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(agent.conn.as_ref().is_some_and(|c| c.active));
+
+        // 模拟控制端无任何入站帧超过 dead_peer_timeout（例如突然断网 / 休眠 / 强杀）。
+        agent.conn.as_mut().unwrap().last_peer_rx =
+            Instant::now() - dead_peer_timeout(PathKind::Direct) - Duration::from_secs(1);
+        agent.tick(&p);
+        assert!(
+            agent.conn.is_none(),
+            "超过死对端超时后应自动释放被控连接，不再卡在被控中"
+        );
+        assert!(
+            agent.arbiter.holder().is_none(),
+            "释放被控连接时必须归还输入租约"
+        );
+        link.close();
+        agent.stop();
     }
 }

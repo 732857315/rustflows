@@ -247,6 +247,8 @@ struct KvmPlugin {
     /// 该地址上的设备身份与记住的不同，等待用户选择重新验证。
     mismatch: Option<String>,
     core: Option<Arc<Mutex<ControllerCore>>>,
+    /// 控制端剪贴板同步器（放在 `core` 锁之外，避免系统剪贴板阻塞全局键盘钩子）。
+    clipboard: Option<rf_session::ClipboardSync>,
     capture: Option<Box<dyn InputCapture>>,
     /// 本机收到的文件（最新的在后）。
     received: Vec<PathBuf>,
@@ -401,6 +403,7 @@ pub fn plugin_with_bus(
         session_addr: None,
         mismatch: None,
         core: None,
+        clipboard: None,
         capture: None,
         received: Vec::new(),
         ctl_message: None,
@@ -1066,6 +1069,7 @@ impl KvmPlugin {
         self.reconnect = None;
         self.pending_locked_restore = false;
         self.remote_settings_open = false;
+        self.clipboard = None;
         self.capture = None;
         if let Some(core) = self.core.take()
             && let Ok(mut c) = core.lock()
@@ -1107,6 +1111,7 @@ impl KvmPlugin {
                                         core.set_locked(true, &platform());
                                     }
                                     self.core = Some(Arc::new(Mutex::new(core)));
+                                    self.clipboard = None;
                                     if reconnected.is_some() {
                                         self.bus.toast(format!("已自动恢复键鼠共享「{peer_label}」"));
                                     }
@@ -1150,22 +1155,29 @@ impl KvmPlugin {
         let Some(core) = self.core.clone() else {
             return;
         };
-        let (active, locked, closed, peer, remote_addr, path_kind) = {
+        let p = platform();
+        // 先在锁外轮询显示器列表，避免 Win32 EnumDisplayMonitors / CoreGraphics 占用全局键盘钩子共享锁。
+        let polled_local = if now_ms.saturating_sub(self.displays_polled) >= DISPLAY_POLL_MS {
+            self.displays_polled = now_ms;
+            Some(local_screens(&p))
+        } else {
+            None
+        };
+        let (active, locked, closed, peer, remote_addr, path_kind, clip_work) = {
             let Ok(mut c) = core.lock() else {
                 return;
             };
-            let p = platform();
             while let Some(event) = c.link().try_recv() {
                 c.on_link(event, &p);
             }
-            c.tick(&p);
-            if now_ms.saturating_sub(self.displays_polled) >= DISPLAY_POLL_MS {
-                self.displays_polled = now_ms;
-                c.set_local(local_screens(&p));
+            c.tick();
+            if let Some(screens) = polled_local {
+                c.set_local(screens);
             }
             if let Some((_, msg)) = c.remote_settings_feedback.take() {
                 self.bus.toast(msg);
             }
+            let clip_work = c.take_clipboard_work();
             (
                 c.active,
                 c.is_locked(),
@@ -1173,8 +1185,13 @@ impl KvmPlugin {
                 c.link().peer_fingerprint(),
                 c.link().remote_addr(),
                 c.link().path_kind(),
+                clip_work,
             )
         };
+        // 锁外执行双向剪贴板同步，确保全局键盘钩子拿锁耗时恒在微秒级。
+        if let Some((link, granted, incoming)) = clip_work {
+            controller::sync_clipboard(&mut self.clipboard, &link, granted, incoming, &p);
+        }
         // 对方同意后记住这个地址上的设备，以后连接自动核对。
         if active
             && let Some(addr) = self.session_addr.take()
@@ -1184,6 +1201,7 @@ impl KvmPlugin {
         }
         if let Some(reason) = closed {
             self.capture = None;
+            self.clipboard = None;
             self.core = None;
             self.ctl_message = None;
             if active
@@ -2124,7 +2142,7 @@ mod tests {
             while let Some(ev) = core.link().try_recv() {
                 core.on_link(ev, mock);
             }
-            core.tick(mock);
+            core.tick();
             if done(agent, core) {
                 return true;
             }
@@ -2265,17 +2283,21 @@ mod tests {
             None,
         )
         .unwrap();
-        let step = |agent: &mut Agent, core: &mut ControllerCore| {
+        let mut clip_sync = None;
+        let mut step = |agent: &mut Agent, core: &mut ControllerCore| {
             agent.tick(&am);
             while let Some(ev) = core.link().try_recv() {
                 core.on_link(ev, &cm);
             }
-            core.tick(&cm);
+            core.tick();
+            if let Some((link, granted, incoming)) = core.take_clipboard_work() {
+                controller::sync_clipboard(&mut clip_sync, &link, granted, incoming, &cm);
+            }
             std::thread::sleep(Duration::from_millis(5));
         };
-        let wait = |agent: &mut Agent,
-                    core: &mut ControllerCore,
-                    f: &dyn Fn(&Agent, &ControllerCore) -> bool| {
+        let mut wait = |agent: &mut Agent,
+                        core: &mut ControllerCore,
+                        f: &dyn Fn(&Agent, &ControllerCore) -> bool| {
             let deadline = Instant::now() + Duration::from_secs(5);
             while Instant::now() < deadline {
                 step(agent, core);
@@ -2525,6 +2547,7 @@ mod tests {
             session_addr: None,
             mismatch: None,
             core: None,
+            clipboard: None,
             capture: None,
             received: Vec::new(),
             ctl_message: None,

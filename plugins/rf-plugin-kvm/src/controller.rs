@@ -113,7 +113,8 @@ pub(crate) struct ControllerCore {
     lost: Option<String>,
     /// 对方授予的能力。
     pub(crate) granted: CapabilitySet,
-    clipboard: Option<ClipboardSync>,
+    /// 从对端收到、待在锁外应用到本机剪贴板的载荷队列（避免在 `core.lock()` 内调用慢速系统剪贴板 API 阻塞键盘钩子）。
+    incoming_clipboard: Vec<Vec<u8>>,
     /// 发给对方的文件。
     pub(crate) outbox: Outbox,
     /// 对方系统与快捷键适配。
@@ -176,7 +177,7 @@ impl ControllerCore {
             layout_error: None,
             lost: None,
             granted: CapabilitySet::EMPTY,
-            clipboard: None,
+            incoming_clipboard: Vec::new(),
             outbox: Outbox::default(),
             keys_for_peer: PeerKeys::default(),
             swap_keys: true,
@@ -261,7 +262,10 @@ impl ControllerCore {
                         self.closed = Some("对方没有授予键鼠控制权限".to_owned());
                     }
                 }
-                ControllerOutput::InputReset { .. } => {}
+                ControllerOutput::InputReset { .. } => {
+                    // 被控端已释放所有按住按键：同步清理路由表，防止后续松键或状态摘要脱节。
+                    self.engine.forget_remote(self.remote_dev);
+                }
                 ControllerOutput::Closed { reason } => {
                     self.active = false;
                     self.awaiting_consent = false;
@@ -391,10 +395,12 @@ impl ControllerCore {
                 kind: ChannelKind::Data,
                 payload,
             } if is_clipboard_message(&payload) => {
-                if self.granted.contains(Capability::ClipboardOut)
-                    && let Some(c) = &mut self.clipboard
-                {
-                    c.apply(platform, &payload);
+                if self.granted.contains(Capability::ClipboardOut) {
+                    // 仅保留最新几条并移到锁外应用，绝不在全局键盘钩子共享锁内阻塞等待 OpenClipboard/NSPasteboard。
+                    if self.incoming_clipboard.len() >= 4 {
+                        self.incoming_clipboard.remove(0);
+                    }
+                    self.incoming_clipboard.push(payload);
                 }
             }
             LinkEvent::Frame {
@@ -448,25 +454,30 @@ impl ControllerCore {
         self.pump();
     }
 
-    /// 定期驱动：心跳与超时；同步本机剪贴板。
-    pub(crate) fn tick(&mut self, platform: &dyn PlatformBackend) {
+    /// 定期驱动：心跳与超时（纯内存操作，微秒级完成，绝不阻塞键盘钩子锁）。
+    pub(crate) fn tick(&mut self) {
         let now = self.now();
         self.session.handle_timeout(now);
         self.pump();
+    }
+
+    /// 取出待在 `core.lock()` 之外处理的剪贴板同步任务。
+    pub(crate) fn take_clipboard_work(&mut self) -> Option<(Arc<Link>, CapabilitySet, Vec<Vec<u8>>)> {
         if !self.active {
-            return;
+            self.incoming_clipboard.clear();
+            return None;
         }
-        let clip = self.granted.contains(Capability::ClipboardIn)
+        let has_clip = self.granted.contains(Capability::ClipboardIn)
             || self.granted.contains(Capability::ClipboardOut);
-        if clip && self.clipboard.is_none() {
-            self.clipboard = ClipboardSync::new(platform);
+        if !has_clip {
+            self.incoming_clipboard.clear();
+            return None;
         }
-        if self.granted.contains(Capability::ClipboardIn)
-            && let Some(c) = &mut self.clipboard
-            && let Some(msg) = c.poll(platform)
-        {
-            let _ = self.link.send(ChannelKind::Data, msg);
-        }
+        Some((
+            self.link.clone(),
+            self.granted,
+            std::mem::take(&mut self.incoming_clipboard),
+        ))
     }
 
     /// 对方是否允许接收文件。
@@ -499,6 +510,8 @@ impl ControllerCore {
         }
         let was_remote = self.remote_active();
         let now = self.now();
+        // 即使本机窗口最小化/处于后台导致 UI 定时节流，输入回调中照常驱动心跳超时，避免误触被控端看门狗。
+        self.session.handle_timeout(now);
         let out = match input {
             CapturedInput::PointerMove { x, y, dx, dy } => {
                 // 跨设备切换/光标归位后的 100ms 内，丢弃单包超过 250 逻辑点的合成跳变尖峰（防瞬移）。
@@ -690,5 +703,36 @@ impl ControllerCore {
 
     pub(crate) fn link(&self) -> &Link {
         &self.link
+    }
+}
+
+/// 在 `ControllerCore` 互斥锁之外执行双向剪贴板同步，避免 Windows `OpenClipboard` 等慢速系统调用拖住键盘钩子。
+pub(crate) fn sync_clipboard(
+    sync: &mut Option<ClipboardSync>,
+    link: &Link,
+    granted: CapabilitySet,
+    incoming: Vec<Vec<u8>>,
+    platform: &dyn PlatformBackend,
+) {
+    let enabled = granted.contains(Capability::ClipboardIn)
+        || granted.contains(Capability::ClipboardOut);
+    if !enabled {
+        return;
+    }
+    if sync.is_none() {
+        *sync = ClipboardSync::new(platform);
+    }
+    let Some(c) = sync.as_mut() else {
+        return;
+    };
+    if granted.contains(Capability::ClipboardOut) {
+        for payload in incoming {
+            c.apply(platform, &payload);
+        }
+    }
+    if granted.contains(Capability::ClipboardIn)
+        && let Some(msg) = c.poll(platform)
+    {
+        let _ = link.send(ChannelKind::Data, msg);
     }
 }

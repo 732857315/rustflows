@@ -195,7 +195,10 @@ impl Viewer {
                         self.closed = Some("对方没有允许查看屏幕".to_owned());
                     }
                 }
-                ControllerOutput::InputReset { .. } => {}
+                ControllerOutput::InputReset { .. } => {
+                    self.keys.clear();
+                    self.buttons = 0;
+                }
                 ControllerOutput::Closed { reason } => {
                     self.active = false;
                     self.awaiting_consent = false;

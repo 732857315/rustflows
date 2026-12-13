@@ -21,8 +21,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow
 use crate::convert::{from_crlf, to_crlf};
 
 const CF_UNICODETEXT: u32 = 13;
-/// 剪贴板被其他程序占用时的重试次数。
-const ATTEMPTS: u32 = 10;
+/// 剪贴板被其他程序占用时的重试次数（控制总耗时在 15ms 以内，绝不阻塞 UI / 钩子）。
+const ATTEMPTS: u32 = 3;
 
 /// 打开着的剪贴板。丢弃即关闭。
 struct Open;
@@ -34,7 +34,7 @@ impl Open {
             if unsafe { OpenClipboard(owner) } != 0 {
                 return Some(Self);
             }
-            thread::sleep(Duration::from_millis(10));
+            thread::sleep(Duration::from_millis(5));
         }
         None
     }

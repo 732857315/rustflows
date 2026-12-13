@@ -1,7 +1,8 @@
 //! 控制端发起连接：补全默认端口，先尝试直连地址，失败时自动经零信任密文中继回退。
 
 use std::sync::Arc;
-use std::sync::mpsc::{self, Receiver};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread;
 use std::time::Duration;
 
@@ -9,6 +10,8 @@ use rf_link::{Fingerprint, Identity, Link, LinkError, RelayService, Waker};
 
 /// 有中继兜底时，每个局域网直连候选的快速尝试超时。
 const DIRECT_FAST_TIMEOUT: Duration = Duration::from_millis(1200);
+/// Happy-Eyeballs 错峰等待：首选局域网地址先拨号 150ms，避免同局域网多网卡同时向被控端发起重复竞争连接。
+const HAPPY_EYEBALLS_STAGGER: Duration = Duration::from_millis(150);
 
 /// 经中继连接的兜底目标。
 #[derive(Clone)]
@@ -130,18 +133,21 @@ fn try_direct_targets(
             rf_link::connect(t, identity, expected, waker.clone())
         };
     }
-    // 多候选地址（例如同局域网 IP + 虚拟网卡 / IPv6）并发竞速：
-    // 任意一个真实可达地址立即胜出，避免假代理 TUN 或不可达虚拟网卡白白拖延。
+    // Happy-Eyeballs 错峰竞速：先拨最高优先级地址（同网段局域网 IPv4），在 150ms 内成功则不再拨次选地址，
+    // 彻底消除多网卡/双栈同时完成 TLS 握手与被控端单连接槽竞争的问题；若首选失败或较慢再并发竞速其余地址。
     let (rtx, rrx) = mpsc::channel();
-    let count = targets.len().min(6);
-    for t in targets.iter().take(count) {
-        let target = t.clone();
-        let id = identity.clone();
-        let w = waker.clone();
-        let tx = rtx.clone();
+    let won = Arc::new(AtomicBool::new(false));
+    let spawn_dial = |target: String,
+                      id: Arc<Identity>,
+                      w: Option<Waker>,
+                      tx: mpsc::Sender<Result<Link, LinkError>>,
+                      won: Arc<AtomicBool>| {
         let _ = thread::Builder::new()
             .name("rf-dial".to_owned())
             .spawn(move || {
+                if won.load(Ordering::Acquire) {
+                    return;
+                }
                 let res = if has_fallback {
                     rf_link::connect_with_timeout(
                         &target,
@@ -153,15 +159,60 @@ fn try_direct_targets(
                 } else {
                     rf_link::connect(&target, &id, expected, w)
                 };
-                let _ = tx.send(res);
+                match res {
+                    Ok(link) => {
+                        if won.swap(true, Ordering::AcqRel) {
+                            // 已有其他候选地址胜出，立即关闭本条多余连接。
+                            link.close();
+                        } else if tx.send(Ok(link)).is_err() {
+                            // 接收端已放弃。
+                        }
+                    }
+                    Err(e) => {
+                        if !won.load(Ordering::Acquire) {
+                            let _ = tx.send(Err(e));
+                        }
+                    }
+                }
             });
+    };
+
+    let count = targets.len().min(6);
+    spawn_dial(
+        targets[0].clone(),
+        identity.clone(),
+        waker.clone(),
+        rtx.clone(),
+        won.clone(),
+    );
+    let mut last_err = LinkError::Closed;
+    let mut received = 0usize;
+    match rrx.recv_timeout(HAPPY_EYEBALLS_STAGGER) {
+        Ok(Ok(link)) => return Ok(link),
+        Ok(Err(e)) => {
+            last_err = e;
+            received += 1;
+        }
+        Err(RecvTimeoutError::Timeout) => {}
+        Err(RecvTimeoutError::Disconnected) => return Err(last_err),
+    }
+    for t in targets.iter().skip(1).take(count - 1) {
+        spawn_dial(
+            t.clone(),
+            identity.clone(),
+            waker.clone(),
+            rtx.clone(),
+            won.clone(),
+        );
     }
     drop(rtx);
-    let mut last_err = LinkError::Closed;
-    for _ in 0..count {
+    while received < count {
         match rrx.recv() {
             Ok(Ok(link)) => return Ok(link),
-            Ok(Err(e)) => last_err = e,
+            Ok(Err(e)) => {
+                last_err = e;
+                received += 1;
+            }
             Err(_) => break,
         }
     }

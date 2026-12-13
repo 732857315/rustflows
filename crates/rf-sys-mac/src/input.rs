@@ -72,9 +72,14 @@ fn clamp_to_displays(from: CGPoint, to: CGPoint) -> CGPoint {
     }
 }
 
+/// 所有修饰键与 CapsLock 的 CGEventFlags 掩码位（保留方向键 NumericPad / Fn 等键固有标志位）。
+const ALL_MODIFIER_FLAGS: u64 = 0x001F_207F;
+
 /// macOS 注入器。
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct MacInjector {
+    /// 隔离的私有 CGEventSource，避免本机残留修饰键污染远端注入。
+    source: Option<ffi::Owned>,
     /// 已按住的按钮（位 0..=4 对应按钮 1..=5）。
     buttons: u8,
     /// 已按住的修饰键（HID usage）。
@@ -82,6 +87,18 @@ pub(crate) struct MacInjector {
     last_click: Option<(u8, Instant, CGPoint, i64)>,
     /// 虚拟追踪的注入坐标，避免高频移动/点击读到滞后的系统光标而回跳。
     last_pos: Option<(Instant, CGPoint)>,
+}
+
+impl Default for MacInjector {
+    fn default() -> Self {
+        Self {
+            source: ffi::private_event_source(),
+            buttons: 0,
+            modifiers: Vec::new(),
+            last_click: None,
+            last_pos: None,
+        }
+    }
 }
 
 impl MacInjector {
@@ -100,7 +117,8 @@ impl MacInjector {
 
     fn post(&self, event: &ffi::Owned) {
         ffi::set_field(event, ffi::FIELD_USER_DATA, INJECT_MARK);
-        ffi::set_flags(event, self.flags());
+        let preserved = ffi::event_flags(event.as_ptr()) & !ALL_MODIFIER_FLAGS;
+        ffi::set_flags(event, preserved | self.flags());
         ffi::post(event);
     }
 
@@ -114,7 +132,7 @@ impl MacInjector {
         } else {
             (ffi::MOUSE_MOVED, 0)
         };
-        if let Some(e) = ffi::mouse_event(kind, pos, button) {
+        if let Some(e) = ffi::mouse_event(self.source.as_ref(), kind, pos, button) {
             self.post(&e);
         }
     }
@@ -178,7 +196,7 @@ impl InputInjector for MacInjector {
         } else {
             self.last_click.map_or(1, |(_, _, _, n)| n)
         };
-        if let Some(e) = ffi::mouse_event(kind, pos, cg_button) {
+        if let Some(e) = ffi::mouse_event(self.source.as_ref(), kind, pos, cg_button) {
             ffi::set_field(&e, ffi::FIELD_CLICK_STATE, clicks);
             if button > 2 {
                 ffi::set_field(&e, ffi::FIELD_BUTTON_NUMBER, i64::from(cg_button));
@@ -193,7 +211,7 @@ impl InputInjector for MacInjector {
     }
 
     fn wheel(&mut self, dx: i32, dy: i32) {
-        if let Some(e) = ffi::scroll_event(dy, dx) {
+        if let Some(e) = ffi::scroll_event(self.source.as_ref(), dy, dx) {
             self.post(&e);
         }
     }
@@ -202,7 +220,8 @@ impl InputInjector for MacInjector {
         let Some(code) = hid_to_mac(usage) else {
             return;
         };
-        if MODIFIERS.iter().any(|(u, _, _)| *u == usage) {
+        let is_modifier = MODIFIERS.iter().any(|(u, _, _)| *u == usage);
+        if is_modifier {
             if pressed {
                 if !self.modifiers.contains(&usage) {
                     self.modifiers.push(usage);
@@ -211,7 +230,11 @@ impl InputInjector for MacInjector {
                 self.modifiers.retain(|u| *u != usage);
             }
         }
-        if let Some(e) = ffi::keyboard_event(code, pressed) {
+        if let Some(e) = ffi::keyboard_event(self.source.as_ref(), code, pressed) {
+            if is_modifier {
+                // macOS 修饰键必须以 kCGEventFlagsChanged 投递，否则 WindowServer / 输入法可能残留粘连修饰位。
+                ffi::set_type(&e, ffi::FLAGS_CHANGED);
+            }
             self.post(&e);
         }
     }
@@ -238,6 +261,22 @@ struct TapState {
 
 fn mask(kinds: &[u32]) -> u64 {
     kinds.iter().fold(0, |m, k| m | (1u64 << k))
+}
+
+/// 由 `CGEventFlags` 判断指定修饰键当前是否处于按下状态。
+///
+/// 兼容只置通用标志位而不置左右设备位的外接/蓝牙键盘：若同族左右设备位均未置位，则回退检查通用位。
+fn modifier_pressed(usage: u16, flags: u64) -> Option<bool> {
+    let &(_, device, generic) = MODIFIERS.iter().find(|(u, _, _)| *u == usage)?;
+    let family_device_mask = MODIFIERS
+        .iter()
+        .filter(|(_, _, g)| *g == generic)
+        .fold(0u64, |acc, (_, d, _)| acc | d);
+    Some(if flags & family_device_mask != 0 {
+        flags & device != 0
+    } else {
+        flags & generic != 0
+    })
 }
 
 fn translate(kind: u32, event: CGEventRef) -> Option<CapturedInput> {
@@ -290,11 +329,8 @@ fn translate(kind: u32, event: CGEventRef) -> Option<CapturedInput> {
             let code = ffi::event_field(event, ffi::FIELD_KEYCODE) as u16;
             let usage = mac_to_hid(code)?;
             let flags = ffi::event_flags(event);
-            let (_, device, _) = MODIFIERS.iter().find(|(u, _, _)| *u == usage)?;
-            Some(CapturedInput::Key {
-                usage,
-                pressed: flags & device != 0,
-            })
+            let pressed = modifier_pressed(usage, flags)?;
+            Some(CapturedInput::Key { usage, pressed })
         }
         _ => None,
     }
@@ -432,5 +468,33 @@ pub(crate) fn freeze(frozen: bool) -> Result<(), PlatformError> {
         Ok(())
     } else {
         Err(PlatformError::Failed("无法冻结光标".to_owned()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn modifier_pressed_supports_apple_and_generic_only_keyboards() {
+        // 标准 Apple 键盘：区分左/右 Shift 设备位。
+        assert_eq!(modifier_pressed(0xE1, 0x0002_0002), Some(true));
+        assert_eq!(modifier_pressed(0xE5, 0x0002_0002), Some(false));
+        assert_eq!(modifier_pressed(0xE5, 0x0002_0004), Some(true));
+        assert_eq!(modifier_pressed(0xE1, 0), Some(false));
+        // 部分外接/蓝牙键盘：只置通用 Shift/Cmd 标志位，未置左右设备位。
+        assert_eq!(modifier_pressed(0xE1, 0x0002_0000), Some(true));
+        assert_eq!(modifier_pressed(0xE3, 0x0010_0000), Some(true));
+        assert_eq!(modifier_pressed(0xE3, 0), Some(false));
+    }
+
+    #[test]
+    fn private_event_source_and_modifier_flags_work() {
+        let mut inj = MacInjector::default();
+        assert!(inj.source.is_some());
+        assert_eq!(inj.flags(), 0);
+        inj.modifiers.push(0xE3);
+        assert_eq!(inj.flags(), 0x0010_0008);
+        assert_eq!(inj.flags() & !ALL_MODIFIER_FLAGS, 0);
     }
 }

@@ -556,3 +556,27 @@ fn local_pointer_sync_follows_os_cursor_across_local_monitors() {
     assert!(!engine.sync_local_pointer(LogicalPoint::new(100, 100)));
     assert_eq!(engine.active_display(), Some(DisplayId(20)));
 }
+
+#[test]
+fn forget_remote_clears_held_keys_after_input_reset() {
+    let mut engine = new_engine(topology(default_displays()), CrossingPolicy::immediate());
+    let out = engine.pointer_input(1000, 0, 0);
+    assert_eq!(out.switched, Some(ActiveTarget::Remote(device(2))));
+    let down = engine.key(HidUsage::A, true);
+    assert_eq!(
+        down.forwarded().collect::<Vec<_>>(),
+        vec![(device(2), InputEvent::key_down(HidUsage::A))]
+    );
+    assert!(!engine.held_on(device(2)).is_empty());
+
+    // 被控端发送 InputReset 后，路由器忘记远端按住键；后续物理松键不再发孤立释放，新按键正常转发。
+    engine.forget_remote(device(2));
+    assert!(engine.held_on(device(2)).is_empty());
+    let orphan_up = engine.key(HidUsage::A, false);
+    assert!(orphan_up.forwarded().next().is_none());
+    let next_down = engine.key(HidUsage::A, true);
+    assert_eq!(
+        next_down.forwarded().collect::<Vec<_>>(),
+        vec![(device(2), InputEvent::key_down(HidUsage::A))]
+    );
+}

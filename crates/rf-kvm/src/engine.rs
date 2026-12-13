@@ -200,6 +200,11 @@ impl KvmEngine {
         self.router.held_on(device)
     }
 
+    /// 收到远端 `InputReset` 时清除路由器对该远端设备的按住记录（对方已自行释放，不重复发送松键）。
+    pub fn forget_remote(&mut self, device: DeviceId) {
+        self.router.forget_target(device);
+    }
+
     pub fn set_locked(&mut self, locked: bool) {
         self.locked = locked;
         if locked {
