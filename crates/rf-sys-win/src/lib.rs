@@ -42,6 +42,34 @@ pub fn attach_parent_console() {
     let _ = unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
 }
 
+/// 触发 Windows UAC 以管理员身份重启当前程序（解决 UIPI 权限隔离导致无法控制高权限窗口的问题）。
+#[cfg(target_os = "windows")]
+pub fn relaunch_as_admin() -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    let exe = std::env::current_exe().map_err(|e| format!("无法定位当前程序：{e}"))?;
+    let exe_w: Vec<u16> = exe.as_os_str().encode_wide().chain(Some(0)).collect();
+    let verb_w: Vec<u16> = "runas\0".encode_utf16().collect();
+    // SAFETY: verb_w 与 exe_w 均为以 NUL 结尾的有效 UTF-16 缓冲区，在调用期间保持存活。
+    let ret = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb_w.as_ptr(),
+            exe_w.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if (ret as isize) > 32 {
+        Ok(())
+    } else {
+        Err("已取消管理员授权或无法触发 UAC 提权".to_owned())
+    }
+}
+
 #[cfg(target_os = "windows")]
 mod backend {
     use rf_platform_api::{

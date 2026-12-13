@@ -45,7 +45,31 @@ pub(crate) struct Arrangement {
     pub(crate) offset: (f64, f64),
 }
 
+/// 快捷一键贴边方向。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SnapSide {
+    Left,
+    Right,
+    Top,
+    Bottom,
+}
+
 impl Arrangement {
+    /// 一键把对方屏幕组对齐放到本机屏幕组的左 / 右 / 上 / 下方。
+    pub(crate) fn snap_to(&mut self, side: SnapSide) {
+        let (lx0, ly0, lx1, ly1) = bbox(&self.local);
+        let (rx0, ry0, rx1, ry1) = bbox(&self.remote);
+        let top = self.local.iter().find(|s| s.primary).map_or(ly0, |s| s.y);
+        let left = self.local.iter().find(|s| s.primary).map_or(lx0, |s| s.x);
+        self.offset = match side {
+            SnapSide::Right => ((lx1 - rx0).round(), (top - ry0).round()),
+            SnapSide::Left => ((lx0 - rx1).round(), (top - ry0).round()),
+            SnapSide::Top => ((left - rx0).round(), (ly0 - ry1).round()),
+            SnapSide::Bottom => ((left - rx0).round(), (ly1 - ry0).round()),
+        };
+        self.snap();
+    }
+
     /// 默认把对方放在本机全部屏幕的右侧、顶部与本机主屏对齐，然后吸附。
     pub(crate) fn new(local: Vec<Screen>, remote: Vec<Screen>) -> Self {
         let mut a = Self {

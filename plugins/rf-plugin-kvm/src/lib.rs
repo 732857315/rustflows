@@ -116,6 +116,10 @@ pub(crate) const TOGGLE_SHARE_QUICK: ActionId = ActionId("kvm-share-quick");
 pub(crate) const CONFIRM_STOP_SHARE: ActionId = ActionId("kvm-confirm-stop-share");
 pub(crate) const CANCEL_STOP_SHARE: ActionId = ActionId("kvm-cancel-stop-share");
 pub(crate) const TOGGLE_KVM_LOCK: ActionId = ActionId("kvm-toggle-lock");
+pub(crate) const SNAP_LEFT: ActionId = ActionId("kvm-snap-left");
+pub(crate) const SNAP_RIGHT: ActionId = ActionId("kvm-snap-right");
+pub(crate) const SNAP_TOP: ActionId = ActionId("kvm-snap-top");
+pub(crate) const SNAP_BOTTOM: ActionId = ActionId("kvm-snap-bottom");
 pub(crate) const TOGGLE_REMOTE_SETTINGS: ActionId = ActionId("kvm-remote-settings");
 pub(crate) const RS_REFRESH: ActionId = ActionId("kvm-rs-refresh");
 pub(crate) const RS_TOGGLE_CLIPBOARD: ActionId = ActionId("kvm-rs-clipboard");
@@ -888,6 +892,22 @@ impl Plugin for KvmPlugin {
                     } else {
                         "已恢复屏幕边缘自动切换"
                     });
+                }
+            }
+            SNAP_LEFT | SNAP_RIGHT | SNAP_TOP | SNAP_BOTTOM => {
+                let (side, label) = match action {
+                    SNAP_LEFT => (crate::layout::SnapSide::Left, "左侧"),
+                    SNAP_RIGHT => (crate::layout::SnapSide::Right, "右侧"),
+                    SNAP_TOP => (crate::layout::SnapSide::Top, "上方"),
+                    _ => (crate::layout::SnapSide::Bottom, "下方"),
+                };
+                if let Some(core) = &self.core
+                    && let Ok(mut c) = core.lock()
+                    && let Some(offset) = c.snap_side(side)
+                {
+                    let peer = c.link().peer_fingerprint();
+                    let _ = save_layout(&layout_path(&self.data_dir, peer), offset);
+                    self.bus.toast(format!("已将对方屏幕快速放到本机{label}"));
                 }
             }
             TOGGLE_REMOTE_SETTINGS => {

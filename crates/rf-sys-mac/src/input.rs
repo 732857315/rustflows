@@ -3,7 +3,7 @@
 use std::ffi::c_void;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -24,6 +24,8 @@ const DOUBLE_CLICK_DISTANCE: f64 = 4.0;
 const TRACKED_POS_TTL: Duration = Duration::from_millis(250);
 /// `CGWarpMouseCursorPosition` / `CGAssociateMouseAndMouseCursorPosition` 后短暂抑制巨幅合成 delta 尖峰。
 static WARP_SUPPRESS_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
+/// 当前是否已通过 `CGDisplayHideCursor` 隐藏本机光标（与 `ShowCursor` 严格成对调用，防止隐藏计数泄漏）。
+static CURSOR_HIDDEN: AtomicBool = AtomicBool::new(false);
 
 fn mono_ms() -> u64 {
     static EPOCH: OnceLock<Instant> = OnceLock::new();
@@ -339,6 +341,10 @@ impl InputCapture for MacCapture {}
 
 impl Drop for MacCapture {
     fn drop(&mut self) {
+        if CURSOR_HIDDEN.swap(false, Ordering::SeqCst) {
+            ffi::set_cursor_hidden(false);
+        }
+        let _ = ffi::associate_mouse(true);
         ffi::run_loop_stop(self.run_loop as ffi::CFRunLoopRef);
         if let Some(t) = self.thread.take() {
             let _ = t.join();
@@ -416,6 +422,13 @@ pub(crate) fn warp(x: f64, y: f64) -> Result<(), PlatformError> {
 pub(crate) fn freeze(frozen: bool) -> Result<(), PlatformError> {
     suppress_warp_window(100);
     if ffi::associate_mouse(!frozen) {
+        if frozen {
+            if !CURSOR_HIDDEN.swap(true, Ordering::SeqCst) {
+                ffi::set_cursor_hidden(true);
+            }
+        } else if CURSOR_HIDDEN.swap(false, Ordering::SeqCst) {
+            ffi::set_cursor_hidden(false);
+        }
         Ok(())
     } else {
         Err(PlatformError::Failed("无法冻结光标".to_owned()))

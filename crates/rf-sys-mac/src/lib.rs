@@ -9,6 +9,7 @@
 
 mod clipboard;
 mod ffi;
+mod icon;
 mod input;
 mod keymap;
 mod screen;
@@ -22,6 +23,11 @@ use rf_platform_api::{
 
 /// 后端名称。
 pub const NAME: &str = "rf-sys-mac";
+
+/// 将 PNG 数据设为当前 macOS 进程在 Dock 与应用切换器中的图标。
+pub fn set_app_icon_png(png_bytes: &[u8]) {
+    icon::set_dock_icon_png(png_bytes);
+}
 
 /// 平台层是否已完整实现（采集与编解码尚未接入，因此为 false）。
 pub const IMPLEMENTED: bool = false;

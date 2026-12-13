@@ -105,6 +105,8 @@ unsafe extern "C" {
     fn CGEventPost(tap: u32, event: CGEventRef);
     fn CGWarpMouseCursorPosition(pos: CGPoint) -> i32;
     fn CGAssociateMouseAndMouseCursorPosition(connected: i32) -> i32;
+    fn CGDisplayHideCursor(display: u32) -> i32;
+    fn CGDisplayShowCursor(display: u32) -> i32;
     fn CGEventTapCreate(
         tap: u32,
         place: u32,
@@ -259,6 +261,18 @@ pub(crate) fn warp(pos: CGPoint) -> bool {
 pub(crate) fn associate_mouse(connected: bool) -> bool {
     // SAFETY: 只切换鼠标与光标是否联动。
     unsafe { CGAssociateMouseAndMouseCursorPosition(i32::from(connected)) == 0 }
+}
+
+pub(crate) fn set_cursor_hidden(hidden: bool) {
+    // SAFETY: 只读查询主显示器编号。
+    let main = unsafe { CGMainDisplayID() };
+    if hidden {
+        // SAFETY: 隐藏主显示器光标（与 show 成对调用）。
+        let _ = unsafe { CGDisplayHideCursor(main) };
+    } else {
+        // SAFETY: 恢复显示主显示器光标。
+        let _ = unsafe { CGDisplayShowCursor(main) };
+    }
 }
 
 pub(crate) fn tap_create(mask: u64, callback: TapCallback, user: *mut c_void) -> CFMachPortRef {

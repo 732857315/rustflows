@@ -28,7 +28,7 @@ use rf_session::{
     is_remote_settings_message, wire,
 };
 
-use crate::layout::Arrangement;
+use crate::layout::{Arrangement, SnapSide};
 
 /// 拓扑中对方屏幕编号的起点；本机屏幕从 1 开始编号。
 const REMOTE_BASE: u32 = 1 << 16;
@@ -322,6 +322,17 @@ impl ControllerCore {
         Some(offset)
     }
 
+    /// 一键贴边摆放对方屏幕（左 / 右 / 上 / 下），立即应用并返回新偏移供持久化。
+    pub(crate) fn snap_side(&mut self, side: SnapSide) -> Option<(f64, f64)> {
+        let offset = {
+            let a = self.arrangement.as_mut()?;
+            a.snap_to(side);
+            a.offset
+        };
+        self.rebuild();
+        Some(offset)
+    }
+
     /// 本机屏幕变化（接入或移除显示器、调整排列）。
     pub(crate) fn set_local(&mut self, local: Vec<Screen>) {
         if local.is_empty() || local == self.local {
@@ -547,6 +558,20 @@ impl ControllerCore {
         Some(self.arrangement.as_ref()?.remote.get(index)?.id)
     }
 
+    /// 取当前引擎在远端屏幕上的精确绝对坐标，使每次移动都与拓扑严格同步、永不漂移瞬移。
+    fn current_remote_absolute(&self) -> Option<InputEvent> {
+        let display = self.engine.active_display()?;
+        let point = self.engine.pointer()?;
+        let info = self.engine.topology().display(display)?;
+        let remote_id = self.remote_display(display)?;
+        let norm = info.rect().normalize(point);
+        Some(InputEvent::PointerAbsolute {
+            display: DisplayId(remote_id),
+            x: norm.x,
+            y: norm.y,
+        })
+    }
+
     fn apply(&mut self, out: KvmOutput, platform: &dyn PlatformBackend) {
         let now = self.now();
         for (device, event) in out.forwarded() {
@@ -563,6 +588,10 @@ impl ControllerCore {
                     },
                     None => continue,
                 },
+                // 桌面 KVM 统一发送精确绝对坐标（与 Synergy / DeskFlow 一致），彻底杜绝相对累积漂移与撞边瞬移。
+                InputEvent::PointerRelative { .. } => self
+                    .current_remote_absolute()
+                    .unwrap_or(event),
                 other => self.keys_for_peer.map(other),
             };
             if self.session.send_input(now, event).is_ok() {

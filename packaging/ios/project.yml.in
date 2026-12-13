@@ -13,6 +13,7 @@ targets:
     sources:
       - main.m
       - rustflows.h
+      - Assets.xcassets
     dependencies:
       - framework: RustFlows.xcframework
         embed: false
@@ -20,6 +21,7 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: dev.rustflows
         GENERATE_INFOPLIST_FILE: YES
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         INFOPLIST_KEY_CFBundleDisplayName: RustFlows
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
         INFOPLIST_KEY_NSLocalNetworkUsageDescription: "RustFlows 需要访问局域网以发现并连接同网络内的其他设备"

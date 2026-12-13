@@ -156,11 +156,12 @@ fn is_allowed_github_url(url: &str) -> bool {
         || url.starts_with("https://release-assets.githubusercontent.com/")
 }
 
-fn http_agent(timeout_secs: u64) -> ureq::Agent {
+fn http_agent_with_redirects(timeout_secs: u64, max_redirects: u32) -> ureq::Agent {
     ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(timeout_secs)))
         .proxy(ureq::Proxy::try_from_env())
         .http_status_as_error(false)
+        .max_redirects(max_redirects)
         .user_agent(format!("RustFlows/{CURRENT_VERSION}"))
         .build()
         .into()
@@ -172,17 +173,37 @@ fn http_get_with_retry(
     timeout_secs: u64,
     github_api: bool,
 ) -> Result<ureq::http::Response<ureq::Body>, String> {
+    http_get_with_retry_redirects(url, timeout_secs, github_api, 10)
+}
+
+fn http_get_with_retry_redirects(
+    url: &str,
+    timeout_secs: u64,
+    github_api: bool,
+    max_redirects: u32,
+) -> Result<ureq::http::Response<ureq::Body>, String> {
     let mut last_err = String::new();
+    let token = if github_api {
+        std::env::var("GH_TOKEN")
+            .ok()
+            .or_else(|| std::env::var("GITHUB_TOKEN").ok())
+            .filter(|t| !t.trim().is_empty())
+    } else {
+        None
+    };
     for attempt in 0..3u8 {
         if attempt > 0 {
             std::thread::sleep(Duration::from_millis(600 * u64::from(attempt)));
         }
-        let agent = http_agent(timeout_secs);
+        let agent = http_agent_with_redirects(timeout_secs, max_redirects);
         let mut req = agent.get(url);
         if github_api {
             req = req
                 .header("Accept", "application/vnd.github+json")
                 .header("X-GitHub-Api-Version", "2022-11-28");
+            if let Some(tok) = &token {
+                req = req.header("Authorization", &format!("Bearer {}", tok.trim()));
+            }
         }
         match req.call() {
             Ok(resp) => return Ok(resp),
@@ -192,29 +213,123 @@ fn http_get_with_retry(
     Err(last_err)
 }
 
-/// 查询 GitHub Latest Release 并与当前版本比较。
+/// 免 GitHub API 限流兜底：直接通过 `github.com/{repo}/releases/latest` 的 302 跳转解析最新标签，
+/// 并从该版本的 `SHA256SUMS` 还原完整资产列表（共享代理出口 IP 匿名限流时同样 100% 可用）。
+fn check_latest_via_web_redirect(repo: &str, current: &str) -> Result<CheckOutcome, String> {
+    let latest_url = format!("https://github.com/{repo}/releases/latest");
+    let resp = http_get_with_retry_redirects(&latest_url, 15, false, 0)
+        .map_err(|e| format!("无法连接 GitHub：{e}"))?;
+    let status = resp.status().as_u16();
+    if status == 404 {
+        return Ok(CheckOutcome::NoReleaseYet {
+            current: current.to_owned(),
+            repo: repo.to_owned(),
+        });
+    }
+    let Some(loc) = resp.headers().get("location").and_then(|v| v.to_str().ok()) else {
+        return Err(format!("GitHub 最新版本页未返回跳转（HTTP {status}）"));
+    };
+    let Some((_, raw_tag)) = loc.rsplit_once("/releases/tag/") else {
+        return Ok(CheckOutcome::NoReleaseYet {
+            current: current.to_owned(),
+            repo: repo.to_owned(),
+        });
+    };
+    let tag = raw_tag
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(raw_tag)
+        .trim()
+        .to_owned();
+    let latest_ver = SemVer::parse(&tag).ok_or_else(|| format!("无法解析版本号：{tag}"))?;
+    let cur_ver = SemVer::parse(current).unwrap_or(SemVer {
+        major: 0,
+        minor: 0,
+        patch: 0,
+        pre: None,
+    });
+    if !latest_ver.is_newer_than(&cur_ver) {
+        return Ok(CheckOutcome::UpToDate {
+            current: current.to_owned(),
+            latest: tag,
+        });
+    }
+
+    let sums_url = format!("https://github.com/{repo}/releases/download/{tag}/SHA256SUMS");
+    let mut raw_assets = Vec::new();
+    let mut checksums_url = None;
+    if let Ok(mut r) = http_get_with_retry(&sums_url, 20, false)
+        && r.status().as_u16() == 200
+        && let Ok(text) = r.body_mut().read_to_string()
+    {
+        checksums_url = Some(sums_url);
+        raw_assets = assets_from_sha256sums(&text, repo, &tag);
+    }
+    let asset = pick_platform_asset(&raw_assets, std::env::consts::OS, std::env::consts::ARCH);
+    Ok(CheckOutcome::Available(Box::new(ReleaseInfo {
+        title: format!("RustFlows {tag}"),
+        notes: String::new(),
+        html_url: format!("https://github.com/{repo}/releases/tag/{tag}"),
+        published_at: String::new(),
+        tag,
+        version: latest_ver,
+        asset,
+        checksums_url,
+    })))
+}
+
+fn assets_from_sha256sums(sums_text: &str, repo: &str, tag: &str) -> Vec<ReleaseAsset> {
+    let mut out = Vec::new();
+    for line in sums_text.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(hash) = parts.next() else {
+            continue;
+        };
+        let Some(raw_name) = parts.next() else {
+            continue;
+        };
+        if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        let clean = raw_name.trim_start_matches('*').trim_start_matches("./");
+        let Some(name) = sanitize_filename(clean) else {
+            continue;
+        };
+        out.push(ReleaseAsset {
+            download_url: format!("https://github.com/{repo}/releases/download/{tag}/{name}"),
+            name,
+            size: 0,
+        });
+    }
+    out
+}
+
+/// 查询 GitHub Latest Release 并与当前版本比较（API 限流时自动无缝切换至免限流跳转兜底）。
 pub(crate) fn check_latest(repo: &str, current: &str) -> Result<CheckOutcome, String> {
     if !is_valid_repo(repo) {
         return Err(format!("无效的 GitHub 仓库名：{repo}"));
     }
     let url = format!("https://api.github.com/repos/{repo}/releases/latest");
-    let mut resp = http_get_with_retry(&url, 15, true)
-        .map_err(|e| format!("无法连接 GitHub：{e}"))?;
-    let status = resp.status().as_u16();
-    let body = resp
-        .body_mut()
-        .read_to_string()
-        .map_err(|e| format!("读取 GitHub 响应失败：{e}"))?;
-    match status {
-        404 => Ok(CheckOutcome::NoReleaseYet {
-            current: current.to_owned(),
-            repo: repo.to_owned(),
-        }),
-        403 if body.to_ascii_lowercase().contains("rate limit") => {
-            Err("GitHub API 请求频率受限，请稍后再试".to_owned())
+    match http_get_with_retry(&url, 15, true) {
+        Ok(mut resp) => {
+            let status = resp.status().as_u16();
+            let body = resp
+                .body_mut()
+                .read_to_string()
+                .map_err(|e| format!("读取 GitHub 响应失败：{e}"))?;
+            match status {
+                404 => Ok(CheckOutcome::NoReleaseYet {
+                    current: current.to_owned(),
+                    repo: repo.to_owned(),
+                }),
+                403 | 429 => check_latest_via_web_redirect(repo, current),
+                200 => parse_release_response(&body, repo, current),
+                _ => check_latest_via_web_redirect(repo, current)
+                    .map_err(|_| format!("GitHub 返回状态码 HTTP {status}")),
+            }
         }
-        200 => parse_release_response(&body, repo, current),
-        _ => Err(format!("GitHub 返回状态码 HTTP {status}")),
+        Err(api_err) => check_latest_via_web_redirect(repo, current)
+            .map_err(|_| format!("无法连接 GitHub：{api_err}")),
     }
 }
 

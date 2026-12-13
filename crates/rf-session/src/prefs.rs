@@ -32,7 +32,7 @@ impl Default for Prefs {
             swap_shortcut_keys: true,
             allow_remote_settings: false,
             default_view_only: false,
-            kvm_edge_dwell_ms: 120,
+            kvm_edge_dwell_ms: 0,
             relay: String::new(),
             relay_token: String::new(),
         }

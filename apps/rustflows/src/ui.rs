@@ -6,6 +6,7 @@ use crate::{RunError, host, host_readonly};
 
 /// 打开控制端窗口，直到关闭。
 pub(crate) fn launch() -> Result<(), RunError> {
+    rf_platform::set_app_icon_png(include_bytes!("../../../assets/icon.png"));
     let host = host()?;
     rf_ui::run(Box::new(host)).map_err(|e| RunError::Ui(e.to_string()))
 }

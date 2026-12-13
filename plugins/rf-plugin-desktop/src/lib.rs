@@ -19,8 +19,8 @@ use rf_personal::{DeviceRecord, Personal, lan_addresses};
 use rf_platform::{FormFactor, PlatformBackend};
 use rf_plugin::{
     ActionId, AppBus, Badge, Capability, CapabilitySet, DeviceKind, FieldId, ListRow, Manifest,
-    Maturity, MetricCard, PageIcon, PageId, PageSpec, Plugin, TabItem, Tile, Tone, ToolbarAction,
-    VideoGridTile, VideoInput, View, Waker,
+    Maturity, PageIcon, PageId, PageSpec, Plugin, TOGGLE_FULLSCREEN, TabItem, Tile, Tone,
+    ToolbarAction, VideoGridTile, VideoInput, View, Waker,
 };
 use rf_session::{
     Agent, AgentOptions, AllowedControllers, Connecting, GitConnector, KnownPeers, Prefs,
@@ -961,15 +961,11 @@ impl DesktopPlugin {
         view
     }
 
-    /// 发送文件的进度与结果（最近 3 个）。
+    /// 发送文件的进度与结果（最近 3 个；空闲时不额外占位，最大化远程画面可视面积）。
     fn transfers(&self, mut view: View) -> View {
         let Some(v) = self.current_viewer() else {
             return view;
         };
-        if v.can_send_files() {
-            view =
-                view.text("把文件拖到窗口中即可发送给对方，保存在对方的 下载/RustFlows 文件夹。");
-        }
         let items: Vec<_> = v.outbox.items.iter().rev().take(3).collect();
         for o in items.into_iter().rev() {
             let (badge, text) = match (&o.result, o.error().as_ref()) {
@@ -1024,51 +1020,31 @@ impl DesktopPlugin {
             .unwrap_or_else(|| "—".to_owned());
         let sharing = self.agent.listening().is_some();
         if self.viewers.is_empty() {
-            view = view.metrics(vec![
-                MetricCard {
-                    label: "本机桌面共享".to_owned(),
-                    value: if sharing { "已开启" } else { "已暂停" }.to_owned(),
-                    detail: if !can_share() {
-                        "本机系统不支持被控采集".to_owned()
-                    } else if self.agent.relay_connected() {
-                        "中继就绪 · 点击暂停".to_owned()
-                    } else if sharing {
-                        "P2P / Git 就绪 · 点击暂停".to_owned()
-                    } else {
-                        "点击开启允许远程观看".to_owned()
-                    },
-                    tone: if sharing { Tone::Positive } else { Tone::Warning },
-                    action: can_share().then_some(TOGGLE_SHARE_QUICK),
-                },
-                MetricCard {
-                    label: "本机地址".to_owned(),
-                    value: local_ip,
-                    detail: self.agent.listening().map_or_else(
-                        || "点击复制局域网 IP".to_owned(),
-                        |a| format!("端口 {} · 点击复制", a.port()),
-                    ),
-                    tone: Tone::Accent,
-                    action: Some(COPY_LOCAL_IP),
-                },
-                MetricCard {
-                    label: "本机设备码".to_owned(),
-                    value: short_id,
-                    detail: "点击复制完整 64 位指纹".to_owned(),
-                    tone: Tone::Accent,
-                    action: Some(COPY_LOCAL_FP),
-                },
-                MetricCard {
-                    label: "可观看设备".to_owned(),
-                    value: format!("{} 台", devices.len()),
-                    detail: format!("支持最多 {MAX_VIEWERS} 路宫格 · 点击同步"),
-                    tone: if devices.is_empty() {
-                        Tone::Neutral
-                    } else {
-                        Tone::Positive
-                    },
-                    action: self.personal.as_ref().map(|_| SYNC_DEVICES),
-                },
-            ]);
+            let status_badge = if !can_share() {
+                Badge::new("仅观看模式", Tone::Neutral)
+            } else if sharing {
+                Badge::new(format!("本机可被远程 · {local_ip} · {short_id}"), Tone::Positive)
+            } else {
+                Badge::new("本机远程共享已暂停", Tone::Warning)
+            };
+            let mut bar = vec![
+                ToolbarAction::new("复制 IP", COPY_LOCAL_IP),
+                ToolbarAction::new("复制设备码", COPY_LOCAL_FP),
+            ];
+            if can_share() {
+                bar.push(ToolbarAction::new(
+                    if sharing { "暂停被控" } else { "开启被控" },
+                    TOGGLE_SHARE_QUICK,
+                ));
+            }
+            if self
+                .personal
+                .as_ref()
+                .is_some_and(|p| !p.view().accounts.is_empty())
+            {
+                bar.push(ToolbarAction::new("同步设备", SYNC_DEVICES));
+            }
+            view = view.toolbar(vec![status_badge], bar);
         }
 
         view = view
@@ -1454,6 +1430,7 @@ impl DesktopPlugin {
                         );
                     }
                 }
+                actions.push(ToolbarAction::primary("全屏", TOGGLE_FULLSCREEN));
                 actions.push(
                     ToolbarAction::new(if v.fit { "适应窗口" } else { "原始 1:1" }, TOGGLE_FIT)
                         .with_active(!v.fit),

@@ -117,6 +117,21 @@ fn copy(from: &Path, to: &Path) -> Res<()> {
     io(&format!("复制 {}", from.display()), fs::copy(from, to)).map(|_| ())
 }
 
+fn copy_dir_all(from: &Path, to: &Path) -> Res<()> {
+    io(&format!("创建 {}", to.display()), fs::create_dir_all(to))?;
+    for entry in io(&format!("读取 {}", from.display()), fs::read_dir(from))? {
+        let entry = io("遍历目录项", entry)?;
+        let src = entry.path();
+        let dst = to.join(entry.file_name());
+        if src.is_dir() {
+            copy_dir_all(&src, &dst)?;
+        } else {
+            copy(&src, &dst)?;
+        }
+    }
+    Ok(())
+}
+
 fn write(path: &Path, content: &str) -> Res<()> {
     if let Some(parent) = path.parent() {
         io(
@@ -445,6 +460,20 @@ fn dist_apk(p: &Platform, abis: &[(&str, &str)], label: &str) -> Res<Vec<PathBuf
 
     // NativeActivity 由系统提供，APK 中不包含任何 Java/dex 代码（manifest 声明 hasCode=false）。
     let packaging = workspace_root().join("packaging").join("android");
+    let res_dir = packaging.join("res");
+    let compiled_res = work.join("res.zip");
+    let has_res = res_dir.is_dir();
+    if has_res {
+        let mut aapt2_compile = Command::new(sdk_exe(&build_tools, "aapt2"));
+        aapt2_compile
+            .arg("compile")
+            .arg("--dir")
+            .arg(&res_dir)
+            .arg("-o")
+            .arg(&compiled_res);
+        exec(&mut aapt2_compile)?;
+    }
+
     let base = work.join("base.apk");
     let mut aapt2 = Command::new(sdk_exe(&build_tools, "aapt2"));
     aapt2
@@ -459,6 +488,9 @@ fn dist_apk(p: &Platform, abis: &[(&str, &str)], label: &str) -> Res<Vec<PathBuf
         .args(["--target-sdk-version", ANDROID_TARGET_SDK])
         .args(["--version-code", &android_version_code()])
         .args(["--version-name", VERSION]);
+    if has_res {
+        aapt2.arg(&compiled_res);
+    }
     exec(&mut aapt2)?;
 
     // 原生库不压缩存放，再按 16 KiB 页对齐，可直接从 APK 映射加载。
@@ -646,6 +678,12 @@ fn dist_ios(p: &Platform) -> Res<Vec<PathBuf>> {
     for f in ["main.m", "rustflows.h"] {
         copy(&packaging.join(f), &ios.join(f))?;
         produced.push(ios.join(f));
+    }
+    let xcassets = packaging.join("Assets.xcassets");
+    if xcassets.is_dir() {
+        let dst = ios.join("Assets.xcassets");
+        copy_dir_all(&xcassets, &dst)?;
+        produced.extend(all_files(&dst));
     }
     let template = io(
         "读取 project.yml.in",

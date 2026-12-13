@@ -19,8 +19,8 @@ use crate::{
     FILTER_SHARED, KvmPlugin, LAUNCH_DESKTOP_ADDR, LAUNCH_DESKTOP_DEVICE, LAUNCH_SSH_ADDR,
     LAUNCH_SSH_DEVICE, REVERIFY, RS_CYCLE_DWELL, RS_REFRESH, RS_RELAY_FIELD, RS_SAVE_RELAY,
     RS_TOGGLE_AUTO_ACCEPT, RS_TOGGLE_AUTOSTART, RS_TOGGLE_AUTOSTART_AGENT, RS_TOGGLE_CLIPBOARD,
-    RS_TOGGLE_FILES, RS_TOGGLE_SWAP, RS_TOGGLE_VIEW_ONLY, SYNC_DEVICES, TOGGLE_KVM_LOCK,
-    TOGGLE_REMOTE_SETTINGS, TOGGLE_SHARE_QUICK, platform,
+    RS_TOGGLE_FILES, RS_TOGGLE_SWAP, RS_TOGGLE_VIEW_ONLY, SNAP_BOTTOM, SNAP_LEFT, SNAP_RIGHT,
+    SNAP_TOP, SYNC_DEVICES, TOGGLE_KVM_LOCK, TOGGLE_REMOTE_SETTINGS, TOGGLE_SHARE_QUICK, platform,
 };
 
 /// 设置：允许其他设备连接本机。
@@ -450,23 +450,21 @@ impl KvmPlugin {
                 } else {
                     "Ctrl+Alt+Esc"
                 };
-                view = view.notice(
-                    if locked { Tone::Warning } else { Tone::Positive },
-                    format!("已连接 {name} · {path} · {now}"),
-                    format!(
-                        "把鼠标移出与对方屏幕相邻的边缘即可控制对方；按 {escape_hint} 立即回到这台电脑。"
-                    ),
-                    None,
-                    vec![],
-                );
                 view = view.toolbar(
-                    vec![Badge::new(
-                        if locked { "防误触锁定中" } else { "越边切换就绪" },
-                        if locked { Tone::Warning } else { Tone::Positive },
-                    )],
                     vec![
+                        Badge::new(
+                            format!("{name} · {path}"),
+                            if locked { Tone::Warning } else { Tone::Positive },
+                        ),
+                        Badge::new(now, if remote { Tone::Accent } else { Tone::Neutral }),
+                    ],
+                    vec![
+                        ToolbarAction::new("放左侧", SNAP_LEFT),
+                        ToolbarAction::new("放右侧", SNAP_RIGHT),
+                        ToolbarAction::new("放上方", SNAP_TOP),
+                        ToolbarAction::new("放下方", SNAP_BOTTOM),
                         ToolbarAction::new(
-                            if locked { "恢复越边切换" } else { "锁定在本机" },
+                            if locked { "恢复越边" } else { "锁定本机" },
                             TOGGLE_KVM_LOCK,
                         )
                         .with_active(locked),
@@ -474,7 +472,7 @@ impl KvmPlugin {
                             .with_active(self.remote_settings_open),
                         ToolbarAction::danger(
                             if self.is_armed(DISCONNECT) {
-                                "确认断开 KVM?"
+                                "确认断开?"
                             } else {
                                 "断开 KVM"
                             },
@@ -498,11 +496,8 @@ impl KvmPlugin {
                             }
                         }
                         view = view
-                            .section("屏幕排列")
-                            .arrange(a)
-                            .text(format!(
-                                "拖动 {name} 的屏幕到实际摆放的位置，松手后会贴到最近的屏幕边上。"
-                            ));
+                            .section(format!("屏幕位置（按 {escape_hint} 随时回到本机）"))
+                            .arrange(a);
                     }
                     None => view = view.text("正在获取对方的屏幕…"),
                 }
@@ -689,17 +684,17 @@ impl KvmPlugin {
         let shared_count = all_peers.len().saturating_sub(own_count);
 
         view = view.section("我的设备");
-        if !all_peers.is_empty() {
+        if shared_count > 0 {
             view = view.tabs(vec![
                 TabItem {
-                    label: format!("全部 ({})", all_peers.len() + 1),
+                    label: format!("全部 ({})", all_peers.len()),
                     active: self.device_filter == DeviceFilter::All,
                     action: FILTER_ALL,
                     badge: None,
                     close: None,
                 },
                 TabItem {
-                    label: format!("本人设备 ({})", own_count + 1),
+                    label: format!("本人设备 ({own_count})"),
                     active: self.device_filter == DeviceFilter::Own,
                     action: FILTER_OWN,
                     badge: None,
@@ -721,7 +716,8 @@ impl KvmPlugin {
         let profile = rf_platform::device_profile();
         let mut tiles = Vec::new();
 
-        if self.device_filter != DeviceFilter::Shared {
+        // 仅在尚未发现任何远端设备时显示本机状态卡，避免把“本机”伪装成可连接设备卡片干扰视线。
+        if all_peers.is_empty() && self.device_filter != DeviceFilter::Shared {
             let mut local_chips = Vec::new();
             if can_share() {
                 local_chips.push(if sharing {

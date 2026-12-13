@@ -20,9 +20,9 @@ pub use rf_platform::Os;
 pub use rf_proto::{Capability, CapabilitySet};
 pub use rf_ui_core::{
     ActionId, ArrangeScreen, ArrangeView, Badge, Block, DeviceKind, FieldId, Item, Key, KeyInput,
-    ListRow, MetricCard, Modifiers, PageIcon, PageId, PageSpec, TabItem, TermRun, TerminalView,
-    Tile, Tone, ToolbarAction, ToolbarTone, UiHost, VideoGridTile, VideoInput, VideoSurface, View,
-    Waker,
+    ListRow, MetricCard, Modifiers, PageIcon, PageId, PageSpec, TOGGLE_FULLSCREEN, TabItem,
+    TermRun, TerminalView, Tile, Tone, ToolbarAction, ToolbarTone, UiHost, VideoGridTile,
+    VideoInput, VideoSurface, View, Waker,
 };
 
 type DesktopLaunch = (Option<String>, Option<String>);

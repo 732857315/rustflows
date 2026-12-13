@@ -12,6 +12,9 @@ pub struct PageId(pub &'static str);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ActionId(pub &'static str);
 
+/// 统一 UI 拦截的内置窗口全屏切换操作，插件可直接放入工具栏按钮。
+pub const TOGGLE_FULLSCREEN: ActionId = ActionId("__rf-toggle-fullscreen");
+
 /// 页面内输入框的标识，在所属页面内唯一。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct FieldId(pub &'static str);

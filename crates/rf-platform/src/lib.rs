@@ -204,6 +204,26 @@ pub fn attach_parent_console() {
     backend::attach_parent_console();
 }
 
+/// 为当前桌面应用进程设置图标（macOS 裸二进制启动时写入 Dock 图标）。
+pub fn set_app_icon_png(png_bytes: &[u8]) {
+    #[cfg(target_os = "macos")]
+    backend::set_app_icon_png(png_bytes);
+    #[cfg(not(target_os = "macos"))]
+    let _ = png_bytes;
+}
+
+/// Windows 上请求以管理员身份重新启动本程序（解决 UIPI 拦截高权限窗口键鼠注入）；其他平台不支持。
+pub fn relaunch_as_admin() -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        backend::relaunch_as_admin()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Err("仅 Windows 平台支持 UAC 管理员提权重启".to_owned())
+    }
+}
+
 /// 当前平台后端的名称。
 pub fn backend_name() -> &'static str {
     backend::INFO.name

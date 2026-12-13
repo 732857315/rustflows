@@ -29,6 +29,5 @@ fn vs_main(@builtin(vertex_index) i: u32) -> VOut {
 
 @fragment
 fn fs_main(v: VOut) -> @location(0) vec4<f32> {
-    let c = textureSample(tex, samp, v.uv);
-    return vec4<f32>(c.rgb, 1.0);
+    return textureSample(tex, samp, v.uv);
 }

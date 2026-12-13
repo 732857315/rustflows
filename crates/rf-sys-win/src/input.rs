@@ -38,8 +38,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
     GetCursorPos, GetMessageW, HC_ACTION, HHOOK, HWND_MESSAGE, KBDLLHOOKSTRUCT, LLKHF_EXTENDED,
     LLKHF_UP, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE, PeekMessageW, PostThreadMessageW, RegisterClassW,
-    SetCursorPos, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, UnregisterClassW,
-    WH_KEYBOARD_LL, WH_MOUSE_LL, WM_INPUT, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
+    SPI_GETMOUSESPEED, SetCursorPos, SetWindowsHookExW, SystemParametersInfoW, TranslateMessage,
+    UnhookWindowsHookEx, UnregisterClassW, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_INPUT, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
     WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN,
     WM_RBUTTONUP, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW, XBUTTON1, XBUTTON2,
 };
@@ -72,6 +72,38 @@ fn mono_ms() -> u64 {
 
 fn suppress_warp_window(ms: u64) {
     WARP_SUPPRESS_UNTIL_MS.store(mono_ms().saturating_add(ms), Ordering::SeqCst);
+}
+
+/// 读取 Windows 系统鼠标速度设置（1..=20，默认 10 对应 1.0x）以校准 Raw Input 硬件位移手感。
+fn windows_mouse_gain() -> f64 {
+    let mut speed: u32 = 10;
+    // SAFETY: SPI_GETMOUSESPEED 写入单个 u32，指针有效。
+    let ok = unsafe { SystemParametersInfoW(SPI_GETMOUSESPEED, 0, (&raw mut speed).cast(), 0) };
+    if ok == 0 {
+        return 1.0;
+    }
+    match speed.clamp(1, 20) {
+        1 => 1.0 / 32.0,
+        2 => 1.0 / 16.0,
+        3 => 1.0 / 4.0,
+        4 => 0.5,
+        5 => 0.625,
+        6 => 0.75,
+        7 => 0.875,
+        8 => 0.9375,
+        9 => 0.96875,
+        10 => 1.0,
+        11 => 1.15,
+        12 => 1.3,
+        13 => 1.5,
+        14 => 1.7,
+        15 => 1.9,
+        16 => 2.1,
+        17 => 2.35,
+        18 => 2.6,
+        19 => 3.0,
+        _ => 3.5,
+    }
 }
 
 fn send(inputs: &[INPUT]) -> Result<(), u32> {
@@ -513,8 +545,9 @@ fn handle_raw_mouse_input(lparam: LPARAM) {
     }
     let (lx, ly) = l.to_logical(from.0, from.1, from);
     let scale = l.scale_at(from.0, from.1);
-    let mut fx = f64::from(raw_dx) / scale;
-    let mut fy = f64::from(raw_dy) / scale;
+    let gain = windows_mouse_gain();
+    let mut fx = f64::from(raw_dx) * gain / scale;
+    let mut fy = f64::from(raw_dy) * gain / scale;
     STATE.with(|s| {
         if let Ok(mut s) = s.try_borrow_mut()
             && let Some(st) = s.as_mut()

@@ -1,113 +1,78 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="RustFlows">
   <defs>
-    <!-- Deep obsidian-cobalt squircle background -->
-    <linearGradient id="bg" x1="12%" y1="4%" x2="88%" y2="96%">
-      <stop offset="0%" stop-color="#172544"/>
-      <stop offset="48%" stop-color="#0E172B"/>
-      <stop offset="100%" stop-color="#091020"/>
-    </linearGradient>
-
-    <!-- Subtle top specular glass sheen -->
-    <linearGradient id="sheen" x1="50%" y1="0%" x2="50%" y2="55%">
-      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.14"/>
-      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
-    </linearGradient>
-
-    <!-- Crisp gradient border rim -->
-    <linearGradient id="rim" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#FB923C" stop-opacity="0.55"/>
-      <stop offset="50%" stop-color="#60A5FA" stop-opacity="0.32"/>
-      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0.60"/>
-    </linearGradient>
-
-    <!-- Ambient warm glow behind RUST -->
-    <radialGradient id="glowTop" cx="50%" cy="32%" r="44%">
-      <stop offset="0%" stop-color="#F97316" stop-opacity="0.28"/>
-      <stop offset="100%" stop-color="#F97316" stop-opacity="0"/>
-    </radialGradient>
-
-    <!-- Ambient cool glow behind FLOWS -->
-    <radialGradient id="glowBottom" cx="50%" cy="72%" r="46%">
-      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.26"/>
-      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0"/>
-    </radialGradient>
-
-    <!-- Warm metallic rust-to-amber text gradient for RUST -->
-    <linearGradient id="rustGrad" x1="18%" y1="0%" x2="82%" y2="100%">
+    <!-- Pure transparent background: two continuous cubic Bezier splines directly forming "rust" and "flows" -->
+    <linearGradient id="rustSpline" x1="4%" y1="10%" x2="96%" y2="85%">
       <stop offset="0%" stop-color="#FDBA74"/>
-      <stop offset="46%" stop-color="#FB923C"/>
+      <stop offset="48%" stop-color="#F97316"/>
       <stop offset="100%" stop-color="#EA580C"/>
     </linearGradient>
-
-    <!-- Crisp ice-to-sky gradient for FLOWS -->
-    <linearGradient id="flowsGrad" x1="15%" y1="0%" x2="85%" y2="100%">
-      <stop offset="0%" stop-color="#F8FAFC"/>
-      <stop offset="58%" stop-color="#BAE6FD"/>
-      <stop offset="100%" stop-color="#38BDF8"/>
+    <linearGradient id="flowsSpline" x1="4%" y1="15%" x2="96%" y2="90%">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="50%" stop-color="#0EA5E9"/>
+      <stop offset="100%" stop-color="#2563EB"/>
     </linearGradient>
-
-    <!-- Center dual-device flow wave gradient -->
-    <linearGradient id="waveGrad" x1="0%" y1="50%" x2="100%" y2="50%">
-      <stop offset="0%" stop-color="#F97316"/>
-      <stop offset="50%" stop-color="#60A5FA"/>
-      <stop offset="100%" stop-color="#38BDF8"/>
-    </linearGradient>
-
-    <filter id="softGlow" x="-20%" y="-20%" width="140%" height="140%">
-      <feGaussianBlur stdDeviation="5" result="blur"/>
-      <feMerge>
-        <feMergeNode in="blur"/>
-        <feMergeNode in="SourceGraphic"/>
-      </feMerge>
+    <filter id="softDrop" x="-10%" y="-10%" width="120%" height="124%">
+      <feDropShadow dx="0" dy="4" stdDeviation="4" flood-color="#090D16" flood-opacity="0.28"/>
     </filter>
   </defs>
 
-  <!-- Squircle container -->
-  <rect x="20" y="20" width="472" height="472" rx="108" fill="url(#bg)"/>
-  <rect x="20" y="20" width="472" height="472" rx="108" fill="url(#glowTop)"/>
-  <rect x="20" y="20" width="472" height="472" rx="108" fill="url(#glowBottom)"/>
-  <rect x="24" y="24" width="464" height="232" rx="104" fill="url(#sheen)"/>
-  <rect x="23" y="23" width="466" height="466" rx="105" fill="none" stroke="url(#rim)" stroke-width="4.5"/>
-
-  <!-- Subtle architectural grid accents in corners -->
-  <g stroke="#94A3B8" stroke-opacity="0.08" stroke-width="1.5">
-    <line x1="76" y1="92" x2="436" y2="92"/>
-    <line x1="76" y1="420" x2="436" y2="420"/>
-  </g>
-
-  <!-- Top wordmark: RUST -->
-  <text
-    x="261"
-    y="204"
-    text-anchor="middle"
-    font-family="'SF Pro Display', 'Inter', 'Segoe UI', 'Helvetica Neue', Arial, sans-serif"
-    font-size="112"
-    font-weight="900"
-    letter-spacing="10"
-    fill="url(#rustGrad)">RUST</text>
-
-  <!-- Center encrypted cross-device flow wave -->
-  <g filter="url(#softGlow)">
+  <g fill="none" stroke-linecap="round" stroke-linejoin="round" filter="url(#softDrop)">
+    <!-- Spline 1: one continuous cubic Bezier spline tracing "rust" -->
     <path
-      d="M 96 258 C 154 234, 198 282, 256 258 C 314 234, 358 282, 416 258"
-      fill="none"
-      stroke="url(#waveGrad)"
-      stroke-width="9"
-      stroke-linecap="round"/>
-    <circle cx="96" cy="258" r="11" fill="#FB923C"/>
-    <circle cx="96" cy="258" r="4.5" fill="#FFF7ED"/>
-    <circle cx="416" cy="258" r="11" fill="#38BDF8"/>
-    <circle cx="416" cy="258" r="4.5" fill="#F0F9FF"/>
-  </g>
+      stroke="url(#rustSpline)"
+      stroke-width="20"
+      d="M 56 212
+         C 62 176, 68 138, 74 112
+         C 92 108, 118 104, 130 118
+         C 138 128, 148 126, 162 114
+         C 156 150, 150 180, 154 198
+         C 158 216, 186 218, 206 198
+         C 222 182, 232 150, 238 114
+         C 232 156, 228 184, 230 202
+         C 232 218, 254 214, 272 190
+         C 288 168, 300 134, 314 116
+         C 326 102, 348 106, 348 118
+         C 348 128, 310 124, 302 138
+         C 294 152, 346 164, 344 192
+         C 342 218, 294 220, 282 202
+         C 314 216, 354 196, 376 150
+         C 392 118, 404 86, 408 60
+         C 400 106, 392 156, 390 192
+         C 388 214, 414 220, 444 202
+         C 418 214, 392 208, 392 180
+         C 392 156, 396 132, 398 122
+         C 382 122, 366 123, 358 124
+         C 386 123, 422 122, 456 120" />
 
-  <!-- Bottom wordmark: FLOWS -->
-  <text
-    x="259"
-    y="370"
-    text-anchor="middle"
-    font-family="'SF Pro Display', 'Inter', 'Segoe UI', 'Helvetica Neue', Arial, sans-serif"
-    font-size="88"
-    font-weight="800"
-    letter-spacing="6"
-    fill="url(#flowsGrad)">FLOWS</text>
+    <!-- Spline 2: one continuous cubic Bezier spline tracing "flows" -->
+    <path
+      stroke="url(#flowsSpline)"
+      stroke-width="19"
+      d="M 114 276
+         C 94 262, 72 274, 68 308
+         C 64 348, 60 390, 56 426
+         C 60 394, 64 364, 66 342
+         C 54 342, 42 342, 36 342
+         C 64 341, 96 340, 120 336
+         C 142 332, 160 302, 166 272
+         C 150 276, 140 314, 134 366
+         C 130 398, 132 418, 146 422
+         C 162 426, 184 406, 198 378
+         C 208 354, 224 330, 246 332
+         C 268 334, 274 364, 264 394
+         C 254 422, 220 430, 206 408
+         C 192 386, 204 344, 234 334
+         C 256 328, 274 346, 290 332
+         C 286 364, 282 396, 286 412
+         C 290 426, 310 420, 322 394
+         C 330 374, 336 354, 340 338
+         C 338 368, 336 398, 340 412
+         C 344 426, 366 420, 378 394
+         C 386 374, 392 350, 398 334
+         C 408 342, 422 330, 442 326
+         C 462 322, 474 330, 472 338
+         C 456 324, 424 328, 418 348
+         C 412 368, 468 378, 466 406
+         C 464 430, 420 432, 404 412" />
+  </g>
 </svg>

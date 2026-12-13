@@ -15,6 +15,7 @@
     <application
         android:allowBackup="false"
         android:hasCode="false"
+        android:icon="@mipmap/ic_launcher"
         android:label="RustFlows">
         <!-- Horizon OS：支持的头显型号。 -->
         <meta-data

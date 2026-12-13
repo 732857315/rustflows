@@ -30,6 +30,7 @@ const MANIFEST: Manifest = Manifest {
 
 const TOGGLE_AUTOSTART: ActionId = ActionId("sys-autostart");
 const TOGGLE_AUTOSTART_AGENT: ActionId = ActionId("sys-autostart-agent");
+const RELAUNCH_ADMIN: ActionId = ActionId("sys-relaunch-admin");
 const TOGGLE_AUTO_CHECK: ActionId = ActionId("sys-update-auto");
 const TOGGLE_AUTO_INSTALL: ActionId = ActionId("sys-update-auto-install");
 const CHECK_UPDATE: ActionId = ActionId("sys-update-check");
@@ -387,10 +388,11 @@ impl SystemPlugin {
                     } else {
                         "下载更新"
                     };
-                    let dl_label = format!(
-                        "{action_prefix}（{}）",
-                        updater::format_bytes(asset.size)
-                    );
+                    let dl_label = if asset.size > 0 {
+                        format!("{action_prefix}（{}）", updater::format_bytes(asset.size))
+                    } else {
+                        action_prefix.to_owned()
+                    };
                     actions.push(ToolbarAction::primary(dl_label, DOWNLOAD_UPDATE));
                 }
                 actions.push(ToolbarAction::new("打开 Release 页面", OPEN_RELEASE_URL));
@@ -562,6 +564,18 @@ impl Plugin for SystemPlugin {
             if let Some(e) = &self.autostart_error {
                 general = general.notice(Tone::Negative, "开机启动设置失败", e.clone(), None, vec![]);
             }
+            if cfg!(target_os = "windows") {
+                general = general.toolbar(
+                    vec![Badge::new(
+                        "Windows 权限",
+                        Tone::Neutral,
+                    )],
+                    vec![ToolbarAction::new(
+                        "以管理员权限重启（解决高权限窗口拦截）",
+                        RELAUNCH_ADMIN,
+                    )],
+                );
+            }
             sections.push(("常规与共享".to_owned(), general));
         }
         sections.push(("关于".to_owned(), self.about_update_view()));
@@ -608,6 +622,10 @@ impl Plugin for SystemPlugin {
                     }
                 }
             }
+            RELAUNCH_ADMIN => match rf_platform::relaunch_as_admin() {
+                Ok(()) => std::process::exit(0),
+                Err(e) => self.bus.toast(e),
+            },
             TOGGLE_AUTO_CHECK => {
                 self.prefs.auto_check = !self.prefs.auto_check;
                 let _ = self.prefs.save(&self.data_dir);
@@ -680,12 +698,16 @@ impl Plugin for SystemPlugin {
                     info.tag, info.html_url
                 )?;
                 if let Some(asset) = &info.asset {
-                    writeln!(
-                        out,
-                        "匹配安装包：{}（{}）",
-                        asset.name,
-                        updater::format_bytes(asset.size)
-                    )?;
+                    if asset.size > 0 {
+                        writeln!(
+                            out,
+                            "匹配安装包：{}（{}）",
+                            asset.name,
+                            updater::format_bytes(asset.size)
+                        )?;
+                    } else {
+                        writeln!(out, "匹配安装包：{}", asset.name)?;
+                    }
                 }
                 if apply {
                     let dest = updater::updates_dir(&self.data_dir);

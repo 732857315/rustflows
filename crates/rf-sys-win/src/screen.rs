@@ -25,7 +25,7 @@ use crate::convert::output_size;
 use crate::display;
 use crate::layout::Monitor;
 
-const INTERVAL: Duration = Duration::from_millis(33);
+const INTERVAL: Duration = Duration::from_millis(16);
 
 /// 屏幕设备上下文与内存位图。只在创建它的采集线程中使用。
 struct Grabber {
@@ -212,18 +212,32 @@ impl Grabber {
         };
     }
 
-    /// 当前位图内容（BGRA，不透明）。
-    fn pixels(&self) -> Vec<u8> {
+    /// 原始位图切片（BGRA，尚未强制改写 alpha，用于零拷贝快速判重）。
+    fn raw_slice(&self) -> &[u8] {
         let len = self.width as usize * self.height as usize * 4;
         // SAFETY: bits 指向 CreateDIBSection 分配的 width×height×4 字节，位图存活期间有效；
         // GDI 操作都在本线程同步完成，读取时没有并发写入。
-        let src = unsafe { std::slice::from_raw_parts(self.bits, len) };
+        unsafe { std::slice::from_raw_parts(self.bits, len) }
+    }
+
+    /// 仅当画面变化时复制到新帧缓冲区并统一 alpha 为不透明。
+    fn copy_opaque_frame(&self, previous: &mut Vec<u8>) -> Option<ScreenFrame> {
+        let src = self.raw_slice();
+        if src == previous.as_slice() {
+            return None;
+        }
+        previous.resize(src.len(), 0);
+        previous.copy_from_slice(src);
         let mut data = src.to_vec();
-        // GDI 不保证 alpha 通道，统一设为不透明。
         for px in data.chunks_exact_mut(4) {
             px[3] = 0xFF;
         }
-        data
+        Some(ScreenFrame {
+            width: self.width as u32,
+            height: self.height as u32,
+            stride: self.width as usize * 4,
+            data,
+        })
     }
 }
 
@@ -290,21 +304,13 @@ fn run(shared: &Shared, display: u32, max_width: u32, mut grabber: Grabber) {
                 previous.clear();
             }
         }
-        if grabber.grab() {
-            let data = grabber.pixels();
-            if data != previous {
-                let frame = ScreenFrame {
-                    width: grabber.width as u32,
-                    height: grabber.height as u32,
-                    stride: grabber.width as usize * 4,
-                    data: data.clone(),
-                };
-                previous = data;
-                *shared
-                    .frame
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(frame);
-            }
+        if grabber.grab()
+            && let Some(frame) = grabber.copy_opaque_frame(&mut previous)
+        {
+            *shared
+                .frame
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(frame);
         }
         thread::sleep(INTERVAL.saturating_sub(started.elapsed()));
     }

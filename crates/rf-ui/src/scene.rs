@@ -189,6 +189,40 @@ pub(crate) struct Frame<'a> {
     pub(crate) hover: Option<Action>,
     pub(crate) pressed: Option<Action>,
     pub(crate) focus: Option<Focus>,
+    pub(crate) fullscreen: bool,
+}
+
+/// 缓存解码后的透明双样条品牌图标纹理（BGRA），用于在侧栏绘制高清晰真图标。
+fn brand_icon_surface() -> Option<VideoSurface> {
+    static ICON: std::sync::OnceLock<Option<VideoSurface>> = std::sync::OnceLock::new();
+    ICON.get_or_init(|| {
+        const ICON_PNG: &[u8] = include_bytes!("../../../assets/icon.png");
+        let mut decoder = png::Decoder::new(std::io::Cursor::new(ICON_PNG));
+        decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::ALPHA);
+        let mut reader = decoder.read_info().ok()?;
+        let buf_size = reader.output_buffer_size()?;
+        let mut buf = vec![0u8; buf_size];
+        let info = reader.next_frame(&mut buf).ok()?;
+        if info.color_type != png::ColorType::Rgba {
+            return None;
+        }
+        buf.truncate(info.buffer_size());
+        // GPU 贴图格式为 Bgra8Unorm，交换 R/B 通道。
+        for px in buf.chunks_exact_mut(4) {
+            px.swap(0, 2);
+        }
+        let surface = VideoSurface::new();
+        {
+            let mut lock = surface.lock();
+            lock.width = info.width;
+            lock.height = info.height;
+            lock.pixels = buf;
+            lock.seq = 1;
+            lock.dirty = None;
+        }
+        Some(surface)
+    })
+    .clone()
 }
 
 struct Builder<'a> {
@@ -325,9 +359,26 @@ pub(crate) fn build(f: &Frame<'_>, text: &mut TextEngine) -> Scene {
     let (w, h) = (f.width, f.height);
     let wide = w / s >= WIDE_BREAKPOINT;
     let px = s.max(1.0).round();
-    let nav_w = if wide { (232.0 * s).round() } else { 0.0 };
-    let top_h = if wide { 0.0 } else { (52.0 * s).round() };
-    let tab_h = if wide { 0.0 } else { (62.0 * s).round() };
+    // 观看远程桌面时自动进入沉浸式工作区：窗口模式下侧栏收窄为 58px 精简图标栏，全屏时彻底隐藏侧栏。
+    let immersive = f
+        .view
+        .blocks
+        .iter()
+        .any(|b| matches!(b, Block::Video(_) | Block::VideoGrid(_)));
+    let compact_nav = wide && immersive && !f.fullscreen;
+    let nav_w = if !wide || (immersive && f.fullscreen) {
+        0.0
+    } else if compact_nav {
+        (58.0 * s).round()
+    } else {
+        (216.0 * s).round()
+    };
+    let top_h = if wide || immersive { 0.0 } else { (52.0 * s).round() };
+    let tab_h = if wide || (immersive && f.fullscreen) {
+        0.0
+    } else {
+        (62.0 * s).round()
+    };
     let full = Rect::new(0.0, 0.0, w, h);
     let content = Rect::new(
         nav_w,
@@ -349,15 +400,31 @@ pub(crate) fn build(f: &Frame<'_>, text: &mut TextEngine) -> Scene {
         content_bottom: 0.0,
     };
 
-    // 内容先按滚动 0 排版，算出总高度后再整体平移。内容列在宽屏上舒展铺开并适度居中。
-    let pad_x = if wide { 32.0 * s } else { 16.0 * s };
-    let pad_y = if wide { 26.0 * s } else { 16.0 * s };
-    let col_w = (content.w - 2.0 * pad_x).min(1160.0 * s).max(0.0);
+    // 沉浸式远程桌面铺满整个内容区，去掉大留白与 1160px 宽度上限。
+    let pad_x = if immersive {
+        (10.0 * s).round()
+    } else if wide {
+        28.0 * s
+    } else {
+        16.0 * s
+    };
+    let pad_y = if immersive {
+        (8.0 * s).round()
+    } else if wide {
+        22.0 * s
+    } else {
+        16.0 * s
+    };
+    let col_w = if immersive {
+        (content.w - 2.0 * pad_x).max(0.0)
+    } else {
+        (content.w - 2.0 * pad_x).min(1160.0 * s).max(0.0)
+    };
     let col_x = content.x + ((content.w - col_w) / 2.0).max(pad_x.min(content.w / 2.0));
     let start = (b.quads.len(), b.texts.len(), b.hits.len());
     let y0 = content.y + pad_y;
     b.content_bottom = content.bottom() - pad_y;
-    let end_y = render_view(&mut b, f, col_x, y0, col_w, wide);
+    let end_y = render_view(&mut b, f, col_x, y0, col_w, wide, immersive);
     let total = end_y + pad_y - content.y;
     let max_scroll = (total - content.h).max(0.0);
     let scroll = f.scroll.clamp(0.0, max_scroll);
@@ -395,8 +462,12 @@ pub(crate) fn build(f: &Frame<'_>, text: &mut TextEngine) -> Scene {
     // 外框：侧栏或顶栏与标签栏，画在内容之后，不受滚动影响。
     b.clip = full;
     if wide {
-        sidebar(&mut b, f, nav_w, h, px);
-    } else {
+        if compact_nav {
+            compact_sidebar(&mut b, f, nav_w, h, px);
+        } else if nav_w > 0.0 {
+            sidebar(&mut b, f, nav_w, h, px);
+        }
+    } else if !immersive {
         b.rect(Rect::new(0.0, 0.0, w, top_h), th.surface, 0.0);
         b.line(0.0, top_h - px, w, th.border);
         if let Some(page) = f.current {
@@ -404,6 +475,8 @@ pub(crate) fn build(f: &Frame<'_>, text: &mut TextEngine) -> Scene {
             let (lw, lh) = (laid.width, laid.height);
             b.place(laid, (w - lw) / 2.0, (top_h - lh) / 2.0, th.text);
         }
+        tab_bar(&mut b, f, Rect::new(0.0, h - tab_h, w, tab_h), px);
+    } else if tab_h > 0.0 {
         tab_bar(&mut b, f, Rect::new(0.0, h - tab_h, w, tab_h), px);
     }
 
@@ -476,58 +549,92 @@ pub(crate) fn build(f: &Frame<'_>, text: &mut TextEngine) -> Scene {
     }
 }
 
-/// 宽屏左侧栏：品牌、带图标的导航和底部的版本信息。
+/// 沉浸式远程桌面下的精简图标侧栏（58px），最大化远程画面可视面积。
+fn compact_sidebar(b: &mut Builder<'_>, f: &Frame<'_>, nav_w: f32, h: f32, px: f32) {
+    let s = b.s;
+    let th = f.theme;
+    b.rect(Rect::new(0.0, 0.0, nav_w, h), th.sidebar, 0.0);
+    b.rect(Rect::new(nav_w - px, 0.0, px, h), th.border, 0.0);
+    let logo_sz = 34.0 * s;
+    let lx = ((nav_w - logo_sz) / 2.0).round();
+    let ly = (14.0 * s).round();
+    if let Some(surface) = brand_icon_surface() {
+        b.images.push(ImageQuad {
+            rect: Rect::new(lx, ly, logo_sz, logo_sz),
+            clip: b.clip,
+            surface,
+        });
+    }
+    let mut y = ly + logo_sz + 18.0 * s;
+    let item_sz = 38.0 * s;
+    let ix = ((nav_w - item_sz) / 2.0).round();
+    for page in f.pages {
+        let item = Rect::new(ix, y, item_sz, item_sz);
+        let action = Action::Select(page.id);
+        let selected = f.current.is_some_and(|c| c.id == page.id);
+        let bg = if selected {
+            th.accent_soft
+        } else if f.hover == Some(action) {
+            th.hover
+        } else {
+            th.sidebar
+        };
+        if bg != th.sidebar {
+            b.rect(item, bg, 10.0 * s);
+        }
+        let color = if selected { th.accent } else { th.muted };
+        let isz = 18.0 * s;
+        icon(
+            b,
+            page.icon,
+            item.x + (item.w - isz) / 2.0,
+            item.y + (item.h - isz) / 2.0,
+            isz,
+            color,
+            bg,
+        );
+        b.hit(item, action);
+        y += item_sz + 8.0 * s;
+    }
+    // 底部主题切换图标按钮。
+    let btn = Rect::new(ix, h - item_sz - 14.0 * s, item_sz, item_sz);
+    let hover = f.hover == Some(Action::ToggleTheme);
+    let bg = if hover { th.hover } else { th.neutral_soft };
+    outline(b, btn, 10.0 * s, px, th.border, bg);
+    let glyph = if f.dark { "☀" } else { "☾" };
+    let gl = b.layout(glyph, Style::Strong, None, false);
+    let (gw, gh) = (gl.width, gl.height);
+    b.place(gl, btn.x + (btn.w - gw) / 2.0, btn.y + (btn.h - gh) / 2.0, th.text);
+    b.hit(btn, Action::ToggleTheme);
+}
+
+/// 宽屏左侧栏：无背景双样条品牌图标、导航和紧凑底部主题/版本栏。
 fn sidebar(b: &mut Builder<'_>, f: &Frame<'_>, nav_w: f32, h: f32, px: f32) {
     let s = b.s;
     let th = f.theme;
     b.rect(Rect::new(0.0, 0.0, nav_w, h), th.sidebar, 0.0);
     b.rect(Rect::new(nav_w - px, 0.0, px, h), th.border, 0.0);
-    let mark_w = 46.0 * s;
-    let mark_h = 38.0 * s;
-    let (mx, my) = (18.0 * s, 18.0 * s);
-    let badge_bg = [0.06, 0.10, 0.19, 1.0];
-    let rust_orange = [0.98, 0.56, 0.22, 1.0];
-    let flows_cyan = [0.46, 0.84, 1.0, 1.0];
-    outline(b, Rect::new(mx, my, mark_w, mark_h), 10.0 * s, px, th.accent, badge_bg);
-    let top_word = b.layout("RUST", Style::Micro, None, false);
-    let (tw1, th1) = (top_word.width, top_word.height);
-    b.place(
-        top_word,
-        mx + (mark_w - tw1) / 2.0,
-        my + 4.0 * s,
-        rust_orange,
-    );
-    b.rect(
-        Rect::new(
-            mx + 8.0 * s,
-            my + mark_h / 2.0 - 0.5 * s,
-            mark_w - 16.0 * s,
-            (1.5 * s).max(1.0),
-        ),
-        th.accent,
-        s,
-    );
-    let bot_word = b.layout("FLOWS", Style::Micro, None, false);
-    let (tw2, th2) = (bot_word.width, bot_word.height);
-    b.place(
-        bot_word,
-        mx + (mark_w - tw2) / 2.0,
-        my + mark_h - th2 - 4.0 * s,
-        flows_cyan,
-    );
-    let _ = th1;
+    let logo_sz = 38.0 * s;
+    let (mx, my) = (16.0 * s, 16.0 * s);
+    if let Some(surface) = brand_icon_surface() {
+        b.images.push(ImageQuad {
+            rect: Rect::new(mx.round(), my.round(), logo_sz.round(), logo_sz.round()),
+            clip: b.clip,
+            surface,
+        });
+    }
     let brand = b.layout(f.product, Style::Brand, None, false);
     let bh = brand.height;
     b.place(
         brand,
-        mx + mark_w + 10.0 * s,
-        my + (mark_h - bh) / 2.0,
+        mx + logo_sz + 10.0 * s,
+        my + (logo_sz - bh) / 2.0,
         th.text,
     );
 
-    let mut y = my + mark_h + 22.0 * s;
+    let mut y = my + logo_sz + 22.0 * s;
     for page in f.pages {
-        let item = Rect::new(12.0 * s, y, nav_w - 24.0 * s, 40.0 * s);
+        let item = Rect::new(12.0 * s, y, nav_w - 24.0 * s, 38.0 * s);
         let action = Action::Select(page.id);
         let selected = f.current.is_some_and(|c| c.id == page.id);
         let bg = if selected {
@@ -542,13 +649,13 @@ fn sidebar(b: &mut Builder<'_>, f: &Frame<'_>, nav_w: f32, h: f32, px: f32) {
         }
         if selected {
             b.rect(
-                Rect::new(item.x + 2.0 * s, item.y + 9.0 * s, 3.0 * s, item.h - 18.0 * s),
+                Rect::new(item.x + 2.0 * s, item.y + 8.0 * s, 3.0 * s, item.h - 16.0 * s),
                 th.accent,
                 1.5 * s,
             );
         }
         let color = if selected { th.accent } else { th.muted };
-        let isz = 18.0 * s;
+        let isz = 17.0 * s;
         icon(
             b,
             page.icon,
@@ -561,32 +668,26 @@ fn sidebar(b: &mut Builder<'_>, f: &Frame<'_>, nav_w: f32, h: f32, px: f32) {
         let laid = b.layout(&page.title, Style::Strong, None, false);
         let lh = laid.height;
         let tc = if selected { th.accent } else { th.text };
-        b.place(laid, item.x + 44.0 * s, item.y + (item.h - lh) / 2.0, tc);
+        b.place(laid, item.x + 42.0 * s, item.y + (item.h - lh) / 2.0, tc);
         b.hit(item, action);
-        y += 44.0 * s;
+        y += 42.0 * s;
     }
 
-    // 底部：明暗主题切换按钮 + 版本信息。
-    let ver = b.layout(f.version, Style::Caption, Some(nav_w - 40.0 * s), false);
-    let vh = ver.height;
-    let ver_y = h - 18.0 * s - vh;
-    b.place(ver, 20.0 * s, ver_y, th.muted);
-
-    let theme_btn = Rect::new(14.0 * s, ver_y - 44.0 * s, nav_w - 28.0 * s, 32.0 * s);
-    let theme_hover = f.hover == Some(Action::ToggleTheme);
-    let theme_bg = if theme_hover {
+    // 底部：简洁单行版本 + 主题切换小胶囊。
+    let footer_h = 30.0 * s;
+    let footer_y = h - 14.0 * s - footer_h;
+    b.line(14.0 * s, footer_y - 10.0 * s, nav_w - 28.0 * s, th.border);
+    let theme_label = if f.dark { "☀ 浅色" } else { "☾ 深色" };
+    let tl = b.layout(theme_label, Style::Caption, None, false);
+    let (tlw, tlh) = (tl.width, tl.height);
+    let pill_w = tlw + 16.0 * s;
+    let theme_btn = Rect::new(nav_w - 14.0 * s - pill_w, footer_y, pill_w, footer_h);
+    let theme_bg = if f.hover == Some(Action::ToggleTheme) {
         th.hover
     } else {
         th.neutral_soft
     };
     outline(b, theme_btn, 8.0 * s, px, th.border, theme_bg);
-    let theme_label = if f.dark {
-        "切换浅色主题"
-    } else {
-        "切换深色主题"
-    };
-    let tl = b.layout(theme_label, Style::Small, None, false);
-    let (tlw, tlh) = (tl.width, tl.height);
     b.place(
         tl,
         theme_btn.x + (theme_btn.w - tlw) / 2.0,
@@ -594,6 +695,11 @@ fn sidebar(b: &mut Builder<'_>, f: &Frame<'_>, nav_w: f32, h: f32, px: f32) {
         th.text,
     );
     b.hit(theme_btn, Action::ToggleTheme);
+
+    let ver_max = (theme_btn.x - 22.0 * s).max(40.0 * s);
+    let ver = b.layout(f.version, Style::Caption, Some(ver_max), false);
+    let vh = ver.height;
+    b.place(ver, 16.0 * s, footer_y + (footer_h - vh) / 2.0, th.muted);
 }
 
 /// 窄屏底部标签栏：图标加文字。
@@ -1513,16 +1619,24 @@ fn notice(
 }
 
 /// 渲染当前页面：标题加声明式内容块。返回内容底部的 y。
-fn render_view(b: &mut Builder<'_>, f: &Frame<'_>, x: f32, y: f32, w: f32, wide: bool) -> f32 {
+fn render_view(
+    b: &mut Builder<'_>,
+    f: &Frame<'_>,
+    x: f32,
+    y: f32,
+    w: f32,
+    wide: bool,
+    immersive: bool,
+) -> f32 {
     let s = b.s;
     let th = f.theme;
     let Some(page) = f.current else {
         return y;
     };
-    let gap = 16.0 * s;
+    let gap = if immersive { 8.0 * s } else { 14.0 * s };
     let mut y = y;
-    if wide {
-        y += b.label(&page.title, Style::Display, x, y, Some(w), th.text) + 22.0 * s;
+    if wide && !immersive {
+        y += b.label(&page.title, Style::Display, x, y, Some(w), th.text) + 18.0 * s;
     }
     let blocks = &f.view.blocks;
     let mut i = 0;
@@ -2312,6 +2426,7 @@ mod tests {
             hover: None,
             pressed: None,
             focus: None,
+            fullscreen: false,
         }
     }
 

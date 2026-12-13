@@ -19,7 +19,7 @@ use winit::event::{ElementState, MouseButton, MouseScrollDelta, Touch, TouchPhas
 use winit::event::{Ime, KeyEvent, StartCause};
 use winit::event_loop::{ActiveEventLoop, ControlFlow};
 use winit::keyboard::{Key as WinitKey, KeyCode, ModifiersState, NamedKey, PhysicalKey};
-use winit::window::{Fullscreen, Theme as WindowTheme, Window, WindowId};
+use winit::window::{Fullscreen, Icon, Theme as WindowTheme, Window, WindowId};
 
 use crate::UiError;
 use crate::render::{RenderTarget, Renderer};
@@ -51,12 +51,42 @@ struct Gfx {
     minimized: bool,
 }
 
+/// 解码编译期嵌入的透明双样条图标（`assets/icon.png`）供桌面窗口标题栏与任务栏使用。
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+fn load_window_icon() -> Option<Icon> {
+    const ICON_PNG: &[u8] = include_bytes!("../../../assets/icon.png");
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(ICON_PNG));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::ALPHA);
+    let mut reader = decoder.read_info().ok()?;
+    let buf_size = reader.output_buffer_size()?;
+    let mut buf = vec![0u8; buf_size];
+    let info = reader.next_frame(&mut buf).ok()?;
+    if info.color_type != png::ColorType::Rgba {
+        return None;
+    }
+    buf.truncate(info.buffer_size());
+    Icon::from_rgba(buf, info.width, info.height).ok()
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
+fn load_window_icon() -> Option<Icon> {
+    None
+}
+
 impl Gfx {
     fn new(event_loop: &ActiveEventLoop) -> Result<Self, UiError> {
-        let attributes = Window::default_attributes()
+        let icon = load_window_icon();
+        #[allow(unused_mut)]
+        let mut attributes = Window::default_attributes()
             .with_title("RustFlows")
             .with_inner_size(LogicalSize::new(1180.0, 760.0))
-            .with_min_inner_size(LogicalSize::new(420.0, 560.0));
+            .with_min_inner_size(LogicalSize::new(420.0, 560.0))
+            .with_window_icon(icon.clone());
+        #[cfg(target_os = "windows")]
+        {
+            use winit::platform::windows::WindowAttributesExtWindows;
+            attributes = attributes.with_taskbar_icon(icon);
+        }
         let window = Arc::new(event_loop.create_window(attributes)?);
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_with_display_handle(
             Box::new(event_loop.owned_display_handle()),
@@ -257,6 +287,10 @@ impl App {
             } else {
                 "已切换到浅色主题"
             });
+            return;
+        }
+        if matches!(action, Action::Invoke(_, a) if a == rf_ui_core::TOGGLE_FULLSCREEN) {
+            self.toggle_fullscreen();
             return;
         }
         if self.state.apply(action, self.host.as_mut()) {
@@ -688,6 +722,7 @@ impl App {
             hover: self.hover,
             pressed: self.pressed,
             focus: self.focus,
+            fullscreen: g.window.fullscreen().is_some(),
         };
         let scene = scene::build(&frame, &mut self.text);
         self.scroll = scene.scroll;
@@ -870,7 +905,8 @@ impl ApplicationHandler<Wake> for App {
         }
         match Gfx::new(event_loop) {
             Ok(g) => {
-                self.dark = g.window.theme() == Some(WindowTheme::Dark);
+                // 默认采用现代专业深色工作台主题（侧栏左下角随时可一键切换浅色）。
+                self.dark = true;
                 g.window.request_redraw();
                 self.gfx = Some(g);
             }

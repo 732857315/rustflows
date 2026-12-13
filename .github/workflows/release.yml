@@ -131,10 +131,15 @@ jobs:
           SUFFIX: ${{ matrix.asset_suffix }}
           TARGET: ${{ matrix.target }}
         run: |
+          $exe = "target\$env:TARGET\release\rustflows.exe"
+          Add-Type -AssemblyName System.Drawing
+          $ico = [System.Drawing.Icon]::ExtractAssociatedIcon((Resolve-Path $exe).Path)
+          if ($null -eq $ico) { throw "rustflows.exe is missing embedded Win32 icon resource" }
+          Write-Host "Verified embedded Win32 icon: $($ico.Width)x$($ico.Height)"
           $pkg = "rustflows-$env:TAG-$env:SUFFIX"
           $dir = "release-out\$pkg"
           New-Item -ItemType Directory -Force -Path $dir | Out-Null
-          Copy-Item "target\$env:TARGET\release\rustflows.exe" "$dir\rustflows.exe"
+          Copy-Item $exe "$dir\rustflows.exe"
           Copy-Item "README.md" "$dir\README.md"
           Copy-Item "assets\icon.svg" "$dir\icon.svg"
           Compress-Archive -Path "$dir\*" -DestinationPath "release-out\$pkg.zip" -Force
