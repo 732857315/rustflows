@@ -1516,7 +1516,6 @@ impl DesktopPlugin {
                 if v.settings_open {
                     view = self.remote_settings_panel(view, v);
                 }
-                view = self.transfers(view);
                 if self.grid_mode && self.viewers.len() > 1 {
                     let tiles = self
                         .viewers
@@ -1543,6 +1542,7 @@ impl DesktopPlugin {
                 } else {
                     view = view.video_with_fit(v.surface.clone(), v.fit);
                 }
+                view = self.transfers(view);
             } else if v.awaiting_consent {
                 let own = self
                     .personal

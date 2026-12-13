@@ -442,7 +442,7 @@ impl Viewer {
         }
     }
 
-    /// 向远端发送 `Ctrl+Alt+Delete` 组合键。
+    /// 向远端发送 `Ctrl+Alt+Delete` 组合键（跳过跨系统 ⌘/Ctrl 互换，确保真正发送 LeftCtrl+LeftAlt+Delete）。
     pub(crate) fn send_ctrl_alt_del(&mut self) {
         if !self.active || self.read_only || !self.granted.contains(Capability::Input) {
             return;
@@ -453,37 +453,45 @@ impl Viewer {
         };
         let seq = [HidUsage::LEFT_CTRL, HidUsage::LEFT_ALT, del];
         for usage in seq {
-            self.send(InputEvent::Key {
+            self.send_raw(InputEvent::Key {
                 usage,
                 pressed: true,
             });
         }
         for usage in seq.into_iter().rev() {
-            self.send(InputEvent::Key {
+            self.send_raw(InputEvent::Key {
                 usage,
                 pressed: false,
             });
         }
     }
 
-    /// 向远端发送快捷锁屏组合键（Meta/Win + L）。
+    /// 向远端发送快捷锁屏组合键（macOS 为 `Ctrl+⌘+Q`，Windows / Linux 为 `Win+L`；跳过跨系统修饰键互换）。
     pub(crate) fn send_lock_screen(&mut self) {
         if !self.active || self.read_only || !self.granted.contains(Capability::Input) {
             return;
         }
-        // USB HID: Left GUI/Meta = 0xE3, 'L' = 0x0F.
-        let (Ok(meta), Ok(key_l)) = (HidUsage::new(0xE3), HidUsage::new(0x0F)) else {
-            return;
+        let seq: Vec<HidUsage> = if self.keys_for_peer.peer == Some(rf_platform::Os::MacOs) {
+            // macOS 锁屏：LeftCtrl (0xE0) + LeftGUI (0xE3) + Q (0x14)。
+            let (Ok(meta), Ok(key_q)) = (HidUsage::new(0xE3), HidUsage::new(0x14)) else {
+                return;
+            };
+            vec![HidUsage::LEFT_CTRL, meta, key_q]
+        } else {
+            // Windows / Linux 锁屏：LeftGUI/Win (0xE3) + L (0x0F)。
+            let (Ok(meta), Ok(key_l)) = (HidUsage::new(0xE3), HidUsage::new(0x0F)) else {
+                return;
+            };
+            vec![meta, key_l]
         };
-        let seq = [meta, key_l];
-        for usage in seq {
-            self.send(InputEvent::Key {
+        for &usage in &seq {
+            self.send_raw(InputEvent::Key {
                 usage,
                 pressed: true,
             });
         }
-        for usage in seq.into_iter().rev() {
-            self.send(InputEvent::Key {
+        for &usage in seq.iter().rev() {
+            self.send_raw(InputEvent::Key {
                 usage,
                 pressed: false,
             });
@@ -557,9 +565,13 @@ impl Viewer {
     }
 
     fn send(&mut self, event: InputEvent) {
+        let mapped = self.keys_for_peer.map(event);
+        self.send_raw(mapped);
+    }
+
+    fn send_raw(&mut self, event: InputEvent) {
         if self.active && !self.read_only && self.granted.contains(Capability::Input) {
             let now = self.now();
-            let event = self.keys_for_peer.map(event);
             let _ = self.session.send_input(now, event);
             self.pump();
         }

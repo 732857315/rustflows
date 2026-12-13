@@ -183,6 +183,8 @@ pub struct Agent {
     next_session: u64,
     /// 需要提示用户的消息。
     pub message: Option<String>,
+    /// 瞬态提示（如对方断开连接）的自动过期时刻。
+    message_expires: Option<Instant>,
     attention: bool,
 }
 
@@ -216,6 +218,7 @@ impl Agent {
             arbiter: LeaseArbiter::default(),
             next_session: 0,
             message: None,
+            message_expires: None,
             attention: false,
         }
     }
@@ -507,6 +510,10 @@ impl Agent {
 
     /// 处理新连接、收到的消息、超时，并注入输入。
     pub fn tick(&mut self, platform: &dyn PlatformBackend) {
+        if self.message_expires.is_some_and(|exp| Instant::now() >= exp) {
+            self.message = None;
+            self.message_expires = None;
+        }
         let mut arrived = Vec::new();
         if let Some(rx) = &self.incoming {
             while let Ok(link) = rx.try_recv() {
@@ -789,6 +796,7 @@ impl Agent {
                 }
                 _ => close_text(reason),
             });
+            self.message_expires = Some(Instant::now() + Duration::from_secs(6));
             if let Some(mut conn) = self.conn.take() {
                 conn.view = None;
                 conn.link.close();

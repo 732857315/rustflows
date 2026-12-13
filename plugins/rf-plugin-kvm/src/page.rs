@@ -491,11 +491,18 @@ impl KvmPlugin {
                 }
                 view = self.transfers(view);
                 match arrangement {
-                    Some(a) => {
+                    Some(mut a) => {
+                        for s in &mut a.screens {
+                            if s.group == 1 {
+                                s.label = s.label.replacen("对方", &name, 1);
+                            }
+                        }
                         view = view
                             .section("屏幕排列")
                             .arrange(a)
-                            .text("拖动对方的屏幕到实际摆放的位置，松手后会贴到最近的屏幕边上。");
+                            .text(format!(
+                                "拖动 {name} 的屏幕到实际摆放的位置，松手后会贴到最近的屏幕边上。"
+                            ));
                     }
                     None => view = view.text("正在获取对方的屏幕…"),
                 }
