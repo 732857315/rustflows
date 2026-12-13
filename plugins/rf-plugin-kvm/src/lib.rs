@@ -23,8 +23,8 @@ use rf_link::{Fingerprint, Identity, LinkError, RelayService};
 use rf_personal::{DeviceRecord, Personal};
 use rf_platform::{CaptureVerdict, InputCapture, Os, PlatformBackend};
 use rf_plugin::{
-    ActionId, Capability, CapabilitySet, FieldId, Manifest, Maturity, PageId, PageSpec, Plugin,
-    View, Waker,
+    ActionId, AppBus, Capability, CapabilitySet, FieldId, Manifest, Maturity, PageId, PageSpec,
+    Plugin, View, Waker,
 };
 
 use crate::controller::ControllerCore;
@@ -77,7 +77,7 @@ pub const CONNECT: ActionId = ActionId("connect");
 pub const DISCONNECT: ActionId = ActionId("disconnect");
 /// 对方身份变化后，重新核对验证码连接。
 pub const REVERIFY: ActionId = ActionId("reverify");
-/// 连接“我的设备”中的第 i 台。
+/// 连接“我的设备”中的第 i 台（键鼠共享）。
 pub const CONNECT_DEVICE: [ActionId; 8] = [
     ActionId("device-0"),
     ActionId("device-1"),
@@ -88,6 +88,44 @@ pub const CONNECT_DEVICE: [ActionId; 8] = [
     ActionId("device-6"),
     ActionId("device-7"),
 ];
+/// 一键启动第 i 台设备的远程桌面。
+pub(crate) const LAUNCH_DESKTOP_DEVICE: [ActionId; 8] = [
+    ActionId("kvm-desktop-0"),
+    ActionId("kvm-desktop-1"),
+    ActionId("kvm-desktop-2"),
+    ActionId("kvm-desktop-3"),
+    ActionId("kvm-desktop-4"),
+    ActionId("kvm-desktop-5"),
+    ActionId("kvm-desktop-6"),
+    ActionId("kvm-desktop-7"),
+];
+/// 一键启动第 i 台设备的 SSH 终端。
+pub(crate) const LAUNCH_SSH_DEVICE: [ActionId; 8] = [
+    ActionId("kvm-ssh-0"),
+    ActionId("kvm-ssh-1"),
+    ActionId("kvm-ssh-2"),
+    ActionId("kvm-ssh-3"),
+    ActionId("kvm-ssh-4"),
+    ActionId("kvm-ssh-5"),
+    ActionId("kvm-ssh-6"),
+    ActionId("kvm-ssh-7"),
+];
+pub(crate) const COPY_LOCAL_IP: ActionId = ActionId("kvm-copy-ip");
+pub(crate) const COPY_LOCAL_FP: ActionId = ActionId("kvm-copy-fp");
+pub(crate) const TOGGLE_SHARE_QUICK: ActionId = ActionId("kvm-share-quick");
+pub(crate) const LAUNCH_DESKTOP_ADDR: ActionId = ActionId("kvm-launch-desktop-addr");
+pub(crate) const LAUNCH_SSH_ADDR: ActionId = ActionId("kvm-launch-ssh-addr");
+pub(crate) const FILTER_ALL: ActionId = ActionId("kvm-filter-all");
+pub(crate) const FILTER_OWN: ActionId = ActionId("kvm-filter-own");
+pub(crate) const FILTER_SHARED: ActionId = ActionId("kvm-filter-shared");
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum DeviceFilter {
+    #[default]
+    All,
+    Own,
+    Shared,
+}
 /// 定期同步账号中的设备目录。
 const ACCOUNT_SYNC: Duration = Duration::from_secs(5 * 60);
 const MAX_FIELD: usize = 256;
@@ -135,6 +173,10 @@ struct KvmPlugin {
     /// 设置页中编辑中的中继服务器地址与访问口令。
     relay_addr: String,
     relay_token: String,
+    /// 设备列表筛选。
+    device_filter: DeviceFilter,
+    /// 跨插件总线（跨页发起远程桌面 / SSH 连接与 Toast 提示）。
+    bus: AppBus,
 }
 
 /// 键鼠共享的默认监听端口。
@@ -158,6 +200,15 @@ fn share_off_path(data_dir: &Path) -> PathBuf {
 /// 创建插件。设备身份保存在 `data_dir/identity` 下。`personal` 为本人设备目录：
 /// 同一 GitHub/Gitee 账号的设备之间不需要验证码或确认即可直接控制。
 pub fn plugin(data_dir: PathBuf, personal: Option<Personal>) -> Box<dyn Plugin> {
+    plugin_with_bus(data_dir, personal, AppBus::new())
+}
+
+/// 创建插件并接入共享跨插件总线。
+pub fn plugin_with_bus(
+    data_dir: PathBuf,
+    personal: Option<Personal>,
+    bus: AppBus,
+) -> Box<dyn Plugin> {
     let share_off = share_off_path(&data_dir).exists();
     let prefs = Prefs::load(&prefs_path(&data_dir));
     Box::new(KvmPlugin {
@@ -171,6 +222,8 @@ pub fn plugin(data_dir: PathBuf, personal: Option<Personal>) -> Box<dyn Plugin> 
         shared_repo: String::new(),
         relay_addr: prefs.relay,
         relay_token: prefs.relay_token,
+        device_filter: DeviceFilter::All,
+        bus,
         data_dir: data_dir.clone(),
         identity: None,
         identity_error: None,
@@ -262,16 +315,95 @@ impl KvmPlugin {
         self.identity.clone()
     }
 
+    fn wake(&self) {
+        if let Some(w) = &self.waker {
+            w();
+        }
+    }
+
+    fn default_ssh_user() -> String {
+        std::env::var("USER")
+            .or_else(|_| std::env::var("USERNAME"))
+            .unwrap_or_else(|_| "root".to_owned())
+    }
+
+    fn launch_desktop_from_addr(&mut self) {
+        let trimmed = self.addr.trim();
+        if trimmed.is_empty() {
+            self.bus.toast("请先输入对方 IP 或 64 位设备指纹");
+            return;
+        }
+        if Fingerprint::parse(trimmed).is_ok() {
+            self.bus.launch_desktop(Some(trimmed.to_owned()), None);
+        } else {
+            self.bus.launch_desktop(None, Some(trimmed.to_owned()));
+        }
+        self.wake();
+    }
+
+    fn launch_ssh_from_addr(&mut self) {
+        let trimmed = self.addr.trim();
+        if trimmed.is_empty() {
+            self.bus.toast("请先输入主机地址，如 root@192.168.1.20");
+            return;
+        }
+        let target = if trimmed.contains('@') {
+            trimmed.to_owned()
+        } else if Fingerprint::parse(trimmed).is_ok() {
+            format!("{}@rf://{trimmed}", Self::default_ssh_user())
+        } else {
+            format!("{}@{trimmed}", Self::default_ssh_user())
+        };
+        self.bus.launch_terminal(target);
+        self.wake();
+    }
+
+    fn launch_desktop_device(&mut self, index: usize) {
+        if let Some(device) = self.my_devices().into_iter().nth(index) {
+            self.bus.launch_desktop(Some(device.fingerprint), None);
+            self.wake();
+        }
+    }
+
+    fn launch_ssh_device(&mut self, index: usize) {
+        if let Some(device) = self.my_devices().into_iter().nth(index) {
+            let user = Self::default_ssh_user();
+            let target = if device.services.contains_key("terminal")
+                || device.services.contains_key("ssh")
+                || device.addrs.is_empty()
+            {
+                format!("{user}@rf://{}", device.fingerprint)
+            } else if let Some(ip) = device.addrs.first() {
+                format!("{user}@{ip}")
+            } else {
+                format!("{user}@rf://{}", device.fingerprint)
+            };
+            self.bus.launch_terminal(target);
+            self.wake();
+        }
+    }
+
     /// 连接对方。已知设备自动核对指纹；首次连接（或用户选择重新验证）时双方核对验证码。
     fn connect(&mut self, reverify: bool) {
         if self.core.is_some() || self.connecting.is_some() {
+            return;
+        }
+        let trimmed = self.addr.trim().to_owned();
+        if !reverify
+            && Fingerprint::parse(&trimmed).is_ok()
+            && let Some(idx) = self
+                .my_devices()
+                .iter()
+                .position(|d| d.fingerprint.eq_ignore_ascii_case(&trimmed))
+        {
+            self.connect_device(idx);
             return;
         }
         let Some(identity) = self.identity() else {
             return;
         };
         let Some(addr) = normalize_addr(&self.addr, DEFAULT_PORT) else {
-            self.ctl_message = Some("请输入对方地址，例如 192.168.1.20".to_owned());
+            self.ctl_message = Some("请输入对方地址，例如 192.168.1.20 或 64 位设备指纹".to_owned());
             return;
         };
         let expected = if reverify {
@@ -584,7 +716,7 @@ impl Plugin for KvmPlugin {
     fn pages(&self) -> Vec<PageSpec> {
         vec![PageSpec {
             id: PAGE,
-            title: "设备".to_owned(),
+            title: "工作台".to_owned(),
             order: 0,
             icon: rf_plugin::PageIcon::Devices,
         }]
@@ -618,9 +750,40 @@ impl Plugin for KvmPlugin {
             CONNECT => self.connect(false),
             REVERIFY => self.connect(true),
             DISCONNECT => self.disconnect(),
+            LAUNCH_DESKTOP_ADDR => self.launch_desktop_from_addr(),
+            LAUNCH_SSH_ADDR => self.launch_ssh_from_addr(),
+            COPY_LOCAL_IP => {
+                if let Some(ip) = rf_personal::lan_addresses().into_iter().next() {
+                    self.bus.copy_text(&ip, "本机 IP");
+                } else {
+                    self.bus.toast("当前未检测到局域网 IP");
+                }
+            }
+            COPY_LOCAL_FP => {
+                if let Some(id) = self.identity() {
+                    let hex = rf_personal::fingerprint_hex(id.fingerprint());
+                    self.bus.copy_text(&hex, "本机 64 位设备指纹");
+                }
+            }
+            TOGGLE_SHARE_QUICK => {
+                if self.agent.listening().is_some() {
+                    self.stop_sharing();
+                    self.bus.toast("已暂停本机键鼠共享");
+                } else {
+                    self.start_sharing();
+                    self.bus.toast("已开启本机键鼠共享");
+                }
+            }
+            FILTER_ALL => self.device_filter = DeviceFilter::All,
+            FILTER_OWN => self.device_filter = DeviceFilter::Own,
+            FILTER_SHARED => self.device_filter = DeviceFilter::Shared,
             other => {
                 if let Some(i) = CONNECT_DEVICE.iter().position(|a| *a == other) {
                     self.connect_device(i);
+                } else if let Some(i) = LAUNCH_DESKTOP_DEVICE.iter().position(|a| *a == other) {
+                    self.launch_desktop_device(i);
+                } else if let Some(i) = LAUNCH_SSH_DEVICE.iter().position(|a| *a == other) {
+                    self.launch_ssh_device(i);
                 }
             }
         }
@@ -709,8 +872,8 @@ impl Plugin for KvmPlugin {
         self.agent.take_attention()
     }
 
-    fn settings(&mut self) -> Option<(String, View)> {
-        Some(self.settings_section())
+    fn settings_sections(&mut self) -> Vec<(String, View)> {
+        self.settings_sections_view()
     }
 
     fn settings_act(&mut self, action: ActionId) {
@@ -725,6 +888,8 @@ impl Plugin for KvmPlugin {
                 && let Some(sr) = p.view().shared_repos.get(idx).cloned()
             {
                 p.remove_shared_repo(&sr.owner, &sr.repo);
+                self.bus
+                    .toast(format!("已移除共享仓库 {}/{}", sr.owner, sr.repo));
             }
             return;
         }
@@ -733,8 +898,10 @@ impl Plugin for KvmPlugin {
                 if let Some(p) = &self.personal {
                     match p.add_shared_repo(&self.shared_repo) {
                         Ok(()) => {
+                            let added = self.shared_repo.clone();
                             self.shared_repo.clear();
                             self.ctl_message = None;
+                            self.bus.toast(format!("已添加共享仓库 {added}"));
                         }
                         Err(e) => self.ctl_message = Some(e),
                     }
@@ -743,8 +910,10 @@ impl Plugin for KvmPlugin {
             TOGGLE_SHARE => {
                 if self.agent.listening().is_some() {
                     self.stop_sharing();
+                    self.bus.toast("已暂停键鼠共享");
                 } else {
                     self.start_sharing();
+                    self.bus.toast("已开启键鼠共享");
                 }
             }
             TOGGLE_SWAP => {
@@ -764,6 +933,12 @@ impl Plugin for KvmPlugin {
                     Ok(()) => {
                         if let Some(id) = self.identity() {
                             self.sync_relay(&id);
+                        }
+                        if prefs.relay.is_empty() {
+                            self.bus
+                                .toast("已切换为零服务器模式（直连 / P2P 打洞 / Git 兜底）");
+                        } else {
+                            self.bus.toast(format!("已保存中继服务器 {}", prefs.relay));
                         }
                     }
                     Err(e) => self.ctl_message = Some(format!("无法保存中继设置：{e}")),

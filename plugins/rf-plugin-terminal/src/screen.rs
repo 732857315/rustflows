@@ -70,75 +70,120 @@ fn run(col: u16, width: u16, text: String, style: &Style) -> TermRun {
     }
 }
 
-/// 当前屏幕的快照。相同样式的连续单宽字符合并为一段，双宽字符单独成段以保证按列对齐。
+/// 当前屏幕的快照（支持向上回看历史缓冲区 `scroll_offset` 行）。
+/// 相同样式的连续单宽字符合并为一段，双宽字符单独成段以保证按列对齐。
+#[cfg(test)]
 pub(crate) fn snapshot(term: &Terminal) -> TerminalView {
-    let size = term.size();
-    let mut lines = Vec::with_capacity(usize::from(size.rows));
-    for row in 0..size.rows {
-        let mut runs: Vec<TermRun> = Vec::new();
-        let Some(line) = term.line(row) else {
-            lines.push(runs);
-            continue;
-        };
-        let mut pending: Option<(u16, String, Style)> = None;
-        for (col, cell) in line.cells().iter().enumerate() {
-            let col = col as u16;
-            let style = cell.style();
-            match cell.width_kind() {
-                CellWidth::Continuation => {}
-                CellWidth::Wide => {
-                    if let Some((start, text, st)) = pending.take() {
-                        runs.push(run(start, col - start, text, &st));
-                    }
-                    runs.push(run(col, 2, cell.text().to_owned(), &style));
+    snapshot_scrolled(term, 0)
+}
+
+fn line_to_runs(line: &rf_terminal::Line) -> Vec<TermRun> {
+    let mut runs: Vec<TermRun> = Vec::new();
+    let mut pending: Option<(u16, String, Style)> = None;
+    for (col, cell) in line.cells().iter().enumerate() {
+        let col = col as u16;
+        let style = cell.style();
+        match cell.width_kind() {
+            CellWidth::Continuation => {}
+            CellWidth::Wide => {
+                if let Some((start, text, st)) = pending.take() {
+                    runs.push(run(start, col - start, text, &st));
                 }
-                CellWidth::Single => {
-                    let text = if cell.text().is_empty() {
-                        " "
-                    } else {
-                        cell.text()
-                    };
-                    match &mut pending {
-                        Some((_, buf, st)) if same_look(st, &style) => buf.push_str(text),
-                        _ => {
-                            if let Some((start, buf, st)) = pending.take() {
-                                runs.push(run(start, col - start, buf, &st));
-                            }
-                            pending = Some((col, text.to_owned(), style));
+                runs.push(run(col, 2, cell.text().to_owned(), &style));
+            }
+            CellWidth::Single => {
+                let text = if cell.text().is_empty() {
+                    " "
+                } else {
+                    cell.text()
+                };
+                match &mut pending {
+                    Some((_, buf, st)) if same_look(st, &style) => buf.push_str(text),
+                    _ => {
+                        if let Some((start, buf, st)) = pending.take() {
+                            runs.push(run(start, col - start, buf, &st));
                         }
+                        pending = Some((col, text.to_owned(), style));
                     }
                 }
             }
         }
-        if let Some((start, buf, st)) = pending.take() {
-            let end = line.cells().len() as u16;
-            runs.push(run(start, end - start, buf, &st));
+    }
+    if let Some((start, buf, st)) = pending.take() {
+        let end = line.cells().len() as u16;
+        runs.push(run(start, end - start, buf, &st));
+    }
+    // 去掉行尾没有背景、反显或下划线的空白，减少绘制量。
+    while let Some(last) = runs.last_mut() {
+        if last.bg.is_some() || last.inverse || last.underline {
+            break;
         }
-        // 去掉行尾没有背景、反显或下划线的空白，减少绘制量。
-        while let Some(last) = runs.last_mut() {
-            if last.bg.is_some() || last.inverse || last.underline {
-                break;
-            }
-            let trimmed = last.text.trim_end_matches(' ').len();
-            let removed = (last.text.len() - trimmed) as u16;
-            if removed == 0 {
-                break;
-            }
-            last.text.truncate(trimmed);
-            last.width = last.width.saturating_sub(removed);
-            if last.text.is_empty() {
-                runs.pop();
-            }
+        let trimmed = last.text.trim_end_matches(' ').len();
+        let removed = (last.text.len() - trimmed) as u16;
+        if removed == 0 {
+            break;
         }
-        lines.push(runs);
+        last.text.truncate(trimmed);
+        last.width = last.width.saturating_sub(removed);
+        if last.text.is_empty() {
+            runs.pop();
+        }
+    }
+    runs
+}
+
+/// 按历史回看偏移生成终端快照（`scroll_offset = 0` 为实时最新画面）。
+pub(crate) fn snapshot_scrolled(term: &Terminal, scroll_offset: usize) -> TerminalView {
+    let size = term.size();
+    let rows = usize::from(size.rows);
+    let sb_len = term.scrollback_len();
+    let offset = scroll_offset.min(sb_len);
+    let total = sb_len + rows;
+    let start = total.saturating_sub(rows + offset);
+
+    let mut lines = Vec::with_capacity(rows);
+    for idx in start..(start + rows) {
+        let line = if idx < sb_len {
+            term.scrollback_line(idx)
+        } else {
+            term.line((idx - sb_len) as u16)
+        };
+        lines.push(line.map_or_else(Vec::new, line_to_runs));
     }
     let cursor = term.cursor();
     TerminalView {
         cols: size.cols,
         rows: size.rows,
         lines,
-        cursor: term.cursor_visible().then_some((cursor.row, cursor.col)),
+        cursor: (offset == 0 && term.cursor_visible()).then_some((cursor.row, cursor.col)),
     }
+}
+
+/// 提取当前可见屏幕的纯文本（用于一键复制）。
+pub(crate) fn visible_text(term: &Terminal, scroll_offset: usize) -> String {
+    let snap = snapshot_scrolled(term, scroll_offset);
+    let mut out: Vec<String> = snap
+        .lines
+        .iter()
+        .map(|runs| {
+            let mut s = String::new();
+            let mut col = 0u16;
+            for r in runs {
+                if r.col > col {
+                    for _ in 0..(r.col - col) {
+                        s.push(' ');
+                    }
+                }
+                s.push_str(&r.text);
+                col = r.col.saturating_add(r.width);
+            }
+            s.trim_end().to_owned()
+        })
+        .collect();
+    while out.last().is_some_and(String::is_empty) {
+        out.pop();
+    }
+    out.join("\n")
 }
 
 #[cfg(test)]

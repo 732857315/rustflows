@@ -2067,6 +2067,7 @@ dependencies = [
 name = "rf-plugin-desktop"
 version = "0.0.0"
 dependencies = [
+ "png",
  "rf-codec",
  "rf-core",
  "rf-input",

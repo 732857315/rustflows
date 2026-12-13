@@ -26,7 +26,10 @@ use rf_proto::{Capability, CapabilitySet};
 
 use crate::clipboard::{ClipboardSync, is_clipboard_message};
 use crate::close_text;
-use crate::files::FileReceiver;
+use crate::file_browser::{
+    FileBrowserMsg, decode_file_browser, encode_list_resp, is_file_browser_message, list_local_dir,
+};
+use crate::files::{FileReceiver, Outbox};
 use crate::prefs::Prefs;
 use crate::screen::{Screen, local_screens};
 use crate::ssh_tunnel::{AgentSshForwarder, LoopbackAddr};
@@ -103,6 +106,8 @@ pub struct AgentConn {
     clipboard: Option<ClipboardSync>,
     /// 接收文件（授予文件能力时）。
     pub files: Option<FileReceiver>,
+    /// 向控制端回传文件（授予 `FileOut` 能力时响应远端文件下载）。
+    outbox: Outbox,
     /// 受限回环 SSH 转发器（授予 `SshForward` 且配置了回环目标时）。
     ssh: Option<AgentSshForwarder>,
 }
@@ -408,12 +413,13 @@ impl Agent {
                 .without(Capability::ClipboardOut);
         }
         if !prefs.as_ref().is_some_and(|p| p.receive_files) || self.files_dir.is_none() {
-            granted = granted.without(Capability::FileIn);
+            granted = granted
+                .without(Capability::FileIn)
+                .without(Capability::FileOut);
         }
         if self.ssh_forward.is_none() {
             granted = granted.without(Capability::SshForward);
         }
-        granted = granted.without(Capability::FileOut);
         if granted.contains(Capability::Input) {
             match platform.input_injector() {
                 Ok(i) => conn.injector = Some(i),
@@ -525,6 +531,7 @@ impl Agent {
                 displays_polled: Instant::now(),
                 clipboard: None,
                 files: None,
+                outbox: Outbox::default(),
                 ssh: None,
             });
         }
@@ -558,6 +565,29 @@ impl Agent {
                             {
                                 c.apply(platform, &payload);
                             }
+                        } else if is_file_browser_message(&payload) {
+                            if conn.granted.contains(Capability::FileOut)
+                                && let Some(msg) = decode_file_browser(&payload)
+                            {
+                                match msg {
+                                    FileBrowserMsg::ListReq(path) => {
+                                        let listing = list_local_dir(&path);
+                                        let _ = conn.link.send(
+                                            ChannelKind::Data,
+                                            encode_list_resp(&listing),
+                                        );
+                                    }
+                                    FileBrowserMsg::DownloadReq(path) => {
+                                        let p = std::path::PathBuf::from(path);
+                                        if p.is_file() {
+                                            let _ = conn.outbox.send(conn.link.clone(), &p);
+                                        }
+                                    }
+                                    FileBrowserMsg::ListResp(_) => {}
+                                }
+                            }
+                        } else if crate::files::is_file_ack(&payload) {
+                            conn.outbox.on_ack(&payload);
                         } else if let Some(v) = &mut conn.view {
                             v.on_data(&payload);
                         }

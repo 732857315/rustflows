@@ -9,6 +9,7 @@
 mod agent;
 mod clipboard;
 mod connect;
+mod file_browser;
 mod files;
 mod keys;
 mod prefs;
@@ -22,6 +23,11 @@ pub use clipboard::{ClipboardSync, MAX_CLIPBOARD_BYTES, is_clipboard_message};
 pub use connect::{
     Connecting, GitConnector, RelayTarget, connect_in_background, connect_smart,
     connect_with_relay, format_host_port, normalize_addr,
+};
+pub use file_browser::{
+    FileBrowserMsg, RemoteDirListing, RemoteFileEntry, decode_file_browser, default_browse_dir,
+    encode_download_req, encode_list_req, encode_list_resp, format_size, is_file_browser_message,
+    join_remote_path, list_local_dir,
 };
 pub use files::{
     CHUNK, FileReceiver, MAX_FILE_BYTES, Outbox, Outgoing, downloads_dir, is_file_ack,

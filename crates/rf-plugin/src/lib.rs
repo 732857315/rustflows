@@ -12,16 +12,98 @@
 //!
 //! 身份、配对、网络、授权与审计属于核心，不是插件；插件只能通过核心提供的接口工作。
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::io::{self, Write};
+use std::sync::{Arc, Mutex, PoisonError};
 
 pub use rf_platform::Os;
 pub use rf_proto::{Capability, CapabilitySet};
 pub use rf_ui_core::{
     ActionId, ArrangeScreen, ArrangeView, Badge, Block, DeviceKind, FieldId, Item, Key, KeyInput,
-    Modifiers, PageIcon, PageId, PageSpec, TermRun, TerminalView, Tile, Tone, UiHost,
-    VideoGridTile, VideoInput, VideoSurface, View, Waker,
+    ListRow, MetricCard, Modifiers, PageIcon, PageId, PageSpec, TabItem, TermRun, TerminalView,
+    Tile, Tone, ToolbarAction, ToolbarTone, UiHost, VideoGridTile, VideoInput, VideoSurface, View,
+    Waker,
 };
+
+type DesktopLaunch = (Option<String>, Option<String>);
+
+/// 跨插件启动总线与浮动提示（Toast）通道，在宿主与各插件之间共享。
+#[derive(Debug, Clone, Default)]
+pub struct AppBus {
+    desktop_launches: Arc<Mutex<VecDeque<DesktopLaunch>>>,
+    terminal_launches: Arc<Mutex<VecDeque<String>>>,
+    toasts: Arc<Mutex<VecDeque<String>>>,
+}
+
+impl AppBus {
+    /// 创建新的应用总线。
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 请求跳转到远程桌面并连接目标设备（按指纹或地址）。
+    pub fn launch_desktop(&self, fingerprint: Option<String>, addr: Option<String>) {
+        self.desktop_launches
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push_back((fingerprint, addr));
+    }
+
+    /// 取出一条待处理的远程桌面连接请求。
+    pub fn take_desktop_launch(&self) -> Option<(Option<String>, Option<String>)> {
+        self.desktop_launches
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pop_front()
+    }
+
+    /// 请求跳转到 SSH 终端并连接目标（如 `user@host` 或 `user@rf://...`）。
+    pub fn launch_terminal(&self, target: impl Into<String>) {
+        self.terminal_launches
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push_back(target.into());
+    }
+
+    /// 取出一条待处理的 SSH 终端连接请求。
+    pub fn take_terminal_launch(&self) -> Option<String> {
+        self.terminal_launches
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pop_front()
+    }
+
+    /// 发出一条短暂浮动提示（Toast）。
+    pub fn toast(&self, message: impl Into<String>) {
+        let mut q = self.toasts.lock().unwrap_or_else(PoisonError::into_inner);
+        if q.len() >= 8 {
+            q.pop_front();
+        }
+        q.push_back(message.into());
+    }
+
+    /// 取出下一条浮动提示。
+    pub fn take_toast(&self) -> Option<String> {
+        self.toasts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pop_front()
+    }
+
+    /// 复制文本到系统剪贴板并自动弹出浮动提示。
+    pub fn copy_text(&self, text: &str, label: &str) -> bool {
+        use rf_platform::PlatformBackend;
+        let ok = rf_platform::platform_backend()
+            .set_clipboard_text(text)
+            .is_ok();
+        if ok {
+            self.toast(format!("已复制{label}"));
+        } else {
+            self.toast(format!("无法访问剪贴板，未能复制{label}"));
+        }
+        ok
+    }
+}
 
 /// 插件的实现状态。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -148,6 +230,9 @@ pub trait Plugin {
     /// 页面中视频画面上的输入。
     fn video_input(&mut self, _page: PageId, _input: VideoInput) {}
 
+    /// 页面中的终端滚动回看历史（正值向上看更早内容，负值向下）。
+    fn terminal_scroll(&mut self, _page: PageId, _delta_lines: i32) {}
+
     /// 文件被拖放到窗口中，当前页面属于本插件。
     fn files_dropped(&mut self, _page: PageId, _paths: Vec<std::path::PathBuf>) {}
 
@@ -160,6 +245,11 @@ pub trait Plugin {
     /// 宿主“设置”页中本插件的一节：标题与内容。没有可设置的内容时返回 None。
     fn settings(&mut self) -> Option<(String, View)> {
         None
+    }
+
+    /// 宿主“设置”页中本插件可提供的多组分类设置（默认退化为单节 [`Plugin::settings`]）。
+    fn settings_sections(&mut self) -> Vec<(String, View)> {
+        self.settings().into_iter().collect()
     }
 
     /// 设置页中本插件那一节的操作。
@@ -209,6 +299,7 @@ pub struct HostBuilder {
     info: Vec<(String, String)>,
     reserved: Vec<&'static str>,
     plugins: Vec<Box<dyn Plugin>>,
+    bus: AppBus,
 }
 
 impl std::fmt::Debug for HostBuilder {
@@ -221,6 +312,12 @@ impl std::fmt::Debug for HostBuilder {
 }
 
 impl HostBuilder {
+    /// 绑定与插件共享的应用总线（用于跨插件跳转与浮动提示）。
+    #[must_use]
+    pub fn bus(mut self, bus: AppBus) -> Self {
+        self.bus = bus;
+        self
+    }
     /// 本机信息，显示在概览页。
     #[must_use]
     pub fn info(mut self, rows: Vec<(String, String)>) -> Self {
@@ -274,9 +371,95 @@ impl HostBuilder {
             version: self.version,
             info: self.info,
             plugins: self.plugins,
+            bus: self.bus,
             started: false,
+            settings_tab: 0,
             settings_owner: std::collections::BTreeMap::new(),
         })
+    }
+}
+
+const SETTINGS_TABS: [ActionId; 12] = [
+    ActionId("host-settings-tab-0"),
+    ActionId("host-settings-tab-1"),
+    ActionId("host-settings-tab-2"),
+    ActionId("host-settings-tab-3"),
+    ActionId("host-settings-tab-4"),
+    ActionId("host-settings-tab-5"),
+    ActionId("host-settings-tab-6"),
+    ActionId("host-settings-tab-7"),
+    ActionId("host-settings-tab-8"),
+    ActionId("host-settings-tab-9"),
+    ActionId("host-settings-tab-10"),
+    ActionId("host-settings-tab-11"),
+];
+
+fn register_settings_owner(
+    blocks: &[Block],
+    plugin_idx: usize,
+    owner: &mut std::collections::BTreeMap<&'static str, usize>,
+) {
+    for block in blocks {
+        match block {
+            Block::Button { action, .. } | Block::Toggle { action, .. } => {
+                owner.insert(action.0, plugin_idx);
+            }
+            Block::Notice { actions, .. } => {
+                for (_, a, _) in actions {
+                    owner.insert(a.0, plugin_idx);
+                }
+            }
+            Block::Field { id, submit, .. } => {
+                owner.insert(id.0, plugin_idx);
+                if let Some(a) = submit {
+                    owner.insert(a.0, plugin_idx);
+                }
+            }
+            Block::Empty {
+                button: Some((_, Some(a))),
+                ..
+            } => {
+                owner.insert(a.0, plugin_idx);
+            }
+            Block::Tiles(tiles) => {
+                for t in tiles {
+                    if let Some((_, a)) = &t.action {
+                        owner.insert(a.0, plugin_idx);
+                    }
+                    for (_, a) in &t.secondary_actions {
+                        owner.insert(a.0, plugin_idx);
+                    }
+                }
+            }
+            Block::Tabs(tabs) => {
+                for t in tabs {
+                    owner.insert(t.action.0, plugin_idx);
+                    if let Some(c) = t.close {
+                        owner.insert(c.0, plugin_idx);
+                    }
+                }
+            }
+            Block::Toolbar { actions, .. } => {
+                for a in actions {
+                    owner.insert(a.action.0, plugin_idx);
+                }
+            }
+            Block::Metrics(cards) => {
+                for c in cards {
+                    if let Some(a) = c.action {
+                        owner.insert(a.0, plugin_idx);
+                    }
+                }
+            }
+            Block::ListRows(rows) => {
+                for r in rows {
+                    for (_, a, _) in &r.actions {
+                        owner.insert(a.0, plugin_idx);
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 }
 
@@ -286,7 +469,9 @@ pub struct Host {
     version: String,
     info: Vec<(String, String)>,
     plugins: Vec<Box<dyn Plugin>>,
+    bus: AppBus,
     started: bool,
+    settings_tab: usize,
     /// 设置页中各操作与输入框属于哪个插件（构建设置页时记录）。
     settings_owner: std::collections::BTreeMap<&'static str, usize>,
 }
@@ -325,6 +510,7 @@ impl Host {
             info: Vec::new(),
             reserved: Vec::new(),
             plugins: Vec::new(),
+            bus: AppBus::new(),
         }
     }
 
@@ -395,43 +581,22 @@ impl Host {
             .find(|p| p.pages().iter().any(|s| s.id == page))
     }
 
-    /// 设置页：各插件的设置，然后是关于本机与插件列表。
+    /// 分类设置页：顶部标签栏按模块分组，同名分组自动合并，避免超长单列滚动。
     fn settings(&mut self) -> View {
-        let mut view = View::new();
         let mut owner = std::collections::BTreeMap::new();
+        let mut groups: Vec<(String, Vec<Block>)> = Vec::new();
         for (i, p) in self.plugins.iter_mut().enumerate() {
-            let Some((title, section)) = p.settings() else {
-                continue;
-            };
-            for block in &section.blocks {
-                match block {
-                    Block::Button { action, .. } | Block::Toggle { action, .. } => {
-                        owner.insert(action.0, i);
-                    }
-                    Block::Notice { actions, .. } => {
-                        for (_, a, _) in actions {
-                            owner.insert(a.0, i);
-                        }
-                    }
-                    Block::Field { id, submit, .. } => {
-                        owner.insert(id.0, i);
-                        if let Some(a) = submit {
-                            owner.insert(a.0, i);
-                        }
-                    }
-                    Block::Empty {
-                        button: Some((_, Some(a))),
-                        ..
-                    } => {
-                        owner.insert(a.0, i);
-                    }
-                    _ => {}
+            for (title, section) in p.settings_sections() {
+                register_settings_owner(&section.blocks, i, &mut owner);
+                if let Some((_, existing)) = groups.iter_mut().find(|(t, _)| *t == title) {
+                    existing.extend(section.blocks);
+                } else {
+                    groups.push((title, section.blocks));
                 }
             }
-            view = view.section(title);
-            view.blocks.extend(section.blocks);
         }
         self.settings_owner = owner;
+
         let fields = self
             .info
             .iter()
@@ -448,9 +613,35 @@ impl Host {
                 detail: m.summary.to_owned(),
             })
             .collect();
-        view.section("关于")
-            .card(None, fields)
-            .card(Some("功能模块"), plugins)
+        let about = View::new()
+            .card(Some("运行环境"), fields)
+            .card(Some("功能模块"), plugins);
+        groups.push(("关于".to_owned(), about.blocks));
+
+        if self.settings_tab >= groups.len() {
+            self.settings_tab = 0;
+        }
+
+        let mut view = View::new();
+        if groups.len() > 1 {
+            let tab_items: Vec<TabItem> = groups
+                .iter()
+                .take(SETTINGS_TABS.len())
+                .enumerate()
+                .map(|(idx, (title, _))| TabItem {
+                    label: title.clone(),
+                    active: idx == self.settings_tab,
+                    action: SETTINGS_TABS[idx],
+                    badge: None,
+                    close: None,
+                })
+                .collect();
+            view = view.tabs(tab_items);
+        }
+        if let Some((_, blocks)) = groups.into_iter().nth(self.settings_tab) {
+            view.blocks.extend(blocks);
+        }
+        view
     }
 
     fn devices(&self) -> View {
@@ -511,6 +702,10 @@ impl UiHost for Host {
 
     fn act(&mut self, page: PageId, action: ActionId) {
         if page == SETTINGS {
+            if let Some(tab) = SETTINGS_TABS.iter().position(|a| *a == action) {
+                self.settings_tab = tab;
+                return;
+            }
             if self.settings_owner.is_empty() {
                 let _ = self.settings();
             }
@@ -587,6 +782,28 @@ impl UiHost for Host {
         if let Some(p) = self.owner(page) {
             p.files_dropped(page, paths);
         }
+    }
+
+    fn terminal_scroll(&mut self, page: PageId, delta_lines: i32) {
+        if let Some(p) = self.owner(page) {
+            p.terminal_scroll(page, delta_lines);
+        }
+    }
+
+    fn clipboard_read(&mut self) -> Option<String> {
+        use rf_platform::PlatformBackend;
+        rf_platform::platform_backend().clipboard_text()
+    }
+
+    fn clipboard_write(&mut self, text: &str) -> bool {
+        use rf_platform::PlatformBackend;
+        rf_platform::platform_backend()
+            .set_clipboard_text(text)
+            .is_ok()
+    }
+
+    fn take_toast(&mut self) -> Option<String> {
+        self.bus.take_toast()
     }
 
     fn attention(&mut self) -> Option<PageId> {
@@ -766,16 +983,19 @@ mod tests {
         .unwrap();
         let v = h.view(SETTINGS);
         let text = format!("{v:?}");
-        assert!(text.contains("演示") && text.contains("可用") && text.contains("关于"));
-        // 第一个插件的设置开关只交给第一个插件。
+        assert!(text.contains("演示") && text.contains("另一个") && text.contains("关于"));
+        // 第一个插件的设置开关只交给第一个插件；支持分类标签切换。
         h.act(SETTINGS, ActionId("toggle-demo"));
         h.act(SETTINGS, ActionId("toggle-demo"));
         h.act(SETTINGS, ActionId("toggle-other"));
-        let v = format!("{:?}", h.view(SETTINGS));
-        assert!(
-            v.contains("开关 demo：2") && v.contains("开关 other：1"),
-            "{v}"
-        );
+        let v0 = format!("{:?}", h.view(SETTINGS));
+        assert!(v0.contains("开关 demo：2"), "{v0}");
+        h.act(SETTINGS, SETTINGS_TABS[1]);
+        let v1 = format!("{:?}", h.view(SETTINGS));
+        assert!(v1.contains("开关 other：1"), "{v1}");
+        h.act(SETTINGS, SETTINGS_TABS[2]);
+        let v2 = format!("{:?}", h.view(SETTINGS));
+        assert!(v2.contains("可用"), "{v2}");
     }
 
     #[test]

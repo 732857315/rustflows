@@ -4,7 +4,8 @@ RustFlows 是一个使用 Rust 编写的跨平台远程桌面、软件 KVM 与�
 
 ## 核心能力
 
-- **远程桌面**：多显示器切换、单屏放大与最多 **4 路并发 2×2 宫格视图**（仅活动图块接收键鼠，切换焦点自动释放按键，其余只读）、`Ctrl+Alt+F` / `F11` 全屏切换；macOS/iOS 硬件 VideoToolbox H.264 与全平台 64×64 LZ4 无损增量图块编码自动协商。
+- **统一工作台与现代 GPU UI**：原生 `winit + wgpu + glyphon` 双主题（深色/浅色一键切换、底部 Toast 通知、全局 `⌘1..5` 切页与 `⌘V/⌘C` 剪贴板快捷键）；首页 **工作台** 聚合本机 IP/设备指纹一键复制、统一快速直连（一键发起远程桌面 / KVM / SSH）、按「全部 / 本人设备 / 共享设备」筛选的多操作设备卡片，以及分组标签式 **设置** 页。
+- **远程桌面（Pro 工具栏 + 远程文件浏览）**：多会话顶部标签切换、单屏放大与最多 **4 路并发 2×2 宫格视图**、实时路径/编码/分辨率/FPS 状态栏、多显示器一键切换、自适应/1:1 缩放、本地只读锁、一键发送 `Ctrl+Alt+Del` / 锁屏、PNG 截图、内联 **远程文件浏览器与 SHA-256 校验下载**、`Ctrl+Alt+F` / `F11` 全屏切换；支持 macOS/iOS 硬件 VideoToolbox H.264 与全平台 64×64 LZ4 无损增量图块编码。
 - **软件 KVM**：一套键鼠跨多台电脑越边切换、多显示器拖拽吸附排列、防卡键按键账本与看门狗、Mac 与 Windows/Linux 间自动互换 `⌘` / `Ctrl`。
 - **零服务器跨公网互联（直连 → P2P 打洞 → 中继 → Git 兜底）**：全程 TLS 1.3 + 公钥指纹（SPKI SHA-256）固定；自动按优先级选择路径：
   1. **局域网 / VPN / 公网 IPv6 双栈直连**（`直连`）；
@@ -12,7 +13,7 @@ RustFlows 是一个使用 Rust 编写的跨平台远程桌面、软件 KVM 与�
   3. **可选零信任密文中继**（`rustflows server`，`中继`）；
   4. **Git Issue 评论端到端密文通道终极兜底**（`Git 通道`，打洞受对称 NAT/防火墙阻断且无中继时无缝接管同一个 Issue，高延迟保底可用，断开后自动关闭 Issue）。
 - **Git 驱动的多设备目录与跨账号协作**：复用本机 `gh` / `git` 登录，通过私有仓库 `rustflows-account` 同步设备（支持 **GitHub、Gitee、GitLab 及自建 Gitea / Forgejo / GitLab**），本人同账号设备免配对直连；还支持**跨账号共享仓库**（如 `alice/rustflows-team`），在 Git 平台增删协作者权限即可控制不同账号间互联（共享仓库设备默认仍需本机同意，绝不静默自动授权）。
-- **SSH 终端与独立无界面被控端**：内置原生 VT 终端模拟与桌面 OpenSSH 直连；支持独立无图形 `rustflows agent`（`linux-headless` musl 静态构建，零 UI 依赖）与仅限本机回环（`127.0.0.1` / `::1`）的 `--ssh-forward` 转发，终端页输入 `user@rf://地址或指纹` 即可经加密路径/中继登录远端 `sshd` 并保留 OpenSSH `known_hosts` 独立主机密钥校验。
+- **多标签 SSH 终端与独立无界面被控端**：内置原生 VT 终端模拟与桌面 OpenSSH 直连，支持最多 **8 路并发会话标签**、持久化主机簿、自动扫描 `~/.ssh/config` 别名、鼠标滚轮与 `Shift+PgUp/PgDn` 历史回看、一键复制屏幕、常用命令快捷栏；支持独立无图形 `rustflows agent`（`linux-headless` musl 静态构建，零 UI 依赖）与仅限本机回环（`127.0.0.1` / `::1`）的 `--ssh-forward` 转发，终端页输入 `user@rf://地址或指纹` 即可经加密路径/P2P/中继/Git 兜底登录远端 `sshd` 并保留 OpenSSH `known_hosts` 独立主机密钥校验。
 - **剪贴板与文件传输**：会话中双向同步文本剪贴板（防回声）；将文件拖入窗口即可分块传输并逐块 + 整文件 SHA-256 校验，自动清洗跨系统非法文件名且不覆盖已有文件。
 
 ## 快速上手
@@ -26,10 +27,9 @@ cargo run -p rustflows
 ```
 
 常用操作与快捷键：
-- 局域网直连：输入对方 IP 即可连接，首次核对双方 6 位验证码。
-- 本人设备免配对：本机已用 `gh` 或 `git` 登录 GitHub/Gitee/GitLab 时自动识别；也可在 **设置 → 设备与账号** 中粘贴令牌、接入自建 Gitea / Forgejo / GitLab，或添加**跨账号共享仓库**（例如 `alice/rustflows-team`）实现不同账号间的安全互联。
-- 远程桌面全屏：`Ctrl+Alt+F`（任何焦点）或 `F11`（非输入/视频焦点）。
-- 软件 KVM 紧急回到本机：macOS 按 `Control+Option+Esc`，Windows / Linux 按 `Ctrl+Alt+Esc`。
+- 局域网与跨公网直连：在 **工作台** 输入对方 IP、64 位设备指纹或 `user@host`，即可一键启动远程桌面、键鼠共享或 SSH；首次连接陌生设备核对双方 6 位验证码。
+- 本人设备免配对与跨账号协作：本机已用 `gh` 或 `git` 登录 GitHub/Gitee/GitLab 时自动识别；也可在 **设置 → 账号与协作** 中粘贴令牌、接入自建 Gitea / Forgejo / GitLab，或添加**跨账号共享仓库**（例如 `alice/rustflows-team`）实现不同账号间的安全互联。
+- 快捷键：`⌘1..5`（Windows/Linux 为 `Ctrl+1..5`）切换页面，输入框支持 `⌘V/⌘C` 粘贴复制与 `⌘Backspace`/`Ctrl+U` 清空；远程桌面全屏按 `Ctrl+Alt+F` 或 `F11`；软件 KVM 紧急回到本机按 `Control+Option+Esc`（macOS）或 `Ctrl+Alt+Esc`。
 
 ### 2. 启动零信任密文中继服务器（跨公网 / NAT 穿透兜底）
 

@@ -1,23 +1,30 @@
-//! 设备页与设置：以设备为中心，说明文字尽量少。
+//! 工作台（设备中心）与分类设置页：
 //!
-//! - 顶部是需要处理或正在进行的事（连接请求、正在控制、等待同意、错误），用通知卡片；
-//! - 控制对方时显示屏幕排列；
-//! - “我的设备”以卡片网格列出本机和同一账号的其他设备，一键控制；
-//! - 账号之外的设备只需输入 IP。
+//! - 顶部：紧急连接请求 / 当前键鼠会话（含屏幕排列与文件传输）优先展示；
+//! - 状态总览：4 格可交互 KPI（本机 IP 一键复制、设备指纹一键复制、键鼠共享开关、互联网络状态）；
+//! - 统一快速直连：输入 IP / 64 位指纹 / `user@host`，一键发起远程桌面、键鼠共享或 SSH；
+//! - 设备中心：支持按「全部 / 本人设备 / 共享设备」筛选，每台设备卡片内置服务标签与一键多操作；
+//! - 分类设置：拆分为「常规与共享」「账号与协作」「跨网中继」三组，与宿主设置标签栏自动合并。
 
 use rf_personal::lan_addresses;
 use rf_platform::{FormFactor, Permission, PermissionState, PlatformBackend};
-use rf_plugin::{ActionId, Badge, DeviceKind, FieldId, Tile, Tone, View};
+use rf_plugin::{
+    ActionId, Badge, DeviceKind, FieldId, ListRow, MetricCard, TabItem, Tile, Tone, ToolbarAction,
+    View,
+};
 
 use crate::{
-    ADDR, ALLOW, CONNECT, CONNECT_DEVICE, DEFAULT_PORT, DENY, DISCONNECT, DROP_PEER, KvmPlugin,
-    REVERIFY, platform,
+    ADDR, ALLOW, CONNECT, CONNECT_DEVICE, COPY_LOCAL_FP, COPY_LOCAL_IP, DEFAULT_PORT, DENY,
+    DISCONNECT, DROP_PEER, DeviceFilter, FILTER_ALL, FILTER_OWN, FILTER_SHARED, KvmPlugin,
+    LAUNCH_DESKTOP_ADDR, LAUNCH_DESKTOP_DEVICE, LAUNCH_SSH_ADDR, LAUNCH_SSH_DEVICE, REVERIFY,
+    TOGGLE_SHARE_QUICK, platform,
 };
 
 /// 设置：允许其他设备连接本机。
 pub(crate) const TOGGLE_SHARE: ActionId = ActionId("kvm-share");
-/// 设置：我的设备可以直接控制本机。
+/// 设置：跨系统互换 Command / Ctrl。
 pub(crate) const TOGGLE_SWAP: ActionId = ActionId("kvm-swap-shortcut-keys");
+/// 设置：我的设备可以直接控制本机。
 pub(crate) const TOGGLE_AUTO: ActionId = ActionId("kvm-auto-accept");
 /// 设置：用账号识别我的设备。
 pub(crate) const TOGGLE_ACCOUNT: ActionId = ActionId("kvm-account");
@@ -66,21 +73,159 @@ pub(crate) fn can_share() -> bool {
     c.inject_pointer && c.inject_keyboard
 }
 
+fn short_fp_display(hex: &str) -> String {
+    let up = hex.to_ascii_uppercase();
+    if up.len() >= 8 {
+        format!("{}-{}", &up[..4], &up[4..8])
+    } else {
+        up
+    }
+}
+
 impl KvmPlugin {
-    /// 设备页。
+    /// 工作台主页。
     pub(crate) fn home(&self) -> View {
         let mut view = View::new();
         if let (None, Some(e)) = (&self.identity, &self.identity_error) {
             return view.notice(Tone::Negative, "无法读取本机身份", e.clone(), None, vec![]);
         }
-        view = self.permission_notice(view);
         view = self.incoming_notice(view);
-        let (view, connected) = self.outgoing(view);
-        let mut view = self.devices(view);
-        if !connected && can_control() && self.core.is_none() && self.connecting.is_none() {
-            view = self.other_device(view);
+        let (mut view, connected) = self.outgoing(view);
+        view = self.permission_notice(view);
+        view = self.overview_metrics(view);
+        if !connected && self.core.is_none() && self.connecting.is_none() {
+            view = self.quick_connect(view);
         }
+        view = self.devices(view);
         view
+    }
+
+    fn overview_metrics(&self, view: View) -> View {
+        let ip = lan_addresses().into_iter().next().unwrap_or_default();
+        let fp_hex = self
+            .identity
+            .as_ref()
+            .map(|id| rf_personal::fingerprint_hex(id.fingerprint()));
+        let fp_short = fp_hex
+            .as_deref()
+            .map(short_fp_display)
+            .unwrap_or_else(|| "初始化中".to_owned());
+
+        let sharing = self.agent.listening().is_some();
+        let share_card = if !can_share() {
+            MetricCard {
+                label: "共享状态".to_owned(),
+                value: "仅控制".to_owned(),
+                detail: "本机系统不支持被控注入".to_owned(),
+                tone: Tone::Neutral,
+                action: None,
+            }
+        } else if sharing {
+            MetricCard {
+                label: "本机键鼠共享".to_owned(),
+                value: "已开启".to_owned(),
+                detail: if self.agent.relay_connected() {
+                    "中继就绪 · 点击暂停".to_owned()
+                } else {
+                    "P2P / Git 兜底 · 点击暂停".to_owned()
+                },
+                tone: Tone::Positive,
+                action: Some(TOGGLE_SHARE_QUICK),
+            }
+        } else {
+            MetricCard {
+                label: "本机键鼠共享".to_owned(),
+                value: "已暂停".to_owned(),
+                detail: "点击开启允许其他设备连接".to_owned(),
+                tone: Tone::Warning,
+                action: Some(TOGGLE_SHARE_QUICK),
+            }
+        };
+
+        let peers = self.my_devices();
+        let account_view = self.personal.as_ref().map(|p| p.view());
+        let net_card = match account_view {
+            Some(ref a) if !a.accounts.is_empty() => {
+                let first = &a.accounts[0];
+                let repo_hint = if a.shared_repos.is_empty() {
+                    format!("{} ({})", first.provider.label(), first.login)
+                } else {
+                    format!(
+                        "{} · {} 个共享库",
+                        first.login,
+                        a.shared_repos.len()
+                    )
+                };
+                MetricCard {
+                    label: "互联网络".to_owned(),
+                    value: format!("{} 台远端", peers.len()),
+                    detail: repo_hint,
+                    tone: Tone::Positive,
+                    action: None,
+                }
+            }
+            Some(ref a) if a.enabled && !a.synced => MetricCard {
+                label: "互联网络".to_owned(),
+                value: "同步中…".to_owned(),
+                detail: "正在读取 Git 账号设备目录".to_owned(),
+                tone: Tone::Accent,
+                action: None,
+            },
+            _ => MetricCard {
+                label: "互联网络".to_owned(),
+                value: "局域网直连".to_owned(),
+                detail: "设置 → 账号与协作 可启用跨公网互联".to_owned(),
+                tone: Tone::Neutral,
+                action: None,
+            },
+        };
+
+        view.metrics(vec![
+            MetricCard {
+                label: "本机地址".to_owned(),
+                value: if ip.is_empty() {
+                    "仅本地".to_owned()
+                } else {
+                    ip
+                },
+                detail: "点击复制本机局域网 IP".to_owned(),
+                tone: Tone::Accent,
+                action: Some(COPY_LOCAL_IP),
+            },
+            MetricCard {
+                label: "设备短码".to_owned(),
+                value: fp_short,
+                detail: "点击复制完整 64 位设备指纹".to_owned(),
+                tone: Tone::Neutral,
+                action: Some(COPY_LOCAL_FP),
+            },
+            share_card,
+            net_card,
+        ])
+    }
+
+    /// 统一快速直连栏：支持 IP、64 位设备指纹或 `user@host`，一键直达远程桌面 / KVM / SSH。
+    fn quick_connect(&self, view: View) -> View {
+        let port_hint = match self.agent.listening().map(|a| a.port()) {
+            Some(p) if p != DEFAULT_PORT => format!("本机 KVM 端口 {p}"),
+            _ => "直连 → P2P 打洞 → Git 密文兜底".to_owned(),
+        };
+        let mut actions = Vec::new();
+        if can_control() {
+            actions.push(ToolbarAction::new("键鼠共享 (KVM)", CONNECT));
+        }
+        actions.push(ToolbarAction::new("SSH 终端", LAUNCH_SSH_ADDR));
+
+        view.section("快速直连")
+            .field_button(
+                ADDR,
+                "",
+                self.addr.clone(),
+                "输入对方 IP（如 192.168.1.20）、64 位设备指纹，或 user@host",
+                "远程桌面",
+                LAUNCH_DESKTOP_ADDR,
+            )
+            .toolbar(vec![Badge::new(port_hint, Tone::Neutral)], actions)
     }
 
     fn permission_notice(&self, view: View) -> View {
@@ -88,16 +233,16 @@ impl KvmPlugin {
         if !can_control() && !can_share() {
             let detail = match rf_platform::device_profile().form {
                 FormFactor::Headset => {
-                    "头显系统不允许应用捕获或注入全局键鼠。你可以在这里查看和管理自己的设备。"
+                    "头显系统不允许应用捕获或注入全局键鼠，仍可使用远程桌面与设备目录。"
                 }
                 FormFactor::Phone | FormFactor::Tablet => {
-                    "手机和平板系统不允许应用捕获或注入全局键鼠。你可以在这里查看和管理自己的设备。"
+                    "手机和平板系统不允许应用捕获或注入全局键鼠，仍可使用远程桌面与设备目录。"
                 }
                 FormFactor::Computer => {
                     "当前图形会话不支持全局键鼠捕获或注入（Linux 需在 X11 会话并安装 libXtst）。"
                 }
             };
-            return view.notice(Tone::Neutral, "这台设备不能共享键鼠", detail, None, vec![]);
+            return view.notice(Tone::Neutral, "这台设备仅限查看模式", detail, None, vec![]);
         }
         if p.permission(Permission::Accessibility) != PermissionState::Granted {
             let detail = match rf_platform::Os::current() {
@@ -106,7 +251,7 @@ impl KvmPlugin {
                 }
                 _ => "当前系统尚未授予全局键鼠控制权限，请检查系统权限设置后重试。",
             };
-            return view.notice(Tone::Negative, "需要“辅助功能”权限", detail, None, vec![]);
+            return view.notice(Tone::Warning, "需要“辅助功能”权限以启用键鼠共享", detail, None, vec![]);
         }
         view
     }
@@ -248,7 +393,9 @@ impl KvmPlugin {
                 view = view.notice(
                     Tone::Positive,
                     format!("已连接 {name} · {path} · {now}"),
-                    format!("把鼠标移出与对方屏幕相邻的边缘即可控制对方；按 {escape_hint} 立即回到这台电脑。"),
+                    format!(
+                        "把鼠标移出与对方屏幕相邻的边缘即可控制对方；按 {escape_hint} 立即回到这台电脑。"
+                    ),
                     None,
                     vec![("断开".to_owned(), DISCONNECT, false)],
                 );
@@ -314,90 +461,216 @@ impl KvmPlugin {
         (view, connected)
     }
 
-    /// 我的设备：本机和同一账号的其他设备。
-    fn devices(&self, view: View) -> View {
-        let view = view.section("我的设备");
+    fn is_shared_device(&self, fingerprint: &str) -> bool {
+        self.personal.as_ref().is_some_and(|p| {
+            rf_link::Fingerprint::parse(fingerprint)
+                .ok()
+                .and_then(|fp| p.shared_peer(fp))
+                .is_some()
+        })
+    }
+
+    /// 我的设备：本机与同一账号/共享仓库的其他设备。
+    fn devices(&self, mut view: View) -> View {
+        let all_peers = self.my_devices();
+        let own_count = all_peers
+            .iter()
+            .filter(|d| !self.is_shared_device(&d.fingerprint))
+            .count();
+        let shared_count = all_peers.len().saturating_sub(own_count);
+
+        view = view.section("我的设备");
+        if !all_peers.is_empty() {
+            view = view.tabs(vec![
+                TabItem {
+                    label: format!("全部 ({})", all_peers.len() + 1),
+                    active: self.device_filter == DeviceFilter::All,
+                    action: FILTER_ALL,
+                    badge: None,
+                    close: None,
+                },
+                TabItem {
+                    label: format!("本人设备 ({})", own_count + 1),
+                    active: self.device_filter == DeviceFilter::Own,
+                    action: FILTER_OWN,
+                    badge: None,
+                    close: None,
+                },
+                TabItem {
+                    label: format!("共享设备 ({shared_count})"),
+                    active: self.device_filter == DeviceFilter::Shared,
+                    action: FILTER_SHARED,
+                    badge: None,
+                    close: None,
+                },
+            ]);
+        }
+
         let ip = lan_addresses().into_iter().next().unwrap_or_default();
         let sharing = self.agent.listening().is_some();
         let me = self.personal.as_ref().map(|p| p.me());
         let profile = rf_platform::device_profile();
-        let mut tiles = vec![Tile {
-            kind: match profile.form {
-                FormFactor::Headset => DeviceKind::Headset,
-                FormFactor::Phone => DeviceKind::Phone,
-                FormFactor::Tablet => DeviceKind::Tablet,
-                FormFactor::Computer => DeviceKind::guess(&profile.os_label),
-            },
-            title: me
-                .as_ref()
-                .map_or_else(|| "这台电脑".to_owned(), |m| m.name.clone()),
-            detail: match (ip.is_empty(), sharing, self.agent.relay_connected()) {
-                (true, true, true) => "允许连接 · 中继已就绪".to_owned(),
-                (true, true, false) => "允许连接".to_owned(),
-                (true, false, _) => "不允许连接".to_owned(),
-                (false, true, true) => format!("{ip} · 允许连接 · 中继已就绪"),
-                (false, true, false) => format!("{ip} · 允许连接"),
-                (false, false, _) => format!("{ip} · 不允许连接"),
-            },
-            online: None,
-            badge: Some(Badge::new("这台电脑", Tone::Accent)),
-            action: None,
-            highlight: false,
-        }];
+        let mut tiles = Vec::new();
+
+        if self.device_filter != DeviceFilter::Shared {
+            let mut local_chips = Vec::new();
+            if can_share() {
+                local_chips.push(if sharing {
+                    Badge::new("KVM 就绪", Tone::Positive)
+                } else {
+                    Badge::new("KVM 暂停", Tone::Warning)
+                });
+            }
+            if self.agent.relay_connected() {
+                local_chips.push(Badge::new("中继就绪", Tone::Positive));
+            } else {
+                local_chips.push(Badge::new("P2P + Git", Tone::Neutral));
+            }
+            if let Some(id) = &self.identity {
+                let short = short_fp_display(&rf_personal::fingerprint_hex(id.fingerprint()));
+                local_chips.push(Badge::new(short, Tone::Neutral));
+            }
+            let secondary = if ip.is_empty() {
+                Vec::new()
+            } else {
+                vec![("复制 IP".to_owned(), COPY_LOCAL_IP)]
+            };
+            tiles.push(Tile {
+                kind: match profile.form {
+                    FormFactor::Headset => DeviceKind::Headset,
+                    FormFactor::Phone => DeviceKind::Phone,
+                    FormFactor::Tablet => DeviceKind::Tablet,
+                    FormFactor::Computer => DeviceKind::guess(&profile.os_label),
+                },
+                title: me
+                    .as_ref()
+                    .map_or_else(|| "这台电脑".to_owned(), |m| m.name.clone()),
+                detail: if ip.is_empty() {
+                    profile.os_label.clone()
+                } else {
+                    format!("{} · {ip}", profile.os_label)
+                },
+                online: Some(true),
+                badge: Some(Badge::new("本机", Tone::Accent)),
+                chips: local_chips,
+                action: Some(("复制指纹".to_owned(), COPY_LOCAL_FP)),
+                secondary_actions: secondary,
+                highlight: false,
+            });
+        }
+
         let connected_to = self
             .core
             .as_ref()
             .and_then(|c| c.lock().ok().map(|c| c.link().peer_fingerprint()))
             .map(rf_personal::fingerprint_hex);
-        for (i, d) in self.my_devices().iter().enumerate() {
-            let shares = d.services.contains_key("kvm");
-            let online = if shares {
+
+        for (i, d) in all_peers.iter().enumerate() {
+            let is_shared = self.is_shared_device(&d.fingerprint);
+            match self.device_filter {
+                DeviceFilter::All => {}
+                DeviceFilter::Own if is_shared => continue,
+                DeviceFilter::Shared if !is_shared => continue,
+                _ => {}
+            }
+            let has_desktop = d.services.contains_key("desktop");
+            let has_kvm = d.services.contains_key("kvm");
+            let has_ssh =
+                d.services.contains_key("terminal") || d.services.contains_key("ssh");
+            let online = if has_kvm {
                 self.prober.online(&d.fingerprint)
             } else {
-                Some(false)
+                None
             };
             let addr = d.addrs.first().cloned().unwrap_or_default();
             let this = connected_to.as_deref() == Some(d.fingerprint.as_str());
-            let action = if this {
-                Some(("断开".to_owned(), DISCONNECT))
-            } else if shares && can_control() && self.core.is_none() && self.connecting.is_none() {
-                Some(("控制".to_owned(), CONNECT_DEVICE[i]))
+
+            let mut chips = Vec::new();
+            if has_desktop {
+                chips.push(Badge::new("远程桌面", Tone::Accent));
+            }
+            if has_kvm {
+                chips.push(Badge::new("键鼠", Tone::Positive));
+            }
+            if has_ssh {
+                chips.push(Badge::new("SSH", Tone::Neutral));
+            }
+            if d.relay.is_some() {
+                chips.push(Badge::new("中继", Tone::Neutral));
             } else {
-                None
+                chips.push(Badge::new("P2P/Git", Tone::Neutral));
+            }
+
+            let can_kvm_now =
+                has_kvm && can_control() && self.core.is_none() && self.connecting.is_none();
+            let (action, secondary_actions) = if this {
+                let mut sec = Vec::new();
+                if has_desktop {
+                    sec.push(("远程桌面".to_owned(), LAUNCH_DESKTOP_DEVICE[i]));
+                }
+                (Some(("断开 KVM".to_owned(), DISCONNECT)), sec)
+            } else if has_desktop {
+                let mut sec = Vec::new();
+                if can_kvm_now {
+                    sec.push(("键鼠".to_owned(), CONNECT_DEVICE[i]));
+                }
+                sec.push(("SSH".to_owned(), LAUNCH_SSH_DEVICE[i]));
+                (
+                    Some(("远程桌面".to_owned(), LAUNCH_DESKTOP_DEVICE[i])),
+                    sec,
+                )
+            } else if can_kvm_now {
+                (
+                    Some(("键鼠共享".to_owned(), CONNECT_DEVICE[i])),
+                    vec![("SSH".to_owned(), LAUNCH_SSH_DEVICE[i])],
+                )
+            } else {
+                (Some(("SSH 终端".to_owned(), LAUNCH_SSH_DEVICE[i])), Vec::new())
             };
-            let is_shared = self.personal.as_ref().is_some_and(|p| {
-                rf_link::Fingerprint::parse(&d.fingerprint)
-                    .ok()
-                    .and_then(|fp| p.shared_peer(fp))
-                    .is_some()
-            });
+
             let badge = if this {
-                Some(Badge::new("已连接", Tone::Positive))
+                Some(Badge::new("KVM 已连接", Tone::Positive))
             } else if is_shared {
-                Some(Badge::new("共享设备", Tone::Neutral))
+                Some(Badge::new("共享设备", Tone::Warning))
             } else {
-                None
+                Some(Badge::new("本人设备", Tone::Accent))
             };
             tiles.push(Tile {
                 kind: DeviceKind::guess(&d.os),
                 title: d.name.clone(),
                 detail: if addr.is_empty() {
-                    d.os.clone()
+                    format!("{} · {}", d.os, short_fp_display(&d.fingerprint))
                 } else {
                     format!("{} · {addr}", d.os)
                 },
-                online: if this { None } else { online },
+                online: if this { Some(true) } else { online },
                 badge,
+                chips,
                 action,
+                secondary_actions,
                 highlight: this,
             });
         }
-        let mut view = view.tiles(tiles);
+
+        if tiles.is_empty() && self.device_filter == DeviceFilter::Shared {
+            view = view.empty(
+                "暂无跨账号共享设备",
+                "在「设置 → 账号与协作」添加任意私有 Git 共享仓库（如 alice/rustflows-team），协作者设备将自动出现在这里。",
+                None,
+            );
+        } else {
+            view = view.tiles(tiles);
+        }
+
         let account = self.personal.as_ref().map(|p| p.view());
         match account {
             Some(a) if a.enabled && a.accounts.is_empty() && a.synced => {
-                view = view.text(
-                    "在这台电脑上用 git 或 gh 登录 GitHub / Gitee 后，同一账号的设备会自动出现在这里，可以直接控制。",
+                view = view.notice(
+                    Tone::Neutral,
+                    "登录 Git 账号即可免服务器跨公网互联",
+                    "在本机用 git / gh 登录 GitHub / Gitee / GitLab，或前往「设置 → 账号与协作」粘贴令牌；同账号设备自动发现，加入共享仓库即可跨账号互联。",
+                    None,
+                    vec![],
                 );
             }
             Some(a) if a.enabled && a.accounts.is_empty() => {
@@ -408,52 +681,183 @@ impl KvmPlugin {
         view
     }
 
-    /// 账号之外的设备：输入 IP 连接。
-    fn other_device(&self, view: View) -> View {
-        let port = match self.agent.listening().map(|a| a.port()) {
-            Some(p) if p != DEFAULT_PORT => format!("（本机端口 {p}）"),
-            _ => String::new(),
-        };
-        view.section("连接其他设备")
-            .field_button(
-                ADDR,
-                "",
-                self.addr.clone(),
-                "对方的 IP，例如 192.168.1.20",
-                "连接",
-                CONNECT,
-            )
-            .text(format!(
-                "第一次连接时两边会显示同一个验证码，之后自动识别这台设备。{port}"
-            ))
-    }
+    /// 分类设置页：拆分为「常规与共享」「账号与协作」「跨网中继」三组，供宿主顶部标签栏展示。
+    pub(crate) fn settings_sections_view(&self) -> Vec<(String, View)> {
+        let mut sections = Vec::new();
 
-    /// 设置页中的一节。
-    pub(crate) fn settings_section(&self) -> (String, View) {
+        // 1. 常规与共享（与远程桌面的「常规与共享」自动合并）
         let sharing = self.agent.listening().is_some();
-        let mut view = View::new();
+        let prefs = rf_session::Prefs::load(&rf_session::prefs_path(&self.data_dir));
+        let mut general = View::new();
         if can_share() {
-            view = view.toggle(
+            general = general.toggle(
                 "允许其他设备用键鼠控制这台电脑",
                 "你的设备直接连接；其他设备需要你在这里同意",
                 sharing,
                 TOGGLE_SHARE,
             );
         }
-        let prefs = rf_session::Prefs::load(&rf_session::prefs_path(&self.data_dir));
-        view = view
-            .toggle(
-                "在 Mac 与 Windows、Linux 之间互换 ⌘ 和 Ctrl",
-                "控制另一种系统时，按 ⌘C 就是对方的 Ctrl+C，反之亦然",
-                prefs.swap_shortcut_keys,
-                TOGGLE_SWAP,
-            )
-            .section("跨网中继（可选）")
+        general = general.toggle(
+            "在 Mac 与 Windows、Linux 之间互换 ⌘ 和 Ctrl",
+            "控制另一种系统时，按 ⌘C 就是对方的 Ctrl+C，反之亦然",
+            prefs.swap_shortcut_keys,
+            TOGGLE_SWAP,
+        );
+        sections.push(("常规与共享".to_owned(), general));
+
+        // 2. 账号与协作（Git 账号 + 跨账号共享仓库）
+        if let Some(personal) = &self.personal {
+            let v = personal.view();
+            let mut account = View::new().toggle(
+                "用 Git 账号识别我的设备（GitHub / Gitee / GitLab / Gitea）",
+                "设备目录保存在私有仓库 rustflows-account 中，同时支持零服务器 STUN P2P 打洞与 Git 密文兜底",
+                v.enabled,
+                TOGGLE_ACCOUNT,
+            );
+            if v.enabled {
+                if !v.accounts.is_empty() {
+                    account = account.toggle(
+                        "我的设备可以直接控制这台电脑",
+                        "同一账号下的本人设备免验证码直连；共享仓库设备默认仍需本机同意",
+                        v.auto_accept,
+                        TOGGLE_AUTO,
+                    );
+                    let account_rows: Vec<ListRow> = v
+                        .accounts
+                        .iter()
+                        .map(|a| {
+                            let how = if a.from_git {
+                                "本机 git / CLI 登录"
+                            } else {
+                                "个人访问令牌"
+                            };
+                            let (label, forget_act) = if let Some(h) = &a.host {
+                                (format!("{} ({h})", a.provider.label()), FORGET_CUSTOM)
+                            } else {
+                                let act = match a.provider {
+                                    rf_personal::AccountProvider::GitHub => FORGET_GITHUB,
+                                    rf_personal::AccountProvider::Gitee => FORGET_GITEE,
+                                    rf_personal::AccountProvider::GitLab => FORGET_GITLAB,
+                                    rf_personal::AccountProvider::Gitea => FORGET_CUSTOM,
+                                };
+                                (a.provider.label().to_owned(), act)
+                            };
+                            ListRow {
+                                title: format!("{} · {label}", a.login),
+                                detail: how.to_owned(),
+                                badge: Some(Badge::new("已连接", Tone::Positive)),
+                                actions: vec![("退出".to_owned(), forget_act, false)],
+                            }
+                        })
+                        .collect();
+                    account = account.section("已登录账号").list_rows(account_rows);
+
+                    account = account
+                        .section("跨账号共享仓库（通过 Git 协作者权限互联）")
+                        .text(
+                            "把协作方加入同一个私有仓库（如 alice/rustflows-team）即可跨账号发现、P2P 打洞与 Git 兜底互联；移出仓库协作者即撤销访问。",
+                        )
+                        .field_button(
+                            SHARED_REPO,
+                            "添加共享仓库",
+                            self.shared_repo.clone(),
+                            "例如 alice/rustflows-team 或 gitee:alice/team",
+                            "添加",
+                            ADD_SHARED_REPO,
+                        );
+                    if !v.shared_repos.is_empty() {
+                        let repo_rows: Vec<ListRow> = v
+                            .shared_repos
+                            .iter()
+                            .take(REMOVE_SHARED_REPO.len())
+                            .enumerate()
+                            .map(|(i, sr)| {
+                                let title = if sr.account_key.is_empty() {
+                                    format!("{}/{}", sr.owner, sr.repo)
+                                } else {
+                                    format!("{}:{}/{}", sr.account_key, sr.owner, sr.repo)
+                                };
+                                ListRow {
+                                    title,
+                                    detail: "私有仓库协作者互联 · 端到端加密".to_owned(),
+                                    badge: Some(Badge::new("已加入", Tone::Accent)),
+                                    actions: vec![("移除".to_owned(), REMOVE_SHARED_REPO[i], false)],
+                                }
+                            })
+                            .collect();
+                        account = account.list_rows(repo_rows);
+                    }
+                } else if v.synced {
+                    account = account
+                        .section("粘贴令牌登录")
+                        .text(
+                            "未检测到本机的 GitHub / Gitee / GitLab CLI 登录。可粘贴个人访问令牌（仅需仓库权限），或接入自建 Gitea / Forgejo / GitLab。",
+                        )
+                        .secret_field(
+                            TOKEN,
+                            "访问令牌",
+                            self.token.clone(),
+                            "粘贴个人访问令牌（仅保存在本机）",
+                            None,
+                        )
+                        .toolbar(
+                            vec![Badge::new("公有平台", Tone::Neutral)],
+                            vec![
+                                ToolbarAction::primary("登录 GitHub", USE_GITHUB),
+                                ToolbarAction::new("登录 Gitee", USE_GITEE),
+                                ToolbarAction::new("登录 GitLab", USE_GITLAB),
+                            ],
+                        )
+                        .field(
+                            CUSTOM_GIT_URL,
+                            "自建 Git 实例地址（可选）",
+                            self.custom_git_url.clone(),
+                            "例如 https://git.example.com",
+                            None,
+                        )
+                        .toolbar(
+                            vec![Badge::new("自建实例", Tone::Neutral)],
+                            vec![
+                                ToolbarAction::new("接入 Gitea / Forgejo", USE_CUSTOM_GITEA),
+                                ToolbarAction::new("接入自建 GitLab", USE_CUSTOM_GITLAB),
+                            ],
+                        );
+                } else {
+                    account = account.text("正在检测本机 Git 凭据…");
+                }
+                if let Some(e) = &v.error {
+                    account = account.notice(
+                        Tone::Negative,
+                        "同步设备列表失败",
+                        e.clone(),
+                        None,
+                        vec![],
+                    );
+                }
+            }
+            sections.push(("账号与协作".to_owned(), account));
+        }
+
+        // 3. 跨网中继（可选）
+        let mut relay = View::new();
+        if self.agent.relay_connected() {
+            relay = relay.summary(
+                Badge::new("中继已就绪", Tone::Positive),
+                "局域网 / IPv6 与 P2P 打洞不可用时自动走端到端加密中继",
+            );
+        } else {
+            relay = relay.summary(
+                Badge::new("零服务器模式", Tone::Accent),
+                "留空即可自动走 局域网/IPv6 直连 → STUN UDP P2P 打洞 → Git Issue 密文通道兜底",
+            );
+        }
+        relay = relay
+            .section("自建盲中继服务器（可选）")
             .field(
                 RELAY_ADDR,
-                "中继服务器",
+                "中继服务器地址",
                 self.relay_addr.clone(),
-                "例如 relay.example.com:47800（留空则自动 P2P 打洞 / Git 兜底）",
+                "例如 relay.example.com:47800（留空则仅使用 P2P / Git 兜底）",
                 Some(SAVE_RELAY),
             )
             .secret_field(
@@ -463,103 +867,9 @@ impl KvmPlugin {
                 "与 rustflows server --token 一致，仅保存在本机",
                 Some(SAVE_RELAY),
             )
-            .button("保存中继设置", SAVE_RELAY, false);
-        if self.agent.relay_connected() {
-            view = view.summary(
-                Badge::new("中继已就绪", Tone::Positive),
-                "局域网不通时自动走端到端加密中继",
-            );
-        }
-        let Some(personal) = &self.personal else {
-            return ("键鼠共享".to_owned(), view);
-        };
-        let v = personal.view();
-        if v.enabled && !v.accounts.is_empty() {
-            view = view.toggle(
-                "我的设备可以直接控制这台电脑",
-                "不需要验证码，也不需要在这里同意",
-                v.auto_accept,
-                TOGGLE_AUTO,
-            );
-        }
-        view = view.toggle(
-            "用 Git 账号识别我的设备（GitHub / Gitee / GitLab / Gitea）",
-            "设备列表保存在账号的私有仓库 rustflows-account 中",
-            v.enabled,
-            TOGGLE_ACCOUNT,
-        );
-        if v.enabled {
-            for a in &v.accounts {
-                let how = if a.from_git {
-                    "使用这台电脑的 git 登录"
-                } else {
-                    "使用令牌"
-                };
-                let label = match &a.host {
-                    Some(h) => format!("{} ({h})", a.provider.label()),
-                    None => a.provider.label().to_owned(),
-                };
-                view = view.summary(
-                    Badge::new(label, Tone::Positive),
-                    format!("{} · {how}", a.login),
-                );
-            }
-            if v.accounts.is_empty() && v.synced {
-                view = view
-                    .text("没有检测到这台电脑上的 GitHub / Gitee / GitLab 登录。也可以直接粘贴令牌，或接入自建 Gitea / Forgejo / GitLab。")
-                    .secret_field(TOKEN, "访问令牌", self.token.clone(), "粘贴个人访问令牌（仅需仓库权限）", None)
-                    .button("用 GitHub 令牌登录", USE_GITHUB, true)
-                    .button("用 Gitee 令牌登录", USE_GITEE, false)
-                    .button("用 GitLab 令牌登录", USE_GITLAB, false)
-                    .field(
-                        CUSTOM_GIT_URL,
-                        "自建 Git 地址（可选）",
-                        self.custom_git_url.clone(),
-                        "例如 https://git.example.com",
-                        None,
-                    )
-                    .button("接入自建 Gitea / Forgejo", USE_CUSTOM_GITEA, false)
-                    .button("接入自建 GitLab", USE_CUSTOM_GITLAB, false);
-            }
-            for a in &v.accounts {
-                let (label, action) = if let Some(h) = &a.host {
-                    (format!("{} ({h})", a.provider.label()), FORGET_CUSTOM)
-                } else {
-                    let act = match a.provider {
-                        rf_personal::AccountProvider::GitHub => FORGET_GITHUB,
-                        rf_personal::AccountProvider::Gitee => FORGET_GITEE,
-                        rf_personal::AccountProvider::GitLab => FORGET_GITLAB,
-                        rf_personal::AccountProvider::Gitea => FORGET_CUSTOM,
-                    };
-                    (a.provider.label().to_owned(), act)
-                };
-                view = view.button(format!("这台电脑不再使用 {label}"), action, false);
-            }
-            if !v.accounts.is_empty() {
-                view = view
-                    .section("跨账号共享仓库（通过 Git 协作者权限互联）")
-                    .text("把协作方加入同一个私有仓库（如 alice/rustflows-team）即可跨账号发现、P2P 打洞与 Git 兜底互联；共享仓库设备默认仍需本机同意，移出协作者即撤销。")
-                    .field(
-                        SHARED_REPO,
-                        "共享仓库",
-                        self.shared_repo.clone(),
-                        "例如 alice/rustflows-team 或 gitee:alice/team",
-                        Some(ADD_SHARED_REPO),
-                    )
-                    .button("添加共享仓库", ADD_SHARED_REPO, false);
-                for (i, sr) in v.shared_repos.iter().take(REMOVE_SHARED_REPO.len()).enumerate() {
-                    let title = if sr.account_key.is_empty() {
-                        format!("{}/{}", sr.owner, sr.repo)
-                    } else {
-                        format!("{}:{}/{}", sr.account_key, sr.owner, sr.repo)
-                    };
-                    view = view.button(format!("移除共享仓库 {title}"), REMOVE_SHARED_REPO[i], false);
-                }
-            }
-            if let Some(e) = &v.error {
-                view = view.notice(Tone::Negative, "同步设备列表失败", e.clone(), None, vec![]);
-            }
-        }
-        ("设备与账号".to_owned(), view)
+            .button("保存中继设置", SAVE_RELAY, true);
+        sections.push(("跨网中继".to_owned(), relay));
+
+        sections
     }
 }

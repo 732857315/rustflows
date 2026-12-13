@@ -53,8 +53,8 @@ impl Gfx {
     fn new(event_loop: &ActiveEventLoop) -> Result<Self, UiError> {
         let attributes = Window::default_attributes()
             .with_title("RustFlows")
-            .with_inner_size(LogicalSize::new(960.0, 640.0))
-            .with_min_inner_size(LogicalSize::new(360.0, 560.0));
+            .with_inner_size(LogicalSize::new(1180.0, 760.0))
+            .with_min_inner_size(LogicalSize::new(420.0, 560.0));
         let window = Arc::new(event_loop.create_window(attributes)?);
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_with_display_handle(
             Box::new(event_loop.owned_display_handle()),
@@ -134,6 +134,7 @@ pub(crate) struct App {
     text: TextEngine,
     gfx: Option<Gfx>,
     dark: bool,
+    toast: Option<(String, Instant)>,
     scroll: f32,
     max_scroll: f32,
     cursor: Option<PhysicalPosition<f64>>,
@@ -180,6 +181,7 @@ impl App {
             text: TextEngine::new(),
             gfx: None,
             dark: false,
+            toast: None,
             scroll: 0.0,
             max_scroll: 0.0,
             cursor: None,
@@ -231,11 +233,28 @@ impl App {
             .map(|h| h.action)
     }
 
+    fn show_toast(&mut self, msg: impl Into<String>) {
+        self.toast = Some((msg.into(), Instant::now() + Duration::from_millis(2800)));
+        self.request_redraw();
+    }
+
     fn dispatch(&mut self, action: Action) {
+        if action == Action::ToggleTheme {
+            self.dark = !self.dark;
+            self.show_toast(if self.dark {
+                "已切换到深色主题"
+            } else {
+                "已切换到浅色主题"
+            });
+            return;
+        }
         if self.state.apply(action, self.host.as_mut()) {
             self.scroll = 0.0;
             self.set_focus(None);
             self.blurred = false;
+        }
+        if let Some(msg) = self.host.take_toast() {
+            self.show_toast(msg);
         }
         self.request_redraw();
     }
@@ -380,6 +399,17 @@ impl App {
         if before != after {
             self.request_redraw();
         }
+        if let Some(msg) = self.host.take_toast() {
+            self.show_toast(msg);
+        }
+        if self
+            .toast
+            .as_ref()
+            .is_some_and(|(_, exp)| Instant::now() >= *exp)
+        {
+            self.toast = None;
+            self.request_redraw();
+        }
         if let Some(wanted) = self.host.attention() {
             self.dispatch(Action::Select(wanted));
             if let Some(g) = &self.gfx {
@@ -477,7 +507,82 @@ impl App {
         // 新的按键开始：上一个按键的文字不再用于去重。
         self.last_key_text = None;
         let mods = to_modifiers(self.modifiers);
-        // Command 组合键（复制、粘贴、退出等）留给系统和应用菜单。
+        let cmd = if cfg!(target_os = "macos") {
+            mods.meta && !mods.ctrl && !mods.alt
+        } else {
+            mods.ctrl && !mods.meta && !mods.alt
+        };
+        // 页面快捷切换：Cmd+1..5（macOS）或 Ctrl+1..5（Win/Linux，非输入框与终端焦点）。
+        if cmd
+            && !matches!(self.focus, Some(Focus::Terminal(_)))
+            && let WinitKey::Character(s) = &event.logical_key
+            && let Ok(n) = s.parse::<usize>()
+            && (1..=9).contains(&n)
+            && let Some(target_page) = self.state.pages().get(n - 1).map(|p| p.id)
+        {
+            self.dispatch(Action::Select(target_page));
+            return;
+        }
+        // 剪贴板粘贴（Cmd+V / Ctrl+V in Field；Cmd+V / Ctrl+Shift+V in Terminal）与复制/清空。
+        if cmd
+            && let WinitKey::Character(s) = &event.logical_key
+        {
+            if s.eq_ignore_ascii_case("v") {
+                match self.focus {
+                    Some(Focus::Field(page, field)) => {
+                        if let Some(clip) = self.host.clipboard_read() {
+                            let clean: String =
+                                clip.chars().filter(|c| !c.is_control()).collect();
+                            if !clean.is_empty() {
+                                let mut value =
+                                    field_value(&self.last_view, field).unwrap_or_default();
+                                value.push_str(&clean);
+                                self.host.field_changed(page, field, value);
+                                self.request_redraw();
+                            }
+                        }
+                        return;
+                    }
+                    Some(Focus::Terminal(page))
+                        if cfg!(target_os = "macos") || mods.shift =>
+                    {
+                        if let Some(clip) = self.host.clipboard_read()
+                            && !clip.is_empty()
+                        {
+                            self.host.key_input(page, KeyInput::Text(clip));
+                            self.request_redraw();
+                        }
+                        return;
+                    }
+                    _ => {}
+                }
+            } else if s.eq_ignore_ascii_case("c")
+                && let Some(Focus::Field(_, field)) = self.focus
+            {
+                if let Some((val, secret)) = field_value_and_secret(&self.last_view, field)
+                    && !secret
+                    && !val.is_empty()
+                    && self.host.clipboard_write(&val)
+                {
+                    self.show_toast("已复制到剪贴板");
+                }
+                return;
+            }
+        }
+        // 清空输入框：Cmd+Backspace（macOS）或 Ctrl+U（通用）。
+        if let Some(Focus::Field(page, field)) = self.focus {
+            let clear = (cfg!(target_os = "macos")
+                && mods.meta
+                && matches!(&event.logical_key, WinitKey::Named(NamedKey::Backspace)))
+                || (mods.ctrl
+                    && matches!(&event.logical_key, WinitKey::Character(s) if s.eq_ignore_ascii_case("u")));
+            if clear {
+                self.host.field_changed(page, field, String::new());
+                self.request_redraw();
+                return;
+            }
+        }
+        // 其他 Command 组合键留给系统和应用菜单。
         if mods.meta {
             return;
         }
@@ -560,6 +665,8 @@ impl App {
             current,
             view: &page_view,
             theme: Theme::pick(self.dark),
+            dark: self.dark,
+            toast: self.toast.as_ref().map(|(m, _)| m.as_str()),
             width: g.config.width as f32,
             height: g.config.height as f32,
             scale: g.window.scale_factor() as f32 * self.zoom,
@@ -869,6 +976,25 @@ impl ApplicationHandler<Wake> for App {
                     },
                 );
             }
+            WindowEvent::MouseWheel { delta, .. }
+                if let Some(Focus::Terminal(page)) = self.cursor.and_then(|p| self.focus_at(p)) =>
+            {
+                let lines = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => (y * 3.0).round() as i32,
+                    MouseScrollDelta::PixelDelta(p) => {
+                        let step = (p.y / f64::from((24.0 * self.scale()).max(1.0))).round() as i32;
+                        if step == 0 && p.y.abs() > 2.0 {
+                            if p.y > 0.0 { 1 } else { -1 }
+                        } else {
+                            step
+                        }
+                    }
+                };
+                if lines != 0 {
+                    self.host.terminal_scroll(page, lines);
+                    self.request_redraw();
+                }
+            }
             WindowEvent::MouseWheel { delta, .. } => {
                 let dy = match delta {
                     MouseScrollDelta::LineDelta(_, y) => -y * WHEEL_LINE * self.scale(),
@@ -977,8 +1103,14 @@ fn focus_targets(page: PageId, view: &View) -> Vec<Focus> {
 }
 
 fn field_value(view: &View, field: rf_ui_core::FieldId) -> Option<String> {
+    field_value_and_secret(view, field).map(|(v, _)| v)
+}
+
+fn field_value_and_secret(view: &View, field: rf_ui_core::FieldId) -> Option<(String, bool)> {
     view.blocks.iter().find_map(|b| match b {
-        Block::Field { id, value, .. } if *id == field => Some(value.clone()),
+        Block::Field {
+            id, value, secret, ..
+        } if *id == field => Some((value.clone(), *secret)),
         _ => None,
     })
 }

@@ -146,6 +146,8 @@ pub fn snapshot_png(host: &mut dyn UiHost, opts: &SnapshotOptions) -> Result<Sna
             current: state.current(),
             view: &page_view,
             theme,
+            dark: opts.dark,
+            toast: None,
             width: width as f32,
             height: height as f32,
             scale: opts.scale,

@@ -5,8 +5,9 @@
 //! - 画面失去焦点或断开时释放所有按住的键和按钮（rf-core 会话账本另有兜底）。
 
 use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rf_codec::tiles::TileDecoder;
 use rf_core::{ControllerOutput, ControllerSession};
@@ -17,7 +18,9 @@ use rf_plugin::{VideoInput, VideoSurface};
 use rf_proto::msg::{CloseReason, control_message::Body as Control};
 use rf_proto::{Capability, CapabilitySet};
 use rf_session::{
-    ClipboardSync, Outbox, PeerKeys, Screen, close_text, is_clipboard_message, is_file_ack, wire,
+    ClipboardSync, FileBrowserMsg, FileReceiver, Outbox, PeerKeys, RemoteDirListing, Screen,
+    close_text, decode_file_browser, encode_download_req, encode_list_req, is_clipboard_message,
+    is_file_ack, is_file_browser_message, wire,
 };
 
 use crate::stream::{
@@ -55,11 +58,31 @@ pub(crate) struct Viewer {
     clipboard: Option<ClipboardSync>,
     /// 发给对方的文件。
     pub(crate) outbox: Outbox,
+    /// 从对方下载的文件接收器。
+    pub(crate) downloads: FileReceiver,
+    /// 最近下载完成的文件路径。
+    pub(crate) downloaded: Vec<PathBuf>,
+    /// 实时帧率统计。
+    pub(crate) fps: u32,
+    fps_window_start: Instant,
+    fps_window_frames: u64,
+    /// 本地只读锁（勾选后暂停一切远端键鼠发送，防误触）。
+    pub(crate) read_only: bool,
+    /// 缩放模式：`true` 适应窗口，`false` 1:1 原始像素比例。
+    pub(crate) fit: bool,
+    /// 远端文件浏览器是否展开及当前列举结果。
+    pub(crate) files_open: bool,
+    pub(crate) remote_dir: Option<RemoteDirListing>,
 }
 
 impl Viewer {
     /// `swap_keys`：控制另一种系统时互换 Ctrl 与 Command（本机偏好）。
-    pub(crate) fn new(link: Arc<Link>, h264: Option<DecoderFactory>, swap_keys: bool) -> Self {
+    pub(crate) fn new(
+        link: Arc<Link>,
+        h264: Option<DecoderFactory>,
+        swap_keys: bool,
+        downloads_dir: PathBuf,
+    ) -> Self {
         let session = ControllerSession::new(
             rf_session::controller_config_for(
                 link.path_kind(),
@@ -68,14 +91,16 @@ impl Viewer {
                     .with(Capability::Input)
                     .with(Capability::ClipboardIn)
                     .with(Capability::ClipboardOut)
-                    .with(Capability::FileIn),
+                    .with(Capability::FileIn)
+                    .with(Capability::FileOut),
             ),
             0,
         );
+        let now = Instant::now();
         let mut v = Self {
             link,
             session,
-            start: Instant::now(),
+            start: now,
             decoder: TileDecoder::new(),
             h264_factory: h264,
             h264: None,
@@ -96,6 +121,15 @@ impl Viewer {
             frames: 0,
             clipboard: None,
             outbox: Outbox::default(),
+            downloads: FileReceiver::new(downloads_dir),
+            downloaded: Vec::new(),
+            fps: 0,
+            fps_window_start: now,
+            fps_window_frames: 0,
+            read_only: false,
+            fit: true,
+            files_open: false,
+            remote_dir: None,
         };
         v.pump();
         v
@@ -190,6 +224,23 @@ impl Viewer {
                 payload,
             } if is_file_ack(&payload) => {
                 self.outbox.on_ack(&payload);
+            }
+            LinkEvent::Frame {
+                kind: ChannelKind::Data,
+                payload,
+            } if is_file_browser_message(&payload) => {
+                if let Some(FileBrowserMsg::ListResp(listing)) = decode_file_browser(&payload) {
+                    self.remote_dir = Some(listing);
+                }
+            }
+            LinkEvent::Frame {
+                kind: ChannelKind::File,
+                payload,
+            } => {
+                if let Some(ack) = self.downloads.on_message(&payload) {
+                    let _ = self.link.send(ChannelKind::Data, ack);
+                }
+                self.downloaded.append(&mut self.downloads.saved);
             }
             LinkEvent::Frame {
                 kind: ChannelKind::Data,
@@ -304,6 +355,13 @@ impl Viewer {
         if !self.active {
             return;
         }
+        let elapsed = self.fps_window_start.elapsed();
+        if elapsed >= Duration::from_secs(1) {
+            let delta = self.frames.saturating_sub(self.fps_window_frames);
+            self.fps = ((delta as f64) / elapsed.as_secs_f64()).round() as u32;
+            self.fps_window_frames = self.frames;
+            self.fps_window_start = Instant::now();
+        }
         let clip = self.granted.contains(Capability::ClipboardIn)
             || self.granted.contains(Capability::ClipboardOut);
         if clip && self.clipboard.is_none() {
@@ -320,6 +378,114 @@ impl Viewer {
     /// 对方是否允许接收文件。
     pub(crate) fn can_send_files(&self) -> bool {
         self.active && self.granted.contains(Capability::FileIn)
+    }
+
+    /// 对方是否允许浏览和下载远端文件。
+    pub(crate) fn can_browse_files(&self) -> bool {
+        self.active && self.granted.contains(Capability::FileOut)
+    }
+
+    /// 请求列举远端目录（空串表示对方主目录）。
+    pub(crate) fn request_dir(&mut self, path: &str) {
+        if self.can_browse_files() {
+            let _ = self.link.send(ChannelKind::Data, encode_list_req(path));
+        }
+    }
+
+    /// 请求下载远端单个文件到本机下载目录。
+    pub(crate) fn request_download(&mut self, full_path: &str) -> bool {
+        if !self.can_browse_files() {
+            return false;
+        }
+        self.link
+            .send(ChannelKind::Data, encode_download_req(full_path))
+            .is_ok()
+    }
+
+    /// 切换本地只读锁；切入只读时立刻释放所有按住的按键与鼠标按钮。
+    pub(crate) fn toggle_read_only(&mut self) {
+        self.read_only = !self.read_only;
+        if self.read_only {
+            self.release_all();
+        }
+    }
+
+    /// 向远端发送 `Ctrl+Alt+Delete` 组合键。
+    pub(crate) fn send_ctrl_alt_del(&mut self) {
+        if !self.active || self.read_only || !self.granted.contains(Capability::Input) {
+            return;
+        }
+        // USB HID: LeftCtrl = 0xE0, LeftAlt = 0xE2, Delete Forward = 0x4C.
+        let Ok(del) = HidUsage::new(0x4C) else {
+            return;
+        };
+        let seq = [HidUsage::LEFT_CTRL, HidUsage::LEFT_ALT, del];
+        for usage in seq {
+            self.send(InputEvent::Key {
+                usage,
+                pressed: true,
+            });
+        }
+        for usage in seq.into_iter().rev() {
+            self.send(InputEvent::Key {
+                usage,
+                pressed: false,
+            });
+        }
+    }
+
+    /// 向远端发送快捷锁屏组合键（Meta/Win + L）。
+    pub(crate) fn send_lock_screen(&mut self) {
+        if !self.active || self.read_only || !self.granted.contains(Capability::Input) {
+            return;
+        }
+        // USB HID: Left GUI/Meta = 0xE3, 'L' = 0x0F.
+        let (Ok(meta), Ok(key_l)) = (HidUsage::new(0xE3), HidUsage::new(0x0F)) else {
+            return;
+        };
+        let seq = [meta, key_l];
+        for usage in seq {
+            self.send(InputEvent::Key {
+                usage,
+                pressed: true,
+            });
+        }
+        for usage in seq.into_iter().rev() {
+            self.send(InputEvent::Key {
+                usage,
+                pressed: false,
+            });
+        }
+    }
+
+    /// 把当前远端画面保存为 PNG 截图到指定目录。
+    pub(crate) fn save_screenshot(&self, dir: &Path) -> Result<PathBuf, String> {
+        let (w, h, bgra) = {
+            let b = self.surface.lock();
+            if b.width == 0 || b.height == 0 || b.pixels.len() < (b.width * b.height * 4) as usize {
+                return Err("当前尚未收到远端画面".to_owned());
+            }
+            (b.width, b.height, b.pixels.clone())
+        };
+        std::fs::create_dir_all(dir).map_err(|e| format!("无法创建目录：{e}"))?;
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let path = dir.join(format!("rustflows-shot-{ts}.png"));
+        let mut rgba = vec![0u8; (w * h * 4) as usize];
+        for (src, dst) in bgra.chunks_exact(4).zip(rgba.chunks_exact_mut(4)) {
+            dst[0] = src[2];
+            dst[1] = src[1];
+            dst[2] = src[0];
+            dst[3] = 255;
+        }
+        let file = std::fs::File::create(&path).map_err(|e| format!("无法创建截图文件：{e}"))?;
+        let mut enc = png::Encoder::new(std::io::BufWriter::new(file), w, h);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        let mut writer = enc.write_header().map_err(|e| e.to_string())?;
+        writer.write_image_data(&rgba).map_err(|e| e.to_string())?;
+        Ok(path)
     }
 
     /// 把文件发给对方。
@@ -341,7 +507,7 @@ impl Viewer {
     }
 
     fn send(&mut self, event: InputEvent) {
-        if self.active && self.granted.contains(Capability::Input) {
+        if self.active && !self.read_only && self.granted.contains(Capability::Input) {
             let now = self.now();
             let event = self.keys_for_peer.map(event);
             let _ = self.session.send_input(now, event);

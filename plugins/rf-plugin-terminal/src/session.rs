@@ -31,6 +31,8 @@ pub(crate) struct Session {
     output: Receiver<Vec<u8>>,
     pub(crate) term: Terminal,
     pub(crate) state: State,
+    /// 向上回看的历史行数（0 表示紧跟实时底部）。
+    pub(crate) scroll_offset: usize,
 }
 
 impl std::fmt::Debug for Session {
@@ -112,6 +114,7 @@ impl Session {
             output: rx,
             term: Terminal::new(size),
             state: State::Running,
+            scroll_offset: 0,
         })
     }
 
@@ -148,12 +151,33 @@ impl Session {
         }
     }
 
-    /// 写入键盘输入。
+    /// 写入键盘输入（自动回到底部最新输出）。
     pub(crate) fn write(&mut self, bytes: &[u8]) {
         if self.state == State::Running && !bytes.is_empty() {
+            self.scroll_offset = 0;
             let _ = self.writer.write_all(bytes);
             let _ = self.writer.flush();
         }
+    }
+
+    /// 滚动回看历史（正值向上看更早内容，负值向下）。
+    pub(crate) fn scroll_by(&mut self, delta_lines: i32) {
+        let max = self.term.scrollback_len();
+        if delta_lines > 0 {
+            self.scroll_offset = self
+                .scroll_offset
+                .saturating_add(delta_lines as usize)
+                .min(max);
+        } else {
+            self.scroll_offset = self
+                .scroll_offset
+                .saturating_sub(delta_lines.unsigned_abs() as usize);
+        }
+    }
+
+    /// 回到终端实时底部。
+    pub(crate) fn scroll_to_bottom(&mut self) {
+        self.scroll_offset = 0;
     }
 
     /// 调整伪终端与终端模型的尺寸。

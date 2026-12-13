@@ -94,6 +94,7 @@ pub fn host() -> Result<Host, HostError> {
         .into_iter()
         .map(|(label, value)| (label.to_owned(), value))
         .collect();
+    let bus = rf_plugin::AppBus::new();
     #[allow(unused_mut)]
     let mut builder = Host::builder(
         "RustFlows",
@@ -101,7 +102,8 @@ pub fn host() -> Result<Host, HostError> {
         Os::current(),
     )
     .info(info)
-    .reserved_commands(RESERVED_COMMANDS);
+    .reserved_commands(RESERVED_COMMANDS)
+    .bus(bus.clone());
     // 本人设备目录：键鼠共享、远程桌面与 SSH 终端共用（支持同账号与跨账号共享仓库互联）。
     #[cfg(any(
         feature = "plugin-kvm",
@@ -119,22 +121,28 @@ pub fn host() -> Result<Host, HostError> {
     };
     #[cfg(feature = "plugin-desktop")]
     {
-        builder = builder.plugin(rf_plugin_desktop::plugin(
+        builder = builder.plugin(rf_plugin_desktop::plugin_with_bus(
             data_dir(),
             Some(personal.clone()),
+            bus.clone(),
         ));
     }
     #[cfg(feature = "plugin-kvm")]
     {
-        builder = builder.plugin(rf_plugin_kvm::plugin(data_dir(), Some(personal.clone())));
+        builder = builder.plugin(rf_plugin_kvm::plugin_with_bus(
+            data_dir(),
+            Some(personal.clone()),
+            bus.clone(),
+        ));
     }
     #[cfg(feature = "plugin-terminal")]
     {
         #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
         {
-            builder = builder.plugin(rf_plugin_terminal::plugin_with_personal(
+            builder = builder.plugin(rf_plugin_terminal::plugin_with_context(
                 Some(data_dir()),
                 Some(personal.clone()),
+                bus.clone(),
             ));
         }
         #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]

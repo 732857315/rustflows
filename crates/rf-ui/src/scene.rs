@@ -6,8 +6,9 @@
 //! [`WIDE_BREAKPOINT`] 时用左侧导航，否则（手机竖屏等）用底部标签栏。
 
 use rf_ui_core::{
-    Action, ActionId, ArrangeView, Badge, Block, DeviceKind, FieldId, Item, PageIcon, PageId,
-    PageSpec, TerminalView, Tile, Tone, VideoGridTile, VideoSurface, VideoView, View,
+    Action, ActionId, ArrangeView, Badge, Block, DeviceKind, FieldId, Item, ListRow, MetricCard,
+    PageIcon, PageId, PageSpec, TabItem, TerminalView, Tile, Tone, ToolbarAction, ToolbarTone,
+    VideoGridTile, VideoSurface, VideoView, View,
 };
 
 use crate::text::{Laid, Style, TextEngine};
@@ -176,6 +177,8 @@ pub(crate) struct Frame<'a> {
     pub(crate) current: Option<&'a PageSpec>,
     pub(crate) view: &'a View,
     pub(crate) theme: Theme,
+    pub(crate) dark: bool,
+    pub(crate) toast: Option<&'a str>,
     pub(crate) width: f32,
     pub(crate) height: f32,
     pub(crate) scale: f32,
@@ -343,10 +346,10 @@ pub(crate) fn build(f: &Frame<'_>, text: &mut TextEngine) -> Scene {
         content_bottom: 0.0,
     };
 
-    // 内容先按滚动 0 排版，算出总高度后再整体平移。内容列在宽屏上居中、限制最大宽度。
-    let pad_x = if wide { 40.0 * s } else { 16.0 * s };
-    let pad_y = if wide { 36.0 * s } else { 16.0 * s };
-    let col_w = (content.w - 2.0 * pad_x).min(880.0 * s).max(0.0);
+    // 内容先按滚动 0 排版，算出总高度后再整体平移。内容列在宽屏上舒展铺开并适度居中。
+    let pad_x = if wide { 32.0 * s } else { 16.0 * s };
+    let pad_y = if wide { 26.0 * s } else { 16.0 * s };
+    let col_w = (content.w - 2.0 * pad_x).min(1160.0 * s).max(0.0);
     let col_x = content.x + ((content.w - col_w) / 2.0).max(pad_x.min(content.w / 2.0));
     let start = (b.quads.len(), b.texts.len(), b.hits.len());
     let y0 = content.y + pad_y;
@@ -371,6 +374,21 @@ pub(crate) fn build(f: &Frame<'_>, text: &mut TextEngine) -> Scene {
         rect.y -= scroll;
     }
 
+    // 滚动条指示器（仅在可滚动时绘制）。
+    if max_scroll > 1.0 && total > 1.0 && content.h > 40.0 * s {
+        let track_pad = 6.0 * s;
+        let track_h = (content.h - 2.0 * track_pad).max(16.0 * s);
+        let thumb_h = ((content.h / total) * track_h).clamp(28.0 * s, track_h);
+        let ratio = scroll / max_scroll;
+        let thumb_y = content.y + track_pad + ratio * (track_h - thumb_h);
+        let thumb_w = 5.0 * s;
+        b.rect(
+            Rect::new(content.right() - thumb_w - 4.0 * s, thumb_y, thumb_w, thumb_h),
+            th.scrollbar,
+            thumb_w / 2.0,
+        );
+    }
+
     // 外框：侧栏或顶栏与标签栏，画在内容之后，不受滚动影响。
     b.clip = full;
     if wide {
@@ -384,6 +402,22 @@ pub(crate) fn build(f: &Frame<'_>, text: &mut TextEngine) -> Scene {
             b.place(laid, (w - lw) / 2.0, (top_h - lh) / 2.0, th.text);
         }
         tab_bar(&mut b, f, Rect::new(0.0, h - tab_h, w, tab_h), px);
+    }
+
+    // 右下角浮动提示（Toast）。
+    if let Some(msg) = f.toast {
+        let laid = b.layout(msg, Style::Strong, Some((w - 80.0 * s).max(120.0 * s)), false);
+        let (tw, tht) = (laid.width, laid.height);
+        let pad_hx = 16.0 * s;
+        let pad_hy = 10.0 * s;
+        let box_w = tw + 2.0 * pad_hx;
+        let box_h = tht + 2.0 * pad_hy;
+        let bx = (w - box_w - 24.0 * s).max(12.0 * s);
+        let by = (h - tab_h - box_h - 22.0 * s).max(12.0 * s);
+        let r = Rect::new(bx, by, box_w, box_h);
+        b.rect(Rect::new(r.x, r.y + 3.0 * s, r.w, r.h), th.shadow, 12.0 * s);
+        outline(&mut b, r, 12.0 * s, px, th.accent, th.elevated);
+        b.place(laid, bx + pad_hx, by + pad_hy, th.text);
     }
 
     let mut hits = Vec::new();
@@ -471,12 +505,19 @@ fn sidebar(b: &mut Builder<'_>, f: &Frame<'_>, nav_w: f32, h: f32, px: f32) {
         if bg != th.sidebar {
             b.rect(item, bg, 10.0 * s);
         }
+        if selected {
+            b.rect(
+                Rect::new(item.x + 2.0 * s, item.y + 9.0 * s, 3.0 * s, item.h - 18.0 * s),
+                th.accent,
+                1.5 * s,
+            );
+        }
         let color = if selected { th.accent } else { th.muted };
         let isz = 18.0 * s;
         icon(
             b,
             page.icon,
-            item.x + 12.0 * s,
+            item.x + 14.0 * s,
             item.y + (item.h - isz) / 2.0,
             isz,
             color,
@@ -485,14 +526,39 @@ fn sidebar(b: &mut Builder<'_>, f: &Frame<'_>, nav_w: f32, h: f32, px: f32) {
         let laid = b.layout(&page.title, Style::Strong, None, false);
         let lh = laid.height;
         let tc = if selected { th.accent } else { th.text };
-        b.place(laid, item.x + 42.0 * s, item.y + (item.h - lh) / 2.0, tc);
+        b.place(laid, item.x + 44.0 * s, item.y + (item.h - lh) / 2.0, tc);
         b.hit(item, action);
         y += 44.0 * s;
     }
 
+    // 底部：明暗主题切换按钮 + 版本信息。
     let ver = b.layout(f.version, Style::Caption, Some(nav_w - 40.0 * s), false);
     let vh = ver.height;
-    b.place(ver, 20.0 * s, h - 20.0 * s - vh, th.muted);
+    let ver_y = h - 18.0 * s - vh;
+    b.place(ver, 20.0 * s, ver_y, th.muted);
+
+    let theme_btn = Rect::new(14.0 * s, ver_y - 44.0 * s, nav_w - 28.0 * s, 32.0 * s);
+    let theme_hover = f.hover == Some(Action::ToggleTheme);
+    let theme_bg = if theme_hover {
+        th.hover
+    } else {
+        th.neutral_soft
+    };
+    outline(b, theme_btn, 8.0 * s, px, th.border, theme_bg);
+    let theme_label = if f.dark {
+        "切换浅色主题"
+    } else {
+        "切换深色主题"
+    };
+    let tl = b.layout(theme_label, Style::Small, None, false);
+    let (tlw, tlh) = (tl.width, tl.height);
+    b.place(
+        tl,
+        theme_btn.x + (theme_btn.w - tlw) / 2.0,
+        theme_btn.y + (theme_btn.h - tlh) / 2.0,
+        th.text,
+    );
+    b.hit(theme_btn, Action::ToggleTheme);
 }
 
 /// 窄屏底部标签栏：图标加文字。
@@ -708,6 +774,7 @@ fn device_glyph(b: &mut Builder<'_>, kind: DeviceKind, x: f32, y: f32, color: Rg
 fn tone_colors(th: &Theme, tone: Tone) -> (Rgba, Rgba) {
     match tone {
         Tone::Positive => (th.success, th.success_soft),
+        Tone::Warning => (th.warning, th.warning_soft),
         Tone::Negative => (th.danger, th.danger_soft),
         Tone::Neutral => (th.muted, th.neutral_soft),
         Tone::Accent => (th.accent, th.accent_soft),
@@ -816,7 +883,7 @@ fn button_row(
     cy + bh - y
 }
 
-/// 设备卡片网格。返回高度。
+/// 设备卡片网格（支持内联能力标签与多个操作按钮）。返回高度。
 fn tiles(
     b: &mut Builder<'_>,
     f: &Frame<'_>,
@@ -830,7 +897,7 @@ fn tiles(
     let th = f.theme;
     let gap = 14.0 * s;
     let pad = 18.0 * s;
-    let cols = (((w + gap) / (250.0 * s + gap)).floor() as usize).clamp(1, 3);
+    let cols = (((w + gap) / (280.0 * s + gap)).floor() as usize).clamp(1, 3);
     let tw = (w - gap * (cols - 1) as f32) / cols as f32;
     let inner = (tw - 2.0 * pad).max(40.0 * s);
     let mut cy = y;
@@ -846,12 +913,11 @@ fn tiles(
                     .height
                     + 4.0 * s
             };
-            let action_h = if t.action.is_some() {
-                16.0 * s + 34.0 * s
-            } else {
-                0.0
-            };
-            row_h = row_h.max(pad + 32.0 * s + 14.0 * s + title_h + detail_h + action_h + pad);
+            let chips_h = if t.chips.is_empty() { 0.0 } else { 26.0 * s };
+            let has_actions = t.action.is_some() || !t.secondary_actions.is_empty();
+            let action_h = if has_actions { 14.0 * s + 34.0 * s } else { 0.0 };
+            row_h =
+                row_h.max(pad + 32.0 * s + 12.0 * s + title_h + detail_h + chips_h + action_h + pad);
         }
         for (i, t) in row.iter().enumerate() {
             let tx = x + i as f32 * (tw + gap);
@@ -886,11 +952,11 @@ fn tiles(
                     d / 2.0,
                 );
             }
-            let mut ty = cy + pad + 32.0 * s + 14.0 * s;
+            let mut ty = cy + pad + 32.0 * s + 12.0 * s;
             ty += b.label(&t.title, Style::Title, tx + pad, ty, Some(inner), th.text);
             if !t.detail.is_empty() {
                 ty += 4.0 * s;
-                b.label(
+                ty += b.label(
                     &t.detail,
                     Style::Caption,
                     tx + pad,
@@ -899,15 +965,386 @@ fn tiles(
                     th.muted,
                 );
             }
+            if !t.chips.is_empty() {
+                ty += 8.0 * s;
+                let mut cx = tx + pad;
+                for chip in &t.chips {
+                    let cw = badge_width(b, chip);
+                    if cx + cw > tx + tw - pad {
+                        break;
+                    }
+                    badge(b, &th, chip, cx, ty);
+                    cx += cw + 6.0 * s;
+                }
+            }
+            // 底部操作按钮行（主操作 + 若干次操作平分或紧凑排布）。
+            let mut btns: Vec<(&str, ActionId, bool)> = Vec::new();
             if let Some((label, act)) = &t.action {
-                let br = Rect::new(tx + pad, cy + row_h - pad - 34.0 * s, inner, 34.0 * s);
-                let a = Some(Action::Invoke(page, *act));
-                button_at(b, f, label, a, online, false, br);
+                btns.push((label.as_str(), *act, online));
+            }
+            for (label, act) in &t.secondary_actions {
+                btns.push((label.as_str(), *act, false));
+            }
+            if !btns.is_empty() {
+                let bgap = 8.0 * s;
+                let n = btns.len() as f32;
+                let bw = ((inner - bgap * (n - 1.0)) / n).max(40.0 * s);
+                let by = cy + row_h - pad - 34.0 * s;
+                for (bi, (label, act, primary)) in btns.into_iter().enumerate() {
+                    let br = Rect::new(tx + pad + bi as f32 * (bw + bgap), by, bw, 34.0 * s);
+                    button_at(b, f, label, Some(Action::Invoke(page, act)), primary, false, br);
+                }
             }
         }
         cy += row_h + gap;
     }
     (cy - gap - y).max(0.0)
+}
+
+/// 分段/多会话标签栏。返回高度。
+fn tabs(
+    b: &mut Builder<'_>,
+    f: &Frame<'_>,
+    page: PageId,
+    items: &[TabItem],
+    x: f32,
+    y: f32,
+    w: f32,
+) -> f32 {
+    if items.is_empty() {
+        return 0.0;
+    }
+    let s = b.s;
+    let th = f.theme;
+    let px = s.max(1.0).round();
+    let pad = 4.0 * s;
+    let item_h = 32.0 * s;
+    let gap = 6.0 * s;
+    let bg_idx = b.rect(Rect::new(x, y, w, 0.0), th.neutral_soft, 11.0 * s);
+    let mut cx = x + pad;
+    let mut cy = y + pad;
+    for item in items {
+        let laid = b.layout(&item.label, Style::Small, None, false);
+        let (lw, lh) = (laid.width, laid.height);
+        let badge_w = item
+            .badge
+            .as_ref()
+            .map_or(0.0, |tg| badge_width(b, tg) + 6.0 * s);
+        let close_w = if item.close.is_some() { 20.0 * s } else { 0.0 };
+        let iw = (lw + 24.0 * s + badge_w + close_w).min(w - 2.0 * pad);
+        if cx > x + pad && cx + iw > x + w - pad {
+            cx = x + pad;
+            cy += item_h + gap;
+        }
+        let rect = Rect::new(cx, cy, iw, item_h);
+        let act = Action::Invoke(page, item.action);
+        let hovered = f.hover == Some(act);
+        if item.active {
+            outline(b, rect, 8.0 * s, px, th.border, th.elevated);
+        } else if hovered {
+            b.rect(rect, th.hover, 8.0 * s);
+        }
+        let tc = if item.active { th.accent } else { th.text };
+        b.place(laid, cx + 12.0 * s, cy + (item_h - lh) / 2.0, tc);
+        let mut rx = cx + 12.0 * s + lw;
+        if let Some(tg) = &item.badge {
+            rx += 6.0 * s;
+            let (_, bh) = badge(b, &th, tg, rx, cy + (item_h - (lh + 4.0 * s)) / 2.0);
+            let _ = bh;
+            rx += badge_width(b, tg);
+        }
+        if let Some(close_act) = item.close {
+            let ca = Action::Invoke(page, close_act);
+            let cr = Rect::new(cx + iw - 22.0 * s, cy + 5.0 * s, 18.0 * s, item_h - 10.0 * s);
+            if f.hover == Some(ca) {
+                b.rect(cr, th.danger_soft, 5.0 * s);
+            }
+            let x_laid = b.layout("×", Style::Small, None, false);
+            let (xw, xh) = (x_laid.width, x_laid.height);
+            b.place(
+                x_laid,
+                cr.x + (cr.w - xw) / 2.0,
+                cr.y + (cr.h - xh) / 2.0,
+                if f.hover == Some(ca) { th.danger } else { th.muted },
+            );
+            // 先注册标签主体，再注册关闭按钮（命中检测从后向前优先关闭按钮）。
+            b.hit(Rect::new(rect.x, rect.y, rect.w - 22.0 * s, rect.h), act);
+            b.hit(cr, ca);
+        } else {
+            b.hit(rect, act);
+        }
+        let _ = rx;
+        cx += iw + gap;
+    }
+    let total_h = (cy + item_h + pad) - y;
+    b.quads[bg_idx].rect.h = total_h;
+    total_h
+}
+
+/// 紧凑水平工具栏：左侧状态徽章 + 右侧操作按钮。返回高度。
+#[allow(clippy::too_many_arguments)]
+fn toolbar(
+    b: &mut Builder<'_>,
+    f: &Frame<'_>,
+    page: PageId,
+    badges: &[Badge],
+    actions: &[ToolbarAction],
+    x: f32,
+    y: f32,
+    w: f32,
+) -> f32 {
+    let s = b.s;
+    let th = f.theme;
+    let px = s.max(1.0).round();
+    let pad_x = 12.0 * s;
+    let pad_y = 8.0 * s;
+    let btn_h = 30.0 * s;
+    let gap = 8.0 * s;
+    let border_idx = b.rect(Rect::new(x, y, w, 0.0), th.border, 12.0 * s);
+    let fill_idx = b.rect(
+        Rect::new(x + px, y + px, w - 2.0 * px, 0.0),
+        th.surface,
+        12.0 * s - px,
+    );
+    let mut cx = x + pad_x;
+    let mut cy = y + pad_y;
+    for tag in badges {
+        let bw = badge_width(b, tag);
+        if cx > x + pad_x && cx + bw > x + w - pad_x {
+            cx = x + pad_x;
+            cy += btn_h + gap;
+        }
+        let (_, bh) = badge(b, &th, tag, cx, cy + (btn_h - 20.0 * s).max(0.0) / 2.0);
+        let _ = bh;
+        cx += bw + 6.0 * s;
+    }
+    if !badges.is_empty() && !actions.is_empty() {
+        cx += 6.0 * s;
+    }
+    for act in actions {
+        let laid = b.layout(&act.label, Style::Small, None, false);
+        let (lw, lh) = (laid.width, laid.height);
+        let bw = lw + 22.0 * s;
+        if cx > x + pad_x && cx + bw > x + w - pad_x {
+            cx = x + pad_x;
+            cy += btn_h + gap;
+        }
+        let rect = Rect::new(cx, cy, bw, btn_h);
+        let a = Action::Invoke(page, act.action);
+        let hovered = f.hover == Some(a);
+        let pressed = f.pressed == Some(a);
+        let (bg, fg) = match act.tone {
+            ToolbarTone::Primary => (
+                if pressed {
+                    th.accent_pressed
+                } else if hovered {
+                    th.accent_hover
+                } else {
+                    th.accent
+                },
+                th.on_accent,
+            ),
+            ToolbarTone::Danger => (
+                if hovered || pressed {
+                    th.danger
+                } else {
+                    th.danger_soft
+                },
+                if hovered || pressed {
+                    th.on_accent
+                } else {
+                    th.danger
+                },
+            ),
+            ToolbarTone::Default if act.active => (th.accent_soft, th.accent),
+            ToolbarTone::Default => (
+                if hovered || pressed {
+                    th.border
+                } else {
+                    th.neutral_soft
+                },
+                th.text,
+            ),
+        };
+        b.rect(rect, bg, 8.0 * s);
+        b.place(
+            laid,
+            rect.x + (rect.w - lw) / 2.0,
+            rect.y + (rect.h - lh) / 2.0,
+            fg,
+        );
+        b.hit(rect, a);
+        cx += bw + gap;
+    }
+    let h = (cy + btn_h + pad_y) - y;
+    b.quads[border_idx].rect.h = h;
+    b.quads[fill_idx].rect.h = (h - 2.0 * px).max(0.0);
+    h
+}
+
+/// 水平指标卡网格（工作台概览）。返回高度。
+fn metrics(
+    b: &mut Builder<'_>,
+    f: &Frame<'_>,
+    page: PageId,
+    cards: &[MetricCard],
+    x: f32,
+    y: f32,
+    w: f32,
+) -> f32 {
+    if cards.is_empty() {
+        return 0.0;
+    }
+    let s = b.s;
+    let th = f.theme;
+    let px = s.max(1.0).round();
+    let gap = 12.0 * s;
+    let cols = (((w + gap) / (190.0 * s + gap)).floor() as usize)
+        .clamp(1, cards.len().min(4));
+    let cw = (w - gap * (cols - 1) as f32) / cols as f32;
+    let pad = 14.0 * s;
+    let inner = (cw - 2.0 * pad - 6.0 * s).max(40.0 * s);
+    let mut cy = y;
+    for row in cards.chunks(cols) {
+        let mut row_h: f32 = 0.0;
+        for c in row {
+            let lh = b.layout(&c.label, Style::Small, Some(inner), false).height;
+            let vh = b.layout(&c.value, Style::Title, Some(inner), false).height;
+            let dh = if c.detail.is_empty() {
+                0.0
+            } else {
+                b.layout(&c.detail, Style::Caption, Some(inner), false).height + 3.0 * s
+            };
+            row_h = row_h.max(pad + lh + 6.0 * s + vh + dh + pad);
+        }
+        for (i, c) in row.iter().enumerate() {
+            let cx = x + i as f32 * (cw + gap);
+            let rect = Rect::new(cx, cy, cw, row_h);
+            let act = c.action.map(|a| Action::Invoke(page, a));
+            let hovered = act.is_some() && f.hover == act;
+            let (fg, _) = tone_colors(&th, c.tone);
+            b.rect(Rect::new(rect.x, rect.y + 2.0 * s, rect.w, rect.h), th.shadow, 12.0 * s);
+            outline(
+                b,
+                rect,
+                12.0 * s,
+                px,
+                if hovered { th.accent } else { th.border },
+                if hovered { th.hover } else { th.surface },
+            );
+            b.rect(
+                Rect::new(cx + 1.0 * s, cy + 12.0 * s, 3.0 * s, (row_h - 24.0 * s).max(8.0 * s)),
+                fg,
+                1.5 * s,
+            );
+            let tx = cx + pad + 4.0 * s;
+            let mut ty = cy + pad;
+            ty += b.label(&c.label, Style::Small, tx, ty, Some(inner), th.muted) + 6.0 * s;
+            ty += b.label(&c.value, Style::Title, tx, ty, Some(inner), th.text);
+            if !c.detail.is_empty() {
+                ty += 3.0 * s;
+                b.label(&c.detail, Style::Caption, tx, ty, Some(inner), th.muted);
+            }
+            if let Some(a) = act {
+                b.hit(rect, a);
+            }
+        }
+        cy += row_h + gap;
+    }
+    (cy - gap - y).max(0.0)
+}
+
+/// 紧凑结构化列表卡片（主机簿、SSH config、最近记录、远端文件浏览）。返回高度。
+fn list_rows(
+    b: &mut Builder<'_>,
+    f: &Frame<'_>,
+    page: PageId,
+    rows: &[ListRow],
+    x: f32,
+    y: f32,
+    w: f32,
+) -> f32 {
+    if rows.is_empty() {
+        return 0.0;
+    }
+    let s = b.s;
+    let th = f.theme;
+    let px = s.max(1.0).round();
+    let pad = 16.0 * s;
+    let btn_h = 30.0 * s;
+    let card = Card::begin(b, &th, x, y, w);
+    let mut cy = y;
+    for (i, row) in rows.iter().enumerate() {
+        if i > 0 {
+            b.line(x + pad, cy, w - 2.0 * pad, th.border);
+        }
+        let mut actions_w = 0.0f32;
+        let btn_widths: Vec<f32> = row
+            .actions
+            .iter()
+            .map(|(l, _, _)| b.layout(l, Style::Small, None, false).width + 22.0 * s)
+            .collect();
+        for (bi, bw) in btn_widths.iter().enumerate() {
+            actions_w += *bw;
+            if bi > 0 {
+                actions_w += 8.0 * s;
+            }
+        }
+        let badge_col = row
+            .badge
+            .as_ref()
+            .map_or(0.0, |tg| badge_width(b, tg) + 12.0 * s);
+        let text_w = (w - 2.0 * pad - badge_col - actions_w - 16.0 * s).max(60.0 * s);
+        let th_title = b.layout(&row.title, Style::Strong, Some(text_w), false).height;
+        let th_detail = if row.detail.is_empty() {
+            0.0
+        } else {
+            b.layout(&row.detail, Style::Caption, Some(text_w), false).height + 3.0 * s
+        };
+        let row_h = (th_title + th_detail).max(btn_h) + 22.0 * s;
+        let row_rect = Rect::new(x + px, cy + px, w - 2.0 * px, row_h - px);
+        // 第一个按钮悬停时轻微高亮整行。
+        if let Some((_, first_act, _)) = row.actions.first()
+            && f.hover == Some(Action::Invoke(page, *first_act))
+        {
+            b.rect(row_rect, th.hover, if rows.len() == 1 { 12.0 * s } else { 0.0 });
+        }
+        let mut lx = x + pad;
+        if let Some(tg) = &row.badge {
+            let bh = b.layout(&tg.text, Style::Small, None, false).height + 4.0 * s;
+            badge(b, &th, tg, lx, cy + (row_h - bh) / 2.0);
+            lx += badge_col;
+        }
+        let ty = cy + (row_h - th_title - th_detail) / 2.0;
+        b.label(&row.title, Style::Strong, lx, ty, Some(text_w), th.text);
+        if !row.detail.is_empty() {
+            b.label(
+                &row.detail,
+                Style::Caption,
+                lx,
+                ty + th_title + 3.0 * s,
+                Some(text_w),
+                th.muted,
+            );
+        }
+        let mut bx = x + w - pad - actions_w;
+        let by = cy + (row_h - btn_h) / 2.0;
+        for ((label, act, primary), bw) in row.actions.iter().zip(btn_widths) {
+            let br = Rect::new(bx, by, bw, btn_h);
+            button_at(
+                b,
+                f,
+                label,
+                Some(Action::Invoke(page, *act)),
+                *primary,
+                false,
+                br,
+            );
+            bx += bw + 8.0 * s;
+        }
+        cy += row_h;
+    }
+    card.end(b, cy)
 }
 
 /// 一组设置开关，放在同一张卡片中。返回高度。
@@ -1178,6 +1615,18 @@ fn render_view(b: &mut Builder<'_>, f: &Frame<'_>, x: f32, y: f32, w: f32, wide:
             Block::VideoGrid(tiles) => {
                 y += video_grid(b, f, page.id, tiles, x, y, w) + gap;
             }
+            Block::Tabs(items) => {
+                y += tabs(b, f, page.id, items, x, y, w) + gap;
+            }
+            Block::Toolbar { badges, actions } => {
+                y += toolbar(b, f, page.id, badges, actions, x, y, w) + gap;
+            }
+            Block::Metrics(cards) => {
+                y += metrics(b, f, page.id, cards, x, y, w) + gap;
+            }
+            Block::ListRows(rows) => {
+                y += list_rows(b, f, page.id, rows, x, y, w) + gap;
+            }
             Block::Terminal(term) => {
                 y += terminal(b, f, page.id, term, x, y, w) + gap;
             }
@@ -1249,7 +1698,11 @@ fn field(
         b.label(label, Style::Label, x, y, Some(w), th.muted) + 6.0 * s
     };
     let top = y + lh;
-    let total = w.min(560.0 * s);
+    let total = if attached.is_some() {
+        w
+    } else {
+        w.min(720.0 * s)
+    };
     let bw = attached.map_or(0.0, |(l, _)| button_width(b, l) + 8.0 * s);
     let bx = Rect::new(x, top, (total - bw).max(80.0 * s), 40.0 * s);
     if let Some((l, a)) = attached {
@@ -1321,8 +1774,13 @@ fn video(
         10.0 / 16.0
     };
     let avail_h = (b.content_bottom - y).max(240.0 * s);
-    let (mut vw, mut vh) = (w, w * aspect);
-    if vh > avail_h {
+    let (mut vw, mut vh) = if !view.fit && view.width > 0 && view.height > 0 {
+        let nat_w = (view.width as f32).min(w);
+        (nat_w, nat_w * aspect)
+    } else {
+        (w, w * aspect)
+    };
+    if view.fit && vh > avail_h {
         vh = avail_h;
         vw = vh / aspect;
     }
@@ -1790,6 +2248,8 @@ mod tests {
             current: pages.get(current),
             view,
             theme: Theme::LIGHT,
+            dark: false,
+            toast: None,
             width: w,
             height: h,
             scale: 1.0,
@@ -1834,7 +2294,7 @@ mod tests {
             .iter()
             .filter_map(|h| match h.action {
                 Action::Invoke(p, a) => Some((p, a)),
-                Action::Select(_) => None,
+                Action::Select(_) | Action::ToggleTheme => None,
             })
             .collect();
         assert_eq!(invokes, vec![(PageId("c"), RUN)]);

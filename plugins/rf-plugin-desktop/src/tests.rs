@@ -158,7 +158,10 @@ fn session(media: Media, decoder: Option<DecoderFactory>) -> (Agent, Viewer) {
     agent.start(&agent_id, None, 0);
     let port = agent.listening().unwrap().port();
     let link = rf_link::connect(&format!("127.0.0.1:{port}"), &viewer_id, None, None).unwrap();
-    (agent, Viewer::new(Arc::new(link), decoder, true))
+    (
+        agent,
+        Viewer::new(Arc::new(link), decoder, true, std::env::temp_dir()),
+    )
 }
 
 fn mock_capture() -> Capture {
@@ -436,7 +439,10 @@ fn transfer_session(dir: &std::path::Path, prefs: rf_session::Prefs) -> (Agent, 
     agent.start(&agent_id, None, 0);
     let port = agent.listening().unwrap().port();
     let link = rf_link::connect(&format!("127.0.0.1:{port}"), &viewer_id, None, None).unwrap();
-    (agent, Viewer::new(Arc::new(link), None, true))
+    (
+        agent,
+        Viewer::new(Arc::new(link), None, true, std::env::temp_dir()),
+    )
 }
 
 /// 会话中两端的剪贴板互通，拖入的文件保存到对方的接收目录。

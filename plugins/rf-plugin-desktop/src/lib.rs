@@ -14,17 +14,18 @@ use std::sync::Arc;
 use std::sync::mpsc;
 use std::time::Duration;
 
-use rf_link::{Fingerprint, Identity, LinkError, RelayService};
+use rf_link::{Fingerprint, Identity, LinkError, PathKind, RelayService};
 use rf_personal::{DeviceRecord, Personal, lan_addresses};
 use rf_platform::{FormFactor, PlatformBackend};
 use rf_plugin::{
-    ActionId, Badge, Capability, CapabilitySet, DeviceKind, FieldId, Manifest, Maturity, PageIcon,
-    PageId, PageSpec, Plugin, Tile, Tone, VideoGridTile, VideoInput, View, Waker,
+    ActionId, AppBus, Badge, Capability, CapabilitySet, DeviceKind, FieldId, ListRow, Manifest,
+    Maturity, MetricCard, PageIcon, PageId, PageSpec, Plugin, TabItem, Tile, Tone, ToolbarAction,
+    VideoGridTile, VideoInput, View, Waker,
 };
 use rf_session::{
     Agent, AgentOptions, AllowedControllers, Connecting, GitConnector, KnownPeers, Prefs,
-    RelayTarget, connect_in_background, connect_smart, format_host_port, normalize_addr,
-    prefs_path,
+    RelayTarget, connect_in_background, connect_smart, downloads_dir, format_host_port,
+    format_size, join_remote_path, normalize_addr, prefs_path,
 };
 
 use crate::stream::{DecoderFactory, Media};
@@ -55,12 +56,63 @@ const ALLOW: ActionId = ActionId("desktop-allow");
 const DENY: ActionId = ActionId("desktop-deny");
 const DROP_PEER: ActionId = ActionId("desktop-drop");
 const TOGGLE_SHARE: ActionId = ActionId("desktop-share");
+const TOGGLE_FIT: ActionId = ActionId("desktop-fit");
+const TOGGLE_READONLY: ActionId = ActionId("desktop-readonly");
+const SEND_CAD: ActionId = ActionId("desktop-send-cad");
+const SEND_LOCK: ActionId = ActionId("desktop-send-lock");
+const SCREENSHOT: ActionId = ActionId("desktop-screenshot");
+const TOGGLE_FILES: ActionId = ActionId("desktop-files");
+const FILES_HOME: ActionId = ActionId("desktop-files-home");
+const FILES_UP: ActionId = ActionId("desktop-files-up");
+const FILES_REFRESH: ActionId = ActionId("desktop-files-refresh");
+const COPY_LOCAL_IP: ActionId = ActionId("desktop-copy-ip");
+const COPY_LOCAL_FP: ActionId = ActionId("desktop-copy-fp");
 const MAX_VIEWERS: usize = 4;
 const SELECT_VIEWER: [ActionId; MAX_VIEWERS] = [
     ActionId("desktop-viewer-0"),
     ActionId("desktop-viewer-1"),
     ActionId("desktop-viewer-2"),
     ActionId("desktop-viewer-3"),
+];
+const CLOSE_VIEWER: [ActionId; MAX_VIEWERS] = [
+    ActionId("desktop-close-0"),
+    ActionId("desktop-close-1"),
+    ActionId("desktop-close-2"),
+    ActionId("desktop-close-3"),
+];
+const CONNECT_RECENT: [ActionId; 6] = [
+    ActionId("desktop-recent-0"),
+    ActionId("desktop-recent-1"),
+    ActionId("desktop-recent-2"),
+    ActionId("desktop-recent-3"),
+    ActionId("desktop-recent-4"),
+    ActionId("desktop-recent-5"),
+];
+const FILE_ENTRY: [ActionId; 24] = [
+    ActionId("desktop-file-0"),
+    ActionId("desktop-file-1"),
+    ActionId("desktop-file-2"),
+    ActionId("desktop-file-3"),
+    ActionId("desktop-file-4"),
+    ActionId("desktop-file-5"),
+    ActionId("desktop-file-6"),
+    ActionId("desktop-file-7"),
+    ActionId("desktop-file-8"),
+    ActionId("desktop-file-9"),
+    ActionId("desktop-file-10"),
+    ActionId("desktop-file-11"),
+    ActionId("desktop-file-12"),
+    ActionId("desktop-file-13"),
+    ActionId("desktop-file-14"),
+    ActionId("desktop-file-15"),
+    ActionId("desktop-file-16"),
+    ActionId("desktop-file-17"),
+    ActionId("desktop-file-18"),
+    ActionId("desktop-file-19"),
+    ActionId("desktop-file-20"),
+    ActionId("desktop-file-21"),
+    ActionId("desktop-file-22"),
+    ActionId("desktop-file-23"),
 ];
 const VIEW_DEVICE: [ActionId; 8] = [
     ActionId("desktop-device-0"),
@@ -88,20 +140,23 @@ pub(crate) const DEFAULT_PORT: u16 = 47802;
 const MAX_FIELD: usize = 256;
 const ACCOUNT_SYNC: Duration = Duration::from_secs(5 * 60);
 
-/// 远程桌面服务：必须能提供画面，键鼠视系统能力授予；剪贴板与文件按本机偏好授予。
+/// 远程桌面服务：必须能提供画面，键鼠视系统能力授予；剪贴板与双向文件按本机偏好授予。
 const AGENT: AgentOptions = AgentOptions {
     grantable: CapabilitySet::EMPTY
         .with(Capability::View)
         .with(Capability::Input)
         .with(Capability::ClipboardIn)
         .with(Capability::ClipboardOut)
-        .with(Capability::FileIn),
+        .with(Capability::FileIn)
+        .with(Capability::FileOut),
     required: Capability::View,
     thread_name: "rf-desktop-listen",
 };
 
 struct DesktopPlugin {
     data_dir: PathBuf,
+    bus: AppBus,
+    attention: bool,
     identity: Option<Arc<Identity>>,
     identity_error: Option<String>,
     waker: Option<Waker>,
@@ -111,6 +166,7 @@ struct DesktopPlugin {
     auto_share: bool,
     known: KnownPeers,
     allowed: AllowedControllers,
+    recent: Vec<String>,
     addr: String,
     connecting: Option<Connecting>,
     session_addr: Option<String>,
@@ -142,6 +198,29 @@ fn share_off_path(data_dir: &Path) -> PathBuf {
     data_dir.join("desktop").join("share-off")
 }
 
+fn recent_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("desktop").join("recent.txt")
+}
+
+fn load_recent(data_dir: &Path) -> Vec<String> {
+    std::fs::read_to_string(recent_path(data_dir))
+        .unwrap_or_default()
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .take(CONNECT_RECENT.len())
+        .map(str::to_owned)
+        .collect()
+}
+
+fn save_recent(data_dir: &Path, items: &[String]) {
+    let path = recent_path(data_dir);
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(path, items.join("\n"));
+}
+
 /// 本机平台的采集与 H.264 编解码。
 fn real_media() -> Media {
     Media {
@@ -155,11 +234,35 @@ fn real_media() -> Media {
 
 /// 创建插件。`personal` 为本人设备目录：同一账号的设备之间直接连接。
 pub fn plugin(data_dir: PathBuf, personal: Option<Personal>) -> Box<dyn Plugin> {
-    Box::new(DesktopPlugin::new(data_dir, personal, real_media()))
+    plugin_with_bus(data_dir, personal, AppBus::new())
+}
+
+/// 创建接入应用总线的远程桌面插件（支持从工作台一键启动并弹出浮动提示）。
+pub fn plugin_with_bus(
+    data_dir: PathBuf,
+    personal: Option<Personal>,
+    bus: AppBus,
+) -> Box<dyn Plugin> {
+    Box::new(DesktopPlugin::new_with_bus(
+        data_dir,
+        personal,
+        real_media(),
+        bus,
+    ))
 }
 
 impl DesktopPlugin {
+    #[cfg(test)]
     fn new(data_dir: PathBuf, personal: Option<Personal>, media: Media) -> Self {
+        Self::new_with_bus(data_dir, personal, media, AppBus::new())
+    }
+
+    fn new_with_bus(
+        data_dir: PathBuf,
+        personal: Option<Personal>,
+        media: Media,
+        bus: AppBus,
+    ) -> Self {
         let share_off = share_off_path(&data_dir).exists();
         let decoder = media.decoder.clone();
         let agent = Agent::new(AGENT)
@@ -170,10 +273,13 @@ impl DesktopPlugin {
                 rf_session::prefs_path(&data_dir),
                 rf_session::downloads_dir(&data_dir),
             );
+        let recent = load_recent(&data_dir);
         Self {
             known: KnownPeers::load(data_dir.join("devices").join("known.txt")),
             allowed: AllowedControllers::load(data_dir.join("devices").join("allowed.txt")),
             data_dir,
+            bus,
+            attention: false,
             identity: None,
             identity_error: None,
             waker: None,
@@ -181,6 +287,7 @@ impl DesktopPlugin {
             agent,
             share_off,
             auto_share: !share_off,
+            recent,
             addr: String::new(),
             connecting: None,
             session_addr: None,
@@ -300,6 +407,17 @@ impl DesktopPlugin {
         self.active_viewer = index;
     }
 
+    fn record_recent(&mut self, entry: &str) {
+        let trimmed = entry.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.recent.retain(|x| x != trimmed);
+        self.recent.insert(0, trimmed.to_owned());
+        self.recent.truncate(CONNECT_RECENT.len());
+        save_recent(&self.data_dir, &self.recent);
+    }
+
     fn connect(&mut self, reverify: bool) {
         if !self.can_add_viewer() {
             return;
@@ -307,8 +425,14 @@ impl DesktopPlugin {
         let Some(identity) = self.identity() else {
             return;
         };
-        let Some(addr) = normalize_addr(&self.addr, DEFAULT_PORT) else {
-            self.message = Some("请输入对方地址，例如 192.168.1.20".to_owned());
+        let raw = self.addr.trim().to_owned();
+        // 支持直接粘贴 64 位设备指纹发起跨网 P2P / 中继 / Git 通道连接。
+        if let Ok(fp) = Fingerprint::parse(&raw) {
+            self.connect_by_fingerprint(fp);
+            return;
+        }
+        let Some(addr) = normalize_addr(&raw, DEFAULT_PORT) else {
+            self.message = Some("请输入对方 IP 或 64 位设备指纹，例如 192.168.1.20".to_owned());
             return;
         };
         let expected = if reverify {
@@ -317,12 +441,90 @@ impl DesktopPlugin {
             self.known.get(&addr)
         };
         self.mismatch = None;
+        self.record_recent(&raw);
         match connect_in_background(
             vec![addr.clone()],
             identity,
             expected,
             self.waker.clone(),
             addr,
+        ) {
+            Ok(c) => {
+                self.connecting = Some(c);
+                self.adding_peer = false;
+                self.message = None;
+            }
+            Err(e) => self.message = Some(e.to_string()),
+        }
+    }
+
+    fn connect_by_fingerprint(&mut self, fp: Fingerprint) {
+        if !self.can_add_viewer() {
+            return;
+        }
+        if let Some(existing) = self
+            .viewers
+            .iter()
+            .position(|v| v.link().peer_fingerprint() == fp)
+        {
+            self.select_viewer(existing);
+            self.adding_peer = false;
+            return;
+        }
+        if let Some(idx) = self
+            .my_devices()
+            .iter()
+            .position(|d| Fingerprint::parse(&d.fingerprint).ok() == Some(fp))
+        {
+            self.connect_device(idx);
+            return;
+        }
+        let Some(identity) = self.identity() else {
+            return;
+        };
+        let prefs = Prefs::load(&prefs_path(&self.data_dir));
+        let relay = prefs.relay_addr().map(|addr| RelayTarget {
+            addr,
+            service: RelayService::Desktop,
+            token: prefs.relay_secret(),
+        });
+        let git_connector: Option<GitConnector> = self.personal.clone().map(|personal| {
+            Box::new(
+                move |id: Arc<Identity>,
+                      target: Fingerprint,
+                      waker: Option<Waker>,
+                      relay_opt: Option<RelayTarget>| {
+                    let relay_cb = relay_opt.map(|r| {
+                        let id2 = id.clone();
+                        let w2 = waker.clone();
+                        move || {
+                            rf_link::connect_via_relay(
+                                &r.addr,
+                                target,
+                                r.service,
+                                r.token.as_deref(),
+                                &id2,
+                                w2,
+                            )
+                        }
+                    });
+                    personal.connect_via_git("desktop", target, &id, waker, relay_cb)
+                },
+            ) as GitConnector
+        });
+        if relay.is_none() && git_connector.is_none() {
+            self.message = Some("按指纹连接需要登录 Git 账号或配置中继服务器".to_owned());
+            return;
+        }
+        self.record_recent(&rf_personal::fingerprint_hex(fp));
+        match connect_smart(
+            Vec::new(),
+            relay,
+            git_connector,
+            identity,
+            Some(fp),
+            self.waker.clone(),
+            String::new(),
         ) {
             Ok(c) => {
                 self.connecting = Some(c);
@@ -416,21 +618,31 @@ impl DesktopPlugin {
         }
     }
 
+    /// 关闭指定下标的会话。
+    fn close_viewer_at(&mut self, index: usize) {
+        if index >= self.viewers.len() {
+            return;
+        }
+        let mut v = self.viewers.remove(index);
+        v.disconnect();
+        if self.active_viewer > index {
+            self.active_viewer -= 1;
+        }
+        if self.active_viewer >= self.viewers.len() && !self.viewers.is_empty() {
+            self.active_viewer = self.viewers.len() - 1;
+        }
+        if self.viewers.len() <= 1 {
+            self.grid_mode = false;
+        }
+    }
+
     /// 断开当前活动会话（若正在发起连接则取消）。
     fn disconnect(&mut self) {
         if self.connecting.take().is_some() {
             return;
         }
-        if self.active_viewer < self.viewers.len() {
-            let mut v = self.viewers.remove(self.active_viewer);
-            v.disconnect();
-            if self.active_viewer >= self.viewers.len() && !self.viewers.is_empty() {
-                self.active_viewer = self.viewers.len() - 1;
-            }
-            if self.viewers.len() <= 1 {
-                self.grid_mode = false;
-            }
-        }
+        let active = self.active_viewer;
+        self.close_viewer_at(active);
     }
 
     /// 断开全部远端会话。
@@ -483,8 +695,12 @@ impl DesktopPlugin {
                     if let Some(prev) = self.current_viewer_mut() {
                         prev.input(VideoInput::FocusLost);
                     }
-                    self.viewers
-                        .push(Viewer::new(Arc::new(link), self.decoder.clone(), swap));
+                    self.viewers.push(Viewer::new(
+                        Arc::new(link),
+                        self.decoder.clone(),
+                        swap,
+                        downloads_dir(&self.data_dir),
+                    ));
                     self.active_viewer = self.viewers.len() - 1;
                     if self.viewers.len() > 1 {
                         self.grid_mode = true;
@@ -665,18 +881,99 @@ impl DesktopPlugin {
 
     fn connect_panel(&self, mut view: View) -> View {
         let devices = self.my_devices();
-        view = view.section("我的设备");
+        let local_ip = lan_addresses()
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| "无局域网 IP".to_owned());
+        let short_id = self
+            .identity
+            .as_ref()
+            .map(|id| {
+                let hex = rf_personal::fingerprint_hex(id.fingerprint());
+                format!("{}-{}", &hex[..4], &hex[4..8]).to_uppercase()
+            })
+            .unwrap_or_else(|| "—".to_owned());
+        let sharing = self.agent.listening().is_some();
+        if self.viewers.is_empty() {
+            view = view.metrics(vec![
+                MetricCard {
+                    label: "本机桌面共享".to_owned(),
+                    value: if sharing { "已开启" } else { "已关闭" }.to_owned(),
+                    detail: if self.agent.relay_connected() {
+                        "直连 · P2P · 中继就绪".to_owned()
+                    } else if sharing {
+                        "直连 · P2P · Git 通道就绪".to_owned()
+                    } else {
+                        "可在设置中开启被控".to_owned()
+                    },
+                    tone: if sharing { Tone::Positive } else { Tone::Neutral },
+                    action: None,
+                },
+                MetricCard {
+                    label: "本机地址（点击复制）".to_owned(),
+                    value: local_ip,
+                    detail: self
+                        .agent
+                        .listening()
+                        .map_or_else(|| "未监听".to_owned(), |a| format!("双栈端口 {}", a.port())),
+                    tone: Tone::Accent,
+                    action: Some(COPY_LOCAL_IP),
+                },
+                MetricCard {
+                    label: "设备短码（点击复制指纹）".to_owned(),
+                    value: short_id,
+                    detail: "供对方跨网直接输入指纹连接".to_owned(),
+                    tone: Tone::Accent,
+                    action: Some(COPY_LOCAL_FP),
+                },
+                MetricCard {
+                    label: "可观看设备".to_owned(),
+                    value: format!("{} 台", devices.len()),
+                    detail: format!("支持最多 {MAX_VIEWERS} 路并发 2×2 宫格"),
+                    tone: if devices.is_empty() {
+                        Tone::Neutral
+                    } else {
+                        Tone::Positive
+                    },
+                    action: None,
+                },
+            ]);
+        }
+
+        view = view
+            .section("快速连接（IP / 公网地址 / 64 位设备指纹）")
+            .field_button(
+                ADDR,
+                "",
+                self.addr.clone(),
+                "输入对方 IP（192.168.1.20）或 64 位设备指纹",
+                "连接桌面",
+                CONNECT,
+            );
+        if let Some(addr) = &self.mismatch {
+            view = view.notice(
+                Tone::Negative,
+                format!("{addr} 上的设备和上次不是同一台"),
+                "如果对方重装过系统或换了设备，可以重新验证；否则可能有人在冒充对方。",
+                None,
+                vec![("重新验证".to_owned(), REVERIFY, false)],
+            );
+        }
+
+        view = view.section("我的设备与协作设备");
         if devices.is_empty() {
-            view = view.text(
+            view = view.empty(
+                "暂无其他可查看设备",
                 if self
                     .personal
                     .as_ref()
                     .is_some_and(|p| !p.view().accounts.is_empty())
                 {
-                    "同一账号中还没有其他可以查看的设备。在其他电脑上打开 RustFlows 后会出现在这里。"
+                    "在另一台电脑登录同一个 Git 账号（或添加共享仓库）后，设备会自动出现在这里并支持直连 / P2P 打洞 / Git 兜底。"
                 } else {
-                    "在这台电脑上用 git 或 gh 登录 GitHub / Gitee / GitLab 后，同一账号的设备会出现在这里，可以直接查看。"
+                    "本机登录 GitHub / Gitee / GitLab 或自建 Gitea 后即可免配对跨网互联；也可在上方直接输入 IP 或指纹连接。"
                 },
+                None,
             );
         } else {
             let tiles = devices
@@ -689,43 +986,133 @@ impl DesktopPlugin {
                             .and_then(|fp| p.shared_peer(fp))
                             .is_some()
                     });
+                    let mut chips = vec![Badge::new("远程桌面", Tone::Accent)];
+                    if d.services.contains_key("kvm") {
+                        chips.push(Badge::new("KVM", Tone::Neutral));
+                    }
+                    if d.relay.is_some() {
+                        chips.push(Badge::new("中继", Tone::Positive));
+                    } else {
+                        chips.push(Badge::new("P2P/Git", Tone::Positive));
+                    }
                     Tile {
                         kind: DeviceKind::guess(&d.os),
                         title: d.name.clone(),
                         detail: if let Some(ip) = d.addrs.first() {
                             format!("{} · {ip}", d.os)
-                        } else if d.relay.is_some() {
-                            format!("{} · 经中继可达", d.os)
                         } else {
-                            format!("{} · 经 P2P / Git 跨网可达", d.os)
+                            format!("{} · 跨网可达", d.os)
                         },
                         online: None,
-                        badge: is_shared.then(|| Badge::new("共享设备", Tone::Neutral)),
-                        action: Some(("查看".to_owned(), VIEW_DEVICE[i])),
+                        badge: if is_shared {
+                            Some(Badge::new("共享设备", Tone::Warning))
+                        } else {
+                            Some(Badge::new("本人设备", Tone::Positive))
+                        },
+                        chips,
+                        action: Some(("连接桌面".to_owned(), VIEW_DEVICE[i])),
+                        secondary_actions: Vec::new(),
                         highlight: false,
                     }
                 })
                 .collect();
             view = view.tiles(tiles);
         }
-        view = view
-            .section("连接其他设备")
-            .field_button(
-                ADDR,
-                "",
-                self.addr.clone(),
-                "对方的 IP，例如 192.168.1.20",
-                "连接",
-                CONNECT,
-            )
-            .text("第一次连接时两边会显示同一个验证码，之后自动识别这台设备。");
-        if let Some(addr) = &self.mismatch {
-            view = view.notice(
-                Tone::Negative,
-                format!("{addr} 上的设备和上次不是同一台"),
-                "如果对方重装过系统或换了设备，可以重新验证；否则可能有人在冒充对方。",
-                None,
-                vec![("重新验证".to_owned(), REVERIFY, false)],
+
+        if !self.recent.is_empty() && self.viewers.is_empty() {
+            let rows: Vec<ListRow> = self
+                .recent
+                .iter()
+                .take(CONNECT_RECENT.len())
+                .enumerate()
+                .map(|(i, target)| {
+                    let is_fp = Fingerprint::parse(target).is_ok();
+                    ListRow {
+                        badge: Some(Badge::new(
+                            if is_fp { "指纹" } else { "地址" },
+                            if is_fp { Tone::Accent } else { Tone::Neutral },
+                        )),
+                        title: if is_fp && target.len() >= 16 {
+                            format!("{}…{}", &target[..8], &target[target.len() - 8..])
+                        } else {
+                            target.clone()
+                        },
+                        detail: if is_fp {
+                            "跨网 P2P / 中继 / Git 加密连接".to_owned()
+                        } else {
+                            "直连远程桌面".to_owned()
+                        },
+                        actions: vec![("重连".to_owned(), CONNECT_RECENT[i], true)],
+                    }
+                })
+                .collect();
+            view = view.section("最近连接").list_rows(rows);
+        }
+        view
+    }
+
+    fn remote_files_panel(&self, mut view: View, v: &Viewer) -> View {
+        let cur_path = v
+            .remote_dir
+            .as_ref()
+            .map_or("正在读取远端目录…", |d| d.path.as_str());
+        let mut bar_actions = vec![
+            ToolbarAction::new("主目录", FILES_HOME),
+            ToolbarAction::new("刷新", FILES_REFRESH),
+        ];
+        if v.remote_dir.as_ref().is_some_and(|d| !d.parent.is_empty()) {
+            bar_actions.insert(1, ToolbarAction::new("上级目录", FILES_UP));
+        }
+        bar_actions.push(ToolbarAction::new("收起文件", TOGGLE_FILES));
+        view = view.section("远端文件管理（下载保存至 下载/RustFlows，拖入窗口即可上传）");
+        view = view.toolbar(vec![Badge::new(cur_path, Tone::Accent)], bar_actions);
+        if let Some(dir) = &v.remote_dir {
+            if let Some(err) = &dir.error {
+                view = view.notice(Tone::Negative, "无法浏览远端目录", err.clone(), None, vec![]);
+            } else if dir.entries.is_empty() {
+                view = view.text("该目录为空。");
+            } else {
+                let rows: Vec<ListRow> = dir
+                    .entries
+                    .iter()
+                    .take(FILE_ENTRY.len())
+                    .enumerate()
+                    .map(|(i, e)| ListRow {
+                        badge: Some(Badge::new(
+                            if e.is_dir { "目录" } else { "文件" },
+                            if e.is_dir { Tone::Accent } else { Tone::Neutral },
+                        )),
+                        title: e.name.clone(),
+                        detail: if e.is_dir {
+                            "文件夹".to_owned()
+                        } else {
+                            format_size(e.size)
+                        },
+                        actions: vec![(
+                            if e.is_dir { "进入" } else { "下载" }.to_owned(),
+                            FILE_ENTRY[i],
+                            !e.is_dir,
+                        )],
+                    })
+                    .collect();
+                view = view.list_rows(rows);
+            }
+        }
+        for (name, got, total) in v.downloads.progress() {
+            let pct = (got * 100).checked_div(total).unwrap_or(100);
+            view = view.summary(
+                Badge::new("下载中", Tone::Accent),
+                format!("{name} · {pct}%"),
+            );
+        }
+        if let Some(last) = v.downloaded.last() {
+            let name = last
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            view = view.summary(
+                Badge::new("已下载", Tone::Positive),
+                format!("{name} → {}", last.display()),
             );
         }
         view
@@ -740,8 +1127,8 @@ impl DesktopPlugin {
         if self.connecting.is_some() {
             view = view.notice(
                 Tone::Accent,
-                "正在连接…",
-                "",
+                "正在建立加密连接…",
+                "按优先级尝试：局域网/IPv6 直连 → STUN/UDP P2P 打洞 → 可选中继 → Git 密文通道。",
                 None,
                 vec![("取消".to_owned(), DISCONNECT, false)],
             );
@@ -749,57 +1136,117 @@ impl DesktopPlugin {
         if let Some(v) = self.current_viewer() {
             let (name, path, codec) = self.viewer_meta(v);
             if v.active {
-                let hint = if v.granted.contains(Capability::Input) {
-                    "点击画面操作；Ctrl+Alt+F 切换全屏。"
-                } else {
-                    "只读观看；Ctrl+Alt+F 切换全屏。"
-                };
-                view = view.summary(
-                    Badge::new(format!("已连接 · {path}"), Tone::Positive),
-                    format!("{name} · {codec} · {hint}"),
-                );
+                // 顶部多会话标签栏（支持随时切换、关闭单个会话、2×2 宫格和添加新设备）。
+                let mut tab_items: Vec<TabItem> = self
+                    .viewers
+                    .iter()
+                    .enumerate()
+                    .map(|(i, peer)| {
+                        let (pname, ppath, _) = self.viewer_meta(peer);
+                        TabItem {
+                            label: pname,
+                            active: i == self.active_viewer && !self.grid_mode,
+                            action: SELECT_VIEWER[i],
+                            badge: Some(Badge::new(
+                                ppath,
+                                if peer.link().path_kind() == PathKind::Git {
+                                    Tone::Warning
+                                } else {
+                                    Tone::Positive
+                                },
+                            )),
+                            close: Some(CLOSE_VIEWER[i]),
+                        }
+                    })
+                    .collect();
                 if self.viewers.len() > 1 {
-                    for (i, peer) in self.viewers.iter().enumerate() {
-                        let (pname, _, _) = self.viewer_meta(peer);
-                        view = view.button(pname, SELECT_VIEWER[i], i == self.active_viewer);
-                    }
-                    view = view.button(
-                        if self.grid_mode {
-                            "单屏放大"
-                        } else {
-                            "宫格视图"
-                        },
-                        TOGGLE_GRID,
-                        false,
-                    );
+                    tab_items.push(TabItem {
+                        label: "2×2 宫格".to_owned(),
+                        active: self.grid_mode,
+                        action: TOGGLE_GRID,
+                        badge: Some(Badge::new(format!("{}", self.viewers.len()), Tone::Accent)),
+                        close: None,
+                    });
                 }
                 if self.can_add_viewer() {
-                    view = view.button(
-                        if self.adding_peer {
-                            "收起添加"
-                        } else {
-                            "添加设备"
-                        },
-                        TOGGLE_ADD,
-                        false,
-                    );
+                    tab_items.push(TabItem {
+                        label: if self.adding_peer { "收起添加" } else { "+ 添加设备" }.to_owned(),
+                        active: self.adding_peer,
+                        action: TOGGLE_ADD,
+                        badge: None,
+                        close: None,
+                    });
                 }
+                view = view.tabs(tab_items);
+
+                // 专业远程桌面控制工具栏：实时指标 + 显示器切换 + 缩放/只读/组合键/截图/文件管理/断开。
+                let (w_px, h_px) = {
+                    let b = v.surface.lock();
+                    (b.width, b.height)
+                };
+                let path_tone = match v.link().path_kind() {
+                    PathKind::Git => Tone::Warning,
+                    PathKind::Direct | PathKind::P2p | PathKind::Relay => Tone::Positive,
+                };
+                let mut badges = vec![
+                    Badge::new(format!("{path} · {codec}"), path_tone),
+                ];
+                if w_px > 0 && h_px > 0 {
+                    badges.push(Badge::new(format!("{w_px}×{h_px}"), Tone::Neutral));
+                }
+                if v.fps > 0 {
+                    badges.push(Badge::new(format!("{} FPS", v.fps), Tone::Accent));
+                }
+                if v.read_only || !v.granted.contains(Capability::Input) {
+                    badges.push(Badge::new("仅观看", Tone::Warning));
+                }
+
+                let mut actions = Vec::new();
                 if v.displays.len() > 1 {
                     for (i, s) in v.displays.iter().enumerate().take(DISPLAY.len()) {
                         let label = if s.primary {
-                            format!("显示器 {}（主）", i + 1)
+                            format!("屏{}*", i + 1)
                         } else {
-                            format!("显示器 {}", i + 1)
+                            format!("屏{}", i + 1)
                         };
-                        view = view.button(label, DISPLAY[i], v.display == Some(s.id));
+                        actions.push(
+                            ToolbarAction::new(label, DISPLAY[i])
+                                .with_active(v.display == Some(s.id)),
+                        );
                     }
                 }
-                view = view.button("断开当前", DISCONNECT, false);
-                if self.viewers.len() > 1 {
-                    view = view.button("全部断开", DISCONNECT_ALL, false);
+                actions.push(
+                    ToolbarAction::new(if v.fit { "适应窗口" } else { "原始 1:1" }, TOGGLE_FIT)
+                        .with_active(!v.fit),
+                );
+                if v.granted.contains(Capability::Input) {
+                    actions.push(
+                        ToolbarAction::new(
+                            if v.read_only { "已锁定只读" } else { "允许操作" },
+                            TOGGLE_READONLY,
+                        )
+                        .with_active(v.read_only),
+                    );
+                    actions.push(ToolbarAction::new("Ctrl+Alt+Del", SEND_CAD));
+                    actions.push(ToolbarAction::new("锁屏", SEND_LOCK));
                 }
+                actions.push(ToolbarAction::new("截图", SCREENSHOT));
+                if v.can_browse_files() {
+                    actions.push(
+                        ToolbarAction::new("文件管理", TOGGLE_FILES).with_active(v.files_open),
+                    );
+                }
+                actions.push(ToolbarAction::danger("断开", DISCONNECT));
+                if self.viewers.len() > 1 {
+                    actions.push(ToolbarAction::danger("全部断开", DISCONNECT_ALL));
+                }
+                view = view.toolbar(badges, actions);
+
                 if self.adding_peer {
                     view = self.connect_panel(view);
+                }
+                if v.files_open {
+                    view = self.remote_files_panel(view, v);
                 }
                 view = self.transfers(view);
                 if self.grid_mode && self.viewers.len() > 1 {
@@ -826,7 +1273,7 @@ impl DesktopPlugin {
                         .collect();
                     view = view.video_grid(tiles);
                 } else {
-                    view = view.video(v.surface.clone());
+                    view = view.video_with_fit(v.surface.clone(), v.fit);
                 }
             } else if v.awaiting_consent {
                 let own = self
@@ -866,22 +1313,6 @@ impl DesktopPlugin {
             return self.messages(view);
         }
         view = self.connect_panel(view);
-        if let Some(addr) = self.agent.listening() {
-            let ip = lan_addresses().into_iter().next().unwrap_or_default();
-            let port = if addr.port() == DEFAULT_PORT {
-                String::new()
-            } else {
-                format!("，端口 {}", addr.port())
-            };
-            let relay_note = if self.agent.relay_connected() {
-                "（已就绪密文中继）"
-            } else {
-                ""
-            };
-            view = view.text(format!(
-                "其他设备输入 {ip}{port} 可以请求查看这台电脑{relay_note}。"
-            ));
-        }
         self.messages(view)
     }
 
@@ -933,6 +1364,93 @@ impl Plugin for DesktopPlugin {
                     self.adding_peer = !self.adding_peer;
                 }
             }
+            TOGGLE_FIT => {
+                if let Some(v) = self.current_viewer_mut() {
+                    v.fit = !v.fit;
+                }
+            }
+            TOGGLE_READONLY => {
+                if let Some(v) = self.current_viewer_mut() {
+                    v.toggle_read_only();
+                    let ro = v.read_only;
+                    self.bus.toast(if ro {
+                        "已切换为只读观看（防止误操作）"
+                    } else {
+                        "已恢复远程键鼠控制"
+                    });
+                }
+            }
+            SEND_CAD => {
+                if let Some(v) = self.current_viewer_mut() {
+                    v.send_ctrl_alt_del();
+                    self.bus.toast("已向远端发送 Ctrl+Alt+Del");
+                }
+            }
+            SEND_LOCK => {
+                if let Some(v) = self.current_viewer_mut() {
+                    v.send_lock_screen();
+                    self.bus.toast("已向远端发送锁屏快捷键");
+                }
+            }
+            SCREENSHOT => {
+                let dir = downloads_dir(&self.data_dir);
+                if let Some(v) = self.current_viewer() {
+                    match v.save_screenshot(&dir) {
+                        Ok(path) => self
+                            .bus
+                            .toast(format!("截图已保存：{}", path.display())),
+                        Err(e) => self.bus.toast(e),
+                    }
+                }
+            }
+            TOGGLE_FILES => {
+                if let Some(v) = self.current_viewer_mut() {
+                    v.files_open = !v.files_open;
+                    if v.files_open && v.remote_dir.is_none() {
+                        v.request_dir("");
+                    }
+                }
+            }
+            FILES_HOME => {
+                if let Some(v) = self.current_viewer_mut() {
+                    v.request_dir("");
+                }
+            }
+            FILES_UP => {
+                if let Some(v) = self.current_viewer_mut()
+                    && let Some(parent) = v.remote_dir.as_ref().map(|d| d.parent.clone())
+                    && !parent.is_empty()
+                {
+                    v.request_dir(&parent);
+                }
+            }
+            FILES_REFRESH => {
+                if let Some(v) = self.current_viewer_mut() {
+                    let path = v
+                        .remote_dir
+                        .as_ref()
+                        .map(|d| d.path.clone())
+                        .unwrap_or_default();
+                    v.request_dir(&path);
+                }
+            }
+            COPY_LOCAL_IP => {
+                if let Some(ip) = lan_addresses().into_iter().next() {
+                    let port = self.agent.listening().map(|a| a.port()).unwrap_or(DEFAULT_PORT);
+                    let text = if port == DEFAULT_PORT {
+                        ip
+                    } else {
+                        format_host_port(&ip, port).unwrap_or(ip)
+                    };
+                    self.bus.copy_text(&text, "本机桌面连接地址");
+                }
+            }
+            COPY_LOCAL_FP => {
+                if let Some(id) = self.identity() {
+                    let fp = rf_personal::fingerprint_hex(id.fingerprint());
+                    self.bus.copy_text(&fp, "本机设备指纹");
+                }
+            }
             ALLOW => {
                 if let Some(fp) = self.agent.conn.as_ref().map(|c| c.peer_fingerprint())
                     && let Err(e) = self.allowed.insert(fp)
@@ -947,7 +1465,34 @@ impl Plugin for DesktopPlugin {
                 if let Some(i) = VIEW_DEVICE.iter().position(|a| *a == other) {
                     self.connect_device(i);
                 } else if let Some(i) = SELECT_VIEWER.iter().position(|a| *a == other) {
+                    self.grid_mode = false;
                     self.select_viewer(i);
+                } else if let Some(i) = CLOSE_VIEWER.iter().position(|a| *a == other) {
+                    self.close_viewer_at(i);
+                } else if let Some(i) = CONNECT_RECENT.iter().position(|a| *a == other) {
+                    if let Some(target) = self.recent.get(i).cloned() {
+                        self.addr = target;
+                        self.connect(false);
+                    }
+                } else if let Some(i) = FILE_ENTRY.iter().position(|a| *a == other) {
+                    let req = self.current_viewer().and_then(|v| {
+                        let dir = v.remote_dir.as_ref()?;
+                        let entry = dir.entries.get(i)?;
+                        Some((
+                            entry.is_dir,
+                            entry.name.clone(),
+                            join_remote_path(&dir.path, &entry.name),
+                        ))
+                    });
+                    if let Some((is_dir, name, full)) = req
+                        && let Some(v) = self.current_viewer_mut()
+                    {
+                        if is_dir {
+                            v.request_dir(&full);
+                        } else if v.request_download(&full) {
+                            self.bus.toast(format!("开始下载 {name}…"));
+                        }
+                    }
                 } else if let Some(i) = DISPLAY.iter().position(|a| *a == other)
                     && let Some(v) = self.current_viewer_mut()
                     && let Some(id) = v.displays.get(i).map(|s| s.id)
@@ -974,6 +1519,17 @@ impl Plugin for DesktopPlugin {
         }
         if let Some(p) = &self.personal {
             p.sync_if_stale(ACCOUNT_SYNC);
+        }
+        if let Some((fp_opt, addr_opt)) = self.bus.take_desktop_launch() {
+            self.attention = true;
+            if let Some(fp_hex) = fp_opt
+                && let Ok(fp) = Fingerprint::parse(&fp_hex)
+            {
+                self.connect_by_fingerprint(fp);
+            } else if let Some(addr) = addr_opt {
+                self.addr = addr;
+                self.connect(false);
+            }
         }
         self.agent.tick(&platform());
         self.accept_own_device();
@@ -1006,7 +1562,7 @@ impl Plugin for DesktopPlugin {
     }
 
     fn wants_attention(&mut self) -> bool {
-        self.agent.take_attention()
+        std::mem::take(&mut self.attention) || self.agent.take_attention()
     }
 
     fn settings(&mut self) -> Option<(String, View)> {
@@ -1018,7 +1574,7 @@ impl Plugin for DesktopPlugin {
             _ => "",
         };
         Some((
-            "远程桌面".to_owned(),
+            "常规与共享".to_owned(),
             View::new().toggle(
                 "允许其他设备查看这台电脑的屏幕",
                 detail,

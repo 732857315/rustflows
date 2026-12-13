@@ -108,6 +108,8 @@ pub struct VideoView {
     pub width: u32,
     /// 高（像素）。
     pub height: u32,
+    /// `true` 表示按窗口等比自适应缩放；`false` 表示 1:1 原始像素比例。
+    pub fit: bool,
 }
 
 /// 视频画面上的输入。坐标归一化到画面 0..=1。
@@ -317,8 +319,12 @@ pub struct Tile {
     pub online: Option<bool>,
     /// 右上角的标记。
     pub badge: Option<Badge>,
+    /// 卡片内联能力/状态标签（如 `桌面`、`键鼠`、`SSH`）。
+    pub chips: Vec<Badge>,
     /// 主要操作。
     pub action: Option<(String, ActionId)>,
+    /// 卡片底部次要操作（如 `键鼠`、`SSH`、`复制`）。
+    pub secondary_actions: Vec<(String, ActionId)>,
     /// 突出显示（例如正在控制的设备）。
     pub highlight: bool,
 }
@@ -328,12 +334,121 @@ pub struct Tile {
 pub enum Tone {
     /// 正常、通过。
     Positive,
+    /// 警告、降级或等待。
+    Warning,
     /// 失败、错误。
     Negative,
     /// 中性、未实现。
     Neutral,
     /// 强调。
     Accent,
+}
+
+/// 分段/多会话标签页中的一项。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TabItem {
+    /// 标签文字。
+    pub label: String,
+    /// 是否为当前选中项。
+    pub active: bool,
+    /// 点击标签触发的操作。
+    pub action: ActionId,
+    /// 可选小标记（例如路径或数量）。
+    pub badge: Option<Badge>,
+    /// 可选关闭按钮操作（例如关闭某个 SSH / 桌面会话标签）。
+    pub close: Option<ActionId>,
+}
+
+/// 工具栏按钮风格。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ToolbarTone {
+    /// 普通按钮。
+    #[default]
+    Default,
+    /// 强调主按钮。
+    Primary,
+    /// 危险/断开按钮。
+    Danger,
+}
+
+/// 顶部紧凑工具栏中的一个操作按钮。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolbarAction {
+    /// 按钮文字。
+    pub label: String,
+    /// 触发操作。
+    pub action: ActionId,
+    /// 视觉风格。
+    pub tone: ToolbarTone,
+    /// 开关态是否处于激活状态。
+    pub active: bool,
+}
+
+impl ToolbarAction {
+    /// 普通工具栏按钮。
+    pub fn new(label: impl Into<String>, action: ActionId) -> Self {
+        Self {
+            label: label.into(),
+            action,
+            tone: ToolbarTone::Default,
+            active: false,
+        }
+    }
+
+    /// 强调按钮。
+    pub fn primary(label: impl Into<String>, action: ActionId) -> Self {
+        Self {
+            label: label.into(),
+            action,
+            tone: ToolbarTone::Primary,
+            active: false,
+        }
+    }
+
+    /// 危险/断开按钮。
+    pub fn danger(label: impl Into<String>, action: ActionId) -> Self {
+        Self {
+            label: label.into(),
+            action,
+            tone: ToolbarTone::Danger,
+            active: false,
+        }
+    }
+
+    /// 标记开关激活态。
+    #[must_use]
+    pub fn with_active(mut self, active: bool) -> Self {
+        self.active = active;
+        self
+    }
+}
+
+/// 顶部概览指标卡（工作台状态总览）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MetricCard {
+    /// 指标名称。
+    pub label: String,
+    /// 核心数值/状态。
+    pub value: String,
+    /// 次要说明。
+    pub detail: String,
+    /// 状态语气。
+    pub tone: Tone,
+    /// 可选点击操作（例如一键复制或切换）。
+    pub action: Option<ActionId>,
+}
+
+/// 紧凑列表行（主机簿、`~/.ssh/config`、最近连接、远端文件浏览）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListRow {
+    /// 左侧分类/类型标记。
+    pub badge: Option<Badge>,
+    /// 主标题。
+    pub title: String,
+    /// 副标题/路径/地址。
+    pub detail: String,
+    /// 右侧内联按钮：(文字, 操作, 是否主按钮)。
+    pub actions: Vec<(String, ActionId, bool)>,
 }
 
 /// 小标记。
@@ -479,6 +594,19 @@ pub enum Block {
     Video(VideoView),
     /// 多设备视频宫格：所有连接同时呈现，仅活动图块接收键鼠输入，点击其他图块切换焦点。
     VideoGrid(Vec<VideoGridTile>),
+    /// 分段/多会话标签栏（设置分类、SSH 多标签、远程桌面会话切换等）。
+    Tabs(Vec<TabItem>),
+    /// 紧凑水平工具栏：左侧状态徽章、右侧操作按钮。
+    Toolbar {
+        /// 左侧状态/指标徽章。
+        badges: Vec<Badge>,
+        /// 右侧操作按钮。
+        actions: Vec<ToolbarAction>,
+    },
+    /// 水平指标卡网格（工作台状态总览）。
+    Metrics(Vec<MetricCard>),
+    /// 紧凑结构化列表卡片（主机簿、最近记录、远端文件浏览等）。
+    ListRows(Vec<ListRow>),
 }
 
 /// 视频宫格中的一个设备图块（README §5.4：同一时刻仅一个活动图块接收输入，其余只读）。
@@ -722,9 +850,15 @@ impl View {
         self
     }
 
-    /// 追加视频画面。
+    /// 追加视频画面（默认等比自适应缩放）。
     #[must_use]
-    pub fn video(mut self, surface: VideoSurface) -> Self {
+    pub fn video(self, surface: VideoSurface) -> Self {
+        self.video_with_fit(surface, true)
+    }
+
+    /// 追加视频画面并指定缩放模式（`fit = true` 适应窗口，`false` 原始 1:1）。
+    #[must_use]
+    pub fn video_with_fit(mut self, surface: VideoSurface, fit: bool) -> Self {
         let (seq, width, height) = {
             let b = surface.lock();
             (b.seq, b.width, b.height)
@@ -734,6 +868,7 @@ impl View {
             seq,
             width,
             height,
+            fit,
         }));
         self
     }
@@ -742,6 +877,34 @@ impl View {
     #[must_use]
     pub fn video_grid(mut self, tiles: Vec<VideoGridTile>) -> Self {
         self.blocks.push(Block::VideoGrid(tiles));
+        self
+    }
+
+    /// 追加分段/多会话标签栏。
+    #[must_use]
+    pub fn tabs(mut self, tabs: Vec<TabItem>) -> Self {
+        self.blocks.push(Block::Tabs(tabs));
+        self
+    }
+
+    /// 追加紧凑水平工具栏。
+    #[must_use]
+    pub fn toolbar(mut self, badges: Vec<Badge>, actions: Vec<ToolbarAction>) -> Self {
+        self.blocks.push(Block::Toolbar { badges, actions });
+        self
+    }
+
+    /// 追加水平指标卡网格。
+    #[must_use]
+    pub fn metrics(mut self, cards: Vec<MetricCard>) -> Self {
+        self.blocks.push(Block::Metrics(cards));
+        self
+    }
+
+    /// 追加结构化列表卡片。
+    #[must_use]
+    pub fn list_rows(mut self, rows: Vec<ListRow>) -> Self {
+        self.blocks.push(Block::ListRows(rows));
         self
     }
 
@@ -774,14 +937,34 @@ impl View {
                 } => out.push(*action),
                 Block::Notice { actions, .. } => out.extend(actions.iter().map(|(_, a, _)| *a)),
                 Block::Tiles(tiles) => {
-                    out.extend(
-                        tiles
-                            .iter()
-                            .filter_map(|t| t.action.as_ref().map(|(_, a)| *a)),
-                    );
+                    for t in tiles {
+                        if let Some((_, a)) = &t.action {
+                            out.push(*a);
+                        }
+                        out.extend(t.secondary_actions.iter().map(|(_, a)| *a));
+                    }
                 }
                 Block::VideoGrid(tiles) => {
                     out.extend(tiles.iter().map(|t| t.select));
+                }
+                Block::Tabs(tabs) => {
+                    for t in tabs {
+                        out.push(t.action);
+                        if let Some(c) = t.close {
+                            out.push(c);
+                        }
+                    }
+                }
+                Block::Toolbar { actions, .. } => {
+                    out.extend(actions.iter().map(|a| a.action));
+                }
+                Block::Metrics(cards) => {
+                    out.extend(cards.iter().filter_map(|c| c.action));
+                }
+                Block::ListRows(rows) => {
+                    for r in rows {
+                        out.extend(r.actions.iter().map(|(_, a, _)| *a));
+                    }
                 }
                 _ => {}
             }
@@ -821,6 +1004,20 @@ pub trait UiHost {
 
     /// 文件被拖放到窗口中（当前页面）。
     fn files_dropped(&mut self, _page: PageId, _paths: Vec<std::path::PathBuf>) {}
+    /// 终端滚动回看历史（正值向上看更早内容，负值向下回到最新）。
+    fn terminal_scroll(&mut self, _page: PageId, _delta_lines: i32) {}
+    /// 读取本机剪贴板文本（用于输入框与终端粘贴）。
+    fn clipboard_read(&mut self) -> Option<String> {
+        None
+    }
+    /// 写入本机剪贴板文本（用于一键复制）。
+    fn clipboard_write(&mut self, _text: &str) -> bool {
+        false
+    }
+    /// 取出一条短暂浮动提示（Toast），展示数秒后自动消失。
+    fn take_toast(&mut self) -> Option<String> {
+        None
+    }
     /// 需要用户立即处理的页面（例如有设备请求控制本机）。界面会切换到该页面并请求关注。
     fn attention(&mut self) -> Option<PageId> {
         None
@@ -834,6 +1031,8 @@ pub enum Action {
     Select(PageId),
     /// 触发页面内的操作。
     Invoke(PageId, ActionId),
+    /// 切换深色/浅色主题。
+    ToggleTheme,
 }
 
 /// 导航状态。
@@ -879,6 +1078,7 @@ impl AppState {
                 }
                 false
             }
+            Action::ToggleTheme => false,
         }
     }
 }
