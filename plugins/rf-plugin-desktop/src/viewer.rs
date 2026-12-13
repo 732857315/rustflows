@@ -18,9 +18,11 @@ use rf_plugin::{VideoInput, VideoSurface};
 use rf_proto::msg::{CloseReason, control_message::Body as Control};
 use rf_proto::{Capability, CapabilitySet};
 use rf_session::{
-    ClipboardSync, FileBrowserMsg, FileReceiver, Outbox, PeerKeys, RemoteDirListing, Screen,
-    close_text, decode_file_browser, encode_download_req, encode_list_req, is_clipboard_message,
-    is_file_ack, is_file_browser_message, wire,
+    ClipboardSync, FileBrowserMsg, FileReceiver, Outbox, PeerKeys, RemoteDirListing,
+    RemoteSettingsMsg, RemoteSettingsPatch, RemoteSettingsSnapshot, Screen, close_text,
+    decode_file_browser, decode_remote_settings, encode_download_req, encode_list_req,
+    encode_remote_settings_get, encode_remote_settings_update, is_clipboard_message, is_file_ack,
+    is_file_browser_message, is_remote_settings_message, wire,
 };
 
 use crate::stream::{
@@ -73,6 +75,11 @@ pub(crate) struct Viewer {
     /// 远端文件浏览器是否展开及当前列举结果。
     pub(crate) files_open: bool,
     pub(crate) remote_dir: Option<RemoteDirListing>,
+    /// 远端设备设置管理面板是否展开、最新快照与修改反馈。
+    pub(crate) settings_open: bool,
+    pub(crate) remote_settings: Option<RemoteSettingsSnapshot>,
+    pub(crate) remote_settings_relay: String,
+    pub(crate) remote_settings_feedback: Option<(bool, String)>,
 }
 
 impl Viewer {
@@ -130,6 +137,10 @@ impl Viewer {
             fit: true,
             files_open: false,
             remote_dir: None,
+            settings_open: false,
+            remote_settings: None,
+            remote_settings_relay: String::new(),
+            remote_settings_feedback: None,
         };
         v.pump();
         v
@@ -231,6 +242,27 @@ impl Viewer {
             } if is_file_browser_message(&payload) => {
                 if let Some(FileBrowserMsg::ListResp(listing)) = decode_file_browser(&payload) {
                     self.remote_dir = Some(listing);
+                }
+            }
+            LinkEvent::Frame {
+                kind: ChannelKind::Data,
+                payload,
+            } if is_remote_settings_message(&payload) => {
+                if let Some(msg) = decode_remote_settings(&payload) {
+                    match msg {
+                        RemoteSettingsMsg::StateResp(snap) => {
+                            self.remote_settings_relay = snap.relay.clone();
+                            self.remote_settings = Some(snap);
+                        }
+                        RemoteSettingsMsg::UpdateResp { ok, message, state } => {
+                            if let Some(snap) = state {
+                                self.remote_settings_relay = snap.relay.clone();
+                                self.remote_settings = Some(snap);
+                            }
+                            self.remote_settings_feedback = Some((ok, message));
+                        }
+                        RemoteSettingsMsg::GetReq | RemoteSettingsMsg::UpdateReq(_) => {}
+                    }
                 }
             }
             LinkEvent::Frame {
@@ -496,6 +528,24 @@ impl Viewer {
         self.outbox
             .send(self.link.clone(), path)
             .map_err(|e| e.to_string())
+    }
+
+    /// 请求读取远端设备设置快照（仅同账号且对方允许时返回可写快照）。
+    pub(crate) fn request_remote_settings(&mut self) {
+        if self.active {
+            let _ = self
+                .link
+                .send(ChannelKind::Data, encode_remote_settings_get());
+        }
+    }
+
+    /// 向远端设备提交设置修改补丁。
+    pub(crate) fn update_remote_settings(&mut self, patch: RemoteSettingsPatch) {
+        if self.active {
+            let _ = self
+                .link
+                .send(ChannelKind::Data, encode_remote_settings_update(&patch));
+        }
     }
 
     /// 切换到对方的另一块显示器。

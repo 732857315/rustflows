@@ -14,16 +14,21 @@ use rf_plugin::{
 };
 
 use crate::{
-    ADDR, ALLOW, CONNECT, CONNECT_DEVICE, COPY_LOCAL_FP, COPY_LOCAL_IP, DEFAULT_PORT, DENY,
-    DISCONNECT, DROP_PEER, DeviceFilter, FILTER_ALL, FILTER_OWN, FILTER_SHARED, KvmPlugin,
-    LAUNCH_DESKTOP_ADDR, LAUNCH_DESKTOP_DEVICE, LAUNCH_SSH_ADDR, LAUNCH_SSH_DEVICE, REVERIFY,
-    SYNC_DEVICES, TOGGLE_SHARE_QUICK, platform,
+    ADDR, ALLOW, CANCEL_STOP_SHARE, CONFIRM_STOP_SHARE, CONNECT, CONNECT_DEVICE, COPY_LOCAL_FP,
+    COPY_LOCAL_IP, DEFAULT_PORT, DENY, DISCONNECT, DROP_PEER, DeviceFilter, FILTER_ALL, FILTER_OWN,
+    FILTER_SHARED, KvmPlugin, LAUNCH_DESKTOP_ADDR, LAUNCH_DESKTOP_DEVICE, LAUNCH_SSH_ADDR,
+    LAUNCH_SSH_DEVICE, REVERIFY, RS_CYCLE_DWELL, RS_REFRESH, RS_RELAY_FIELD, RS_SAVE_RELAY,
+    RS_TOGGLE_AUTO_ACCEPT, RS_TOGGLE_AUTOSTART, RS_TOGGLE_AUTOSTART_AGENT, RS_TOGGLE_CLIPBOARD,
+    RS_TOGGLE_FILES, RS_TOGGLE_SWAP, RS_TOGGLE_VIEW_ONLY, SYNC_DEVICES, TOGGLE_KVM_LOCK,
+    TOGGLE_REMOTE_SETTINGS, TOGGLE_SHARE_QUICK, platform,
 };
 
 /// 设置：允许其他设备连接本机。
 pub(crate) const TOGGLE_SHARE: ActionId = ActionId("kvm-share");
 /// 设置：跨系统互换 Command / Ctrl。
 pub(crate) const TOGGLE_SWAP: ActionId = ActionId("kvm-swap-shortcut-keys");
+/// 设置：切换键鼠越边防误触延时档位（120ms / 250ms / 0ms）。
+pub(crate) const CYCLE_DWELL: ActionId = ActionId("kvm-cycle-dwell");
 /// 设置：我的设备可以直接控制本机。
 pub(crate) const TOGGLE_AUTO: ActionId = ActionId("kvm-auto-accept");
 /// 设置：用账号识别我的设备。
@@ -296,9 +301,35 @@ impl KvmPlugin {
                     format!("{who} 正在控制这台电脑"),
                     format!("已接收 {} 个键鼠事件。", conn.injected),
                     None,
-                    vec![("断开".to_owned(), DROP_PEER, false)],
+                    vec![(
+                        if self.is_armed(DROP_PEER) {
+                            "确认断开对方?"
+                        } else {
+                            "断开"
+                        }
+                        .to_owned(),
+                        DROP_PEER,
+                        false,
+                    )],
                 );
             }
+        }
+        if self.confirm_stop_share {
+            let active_warn = if self.agent.conn.is_some() {
+                "当前正有设备控制本机，暂停将立即中断连接！"
+            } else {
+                "暂停后其他设备将无法用键鼠控制本机，可在上方卡片或设置中重新开启。"
+            };
+            view = view.notice(
+                Tone::Warning,
+                "确认暂停本机键鼠共享？",
+                active_warn,
+                None,
+                vec![
+                    ("保持开启".to_owned(), CANCEL_STOP_SHARE, true),
+                    ("确认暂停".to_owned(), CONFIRM_STOP_SHARE, false),
+                ],
+            );
         }
         if let Some(m) = &self.agent.message {
             view = view.notice(Tone::Neutral, m.clone(), "", None, vec![]);
@@ -373,25 +404,43 @@ impl KvmPlugin {
                     c.active,
                     c.awaiting_consent,
                     c.remote_active(),
+                    c.is_locked(),
                     c.arrange_view(),
                     c.layout_error.clone(),
                     c.link().verification_code(),
                     c.link().peer_fingerprint(),
                     c.link().remote_addr().ip().to_string(),
                     c.link().path_kind().label(),
+                    c.remote_settings.clone(),
+                    c.remote_settings_relay.clone(),
                 )
             })
         });
         let mut connected = false;
         match state {
-            Some((true, _, remote, arrangement, layout_error, _, peer, ip, path)) => {
+            Some((
+                true,
+                _,
+                remote,
+                locked,
+                arrangement,
+                layout_error,
+                _,
+                peer,
+                ip,
+                path,
+                remote_settings,
+                remote_relay,
+            )) => {
                 connected = true;
                 let name = self
                     .personal
                     .as_ref()
                     .and_then(|p| p.same_account(peer))
                     .map_or(ip, |d| d.name);
-                let now = if remote {
+                let now = if locked {
+                    "已锁定在本机（暂停越边）"
+                } else if remote {
                     "正在控制对方"
                 } else {
                     "鼠标在这台电脑上"
@@ -402,14 +451,44 @@ impl KvmPlugin {
                     "Ctrl+Alt+Esc"
                 };
                 view = view.notice(
-                    Tone::Positive,
+                    if locked { Tone::Warning } else { Tone::Positive },
                     format!("已连接 {name} · {path} · {now}"),
                     format!(
                         "把鼠标移出与对方屏幕相邻的边缘即可控制对方；按 {escape_hint} 立即回到这台电脑。"
                     ),
                     None,
-                    vec![("断开".to_owned(), DISCONNECT, false)],
+                    vec![],
                 );
+                view = view.toolbar(
+                    vec![Badge::new(
+                        if locked { "防误触锁定中" } else { "越边切换就绪" },
+                        if locked { Tone::Warning } else { Tone::Positive },
+                    )],
+                    vec![
+                        ToolbarAction::new(
+                            if locked { "恢复越边切换" } else { "锁定在本机" },
+                            TOGGLE_KVM_LOCK,
+                        )
+                        .with_active(locked),
+                        ToolbarAction::new("远程设置", TOGGLE_REMOTE_SETTINGS)
+                            .with_active(self.remote_settings_open),
+                        ToolbarAction::danger(
+                            if self.is_armed(DISCONNECT) {
+                                "确认断开 KVM?"
+                            } else {
+                                "断开 KVM"
+                            },
+                            DISCONNECT,
+                        ),
+                    ],
+                );
+                if self.remote_settings_open {
+                    view = self.remote_settings_panel(
+                        view,
+                        remote_settings.as_ref(),
+                        &remote_relay,
+                    );
+                }
                 view = self.transfers(view);
                 match arrangement {
                     Some(a) => {
@@ -424,7 +503,7 @@ impl KvmPlugin {
                     view = view.notice(Tone::Negative, e, "", None, vec![]);
                 }
             }
-            Some((false, true, .., code, peer, ip, _)) => {
+            Some((false, true, .., code, peer, ip, _, _, _)) => {
                 let own = self.personal.as_ref().and_then(|p| p.same_account(peer));
                 let (title, detail, code) = match own {
                     Some(d) => (format!("正在连接 {}", d.name), String::new(), None),
@@ -470,6 +549,116 @@ impl KvmPlugin {
             view = view.notice(Tone::Neutral, m.clone(), "", None, vec![]);
         }
         (view, connected)
+    }
+
+    fn remote_settings_panel(
+        &self,
+        mut view: View,
+        snap: Option<&rf_session::RemoteSettingsSnapshot>,
+        relay_draft: &str,
+    ) -> View {
+        view = view.section("远程设备设置（仅限同一 Git 账号且对方已授权）");
+        let Some(snap) = snap else {
+            return view.toolbar(
+                vec![Badge::new("正在读取远端设备设置…", Tone::Accent)],
+                vec![
+                    ToolbarAction::new("重试读取", RS_REFRESH),
+                    ToolbarAction::new("收起", TOGGLE_REMOTE_SETTINGS),
+                ],
+            );
+        };
+        view = view.toolbar(
+            vec![Badge::new(
+                format!("{} · {} {}", snap.device_name, snap.os_label, snap.version),
+                if snap.writable {
+                    Tone::Positive
+                } else {
+                    Tone::Warning
+                },
+            )],
+            vec![
+                ToolbarAction::new("刷新", RS_REFRESH),
+                ToolbarAction::new("收起设置", TOGGLE_REMOTE_SETTINGS),
+            ],
+        );
+        if !snap.writable {
+            return view.notice(
+                Tone::Warning,
+                "当前无法修改该远端设备设置",
+                snap.deny_reason.clone(),
+                None,
+                vec![("重新检测".to_owned(), RS_REFRESH, false)],
+            );
+        }
+        view = view
+            .toggle(
+                "远端：连接时同步剪贴板",
+                "修改后对后续新连接生效",
+                snap.clipboard,
+                RS_TOGGLE_CLIPBOARD,
+            )
+            .toggle(
+                "远端：允许接收文件与远端文件浏览",
+                "关闭后不再授予文件收发权限",
+                snap.receive_files,
+                RS_TOGGLE_FILES,
+            )
+            .toggle(
+                "远端：Mac 与 Windows/Linux 互换 ⌘ 和 Ctrl",
+                "跨系统快捷键自动映射",
+                snap.swap_shortcut_keys,
+                RS_TOGGLE_SWAP,
+            )
+            .toggle(
+                "远端：远程桌面新连接默认开启只读保护",
+                "防止误点远端窗口，需手动解锁后才转发键鼠",
+                snap.default_view_only,
+                RS_TOGGLE_VIEW_ONLY,
+            );
+        if let Some(auto_acc) = snap.auto_accept {
+            view = view.toggle(
+                "远端：同账号本人设备免确认直连",
+                "关闭后同账号设备连接时也需要在对方屏幕点击允许",
+                auto_acc,
+                RS_TOGGLE_AUTO_ACCEPT,
+            );
+        }
+        if snap.autostart_supported {
+            view = view.toggle(
+                "远端：开机自动启动 RustFlows",
+                "确保远端重启后依然可以随时恢复连接",
+                snap.autostart_enabled,
+                RS_TOGGLE_AUTOSTART,
+            );
+            if snap.autostart_enabled {
+                view = view.toggle(
+                    "远端：开机仅静默启动后台被控端",
+                    "以 rustflows agent 模式无界面后台常驻",
+                    snap.autostart_agent,
+                    RS_TOGGLE_AUTOSTART_AGENT,
+                );
+            }
+        }
+        let dwell_label = match snap.kvm_edge_dwell_ms {
+            0 => "即时（0ms）",
+            1..=160 => "推荐防误触（120ms）",
+            _ => "强防误触（250ms）",
+        };
+        view.toolbar(
+            vec![Badge::new(
+                format!("远端 KVM 越边防误触：{dwell_label}"),
+                Tone::Neutral,
+            )],
+            vec![ToolbarAction::new("切换防误触档位", RS_CYCLE_DWELL)],
+        )
+        .field_button_secondary(
+            RS_RELAY_FIELD,
+            "远端跨网中继服务器地址（留空则走 P2P / Git 兜底；访问口令仅在目标本机保存）",
+            relay_draft.to_owned(),
+            "例如 relay.example.com:47800",
+            "保存远端中继",
+            RS_SAVE_RELAY,
+        )
     }
 
     fn is_shared_device(&self, fingerprint: &str) -> bool {
@@ -540,13 +729,21 @@ impl KvmPlugin {
             } else {
                 local_chips.push(Badge::new("P2P + Git", Tone::Neutral));
             }
-            let local_action = if can_share() {
-                Some((
-                    if sharing { "暂停被控" } else { "开启被控" }.to_owned(),
-                    TOGGLE_SHARE_QUICK,
-                ))
+            // 本机卡片不放置破坏性的大蓝色“暂停被控”按钮，避免误点把本机锁死在外面；
+            // 仅在暂停状态下提供安全的单键“开启被控”，正常运行中改在顶部卡片二次确认或设置页关闭。
+            let local_action = if can_share() && !sharing {
+                Some(("开启被控".to_owned(), TOGGLE_SHARE_QUICK))
             } else {
                 None
+            };
+            let local_secondary = if self
+                .personal
+                .as_ref()
+                .is_some_and(|p| !p.view().accounts.is_empty())
+            {
+                vec![("同步设备目录".to_owned(), SYNC_DEVICES)]
+            } else {
+                Vec::new()
             };
             tiles.push(Tile {
                 kind: match profile.form {
@@ -567,7 +764,7 @@ impl KvmPlugin {
                 badge: Some(Badge::new("本机", Tone::Accent)),
                 chips: local_chips,
                 action: local_action,
-                secondary_actions: Vec::new(),
+                secondary_actions: local_secondary,
                 highlight: false,
             });
         }
@@ -719,12 +916,25 @@ impl KvmPlugin {
                 TOGGLE_SHARE,
             );
         }
-        general = general.toggle(
-            "在 Mac 与 Windows、Linux 之间互换 ⌘ 和 Ctrl",
-            "控制另一种系统时，按 ⌘C 就是对方的 Ctrl+C，反之亦然",
-            prefs.swap_shortcut_keys,
-            TOGGLE_SWAP,
-        );
+        let dwell_label = match prefs.kvm_edge_dwell_ms {
+            0 => "即时切换（0ms）",
+            1..=160 => "推荐防误触（120ms）",
+            _ => "强防误触（250ms）",
+        };
+        general = general
+            .toggle(
+                "在 Mac 与 Windows、Linux 之间互换 ⌘ 和 Ctrl",
+                "控制另一种系统时，按 ⌘C 就是对方的 Ctrl+C，反之亦然",
+                prefs.swap_shortcut_keys,
+                TOGGLE_SWAP,
+            )
+            .toolbar(
+                vec![Badge::new(
+                    format!("键鼠越边防误触延时：{dwell_label}"),
+                    Tone::Accent,
+                )],
+                vec![ToolbarAction::new("切换防误触档位", CYCLE_DWELL)],
+            );
         sections.push(("常规与共享".to_owned(), general));
 
         // 2. 账号与协作（Git 账号 + 跨账号共享仓库）
@@ -768,7 +978,16 @@ impl KvmPlugin {
                                 title: format!("{} · {label}", a.login),
                                 detail: how.to_owned(),
                                 badge: Some(Badge::new("已连接", Tone::Positive)),
-                                actions: vec![("退出".to_owned(), forget_act, false)],
+                                actions: vec![(
+                                    if self.is_armed(forget_act) {
+                                        "确认退出?"
+                                    } else {
+                                        "退出"
+                                    }
+                                    .to_owned(),
+                                    forget_act,
+                                    false,
+                                )],
                             }
                         })
                         .collect();
@@ -803,7 +1022,16 @@ impl KvmPlugin {
                                     title,
                                     detail: "私有仓库协作者互联 · 端到端加密".to_owned(),
                                     badge: Some(Badge::new("已加入", Tone::Accent)),
-                                    actions: vec![("移除".to_owned(), REMOVE_SHARED_REPO[i], false)],
+                                    actions: vec![(
+                                        if self.is_armed(REMOVE_SHARED_REPO[i]) {
+                                            "确认移除?"
+                                        } else {
+                                            "移除"
+                                        }
+                                        .to_owned(),
+                                        REMOVE_SHARED_REPO[i],
+                                        false,
+                                    )],
                                 }
                             })
                             .collect();

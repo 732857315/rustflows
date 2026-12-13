@@ -15,8 +15,30 @@ use rf_platform::PlatformBackend;
 use rf_proto::{Capability, CapabilitySet};
 use rf_session::{
     Agent, AgentOptions as SessionAgentOptions, AllowedControllers, LoopbackAddr, Prefs,
-    downloads_dir, normalize_addr, prefs_path,
+    RemoteSettingsHost, downloads_dir, normalize_addr, prefs_path,
 };
+
+struct HeadlessSettingsHost(rf_personal::Personal);
+
+impl RemoteSettingsHost for HeadlessSettingsHost {
+    fn device_name(&self) -> String {
+        self.0.me().name
+    }
+
+    fn auto_accept(&self) -> Option<bool> {
+        Some(self.0.view().auto_accept)
+    }
+
+    fn set_auto_accept(&self, on: bool) -> Result<(), String> {
+        self.0.set_auto_accept(on);
+        Ok(())
+    }
+
+    fn on_relay_updated(&self, relay: &str) {
+        let trimmed = relay.trim();
+        self.0.set_relay((!trimmed.is_empty()).then_some(trimmed));
+    }
+}
 
 use crate::{RunError, data_dir};
 
@@ -159,7 +181,8 @@ pub fn run_agent(opts: AgentCliOptions) -> Result<(), RunError> {
         required,
         thread_name: "rf-standalone-agent",
     })
-    .with_transfers(prefs_path(&dir), downloads_dir(&dir));
+    .with_transfers(prefs_path(&dir), downloads_dir(&dir))
+    .with_remote_settings_host(Arc::new(HeadlessSettingsHost(personal.clone())));
     if let Some(target) = opts.ssh_forward {
         agent = agent.with_ssh_forward(target);
     }
@@ -213,6 +236,9 @@ pub fn run_agent(opts: AgentCliOptions) -> Result<(), RunError> {
         }
         agent.tick(&backend);
 
+        if let Some(conn) = &mut agent.conn {
+            conn.same_account = personal.same_account(conn.peer_fingerprint()).is_some();
+        }
         if let Some(conn) = &agent.conn {
             if let Some(requested) = conn.prompt {
                 let fp = conn.peer_fingerprint();

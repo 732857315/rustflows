@@ -5,13 +5,13 @@
 //! - Linux：`${XDG_CONFIG_HOME:-~/.config}/autostart/rustflows.desktop`
 //! - iOS / Android：移动系统不支持用户级自启，返回 `supported = false`。
 
+use std::path::Path;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::path::PathBuf;
-use std::path::Path;
 
 /// 开机自启模式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum LaunchMode {
+pub enum LaunchMode {
     /// 启动完整应用（含图形界面与共享服务）。
     App,
     /// 静默仅启动后台被控端（`rustflows agent`，不打开窗口）。
@@ -20,15 +20,19 @@ pub(crate) enum LaunchMode {
 
 /// 当前开机自启状态快照。
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct AutostartStatus {
-    pub(crate) supported: bool,
-    pub(crate) enabled: bool,
-    pub(crate) mode: LaunchMode,
-    pub(crate) location: String,
+pub struct AutostartStatus {
+    /// 当前操作系统是否支持用户级开机自启。
+    pub supported: bool,
+    /// 是否已启用开机自启。
+    pub enabled: bool,
+    /// 自启模式（完整应用或静默后台被控）。
+    pub mode: LaunchMode,
+    /// 写入的配置文件或注册表键位置。
+    pub location: String,
 }
 
 /// 当前系统是否支持开机自启。
-pub(crate) const fn is_supported() -> bool {
+pub const fn is_supported() -> bool {
     cfg!(any(
         target_os = "macos",
         target_os = "windows",
@@ -37,7 +41,7 @@ pub(crate) const fn is_supported() -> bool {
 }
 
 /// 读取当前开机自启状态。
-pub(crate) fn status() -> AutostartStatus {
+pub fn status() -> AutostartStatus {
     if !is_supported() {
         return AutostartStatus {
             supported: false,
@@ -135,7 +139,7 @@ pub(crate) fn status() -> AutostartStatus {
 }
 
 /// 启用或关闭开机自启。
-pub(crate) fn set(enabled: bool, mode: LaunchMode) -> Result<AutostartStatus, String> {
+pub fn set(enabled: bool, mode: LaunchMode) -> Result<AutostartStatus, String> {
     if !is_supported() {
         return Err("当前系统不支持开机自动启动".to_owned());
     }
@@ -234,8 +238,9 @@ fn xml_escape(s: &str) -> String {
     out
 }
 
+/// 生成 macOS LaunchAgent plist 文本。
 #[allow(dead_code)]
-pub(crate) fn render_macos_plist(exe: &Path, mode: LaunchMode) -> String {
+pub fn render_macos_plist(exe: &Path, mode: LaunchMode) -> String {
     let exe_esc = xml_escape(&exe.to_string_lossy());
     let args = match mode {
         LaunchMode::App => format!("    <string>{exe_esc}</string>\n"),
@@ -271,8 +276,9 @@ pub(crate) fn render_macos_plist(exe: &Path, mode: LaunchMode) -> String {
     )
 }
 
+/// 生成 Linux XDG autostart `.desktop` 文件文本。
 #[allow(dead_code)]
-pub(crate) fn render_linux_desktop(exe: &Path, mode: LaunchMode) -> String {
+pub fn render_linux_desktop(exe: &Path, mode: LaunchMode) -> String {
     let raw = exe.to_string_lossy().replace('"', "\\\"");
     let exec = match mode {
         LaunchMode::App => format!("\"{raw}\""),

@@ -12,7 +12,7 @@ mod viewer;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rf_link::{Fingerprint, Identity, LinkError, PathKind, RelayService};
 use rf_personal::{DeviceRecord, Personal, lan_addresses};
@@ -24,8 +24,8 @@ use rf_plugin::{
 };
 use rf_session::{
     Agent, AgentOptions, AllowedControllers, Connecting, GitConnector, KnownPeers, Prefs,
-    RelayTarget, connect_in_background, connect_smart, downloads_dir, format_host_port,
-    format_size, join_remote_path, normalize_addr, prefs_path,
+    RelayTarget, RemoteSettingsHost, RemoteSettingsPatch, connect_in_background, connect_smart,
+    downloads_dir, format_host_port, format_size, join_remote_path, normalize_addr, prefs_path,
 };
 
 use crate::stream::{DecoderFactory, Media};
@@ -56,6 +56,8 @@ const ALLOW: ActionId = ActionId("desktop-allow");
 const DENY: ActionId = ActionId("desktop-deny");
 const DROP_PEER: ActionId = ActionId("desktop-drop");
 const TOGGLE_SHARE: ActionId = ActionId("desktop-share");
+const TOGGLE_DEFAULT_VIEW_ONLY: ActionId = ActionId("desktop-default-view-only");
+const TOGGLE_ALLOW_REMOTE_SETTINGS: ActionId = ActionId("desktop-allow-remote-settings");
 const TOGGLE_FIT: ActionId = ActionId("desktop-fit");
 const TOGGLE_READONLY: ActionId = ActionId("desktop-readonly");
 const SEND_CAD: ActionId = ActionId("desktop-send-cad");
@@ -65,10 +67,25 @@ const TOGGLE_FILES: ActionId = ActionId("desktop-files");
 const FILES_HOME: ActionId = ActionId("desktop-files-home");
 const FILES_UP: ActionId = ActionId("desktop-files-up");
 const FILES_REFRESH: ActionId = ActionId("desktop-files-refresh");
+const TOGGLE_REMOTE_SETTINGS: ActionId = ActionId("desktop-remote-settings");
+const RS_REFRESH: ActionId = ActionId("desktop-rs-refresh");
+const RS_TOGGLE_CLIPBOARD: ActionId = ActionId("desktop-rs-clipboard");
+const RS_TOGGLE_FILES: ActionId = ActionId("desktop-rs-files");
+const RS_TOGGLE_SWAP: ActionId = ActionId("desktop-rs-swap");
+const RS_TOGGLE_VIEW_ONLY: ActionId = ActionId("desktop-rs-view-only");
+const RS_CYCLE_DWELL: ActionId = ActionId("desktop-rs-dwell");
+const RS_TOGGLE_AUTO_ACCEPT: ActionId = ActionId("desktop-rs-auto-accept");
+const RS_TOGGLE_AUTOSTART: ActionId = ActionId("desktop-rs-autostart");
+const RS_TOGGLE_AUTOSTART_AGENT: ActionId = ActionId("desktop-rs-autostart-agent");
+const RS_RELAY_FIELD: FieldId = FieldId("desktop-rs-relay");
+const RS_SAVE_RELAY: ActionId = ActionId("desktop-rs-save-relay");
+const CONFIRM_STOP_SHARE: ActionId = ActionId("desktop-confirm-stop-share");
+const CANCEL_STOP_SHARE: ActionId = ActionId("desktop-cancel-stop-share");
 const COPY_LOCAL_IP: ActionId = ActionId("desktop-copy-ip");
 const COPY_LOCAL_FP: ActionId = ActionId("desktop-copy-fp");
 const TOGGLE_SHARE_QUICK: ActionId = ActionId("desktop-share-quick");
 const SYNC_DEVICES: ActionId = ActionId("desktop-sync-devices");
+const CONFIRM_WINDOW: Duration = Duration::from_secs(5);
 const MAX_VIEWERS: usize = 4;
 const SELECT_VIEWER: [ActionId; MAX_VIEWERS] = [
     ActionId("desktop-viewer-0"),
@@ -185,6 +202,40 @@ struct DesktopPlugin {
     decoder: Option<DecoderFactory>,
     /// 本机收到的文件（最新的在后）。
     received: Vec<PathBuf>,
+    /// 二次确认防误触状态（5 秒内再次点击同一敏感操作才真正执行）。
+    confirm: Option<(ActionId, Instant)>,
+    /// 暂停本机桌面共享的内联二次确认提示。
+    confirm_stop_share: bool,
+}
+
+struct PersonalSettingsHost(Option<Personal>);
+
+impl RemoteSettingsHost for PersonalSettingsHost {
+    fn device_name(&self) -> String {
+        self.0
+            .as_ref()
+            .map(|p| p.me().name)
+            .unwrap_or_else(|| rf_platform::device_profile().os_label)
+    }
+
+    fn auto_accept(&self) -> Option<bool> {
+        self.0.as_ref().map(|p| p.view().auto_accept)
+    }
+
+    fn set_auto_accept(&self, on: bool) -> Result<(), String> {
+        let Some(p) = &self.0 else {
+            return Err("目标设备未启用 Git 账号".to_owned());
+        };
+        p.set_auto_accept(on);
+        Ok(())
+    }
+
+    fn on_relay_updated(&self, relay: &str) {
+        if let Some(p) = &self.0 {
+            let trimmed = relay.trim();
+            p.set_relay((!trimmed.is_empty()).then_some(trimmed));
+        }
+    }
 }
 
 fn platform() -> impl PlatformBackend {
@@ -274,7 +325,8 @@ impl DesktopPlugin {
             .with_transfers(
                 rf_session::prefs_path(&data_dir),
                 rf_session::downloads_dir(&data_dir),
-            );
+            )
+            .with_remote_settings_host(Arc::new(PersonalSettingsHost(personal.clone())));
         let recent = load_recent(&data_dir);
         Self {
             known: KnownPeers::load(data_dir.join("devices").join("known.txt")),
@@ -301,6 +353,8 @@ impl DesktopPlugin {
             message: None,
             decoder,
             received: Vec::new(),
+            confirm: None,
+            confirm_stop_share: false,
         }
     }
 
@@ -676,11 +730,14 @@ impl DesktopPlugin {
         self.active_viewer = 0;
     }
 
-    /// 本人的设备请求查看本机：本机允许时直接同意。
+    /// 本人的设备请求查看本机：始终标记 `same_account`，并在本机允许时直接同意。
     fn accept_own_device(&mut self) {
         let Some(personal) = &self.personal else {
             return;
         };
+        if let Some(conn) = &mut self.agent.conn {
+            conn.same_account = personal.same_account(conn.peer_fingerprint()).is_some();
+        }
         let Some(fp) = self
             .agent
             .conn
@@ -694,6 +751,7 @@ impl DesktopPlugin {
             Some(device) => {
                 if let Some(conn) = &mut self.agent.conn {
                     conn.trusted = Some(device.name);
+                    conn.same_account = true;
                 }
                 let _ = self.agent.take_attention();
                 self.agent.decide(true, &platform());
@@ -705,22 +763,40 @@ impl DesktopPlugin {
         }
     }
 
+    fn is_armed(&self, action: ActionId) -> bool {
+        self.confirm
+            .is_some_and(|(a, at)| a == action && at.elapsed() <= CONFIRM_WINDOW)
+    }
+
+    fn arm_or_confirm(&mut self, action: ActionId, prompt: &str) -> bool {
+        if self.is_armed(action) {
+            self.confirm = None;
+            true
+        } else {
+            self.confirm = Some((action, Instant::now()));
+            self.bus.toast(prompt);
+            false
+        }
+    }
+
     fn viewer_tick(&mut self) {
         if let Some(pending) = &self.connecting {
             match pending.rx.try_recv() {
                 Ok(Ok(link)) => {
                     self.session_addr = Some(pending.addr.clone()).filter(|a| !a.is_empty());
                     self.connecting = None;
-                    let swap = Prefs::load(&prefs_path(&self.data_dir)).swap_shortcut_keys;
+                    let prefs = Prefs::load(&prefs_path(&self.data_dir));
                     if let Some(prev) = self.current_viewer_mut() {
                         prev.input(VideoInput::FocusLost);
                     }
-                    self.viewers.push(Viewer::new(
+                    let mut viewer = Viewer::new(
                         Arc::new(link),
                         self.decoder.clone(),
-                        swap,
+                        prefs.swap_shortcut_keys,
                         downloads_dir(&self.data_dir),
-                    ));
+                    );
+                    viewer.read_only = prefs.default_view_only;
+                    self.viewers.push(viewer);
                     self.active_viewer = self.viewers.len() - 1;
                     if self.viewers.len() > 1 {
                         self.grid_mode = true;
@@ -818,9 +894,35 @@ impl DesktopPlugin {
                     format!("{who} {what}"),
                     "",
                     None,
-                    vec![("断开".to_owned(), DROP_PEER, false)],
+                    vec![(
+                        if self.is_armed(DROP_PEER) {
+                            "确认断开对方?"
+                        } else {
+                            "断开"
+                        }
+                        .to_owned(),
+                        DROP_PEER,
+                        false,
+                    )],
                 );
             }
+        }
+        if self.confirm_stop_share {
+            let active_warn = if self.agent.conn.is_some() {
+                "当前正有设备连接，暂停将立即中断对方画面！"
+            } else {
+                "暂停后其他设备将无法查看本机屏幕，可在上方卡片或设置中重新开启。"
+            };
+            view = view.notice(
+                Tone::Warning,
+                "确认暂停本机桌面共享？",
+                active_warn,
+                None,
+                vec![
+                    ("保持开启".to_owned(), CANCEL_STOP_SHARE, true),
+                    ("确认暂停".to_owned(), CONFIRM_STOP_SHARE, false),
+                ],
+            );
         }
         if let Some(m) = &self.agent.message {
             view = view.notice(Tone::Neutral, m.clone(), "", None, vec![]);
@@ -1140,6 +1242,114 @@ impl DesktopPlugin {
         view
     }
 
+    fn remote_settings_panel(&self, mut view: View, v: &Viewer) -> View {
+        view = view.section("远程设备设置（仅限同一 Git 账号且对方已授权）");
+        let Some(snap) = &v.remote_settings else {
+            return view.toolbar(
+                vec![Badge::new("正在读取远端设备设置…", Tone::Accent)],
+                vec![
+                    ToolbarAction::new("重试读取", RS_REFRESH),
+                    ToolbarAction::new("收起", TOGGLE_REMOTE_SETTINGS),
+                ],
+            );
+        };
+        let header_badge = Badge::new(
+            format!("{} · {} {}", snap.device_name, snap.os_label, snap.version),
+            if snap.writable {
+                Tone::Positive
+            } else {
+                Tone::Warning
+            },
+        );
+        view = view.toolbar(
+            vec![header_badge],
+            vec![
+                ToolbarAction::new("刷新", RS_REFRESH),
+                ToolbarAction::new("收起设置", TOGGLE_REMOTE_SETTINGS),
+            ],
+        );
+        if !snap.writable {
+            return view.notice(
+                Tone::Warning,
+                "当前无法修改该远端设备设置",
+                snap.deny_reason.clone(),
+                None,
+                vec![("重新检测".to_owned(), RS_REFRESH, false)],
+            );
+        }
+        view = view
+            .toggle(
+                "远端：连接时同步剪贴板",
+                "修改后对后续新连接生效",
+                snap.clipboard,
+                RS_TOGGLE_CLIPBOARD,
+            )
+            .toggle(
+                "远端：允许接收文件与远端文件浏览",
+                "关闭后不再授予文件收发权限",
+                snap.receive_files,
+                RS_TOGGLE_FILES,
+            )
+            .toggle(
+                "远端：Mac 与 Windows/Linux 互换 ⌘ 和 Ctrl",
+                "跨系统快捷键自动映射",
+                snap.swap_shortcut_keys,
+                RS_TOGGLE_SWAP,
+            )
+            .toggle(
+                "远端：远程桌面新连接默认开启只读保护",
+                "防止误点远端窗口，需手动点击解锁后才转发键鼠",
+                snap.default_view_only,
+                RS_TOGGLE_VIEW_ONLY,
+            );
+        if let Some(auto_acc) = snap.auto_accept {
+            view = view.toggle(
+                "远端：同账号本人设备免确认直连",
+                "关闭后同账号设备连接时也需要在对方屏幕点击允许",
+                auto_acc,
+                RS_TOGGLE_AUTO_ACCEPT,
+            );
+        }
+        if snap.autostart_supported {
+            view = view.toggle(
+                "远端：开机自动启动 RustFlows",
+                "确保远端重启后依然可以随时恢复连接",
+                snap.autostart_enabled,
+                RS_TOGGLE_AUTOSTART,
+            );
+            if snap.autostart_enabled {
+                view = view.toggle(
+                    "远端：开机仅静默启动后台被控端",
+                    "以 rustflows agent 模式无界面后台常驻",
+                    snap.autostart_agent,
+                    RS_TOGGLE_AUTOSTART_AGENT,
+                );
+            }
+        }
+        let dwell_label = match snap.kvm_edge_dwell_ms {
+            0 => "即时（0ms）",
+            1..=160 => "推荐防误触（120ms）",
+            _ => "强防误触（250ms）",
+        };
+        view = view
+            .toolbar(
+                vec![Badge::new(
+                    format!("远端 KVM 越边防误触：{dwell_label}"),
+                    Tone::Neutral,
+                )],
+                vec![ToolbarAction::new("切换防误触档位", RS_CYCLE_DWELL)],
+            )
+            .field_button_secondary(
+                RS_RELAY_FIELD,
+                "远端跨网中继服务器地址（留空则走 P2P / Git 兜底；访问口令仅在目标本机保存）",
+                v.remote_settings_relay.clone(),
+                "例如 relay.example.com:47800",
+                "保存远端中继",
+                RS_SAVE_RELAY,
+            );
+        view
+    }
+
     fn home(&self) -> View {
         let mut view = View::new();
         if let (None, Some(e)) = (&self.identity, &self.identity_error) {
@@ -1244,13 +1454,21 @@ impl DesktopPlugin {
                 if v.granted.contains(Capability::Input) {
                     actions.push(
                         ToolbarAction::new(
-                            if v.read_only { "已锁定只读" } else { "允许操作" },
+                            if v.read_only { "解锁操作" } else { "锁定只读" },
                             TOGGLE_READONLY,
                         )
                         .with_active(v.read_only),
                     );
-                    actions.push(ToolbarAction::new("Ctrl+Alt+Del", SEND_CAD));
-                    actions.push(ToolbarAction::new("锁屏", SEND_LOCK));
+                    actions.push(if self.is_armed(SEND_CAD) {
+                        ToolbarAction::danger("确认 Ctrl+Alt+Del?", SEND_CAD)
+                    } else {
+                        ToolbarAction::new("Ctrl+Alt+Del", SEND_CAD)
+                    });
+                    actions.push(if self.is_armed(SEND_LOCK) {
+                        ToolbarAction::danger("确认锁屏?", SEND_LOCK)
+                    } else {
+                        ToolbarAction::new("锁屏", SEND_LOCK)
+                    });
                 }
                 actions.push(ToolbarAction::new("截图", SCREENSHOT));
                 if v.can_browse_files() {
@@ -1258,9 +1476,27 @@ impl DesktopPlugin {
                         ToolbarAction::new("文件管理", TOGGLE_FILES).with_active(v.files_open),
                     );
                 }
-                actions.push(ToolbarAction::danger("断开", DISCONNECT));
+                actions.push(
+                    ToolbarAction::new("远程设置", TOGGLE_REMOTE_SETTINGS)
+                        .with_active(v.settings_open),
+                );
+                actions.push(ToolbarAction::danger(
+                    if self.is_armed(DISCONNECT) {
+                        "确认断开?"
+                    } else {
+                        "断开"
+                    },
+                    DISCONNECT,
+                ));
                 if self.viewers.len() > 1 {
-                    actions.push(ToolbarAction::danger("全部断开", DISCONNECT_ALL));
+                    actions.push(ToolbarAction::danger(
+                        if self.is_armed(DISCONNECT_ALL) {
+                            "确认全部断开?"
+                        } else {
+                            "全部断开"
+                        },
+                        DISCONNECT_ALL,
+                    ));
                 }
                 view = view.toolbar(badges, actions);
 
@@ -1269,6 +1505,9 @@ impl DesktopPlugin {
                 }
                 if v.files_open {
                     view = self.remote_files_panel(view, v);
+                }
+                if v.settings_open {
+                    view = self.remote_settings_panel(view, v);
                 }
                 view = self.transfers(view);
                 if self.grid_mode && self.viewers.len() > 1 {
@@ -1374,8 +1613,20 @@ impl Plugin for DesktopPlugin {
         match action {
             CONNECT => self.connect(false),
             REVERIFY => self.connect(true),
-            DISCONNECT => self.disconnect(),
-            DISCONNECT_ALL => self.disconnect_all(),
+            DISCONNECT => {
+                let waiting_only = self.connecting.is_some()
+                    || self.current_viewer().is_some_and(|v| !v.active);
+                if waiting_only
+                    || self.arm_or_confirm(DISCONNECT, "防误触：再次点击「确认断开?」结束当前远程桌面")
+                {
+                    self.disconnect();
+                }
+            }
+            DISCONNECT_ALL => {
+                if self.arm_or_confirm(DISCONNECT_ALL, "防误触：再次点击「确认全部断开?」关闭全部会话") {
+                    self.disconnect_all();
+                }
+            }
             TOGGLE_GRID => {
                 if self.viewers.len() > 1 {
                     self.grid_mode = !self.grid_mode;
@@ -1403,13 +1654,17 @@ impl Plugin for DesktopPlugin {
                 }
             }
             SEND_CAD => {
-                if let Some(v) = self.current_viewer_mut() {
+                if self.arm_or_confirm(SEND_CAD, "防误触：再次点击确认向远端发送 Ctrl+Alt+Del")
+                    && let Some(v) = self.current_viewer_mut()
+                {
                     v.send_ctrl_alt_del();
                     self.bus.toast("已向远端发送 Ctrl+Alt+Del");
                 }
             }
             SEND_LOCK => {
-                if let Some(v) = self.current_viewer_mut() {
+                if self.arm_or_confirm(SEND_LOCK, "防误触：再次点击确认锁定远端屏幕")
+                    && let Some(v) = self.current_viewer_mut()
+                {
                     v.send_lock_screen();
                     self.bus.toast("已向远端发送锁屏快捷键");
                 }
@@ -1473,14 +1728,130 @@ impl Plugin for DesktopPlugin {
                     self.bus.copy_text(&fp, "本机设备指纹");
                 }
             }
+            TOGGLE_REMOTE_SETTINGS => {
+                if let Some(v) = self.current_viewer_mut() {
+                    v.settings_open = !v.settings_open;
+                    if v.settings_open {
+                        v.files_open = false;
+                        v.request_remote_settings();
+                    }
+                }
+            }
+            RS_REFRESH => {
+                if let Some(v) = self.current_viewer_mut() {
+                    v.request_remote_settings();
+                }
+            }
+            RS_TOGGLE_CLIPBOARD => {
+                if let Some(v) = self.current_viewer_mut()
+                    && let Some(cur) = v.remote_settings.as_ref().map(|s| s.clipboard)
+                {
+                    v.update_remote_settings(RemoteSettingsPatch {
+                        clipboard: Some(!cur),
+                        ..RemoteSettingsPatch::default()
+                    });
+                }
+            }
+            RS_TOGGLE_FILES => {
+                if let Some(v) = self.current_viewer_mut()
+                    && let Some(cur) = v.remote_settings.as_ref().map(|s| s.receive_files)
+                {
+                    v.update_remote_settings(RemoteSettingsPatch {
+                        receive_files: Some(!cur),
+                        ..RemoteSettingsPatch::default()
+                    });
+                }
+            }
+            RS_TOGGLE_SWAP => {
+                if let Some(v) = self.current_viewer_mut()
+                    && let Some(cur) = v.remote_settings.as_ref().map(|s| s.swap_shortcut_keys)
+                {
+                    v.update_remote_settings(RemoteSettingsPatch {
+                        swap_shortcut_keys: Some(!cur),
+                        ..RemoteSettingsPatch::default()
+                    });
+                }
+            }
+            RS_TOGGLE_VIEW_ONLY => {
+                if let Some(v) = self.current_viewer_mut()
+                    && let Some(cur) = v.remote_settings.as_ref().map(|s| s.default_view_only)
+                {
+                    v.update_remote_settings(RemoteSettingsPatch {
+                        default_view_only: Some(!cur),
+                        ..RemoteSettingsPatch::default()
+                    });
+                }
+            }
+            RS_CYCLE_DWELL => {
+                if let Some(v) = self.current_viewer_mut()
+                    && let Some(cur) = v.remote_settings.as_ref().map(|s| s.kvm_edge_dwell_ms)
+                {
+                    let next = match cur {
+                        0 => 120,
+                        1..=160 => 250,
+                        _ => 0,
+                    };
+                    v.update_remote_settings(RemoteSettingsPatch {
+                        kvm_edge_dwell_ms: Some(next),
+                        ..RemoteSettingsPatch::default()
+                    });
+                }
+            }
+            RS_TOGGLE_AUTO_ACCEPT => {
+                if let Some(v) = self.current_viewer_mut()
+                    && let Some(cur) = v.remote_settings.as_ref().and_then(|s| s.auto_accept)
+                {
+                    v.update_remote_settings(RemoteSettingsPatch {
+                        auto_accept: Some(!cur),
+                        ..RemoteSettingsPatch::default()
+                    });
+                }
+            }
+            RS_TOGGLE_AUTOSTART => {
+                if let Some(v) = self.current_viewer_mut()
+                    && let Some(cur) = v.remote_settings.as_ref().map(|s| s.autostart_enabled)
+                {
+                    v.update_remote_settings(RemoteSettingsPatch {
+                        autostart_enabled: Some(!cur),
+                        ..RemoteSettingsPatch::default()
+                    });
+                }
+            }
+            RS_TOGGLE_AUTOSTART_AGENT => {
+                if let Some(v) = self.current_viewer_mut()
+                    && let Some(cur) = v.remote_settings.as_ref().map(|s| s.autostart_agent)
+                {
+                    v.update_remote_settings(RemoteSettingsPatch {
+                        autostart_agent: Some(!cur),
+                        ..RemoteSettingsPatch::default()
+                    });
+                }
+            }
+            RS_SAVE_RELAY => {
+                if let Some(v) = self.current_viewer_mut() {
+                    let relay = v.remote_settings_relay.trim().to_owned();
+                    v.update_remote_settings(RemoteSettingsPatch {
+                        relay: Some(relay),
+                        ..RemoteSettingsPatch::default()
+                    });
+                }
+            }
             TOGGLE_SHARE_QUICK => {
                 if self.agent.listening().is_some() {
-                    self.stop_sharing();
-                    self.bus.toast("已暂停本机桌面共享");
+                    self.confirm_stop_share = true;
                 } else {
+                    self.confirm_stop_share = false;
                     self.start_sharing();
                     self.bus.toast("已开启本机桌面共享");
                 }
+            }
+            CONFIRM_STOP_SHARE => {
+                self.confirm_stop_share = false;
+                self.stop_sharing();
+                self.bus.toast("已暂停本机桌面共享");
+            }
+            CANCEL_STOP_SHARE => {
+                self.confirm_stop_share = false;
             }
             SYNC_DEVICES => {
                 if let Some(p) = &self.personal {
@@ -1497,7 +1868,11 @@ impl Plugin for DesktopPlugin {
                 self.agent.decide(true, &p);
             }
             DENY => self.agent.decide(false, &p),
-            DROP_PEER => self.agent.disconnect(),
+            DROP_PEER => {
+                if self.arm_or_confirm(DROP_PEER, "防误触：再次点击「确认断开对方?」") {
+                    self.agent.disconnect();
+                }
+            }
             other => {
                 if let Some(i) = VIEW_DEVICE.iter().position(|a| *a == other) {
                     self.connect_device(i);
@@ -1544,6 +1919,10 @@ impl Plugin for DesktopPlugin {
         if field == ADDR {
             self.addr = value.chars().take(MAX_FIELD).collect();
             self.mismatch = None;
+        } else if field == RS_RELAY_FIELD
+            && let Some(v) = self.current_viewer_mut()
+        {
+            v.remote_settings_relay = value.chars().take(MAX_FIELD).collect();
         }
     }
 
@@ -1573,7 +1952,18 @@ impl Plugin for DesktopPlugin {
         if let Some(rx) = self.agent.conn.as_mut().and_then(|c| c.files.as_mut()) {
             self.received.append(&mut rx.saved);
         }
+        if self
+            .confirm
+            .is_some_and(|(_, at)| at.elapsed() > CONFIRM_WINDOW)
+        {
+            self.confirm = None;
+        }
         self.viewer_tick();
+        for v in &mut self.viewers {
+            if let Some((_, msg)) = v.remote_settings_feedback.take() {
+                self.bus.toast(msg);
+            }
+        }
     }
 
     fn set_waker(&mut self, waker: Waker) {
@@ -1603,31 +1993,72 @@ impl Plugin for DesktopPlugin {
     }
 
     fn settings(&mut self) -> Option<(String, View)> {
-        if !can_share() {
-            return None;
-        }
-        let detail = match rf_platform::device_profile().form {
-            FormFactor::Computer => "你的设备直接连接；其他设备需要你在这里同意",
-            _ => "",
-        };
-        Some((
-            "常规与共享".to_owned(),
-            View::new().toggle(
+        let prefs = Prefs::load(&prefs_path(&self.data_dir));
+        let mut view = View::new();
+        if can_share() {
+            let detail = match rf_platform::device_profile().form {
+                FormFactor::Computer => "你的设备直接连接；其他设备需要你在这里同意",
+                _ => "",
+            };
+            view = view.toggle(
                 "允许其他设备查看这台电脑的屏幕",
                 detail,
                 self.agent.listening().is_some(),
                 TOGGLE_SHARE,
-            ),
-        ))
+            );
+        }
+        view = view
+            .toggle(
+                "允许同账号设备远程修改本机设置",
+                "仅同一 Git 账号下的本人设备在已连接后可修改本机共享、开机自启、中继等设置；跨账号共享设备不可修改",
+                prefs.allow_remote_settings,
+                TOGGLE_ALLOW_REMOTE_SETTINGS,
+            )
+            .toggle(
+                "远程桌面新连接默认开启只读保护",
+                "连上远端画面后先只观看防误点，需要操作时再点击工具栏「解锁操作」",
+                prefs.default_view_only,
+                TOGGLE_DEFAULT_VIEW_ONLY,
+            );
+        Some(("常规与共享".to_owned(), view))
     }
 
     fn settings_act(&mut self, action: ActionId) {
-        if action == TOGGLE_SHARE {
-            if self.agent.listening().is_some() {
-                self.stop_sharing();
-            } else {
-                self.start_sharing();
+        match action {
+            TOGGLE_SHARE => {
+                if self.agent.listening().is_some() {
+                    self.stop_sharing();
+                    self.bus.toast("已暂停本机桌面共享");
+                } else {
+                    self.start_sharing();
+                    self.bus.toast("已开启本机桌面共享");
+                }
             }
+            TOGGLE_ALLOW_REMOTE_SETTINGS => {
+                let path = prefs_path(&self.data_dir);
+                let mut prefs = Prefs::load(&path);
+                prefs.allow_remote_settings = !prefs.allow_remote_settings;
+                if prefs.save(&path).is_ok() {
+                    self.bus.toast(if prefs.allow_remote_settings {
+                        "已允许同账号本人设备远程修改本机设置"
+                    } else {
+                        "已关闭远程修改本机设置权限"
+                    });
+                }
+            }
+            TOGGLE_DEFAULT_VIEW_ONLY => {
+                let path = prefs_path(&self.data_dir);
+                let mut prefs = Prefs::load(&path);
+                prefs.default_view_only = !prefs.default_view_only;
+                if prefs.save(&path).is_ok() {
+                    self.bus.toast(if prefs.default_view_only {
+                        "新远程桌面连接将默认开启只读保护"
+                    } else {
+                        "新远程桌面连接默认允许操作"
+                    });
+                }
+            }
+            _ => {}
         }
     }
 

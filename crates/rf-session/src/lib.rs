@@ -7,12 +7,14 @@
 //! - [`ClipboardSync`]、[`Outbox`]、[`FileReceiver`]：会话中的剪贴板同步与文件传输。
 
 mod agent;
+pub mod autostart;
 mod clipboard;
 mod connect;
 mod file_browser;
 mod files;
 mod keys;
 mod prefs;
+mod remote_settings;
 mod screen;
 mod ssh_tunnel;
 mod trust;
@@ -34,6 +36,11 @@ pub use files::{
 };
 pub use keys::PeerKeys;
 pub use prefs::{Prefs, prefs_path};
+pub use remote_settings::{
+    RemoteSettingsHost, RemoteSettingsMsg, RemoteSettingsPatch, RemoteSettingsSnapshot,
+    decode_remote_settings, encode_remote_settings_get, encode_remote_settings_state,
+    encode_remote_settings_update, encode_remote_settings_update_resp, is_remote_settings_message,
+};
 pub use screen::{Screen, local_screens};
 pub use ssh_tunnel::{LocalSshProxy, LoopbackAddr};
 pub use trust::{AllowedControllers, KnownPeers, host_of};

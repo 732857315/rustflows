@@ -12,6 +12,12 @@ pub struct Prefs {
     pub receive_files: bool,
     /// 控制另一种系统（Mac 与 Windows/Linux 之间）时互换 Ctrl 与 Command。
     pub swap_shortcut_keys: bool,
+    /// 允许同一 Git 账号下的本人设备在连接后远程查看与修改本机设置（默认关闭，需本机显式开启）。
+    pub allow_remote_settings: bool,
+    /// 远程桌面新连接默认以只读保护模式打开，需手动解锁后才转发键鼠。
+    pub default_view_only: bool,
+    /// 软件 KVM 越过屏幕边缘时的防误触停顿时间（毫秒，默认 120ms；0 表示即时切换）。
+    pub kvm_edge_dwell_ms: u32,
     /// 可选的密文中继服务器地址（例如 `relay.example.com:47800`）。
     pub relay: String,
     /// 可选的中继访问口令（仅保存在本机，权限 0600，不上传到 Git）。
@@ -24,6 +30,9 @@ impl Default for Prefs {
             clipboard: true,
             receive_files: true,
             swap_shortcut_keys: true,
+            allow_remote_settings: false,
+            default_view_only: false,
+            kvm_edge_dwell_ms: 120,
             relay: String::new(),
             relay_token: String::new(),
         }
@@ -48,6 +57,13 @@ impl Prefs {
                 "clipboard" => p.clipboard = val == "1",
                 "receive_files" => p.receive_files = val == "1",
                 "swap_shortcut_keys" => p.swap_shortcut_keys = val == "1",
+                "allow_remote_settings" => p.allow_remote_settings = val == "1",
+                "default_view_only" => p.default_view_only = val == "1",
+                "kvm_edge_dwell_ms" => {
+                    if let Ok(ms) = val.parse::<u32>() {
+                        p.kvm_edge_dwell_ms = ms.min(1000);
+                    }
+                }
                 "relay" => p.relay = val.to_owned(),
                 "relay_token" => p.relay_token = val.to_owned(),
                 _ => {}
@@ -79,10 +95,13 @@ impl Prefs {
         let b = |v: bool| if v { 1 } else { 0 };
         let clean = |s: &str| s.replace(['\r', '\n'], "");
         let content = format!(
-            "clipboard={}\nreceive_files={}\nswap_shortcut_keys={}\nrelay={}\nrelay_token={}\n",
+            "clipboard={}\nreceive_files={}\nswap_shortcut_keys={}\nallow_remote_settings={}\ndefault_view_only={}\nkvm_edge_dwell_ms={}\nrelay={}\nrelay_token={}\n",
             b(self.clipboard),
             b(self.receive_files),
             b(self.swap_shortcut_keys),
+            b(self.allow_remote_settings),
+            b(self.default_view_only),
+            self.kvm_edge_dwell_ms.min(1000),
             clean(&self.relay),
             clean(&self.relay_token),
         );
@@ -111,6 +130,9 @@ mod tests {
             clipboard: false,
             receive_files: true,
             swap_shortcut_keys: false,
+            allow_remote_settings: true,
+            default_view_only: true,
+            kvm_edge_dwell_ms: 250,
             relay: "relay.example.com".to_owned(),
             relay_token: "s3cr3t".to_owned(),
         };

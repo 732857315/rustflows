@@ -14,7 +14,7 @@ use rf_plugin::{
     Plugin, Tone, ToolbarAction, View, Waker,
 };
 
-use crate::autostart::{self, AutostartStatus, LaunchMode};
+use rf_session::autostart::{self, AutostartStatus, LaunchMode};
 use crate::updater::{
     self, CURRENT_VERSION, CheckOutcome, DownloadResult, ReleaseInfo, UpdatePrefs,
 };
@@ -359,8 +359,23 @@ impl Plugin for SystemPlugin {
     }
 
     fn tick(&mut self, _now_ms: u64) {
+        // 首次真实启动应用时默认开启开机自动启动，防止电脑重启后失联；
+        // 用 `system/autostart-init` 标记只初始化一次，尊重用户后续手动关闭的选择。
+        // 注意：单元测试与离屏 snapshot 不设置 waker，不会改动本机 LaunchAgents/注册表。
         if !self.auto_checked && self.waker.is_some() {
             self.auto_checked = true;
+            let init_marker = self.data_dir.join("system").join("autostart-init");
+            if self.autostart.supported && !init_marker.exists() {
+                if !self.autostart.enabled
+                    && let Ok(st) = autostart::set(true, LaunchMode::App)
+                {
+                    self.autostart = st;
+                }
+                if let Some(parent) = init_marker.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let _ = std::fs::write(&init_marker, b"1\n");
+            }
             if self.prefs.auto_check {
                 self.start_check(true);
             }
@@ -376,9 +391,9 @@ impl Plugin for SystemPlugin {
         let mut sections = Vec::new();
         if self.autostart.supported {
             let mut general = View::new().toggle(
-                "开机自动启动 RustFlows",
+                "开机自动启动 RustFlows（默认开启）",
                 if self.autostart.enabled {
-                    format!("已写入 {}", self.autostart.location)
+                    format!("已写入 {}，重启后自动恢复后台服务防止失联", self.autostart.location)
                 } else {
                     "登录系统后自动启动，确保重启后依然可以随时远程连接本机".to_owned()
                 },

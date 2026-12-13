@@ -17,7 +17,7 @@ mod probe;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rf_link::{Fingerprint, Identity, LinkError, RelayService};
 use rf_personal::{DeviceRecord, Personal};
@@ -30,8 +30,8 @@ use rf_plugin::{
 use crate::controller::ControllerCore;
 use rf_session::{
     Agent, AgentOptions, AllowedControllers, Connecting, GitConnector, KnownPeers, Prefs,
-    RelayTarget, connect_in_background, connect_smart, format_host_port, local_screens,
-    normalize_addr, prefs_path,
+    RelayTarget, RemoteSettingsHost, RemoteSettingsPatch, connect_in_background, connect_smart,
+    format_host_port, local_screens, normalize_addr, prefs_path,
 };
 
 const SUPPORTED: bool = cfg!(any(
@@ -113,7 +113,23 @@ pub(crate) const LAUNCH_SSH_DEVICE: [ActionId; 8] = [
 pub(crate) const COPY_LOCAL_IP: ActionId = ActionId("kvm-copy-ip");
 pub(crate) const COPY_LOCAL_FP: ActionId = ActionId("kvm-copy-fp");
 pub(crate) const TOGGLE_SHARE_QUICK: ActionId = ActionId("kvm-share-quick");
+pub(crate) const CONFIRM_STOP_SHARE: ActionId = ActionId("kvm-confirm-stop-share");
+pub(crate) const CANCEL_STOP_SHARE: ActionId = ActionId("kvm-cancel-stop-share");
+pub(crate) const TOGGLE_KVM_LOCK: ActionId = ActionId("kvm-toggle-lock");
+pub(crate) const TOGGLE_REMOTE_SETTINGS: ActionId = ActionId("kvm-remote-settings");
+pub(crate) const RS_REFRESH: ActionId = ActionId("kvm-rs-refresh");
+pub(crate) const RS_TOGGLE_CLIPBOARD: ActionId = ActionId("kvm-rs-clipboard");
+pub(crate) const RS_TOGGLE_FILES: ActionId = ActionId("kvm-rs-files");
+pub(crate) const RS_TOGGLE_SWAP: ActionId = ActionId("kvm-rs-swap");
+pub(crate) const RS_TOGGLE_VIEW_ONLY: ActionId = ActionId("kvm-rs-view-only");
+pub(crate) const RS_CYCLE_DWELL: ActionId = ActionId("kvm-rs-dwell");
+pub(crate) const RS_TOGGLE_AUTO_ACCEPT: ActionId = ActionId("kvm-rs-auto-accept");
+pub(crate) const RS_TOGGLE_AUTOSTART: ActionId = ActionId("kvm-rs-autostart");
+pub(crate) const RS_TOGGLE_AUTOSTART_AGENT: ActionId = ActionId("kvm-rs-autostart-agent");
+pub(crate) const RS_RELAY_FIELD: FieldId = FieldId("kvm-rs-relay");
+pub(crate) const RS_SAVE_RELAY: ActionId = ActionId("kvm-rs-save-relay");
 pub(crate) const SYNC_DEVICES: ActionId = ActionId("kvm-sync-devices");
+const CONFIRM_WINDOW: Duration = Duration::from_secs(5);
 pub(crate) const LAUNCH_DESKTOP_ADDR: ActionId = ActionId("kvm-launch-desktop-addr");
 pub(crate) const LAUNCH_SSH_ADDR: ActionId = ActionId("kvm-launch-ssh-addr");
 pub(crate) const FILTER_ALL: ActionId = ActionId("kvm-filter-all");
@@ -178,6 +194,42 @@ struct KvmPlugin {
     device_filter: DeviceFilter,
     /// 跨插件总线（跨页发起远程桌面 / SSH 连接与 Toast 提示）。
     bus: AppBus,
+    /// 二次确认防误触状态（5 秒内再次点击确认）。
+    confirm: Option<(ActionId, Instant)>,
+    /// 暂停本机键鼠共享的内联确认卡片。
+    confirm_stop_share: bool,
+    /// 控制远端时是否展开远程设备设置面板。
+    remote_settings_open: bool,
+}
+
+struct KvmSettingsHost(Option<Personal>);
+
+impl RemoteSettingsHost for KvmSettingsHost {
+    fn device_name(&self) -> String {
+        self.0
+            .as_ref()
+            .map(|p| p.me().name)
+            .unwrap_or_else(|| rf_platform::device_profile().os_label)
+    }
+
+    fn auto_accept(&self) -> Option<bool> {
+        self.0.as_ref().map(|p| p.view().auto_accept)
+    }
+
+    fn set_auto_accept(&self, on: bool) -> Result<(), String> {
+        let Some(p) = &self.0 else {
+            return Err("目标设备未启用 Git 账号".to_owned());
+        };
+        p.set_auto_accept(on);
+        Ok(())
+    }
+
+    fn on_relay_updated(&self, relay: &str) {
+        if let Some(p) = &self.0 {
+            let trimmed = relay.trim();
+            p.set_relay((!trimmed.is_empty()).then_some(trimmed));
+        }
+    }
 }
 
 /// 键鼠共享的默认监听端口。
@@ -212,6 +264,7 @@ pub fn plugin_with_bus(
 ) -> Box<dyn Plugin> {
     let share_off = share_off_path(&data_dir).exists();
     let prefs = Prefs::load(&prefs_path(&data_dir));
+    let settings_host = Arc::new(KvmSettingsHost(personal.clone()));
     Box::new(KvmPlugin {
         personal,
         share_off,
@@ -225,14 +278,19 @@ pub fn plugin_with_bus(
         relay_token: prefs.relay_token,
         device_filter: DeviceFilter::All,
         bus,
+        confirm: None,
+        confirm_stop_share: false,
+        remote_settings_open: false,
         data_dir: data_dir.clone(),
         identity: None,
         identity_error: None,
         waker: None,
-        agent: Agent::new(AGENT).with_transfers(
-            rf_session::prefs_path(&data_dir),
-            rf_session::downloads_dir(&data_dir),
-        ),
+        agent: Agent::new(AGENT)
+            .with_transfers(
+                rf_session::prefs_path(&data_dir),
+                rf_session::downloads_dir(&data_dir),
+            )
+            .with_remote_settings_host(settings_host),
         addr: String::new(),
         displays_polled: 0,
         connecting: None,
@@ -254,6 +312,9 @@ fn accept_own_device(
     personal: &Personal,
     platform: &dyn PlatformBackend,
 ) -> bool {
+    if let Some(conn) = &mut agent.conn {
+        conn.same_account = personal.same_account(conn.peer_fingerprint()).is_some();
+    }
     let Some(fp) = agent
         .conn
         .as_ref()
@@ -266,6 +327,7 @@ fn accept_own_device(
         Some(device) => {
             if let Some(conn) = &mut agent.conn {
                 conn.trusted = Some(device.name);
+                conn.same_account = true;
             }
             // 不需要用户处理，不打断当前操作。
             let _ = agent.take_attention();
@@ -625,8 +687,25 @@ impl KvmPlugin {
         }
     }
 
+    pub(crate) fn is_armed(&self, action: ActionId) -> bool {
+        self.confirm
+            .is_some_and(|(a, at)| a == action && at.elapsed() <= CONFIRM_WINDOW)
+    }
+
+    fn arm_or_confirm(&mut self, action: ActionId, prompt: &str) -> bool {
+        if self.is_armed(action) {
+            self.confirm = None;
+            true
+        } else {
+            self.confirm = Some((action, Instant::now()));
+            self.bus.toast(prompt);
+            false
+        }
+    }
+
     /// 先停止全局捕获（不能持有控制端锁），再断开。
     fn disconnect(&mut self) {
+        self.remote_settings_open = false;
         self.capture = None;
         if let Some(core) = self.core.take()
             && let Ok(mut c) = core.lock()
@@ -653,10 +732,10 @@ impl KvmPlugin {
                                 saved,
                             ) {
                                 Some(mut core) => {
-                                    core.swap_keys = rf_session::Prefs::load(
-                                        &rf_session::prefs_path(&self.data_dir),
-                                    )
-                                    .swap_shortcut_keys;
+                                    let prefs =
+                                        rf_session::Prefs::load(&rf_session::prefs_path(&self.data_dir));
+                                    core.swap_keys = prefs.swap_shortcut_keys;
+                                    core.set_dwell_ms(u64::from(prefs.kvm_edge_dwell_ms));
                                     self.core = Some(Arc::new(Mutex::new(core)));
                                 }
                                 None => self.ctl_message = Some("无法建立屏幕拓扑".to_owned()),
@@ -698,6 +777,9 @@ impl KvmPlugin {
             if now_ms.saturating_sub(self.displays_polled) >= DISPLAY_POLL_MS {
                 self.displays_polled = now_ms;
                 c.set_local(local_screens(&p));
+            }
+            if let Some((_, msg)) = c.remote_settings_feedback.take() {
+                self.bus.toast(msg);
             }
             (c.active, c.closed.clone(), c.link().peer_fingerprint())
         };
@@ -769,10 +851,158 @@ impl Plugin for KvmPlugin {
                 self.agent.decide(true, &p);
             }
             DENY => self.agent.decide(false, &p),
-            DROP_PEER => self.agent.disconnect(),
+            DROP_PEER => {
+                if self.arm_or_confirm(DROP_PEER, "防误触：再次点击「确认断开对方?」") {
+                    self.agent.disconnect();
+                }
+            }
             CONNECT => self.connect(false),
             REVERIFY => self.connect(true),
-            DISCONNECT => self.disconnect(),
+            DISCONNECT => {
+                let is_active = self
+                    .core
+                    .as_ref()
+                    .and_then(|c| c.lock().ok().map(|c| c.active))
+                    .unwrap_or(false);
+                if !is_active
+                    || self.arm_or_confirm(DISCONNECT, "防误触：再次点击「确认断开 KVM?」")
+                {
+                    self.disconnect();
+                }
+            }
+            TOGGLE_KVM_LOCK => {
+                if let Some(core) = &self.core
+                    && let Ok(mut c) = core.lock()
+                {
+                    let next = !c.is_locked();
+                    c.set_locked(next, &p);
+                    self.bus.toast(if next {
+                        "已锁定在本机（暂停屏幕越边，防误触）"
+                    } else {
+                        "已恢复屏幕边缘自动切换"
+                    });
+                }
+            }
+            TOGGLE_REMOTE_SETTINGS => {
+                self.remote_settings_open = !self.remote_settings_open;
+                if self.remote_settings_open
+                    && let Some(core) = &self.core
+                    && let Ok(mut c) = core.lock()
+                {
+                    c.request_remote_settings();
+                }
+            }
+            RS_REFRESH => {
+                if let Some(core) = &self.core
+                    && let Ok(mut c) = core.lock()
+                {
+                    c.request_remote_settings();
+                }
+            }
+            RS_TOGGLE_CLIPBOARD => {
+                if let Some(core) = &self.core
+                    && let Ok(mut c) = core.lock()
+                    && let Some(cur) = c.remote_settings.as_ref().map(|s| s.clipboard)
+                {
+                    c.update_remote_settings(RemoteSettingsPatch {
+                        clipboard: Some(!cur),
+                        ..RemoteSettingsPatch::default()
+                    });
+                }
+            }
+            RS_TOGGLE_FILES => {
+                if let Some(core) = &self.core
+                    && let Ok(mut c) = core.lock()
+                    && let Some(cur) = c.remote_settings.as_ref().map(|s| s.receive_files)
+                {
+                    c.update_remote_settings(RemoteSettingsPatch {
+                        receive_files: Some(!cur),
+                        ..RemoteSettingsPatch::default()
+                    });
+                }
+            }
+            RS_TOGGLE_SWAP => {
+                if let Some(core) = &self.core
+                    && let Ok(mut c) = core.lock()
+                    && let Some(cur) = c.remote_settings.as_ref().map(|s| s.swap_shortcut_keys)
+                {
+                    c.update_remote_settings(RemoteSettingsPatch {
+                        swap_shortcut_keys: Some(!cur),
+                        ..RemoteSettingsPatch::default()
+                    });
+                }
+            }
+            RS_TOGGLE_VIEW_ONLY => {
+                if let Some(core) = &self.core
+                    && let Ok(mut c) = core.lock()
+                    && let Some(cur) = c.remote_settings.as_ref().map(|s| s.default_view_only)
+                {
+                    c.update_remote_settings(RemoteSettingsPatch {
+                        default_view_only: Some(!cur),
+                        ..RemoteSettingsPatch::default()
+                    });
+                }
+            }
+            RS_CYCLE_DWELL => {
+                if let Some(core) = &self.core
+                    && let Ok(mut c) = core.lock()
+                    && let Some(cur) = c.remote_settings.as_ref().map(|s| s.kvm_edge_dwell_ms)
+                {
+                    let next = match cur {
+                        0 => 120,
+                        1..=160 => 250,
+                        _ => 0,
+                    };
+                    c.update_remote_settings(RemoteSettingsPatch {
+                        kvm_edge_dwell_ms: Some(next),
+                        ..RemoteSettingsPatch::default()
+                    });
+                }
+            }
+            RS_TOGGLE_AUTO_ACCEPT => {
+                if let Some(core) = &self.core
+                    && let Ok(mut c) = core.lock()
+                    && let Some(cur) = c.remote_settings.as_ref().and_then(|s| s.auto_accept)
+                {
+                    c.update_remote_settings(RemoteSettingsPatch {
+                        auto_accept: Some(!cur),
+                        ..RemoteSettingsPatch::default()
+                    });
+                }
+            }
+            RS_TOGGLE_AUTOSTART => {
+                if let Some(core) = &self.core
+                    && let Ok(mut c) = core.lock()
+                    && let Some(cur) = c.remote_settings.as_ref().map(|s| s.autostart_enabled)
+                {
+                    c.update_remote_settings(RemoteSettingsPatch {
+                        autostart_enabled: Some(!cur),
+                        ..RemoteSettingsPatch::default()
+                    });
+                }
+            }
+            RS_TOGGLE_AUTOSTART_AGENT => {
+                if let Some(core) = &self.core
+                    && let Ok(mut c) = core.lock()
+                    && let Some(cur) = c.remote_settings.as_ref().map(|s| s.autostart_agent)
+                {
+                    c.update_remote_settings(RemoteSettingsPatch {
+                        autostart_agent: Some(!cur),
+                        ..RemoteSettingsPatch::default()
+                    });
+                }
+            }
+            RS_SAVE_RELAY => {
+                if let Some(core) = &self.core
+                    && let Ok(mut c) = core.lock()
+                {
+                    let relay = c.remote_settings_relay.trim().to_owned();
+                    c.update_remote_settings(RemoteSettingsPatch {
+                        relay: Some(relay),
+                        ..RemoteSettingsPatch::default()
+                    });
+                }
+            }
             LAUNCH_DESKTOP_ADDR => self.launch_desktop_from_addr(),
             LAUNCH_SSH_ADDR => self.launch_ssh_from_addr(),
             COPY_LOCAL_IP => {
@@ -790,12 +1020,20 @@ impl Plugin for KvmPlugin {
             }
             TOGGLE_SHARE_QUICK => {
                 if self.agent.listening().is_some() {
-                    self.stop_sharing();
-                    self.bus.toast("已暂停本机键鼠共享");
+                    self.confirm_stop_share = true;
                 } else {
+                    self.confirm_stop_share = false;
                     self.start_sharing();
                     self.bus.toast("已开启本机键鼠共享");
                 }
+            }
+            CONFIRM_STOP_SHARE => {
+                self.confirm_stop_share = false;
+                self.stop_sharing();
+                self.bus.toast("已暂停本机键鼠共享");
+            }
+            CANCEL_STOP_SHARE => {
+                self.confirm_stop_share = false;
             }
             SYNC_DEVICES => {
                 if let Some(p) = &self.personal {
@@ -825,6 +1063,11 @@ impl Plugin for KvmPlugin {
         if field == ADDR {
             self.addr = value;
             self.mismatch = None;
+        } else if field == RS_RELAY_FIELD
+            && let Some(core) = &self.core
+            && let Ok(mut c) = core.lock()
+        {
+            c.remote_settings_relay = value;
         }
     }
 
@@ -844,6 +1087,12 @@ impl Plugin for KvmPlugin {
         }
         if let Some(p) = &self.personal {
             accept_own_device(&mut self.agent, p, &platform());
+        }
+        if self
+            .confirm
+            .is_some_and(|(_, at)| at.elapsed() > CONFIRM_WINDOW)
+        {
+            self.confirm = None;
         }
         self.update_probe(now_ms);
         self.controller_tick(now_ms);
@@ -909,14 +1158,26 @@ impl Plugin for KvmPlugin {
 
     fn settings_act(&mut self, action: ActionId) {
         use crate::page::{
-            ADD_SHARED_REPO, FORGET_CUSTOM, FORGET_GITEE, FORGET_GITHUB, FORGET_GITLAB,
-            REMOVE_SHARED_REPO, SAVE_RELAY, TOGGLE_ACCOUNT, TOGGLE_AUTO, TOGGLE_SHARE,
-            TOGGLE_SWAP, USE_CUSTOM_GITEA, USE_CUSTOM_GITLAB, USE_GITEE, USE_GITHUB, USE_GITLAB,
+            ADD_SHARED_REPO, CYCLE_DWELL, FORGET_CUSTOM, FORGET_GITEE, FORGET_GITHUB,
+            FORGET_GITLAB, REMOVE_SHARED_REPO, SAVE_RELAY, TOGGLE_ACCOUNT, TOGGLE_AUTO,
+            TOGGLE_SHARE, TOGGLE_SWAP, USE_CUSTOM_GITEA, USE_CUSTOM_GITLAB, USE_GITEE, USE_GITHUB,
+            USE_GITLAB,
         };
         use rf_personal::AccountProvider;
         if let Some(idx) = REMOVE_SHARED_REPO.iter().position(|a| *a == action) {
-            if let Some(p) = &self.personal
-                && let Some(sr) = p.view().shared_repos.get(idx).cloned()
+            let sr = self
+                .personal
+                .as_ref()
+                .and_then(|p| p.view().shared_repos.get(idx).cloned());
+            if let Some(sr) = sr
+                && self.arm_or_confirm(
+                    action,
+                    &format!(
+                        "防误触：再次点击「确认移除?」撤销共享仓库 {}/{}",
+                        sr.owner, sr.repo
+                    ),
+                )
+                && let Some(p) = &self.personal
             {
                 p.remove_shared_repo(&sr.owner, &sr.repo);
                 self.bus
@@ -953,6 +1214,28 @@ impl Plugin for KvmPlugin {
                 prefs.swap_shortcut_keys = !prefs.swap_shortcut_keys;
                 if let Err(e) = prefs.save(&path) {
                     self.ctl_message = Some(format!("无法保存设置：{e}"));
+                }
+            }
+            CYCLE_DWELL => {
+                let path = prefs_path(&self.data_dir);
+                let mut prefs = Prefs::load(&path);
+                prefs.kvm_edge_dwell_ms = match prefs.kvm_edge_dwell_ms {
+                    0 => 120,
+                    1..=160 => 250,
+                    _ => 0,
+                };
+                if prefs.save(&path).is_ok() {
+                    if let Some(core) = &self.core
+                        && let Ok(mut c) = core.lock()
+                    {
+                        c.set_dwell_ms(u64::from(prefs.kvm_edge_dwell_ms));
+                    }
+                    let label = match prefs.kvm_edge_dwell_ms {
+                        0 => "即时切换（0ms）",
+                        1..=160 => "推荐防误触（120ms）",
+                        _ => "强防误触（250ms）",
+                    };
+                    self.bus.toast(format!("键鼠越边防误触已设为：{label}"));
                 }
             }
             SAVE_RELAY => {
@@ -1012,6 +1295,9 @@ impl Plugin for KvmPlugin {
                 }
             }
             FORGET_GITHUB | FORGET_GITEE | FORGET_GITLAB => {
+                if !self.arm_or_confirm(action, "防误触：再次点击「确认退出?」移除此 Git 账号登录") {
+                    return;
+                }
                 let provider = if action == FORGET_GITHUB {
                     AccountProvider::GitHub
                 } else if action == FORGET_GITEE {
@@ -1021,11 +1307,16 @@ impl Plugin for KvmPlugin {
                 };
                 if let Some(p) = &self.personal {
                     p.forget(provider);
+                    self.bus.toast("已退出该 Git 账号");
                 }
             }
             FORGET_CUSTOM => {
+                if !self.arm_or_confirm(action, "防误触：再次点击「确认退出?」移除自建 Git 账号") {
+                    return;
+                }
                 if let Some(p) = &self.personal {
                     p.forget_custom();
+                    self.bus.toast("已退出自建 Git 账号");
                 }
             }
             _ => {}

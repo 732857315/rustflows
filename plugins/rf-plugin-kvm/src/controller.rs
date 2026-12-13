@@ -22,7 +22,10 @@ use rf_proto::msg::{CloseReason, control_message::Body as Control};
 use rf_proto::{Capability, CapabilitySet};
 
 use rf_session::{
-    ClipboardSync, Outbox, PeerKeys, Screen, close_text, is_clipboard_message, is_file_ack, wire,
+    ClipboardSync, Outbox, PeerKeys, RemoteSettingsMsg, RemoteSettingsPatch,
+    RemoteSettingsSnapshot, Screen, close_text, decode_remote_settings,
+    encode_remote_settings_get, encode_remote_settings_update, is_clipboard_message, is_file_ack,
+    is_remote_settings_message, wire,
 };
 
 use crate::layout::Arrangement;
@@ -50,6 +53,7 @@ fn build_engine(
     remote_dev: DeviceId,
     local: &[Screen],
     remote: &[Screen],
+    dwell_ms: u64,
 ) -> Option<KvmEngine> {
     let mut displays = Vec::with_capacity(local.len() + remote.len());
     for (i, s) in local.iter().enumerate() {
@@ -74,12 +78,12 @@ fn build_engine(
     }
     let topology = DesktopTopology::with_displays(displays).ok()?;
     let escape = EscapeHotkey::new([HidUsage::LEFT_CTRL, HidUsage::LEFT_ALT], HidUsage::ESCAPE);
-    Some(KvmEngine::new(
-        local_dev,
-        topology,
-        Some(escape),
-        CrossingPolicy::immediate(),
-    ))
+    let policy = if dwell_ms == 0 {
+        CrossingPolicy::immediate()
+    } else {
+        CrossingPolicy::with_dwell(dwell_ms)
+    };
+    Some(KvmEngine::new(local_dev, topology, Some(escape), policy))
 }
 
 /// 控制端核心状态。被全局捕获线程和界面线程共享（在互斥锁内）。
@@ -114,6 +118,12 @@ pub(crate) struct ControllerCore {
     keys_for_peer: PeerKeys,
     /// 控制另一种系统时互换 Ctrl 与 Command（本机偏好，会话激活前设置）。
     pub(crate) swap_keys: bool,
+    /// 越边防误触延时（毫秒；0 为即时，120/250 为防误触）。
+    dwell_ms: u64,
+    /// 远端设置管理状态。
+    pub(crate) remote_settings: Option<RemoteSettingsSnapshot>,
+    pub(crate) remote_settings_relay: String,
+    pub(crate) remote_settings_feedback: Option<(bool, String)>,
 }
 
 impl ControllerCore {
@@ -128,7 +138,7 @@ impl ControllerCore {
         if local.is_empty() {
             return None;
         }
-        let engine = build_engine(local_dev, remote_dev, &local, &[])?;
+        let engine = build_engine(local_dev, remote_dev, &local, &[], 0)?;
         let session = ControllerSession::new(
             rf_session::controller_config_for(
                 link.path_kind(),
@@ -163,6 +173,10 @@ impl ControllerCore {
             outbox: Outbox::default(),
             keys_for_peer: PeerKeys::default(),
             swap_keys: true,
+            dwell_ms: 0,
+            remote_settings: None,
+            remote_settings_relay: String::new(),
+            remote_settings_feedback: None,
         };
         core.pump();
         Some(core)
@@ -175,6 +189,43 @@ impl ControllerCore {
     /// 当前是否在控制对方。
     pub(crate) fn remote_active(&self) -> bool {
         !self.engine.target().is_local()
+    }
+
+    /// 是否已锁定在本机（暂停越边切换，防误触）。
+    pub(crate) fn is_locked(&self) -> bool {
+        self.engine.is_locked()
+    }
+
+    /// 锁定或解锁越边切换；锁定时若正在控制对方则立即安全回到本机。
+    pub(crate) fn set_locked(&mut self, locked: bool, platform: &dyn PlatformBackend) {
+        if locked && self.remote_active() {
+            self.return_local(platform);
+        }
+        self.engine.set_locked(locked);
+    }
+
+    /// 配置越边防误触延时（毫秒）。
+    pub(crate) fn set_dwell_ms(&mut self, dwell_ms: u64) {
+        self.dwell_ms = dwell_ms;
+        self.rebuild();
+    }
+
+    /// 请求读取远端设备设置快照。
+    pub(crate) fn request_remote_settings(&mut self) {
+        if self.active {
+            let _ = self
+                .link
+                .send(ChannelKind::Data, encode_remote_settings_get());
+        }
+    }
+
+    /// 发送远端设备设置修改补丁。
+    pub(crate) fn update_remote_settings(&mut self, patch: RemoteSettingsPatch) {
+        if self.active {
+            let _ = self
+                .link
+                .send(ChannelKind::Data, encode_remote_settings_update(&patch));
+        }
     }
 
     fn pump(&mut self) {
@@ -222,8 +273,16 @@ impl ControllerCore {
             .as_ref()
             .map(Arrangement::placed_remote)
             .unwrap_or_default();
-        match build_engine(self.local_dev, self.remote_dev, &self.local, &remote) {
-            Some(engine) => {
+        let locked = self.engine.is_locked();
+        match build_engine(
+            self.local_dev,
+            self.remote_dev,
+            &self.local,
+            &remote,
+            self.dwell_ms,
+        ) {
+            Some(mut engine) => {
+                engine.set_locked(locked);
                 self.engine = engine;
                 self.layout_error = None;
             }
@@ -314,6 +373,27 @@ impl ControllerCore {
                 payload,
             } if is_file_ack(&payload) => {
                 self.outbox.on_ack(&payload);
+            }
+            LinkEvent::Frame {
+                kind: ChannelKind::Data,
+                payload,
+            } if is_remote_settings_message(&payload) => {
+                if let Some(msg) = decode_remote_settings(&payload) {
+                    match msg {
+                        RemoteSettingsMsg::StateResp(snap) => {
+                            self.remote_settings_relay = snap.relay.clone();
+                            self.remote_settings = Some(snap);
+                        }
+                        RemoteSettingsMsg::UpdateResp { ok, message, state } => {
+                            if let Some(snap) = state {
+                                self.remote_settings_relay = snap.relay.clone();
+                                self.remote_settings = Some(snap);
+                            }
+                            self.remote_settings_feedback = Some((ok, message));
+                        }
+                        RemoteSettingsMsg::GetReq | RemoteSettingsMsg::UpdateReq(_) => {}
+                    }
+                }
             }
             LinkEvent::Frame {
                 kind: ChannelKind::Data,

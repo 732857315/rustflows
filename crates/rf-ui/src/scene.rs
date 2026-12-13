@@ -482,22 +482,50 @@ fn sidebar(b: &mut Builder<'_>, f: &Frame<'_>, nav_w: f32, h: f32, px: f32) {
     let th = f.theme;
     b.rect(Rect::new(0.0, 0.0, nav_w, h), th.sidebar, 0.0);
     b.rect(Rect::new(nav_w - px, 0.0, px, h), th.border, 0.0);
-    let mark = 30.0 * s;
-    let (mx, my) = (20.0 * s, 22.0 * s);
-    b.rect(Rect::new(mx, my, mark, mark), th.accent, 8.0 * s);
-    let rf = b.layout("RF", Style::Small, None, false);
-    let (rw, rh) = (rf.width, rf.height);
+    let mark_w = 46.0 * s;
+    let mark_h = 38.0 * s;
+    let (mx, my) = (18.0 * s, 18.0 * s);
+    let badge_bg = [0.06, 0.10, 0.19, 1.0];
+    let rust_orange = [0.98, 0.56, 0.22, 1.0];
+    let flows_cyan = [0.46, 0.84, 1.0, 1.0];
+    outline(b, Rect::new(mx, my, mark_w, mark_h), 10.0 * s, px, th.accent, badge_bg);
+    let top_word = b.layout("RUST", Style::Micro, None, false);
+    let (tw1, th1) = (top_word.width, top_word.height);
     b.place(
-        rf,
-        mx + (mark - rw) / 2.0,
-        my + (mark - rh) / 2.0,
-        th.on_accent,
+        top_word,
+        mx + (mark_w - tw1) / 2.0,
+        my + 4.0 * s,
+        rust_orange,
     );
+    b.rect(
+        Rect::new(
+            mx + 8.0 * s,
+            my + mark_h / 2.0 - 0.5 * s,
+            mark_w - 16.0 * s,
+            (1.5 * s).max(1.0),
+        ),
+        th.accent,
+        s,
+    );
+    let bot_word = b.layout("FLOWS", Style::Micro, None, false);
+    let (tw2, th2) = (bot_word.width, bot_word.height);
+    b.place(
+        bot_word,
+        mx + (mark_w - tw2) / 2.0,
+        my + mark_h - th2 - 4.0 * s,
+        flows_cyan,
+    );
+    let _ = th1;
     let brand = b.layout(f.product, Style::Brand, None, false);
     let bh = brand.height;
-    b.place(brand, mx + mark + 10.0 * s, my + (mark - bh) / 2.0, th.text);
+    b.place(
+        brand,
+        mx + mark_w + 10.0 * s,
+        my + (mark_h - bh) / 2.0,
+        th.text,
+    );
 
-    let mut y = my + mark + 26.0 * s;
+    let mut y = my + mark_h + 22.0 * s;
     for page in f.pages {
         let item = Rect::new(12.0 * s, y, nav_w - 24.0 * s, 40.0 * s);
         let action = Action::Select(page.id);

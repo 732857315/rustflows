@@ -18,6 +18,8 @@ pub(crate) enum Style {
     Muted,
     /// 小号文字（标记）。
     Small,
+    /// 超小粗体字标（侧栏图标内上下字标）。
+    Micro,
     /// 按钮。
     Button,
     /// 页面大标题。
@@ -51,13 +53,14 @@ impl Style {
             Style::Body | Style::Strong | Style::Button => 15.0,
             Style::Muted => 14.0,
             Style::Small => 12.0,
+            Style::Micro => 9.0,
             Style::Mono | Style::MonoBold => 13.0,
         }
     }
 
     fn weight(self) -> Weight {
         match self {
-            Style::Brand | Style::Display => Weight::BOLD,
+            Style::Brand | Style::Display | Style::Micro => Weight::BOLD,
             Style::Title | Style::Strong | Style::Button | Style::Small | Style::Label => {
                 Weight::SEMIBOLD
             }

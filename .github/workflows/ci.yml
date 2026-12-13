@@ -1,0 +1,79 @@
+name: CI
+
+on:
+  push:
+    branches: [main, dev]
+  pull_request:
+    branches: [main, dev]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  linux:
+    name: Linux (Invariants, Clippy, Tests & Headless)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust toolchain & musl target
+        run: |
+          rustup show active-toolchain
+          rustup target add x86_64-unknown-linux-musl
+      - name: Cache Cargo registry & build
+        uses: Swatinem/rust-cache@v2
+      - name: Check architecture invariants
+        run: cargo xtask invariants
+      - name: Clippy (zero warnings)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Workspace tests
+        run: cargo test --workspace
+      - name: Check Linux headless musl build (zero UI)
+        run: |
+          cargo check -p rustflows \
+            --target x86_64-unknown-linux-musl \
+            --no-default-features \
+            --features agent,server,cli,plugin-diagnostics,plugin-desktop,plugin-kvm,plugin-terminal,plugin-transfer
+      - name: Self-test binary
+        run: cargo run -p rustflows -- selftest
+
+  macos:
+    name: macOS (Clippy, Tests, Mobile Targets & Release Check)
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust targets
+        run: |
+          rustup show active-toolchain
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin aarch64-apple-ios aarch64-linux-android
+      - name: Cache Cargo registry & build
+        uses: Swatinem/rust-cache@v2
+      - name: Clippy (zero warnings)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Workspace tests
+        run: cargo test --workspace
+      - name: Cross-platform check (macOS / iOS / Android / Quest)
+        run: cargo xtask check macos ios android quest
+      - name: Self-test binary
+        run: cargo run -p rustflows -- selftest
+
+  windows:
+    name: Windows (Clippy, Tests & Self-Test)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Show Rust toolchain
+        run: rustup show active-toolchain
+      - name: Cache Cargo registry & build
+        uses: Swatinem/rust-cache@v2
+      - name: Clippy (zero warnings)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Workspace tests
+        run: cargo test --workspace
+      - name: Self-test binary
+        run: cargo run -p rustflows -- selftest

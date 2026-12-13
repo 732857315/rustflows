@@ -31,6 +31,11 @@ use crate::file_browser::{
 };
 use crate::files::{FileReceiver, Outbox};
 use crate::prefs::Prefs;
+use crate::remote_settings::{
+    RemoteSettingsHost, RemoteSettingsMsg, apply_local_patch, build_local_snapshot,
+    decode_remote_settings, encode_remote_settings_state, encode_remote_settings_update_resp,
+    is_remote_settings_message,
+};
 use crate::screen::{Screen, local_screens};
 use crate::ssh_tunnel::{AgentSshForwarder, LoopbackAddr};
 use crate::wire;
@@ -97,6 +102,8 @@ pub struct AgentConn {
     pub injected: u64,
     /// 对方是本人的设备时为它的名称（已直接同意）。
     pub trusted: Option<String>,
+    /// 对方是否属于同一 Git 账号下的本人设备（由上层按已认证公钥指纹设置；跨账号共享设备必须为 false）。
+    pub same_account: bool,
     /// 承载断开的原因，用于提示。
     lost: Option<String>,
     /// 本机全部显示器。
@@ -160,6 +167,8 @@ pub struct Agent {
     /// 偏好文件与接收文件的目录。
     prefs_path: Option<std::path::PathBuf>,
     files_dir: Option<std::path::PathBuf>,
+    /// 远程设置管理宿主回调（提供本机名、账号自动同意开关读写与中继变更通知）。
+    remote_settings_host: Option<Arc<dyn RemoteSettingsHost>>,
     /// 允许转发的本机回环 SSH 目标（默认关闭）。
     ssh_forward: Option<LoopbackAddr>,
     listener: Option<ListenerHandle>,
@@ -195,6 +204,7 @@ impl Agent {
             view_starter: None,
             prefs_path: None,
             files_dir: None,
+            remote_settings_host: None,
             ssh_forward: None,
             listener: None,
             incoming_tx: None,
@@ -226,6 +236,13 @@ impl Agent {
     ) -> Self {
         self.prefs_path = Some(prefs_path);
         self.files_dir = Some(files_dir);
+        self
+    }
+
+    /// 注册远程设置管理回调（仅当本机显式允许且对方为同账号设备时才响应修改）。
+    #[must_use]
+    pub fn with_remote_settings_host(mut self, host: Arc<dyn RemoteSettingsHost>) -> Self {
+        self.remote_settings_host = Some(host);
         self
     }
 
@@ -526,6 +543,7 @@ impl Agent {
                 granted: CapabilitySet::EMPTY,
                 injected: 0,
                 trusted: None,
+                same_account: false,
                 lost: None,
                 displays: Vec::new(),
                 displays_polled: Instant::now(),
@@ -584,6 +602,51 @@ impl Agent {
                                         }
                                     }
                                     FileBrowserMsg::ListResp(_) => {}
+                                }
+                            }
+                        } else if is_remote_settings_message(&payload) {
+                            if conn.active
+                                && let Some(msg) = decode_remote_settings(&payload)
+                            {
+                                let host_ref = self.remote_settings_host.as_deref();
+                                match msg {
+                                    RemoteSettingsMsg::GetReq => {
+                                        let snap = build_local_snapshot(
+                                            self.prefs_path.as_deref(),
+                                            conn.same_account,
+                                            host_ref,
+                                        );
+                                        let _ = conn.link.send(
+                                            ChannelKind::Data,
+                                            encode_remote_settings_state(&snap),
+                                        );
+                                    }
+                                    RemoteSettingsMsg::UpdateReq(patch) => {
+                                        let peer_label = conn
+                                            .trusted
+                                            .clone()
+                                            .unwrap_or_else(|| conn.remote());
+                                        let (ok, reply, audit, snap) = apply_local_patch(
+                                            self.prefs_path.as_deref(),
+                                            conn.same_account,
+                                            &peer_label,
+                                            host_ref,
+                                            &patch,
+                                        );
+                                        if let Some(note) = audit {
+                                            self.message = Some(note);
+                                        }
+                                        let _ = conn.link.send(
+                                            ChannelKind::Data,
+                                            encode_remote_settings_update_resp(
+                                                ok,
+                                                &reply,
+                                                Some(&snap),
+                                            ),
+                                        );
+                                    }
+                                    RemoteSettingsMsg::StateResp(_)
+                                    | RemoteSettingsMsg::UpdateResp { .. } => {}
                                 }
                             }
                         } else if crate::files::is_file_ack(&payload) {
