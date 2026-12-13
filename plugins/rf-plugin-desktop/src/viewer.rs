@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use rf_codec::tiles::TileDecoder;
-use rf_core::{ControllerConfig, ControllerOutput, ControllerSession};
+use rf_core::{ControllerOutput, ControllerSession};
 use rf_input::{DisplayId, HidUsage, InputEvent, MouseButton};
 use rf_link::{ChannelKind, Link, LinkEvent};
 use rf_platform::PlatformBackend;
@@ -61,15 +61,15 @@ impl Viewer {
     /// `swap_keys`：控制另一种系统时互换 Ctrl 与 Command（本机偏好）。
     pub(crate) fn new(link: Arc<Link>, h264: Option<DecoderFactory>, swap_keys: bool) -> Self {
         let session = ControllerSession::new(
-            ControllerConfig {
-                requested: CapabilitySet::EMPTY
+            rf_session::controller_config_for(
+                link.path_kind(),
+                CapabilitySet::EMPTY
                     .with(Capability::View)
                     .with(Capability::Input)
                     .with(Capability::ClipboardIn)
                     .with(Capability::ClipboardOut)
                     .with(Capability::FileIn),
-                ..ControllerConfig::default()
-            },
+            ),
             0,
         );
         let mut v = Self {

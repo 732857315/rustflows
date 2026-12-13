@@ -15,6 +15,7 @@ rf-terminal.workspace = true
 [target.'cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))'.dependencies]
 portable-pty.workspace = true
 rf-link.workspace = true
+rf-personal.workspace = true
 rf-session.workspace = true
 
 [lints]

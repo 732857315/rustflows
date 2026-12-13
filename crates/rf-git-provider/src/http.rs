@@ -6,7 +6,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use serde_json::{Value, json};
 
-use crate::{Provider, ProviderError, RepoApi, RepoFile};
+use crate::{Provider, ProviderError, RepoApi, RepoComment, RepoFile, RepoIssue};
 
 /// 只发送通用的客户端名称。
 const USER_AGENT: &str = "RustFlows";
@@ -43,14 +43,39 @@ fn message_of(body: &str) -> String {
 pub(crate) fn status_error(status: u16, body: &str) -> ProviderError {
     match status {
         401 => ProviderError::Unauthorized,
+        403 if body.to_ascii_lowercase().contains("rate limit") => {
+            ProviderError::RateLimited(message_of(body))
+        }
         403 => ProviderError::Forbidden(message_of(body)),
         404 => ProviderError::NotFound,
         409 | 422 if body.contains("sha") || body.contains("already exists") => {
             ProviderError::Conflict
         }
         409 => ProviderError::Conflict,
+        429 => ProviderError::RateLimited(message_of(body)),
         _ => ProviderError::Service(format!("HTTP {status}：{}", message_of(body))),
     }
+}
+
+/// Issue 编号片段只允许字母数字、连字符和下划线，防止拼接非法路径。
+fn safe_issue_number(number: &str) -> Result<&str, ProviderError> {
+    let ok = !number.is_empty()
+        && number.len() <= 32
+        && number
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
+    if ok {
+        Ok(number)
+    } else {
+        Err(ProviderError::Service(format!("无效的 Issue 编号：{number}")))
+    }
+}
+
+fn id_to_string(v: &Value) -> Option<String> {
+    v.as_str()
+        .map(str::to_owned)
+        .or_else(|| v.as_u64().map(|n| n.to_string()))
+        .or_else(|| v.as_i64().map(|n| n.to_string()))
 }
 
 /// 路径片段只允许常见文件名字符，防止拼出意外的接口地址。
@@ -120,6 +145,7 @@ fn normalize_base(provider: Provider, custom_base: Option<&str>) -> String {
 }
 
 /// 通过 HTTPS 访问 GitHub / Gitee / Gitea(Forgejo) / GitLab 仓库。
+#[derive(Clone)]
 pub struct HttpRepo {
     provider: Provider,
     api_base: String,
@@ -140,6 +166,7 @@ enum Method {
     Get,
     Post,
     Put,
+    Patch,
     Delete,
 }
 
@@ -241,7 +268,11 @@ impl HttpRepo {
                 .auth(self.agent.put(&url))
                 .header("Content-Type", json)
                 .send(b.to_string()),
-            (Method::Post | Method::Put, None) => {
+            (Method::Patch, Some(b)) => self
+                .auth(self.agent.patch(&url))
+                .header("Content-Type", json)
+                .send(b.to_string()),
+            (Method::Post | Method::Put | Method::Patch, None) => {
                 return Err(ProviderError::Service("缺少请求内容".to_owned()));
             }
         };
@@ -338,6 +369,7 @@ impl RepoApi for HttpRepo {
                             "description": description,
                             "visibility": "private",
                             "initialize_with_readme": true,
+                            "issues_enabled": true,
                         })),
                     )?;
                     Ok(true)
@@ -359,6 +391,7 @@ impl RepoApi for HttpRepo {
                         "description": description,
                         "private": true,
                         "auto_init": true,
+                        "has_issues": true,
                     })),
                 )?;
                 Ok(true)
@@ -547,6 +580,265 @@ impl RepoApi for HttpRepo {
         )
         .map(|_| ())
     }
+
+    fn list_open_issues(&self, owner: &str, repo: &str) -> Result<Vec<RepoIssue>, ProviderError> {
+        if self.provider == Provider::GitLab {
+            let project = self.gitlab_project(owner, repo)?;
+            let v = match self.call(
+                Method::Get,
+                &format!("/projects/{project}/issues"),
+                &[("state", "opened"), ("per_page", "30")],
+                None,
+            ) {
+                Err(ProviderError::NotFound) => return Ok(Vec::new()),
+                other => other?,
+            };
+            return Ok(parse_issues(&v, true));
+        }
+        let path = format!("/repos/{}/{}/issues", safe_path(owner)?, safe_path(repo)?);
+        let query: &[(&str, &str)] = match self.provider {
+            Provider::Gitea => &[("state", "open"), ("type", "issues"), ("limit", "30")],
+            _ => &[("state", "open"), ("per_page", "30")],
+        };
+        let v = match self.call(Method::Get, &path, query, None) {
+            Err(ProviderError::NotFound) => return Ok(Vec::new()),
+            other => other?,
+        };
+        Ok(parse_issues(&v, false))
+    }
+
+    fn create_issue(
+        &self,
+        owner: &str,
+        repo: &str,
+        title: &str,
+        body: &str,
+    ) -> Result<RepoIssue, ProviderError> {
+        let (v, is_gitlab) = match self.provider {
+            Provider::GitLab => {
+                let project = self.gitlab_project(owner, repo)?;
+                let v = self.call(
+                    Method::Post,
+                    &format!("/projects/{project}/issues"),
+                    &[],
+                    Some(json!({ "title": title, "description": body })),
+                )?;
+                (v, true)
+            }
+            Provider::Gitee => {
+                // Gitee API v5 创建 Issue 路径不包含 {repo}，仓库名放在请求体 repo 字段中。
+                let v = self.call(
+                    Method::Post,
+                    &format!("/repos/{}/issues", safe_path(owner)?),
+                    &[],
+                    Some(json!({
+                        "repo": safe_path(repo)?,
+                        "title": title,
+                        "body": body,
+                    })),
+                )?;
+                (v, false)
+            }
+            Provider::GitHub | Provider::Gitea => {
+                let v = self.call(
+                    Method::Post,
+                    &format!("/repos/{}/{}/issues", safe_path(owner)?, safe_path(repo)?),
+                    &[],
+                    Some(json!({ "title": title, "body": body })),
+                )?;
+                (v, false)
+            }
+        };
+        parse_single_issue(&v, is_gitlab)
+            .ok_or_else(|| ProviderError::Service("创建 Issue 的回应中缺少编号".to_owned()))
+    }
+
+    fn close_issue(&self, owner: &str, repo: &str, number: &str) -> Result<(), ProviderError> {
+        let number = safe_issue_number(number)?;
+        match self.provider {
+            Provider::GitLab => {
+                let project = self.gitlab_project(owner, repo)?;
+                self.call(
+                    Method::Put,
+                    &format!("/projects/{project}/issues/{number}"),
+                    &[],
+                    Some(json!({ "state_event": "close" })),
+                )
+                .map(|_| ())
+            }
+            Provider::Gitee => self
+                .call(
+                    Method::Patch,
+                    &format!("/repos/{}/issues/{number}", safe_path(owner)?),
+                    &[],
+                    Some(json!({ "repo": safe_path(repo)?, "state": "closed" })),
+                )
+                .map(|_| ()),
+            Provider::GitHub | Provider::Gitea => self
+                .call(
+                    Method::Patch,
+                    &format!(
+                        "/repos/{}/{}/issues/{number}",
+                        safe_path(owner)?,
+                        safe_path(repo)?
+                    ),
+                    &[],
+                    Some(json!({ "state": "closed" })),
+                )
+                .map(|_| ()),
+        }
+    }
+
+    fn list_issue_comments(
+        &self,
+        owner: &str,
+        repo: &str,
+        number: &str,
+        page: usize,
+    ) -> Result<Vec<RepoComment>, ProviderError> {
+        let number = safe_issue_number(number)?;
+        let page_str = page.max(1).to_string();
+        let (v, is_gitlab) = match self.provider {
+            Provider::GitLab => {
+                let project = self.gitlab_project(owner, repo)?;
+                let v = self.call(
+                    Method::Get,
+                    &format!("/projects/{project}/issues/{number}/notes"),
+                    &[
+                        ("sort", "asc"),
+                        ("order_by", "created_at"),
+                        ("per_page", "100"),
+                        ("page", &page_str),
+                    ],
+                    None,
+                )?;
+                (v, true)
+            }
+            Provider::Gitea => {
+                let v = self.call(
+                    Method::Get,
+                    &format!(
+                        "/repos/{}/{}/issues/{number}/comments",
+                        safe_path(owner)?,
+                        safe_path(repo)?
+                    ),
+                    &[("limit", "100"), ("page", &page_str)],
+                    None,
+                )?;
+                (v, false)
+            }
+            Provider::GitHub | Provider::Gitee => {
+                let v = self.call(
+                    Method::Get,
+                    &format!(
+                        "/repos/{}/{}/issues/{number}/comments",
+                        safe_path(owner)?,
+                        safe_path(repo)?
+                    ),
+                    &[("per_page", "100"), ("page", &page_str)],
+                    None,
+                )?;
+                (v, false)
+            }
+        };
+        Ok(parse_comments(&v, is_gitlab))
+    }
+
+    fn create_issue_comment(
+        &self,
+        owner: &str,
+        repo: &str,
+        number: &str,
+        body: &str,
+    ) -> Result<RepoComment, ProviderError> {
+        let number = safe_issue_number(number)?;
+        let v = match self.provider {
+            Provider::GitLab => {
+                let project = self.gitlab_project(owner, repo)?;
+                self.call(
+                    Method::Post,
+                    &format!("/projects/{project}/issues/{number}/notes"),
+                    &[],
+                    Some(json!({ "body": body })),
+                )?
+            }
+            Provider::GitHub | Provider::Gitee | Provider::Gitea => self.call(
+                Method::Post,
+                &format!(
+                    "/repos/{}/{}/issues/{number}/comments",
+                    safe_path(owner)?,
+                    safe_path(repo)?
+                ),
+                &[],
+                Some(json!({ "body": body })),
+            )?,
+        };
+        Ok(RepoComment {
+            id: v.get("id").and_then(id_to_string).unwrap_or_default(),
+            body: v
+                .get("body")
+                .and_then(Value::as_str)
+                .unwrap_or(body)
+                .to_owned(),
+        })
+    }
+}
+
+fn parse_single_issue(v: &Value, is_gitlab: bool) -> Option<RepoIssue> {
+    if !is_gitlab && v.get("pull_request").is_some_and(|p| !p.is_null()) {
+        return None;
+    }
+    let number = if is_gitlab {
+        v.get("iid").and_then(id_to_string)?
+    } else {
+        v.get("number").and_then(id_to_string)?
+    };
+    let title = v
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let body = if is_gitlab {
+        v.get("description")
+    } else {
+        v.get("body")
+    }
+    .and_then(Value::as_str)
+    .unwrap_or("")
+    .to_owned();
+    Some(RepoIssue {
+        number,
+        title,
+        body,
+    })
+}
+
+fn parse_issues(v: &Value, is_gitlab: bool) -> Vec<RepoIssue> {
+    v.as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|i| parse_single_issue(i, is_gitlab))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn parse_comments(v: &Value, is_gitlab: bool) -> Vec<RepoComment> {
+    v.as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter(|i| !(is_gitlab && i.get("system").and_then(Value::as_bool) == Some(true)))
+                .filter_map(|i| {
+                    Some(RepoComment {
+                        id: i.get("id").and_then(id_to_string)?,
+                        body: i.get("body")?.as_str()?.to_owned(),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -602,7 +894,46 @@ mod tests {
         assert_eq!(status_error(404, "{}"), ProviderError::NotFound);
         assert_eq!(status_error(409, "{}"), ProviderError::Conflict);
         assert!(
-            matches!(status_error(403, r#"{"message":"rate"}"#), ProviderError::Forbidden(m) if m == "rate")
+            matches!(status_error(403, r#"{"message":"forbidden"}"#), ProviderError::Forbidden(m) if m == "forbidden")
         );
+        assert!(matches!(
+            status_error(429, r#"{"message":"too many"}"#),
+            ProviderError::RateLimited(_)
+        ));
+        assert!(matches!(
+            status_error(403, r#"{"message":"API rate limit exceeded"}"#),
+            ProviderError::RateLimited(_)
+        ));
+    }
+
+    #[test]
+    fn issue_and_comment_parsing_across_providers() {
+        let gh = json!([
+            { "number": 42, "title": "rf-i1:desktop:a:b:c", "body": "RFI1 OFFER" },
+            { "number": 43, "title": "PR", "body": "skip", "pull_request": { "url": "..." } }
+        ]);
+        let issues = parse_issues(&gh, false);
+        assert_eq!(issues.len(), 1);
+        assert_eq!(issues[0].number, "42");
+
+        // Gitee 使用字母数字字符串编号。
+        let gitee = json!([{ "number": "I9ABC1", "title": "t", "body": "b" }]);
+        assert_eq!(parse_issues(&gitee, false)[0].number, "I9ABC1");
+
+        // GitLab 使用 iid / description，并过滤 system 备注。
+        let gl = json!([{ "iid": 7, "title": "t", "description": "desc" }]);
+        let gl_issues = parse_issues(&gl, true);
+        assert_eq!(gl_issues[0].number, "7");
+        assert_eq!(gl_issues[0].body, "desc");
+
+        let gl_notes = json!([
+            { "id": 1, "body": "closed", "system": true },
+            { "id": 2, "body": "RFI1 C 0 AAAA", "system": false }
+        ]);
+        let notes = parse_comments(&gl_notes, true);
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].id, "2");
+        assert!(safe_issue_number("I9ABC1").is_ok());
+        assert!(safe_issue_number("../1").is_err());
     }
 }

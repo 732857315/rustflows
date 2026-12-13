@@ -6,8 +6,12 @@ RustFlows 是一个使用 Rust 编写的跨平台远程桌面、软件 KVM 与�
 
 - **远程桌面**：多显示器切换、单屏放大与最多 **4 路并发 2×2 宫格视图**（仅活动图块接收键鼠，切换焦点自动释放按键，其余只读）、`Ctrl+Alt+F` / `F11` 全屏切换；macOS/iOS 硬件 VideoToolbox H.264 与全平台 64×64 LZ4 无损增量图块编码自动协商。
 - **软件 KVM**：一套键鼠跨多台电脑越边切换、多显示器拖拽吸附排列、防卡键按键账本与看门狗、Mac 与 Windows/Linux 间自动互换 `⌘` / `Ctrl`。
-- **端到端加密与零信任密文中继**：全程 TLS 1.3 + 公钥指纹（SPKI SHA-256）固定；首次按 IP 连接使用基于导出密钥的 6 位承诺验证码防中间人；内置独立中继服务器（`rustflows server`），局域网直连失败时自动回退到密文中继，中继只转发密文且无法冒充设备。
-- **Git 驱动的个人多设备目录**：复用本机 `gh` / `git` 登录，通过私有仓库 `rustflows-account` 同步设备与中继地址（支持 **GitHub、Gitee、GitLab 及自建 Gitea / Forgejo / GitLab**），同一账号下的设备免配对直接互控（每台设备可独立关闭）。
+- **零服务器跨公网互联（直连 → P2P 打洞 → 中继 → Git 兜底）**：全程 TLS 1.3 + 公钥指纹（SPKI SHA-256）固定；自动按优先级选择路径：
+  1. **局域网 / VPN / 公网 IPv6 双栈直连**（`直连`）；
+  2. **STUN + Git Issue 临时信令 + UDP 双向打洞**（`P2P 打洞`，打通后自动关闭临时 Issue，零自建服务器、低延迟直连）；
+  3. **可选零信任密文中继**（`rustflows server`，`中继`）；
+  4. **Git Issue 评论端到端密文通道终极兜底**（`Git 通道`，打洞受对称 NAT/防火墙阻断且无中继时无缝接管同一个 Issue，高延迟保底可用，断开后自动关闭 Issue）。
+- **Git 驱动的多设备目录与跨账号协作**：复用本机 `gh` / `git` 登录，通过私有仓库 `rustflows-account` 同步设备（支持 **GitHub、Gitee、GitLab 及自建 Gitea / Forgejo / GitLab**），本人同账号设备免配对直连；还支持**跨账号共享仓库**（如 `alice/rustflows-team`），在 Git 平台增删协作者权限即可控制不同账号间互联（共享仓库设备默认仍需本机同意，绝不静默自动授权）。
 - **SSH 终端与独立无界面被控端**：内置原生 VT 终端模拟与桌面 OpenSSH 直连；支持独立无图形 `rustflows agent`（`linux-headless` musl 静态构建，零 UI 依赖）与仅限本机回环（`127.0.0.1` / `::1`）的 `--ssh-forward` 转发，终端页输入 `user@rf://地址或指纹` 即可经加密路径/中继登录远端 `sshd` 并保留 OpenSSH `known_hosts` 独立主机密钥校验。
 - **剪贴板与文件传输**：会话中双向同步文本剪贴板（防回声）；将文件拖入窗口即可分块传输并逐块 + 整文件 SHA-256 校验，自动清洗跨系统非法文件名且不覆盖已有文件。
 
@@ -23,7 +27,7 @@ cargo run -p rustflows
 
 常用操作与快捷键：
 - 局域网直连：输入对方 IP 即可连接，首次核对双方 6 位验证码。
-- 本人设备免配对：本机已用 `gh` 或 `git` 登录 GitHub/Gitee/GitLab 时自动识别；也可在 **设置 → 键鼠共享** 中粘贴令牌或接入自建 Gitea / Forgejo / GitLab。
+- 本人设备免配对：本机已用 `gh` 或 `git` 登录 GitHub/Gitee/GitLab 时自动识别；也可在 **设置 → 设备与账号** 中粘贴令牌、接入自建 Gitea / Forgejo / GitLab，或添加**跨账号共享仓库**（例如 `alice/rustflows-team`）实现不同账号间的安全互联。
 - 远程桌面全屏：`Ctrl+Alt+F`（任何焦点）或 `F11`（非输入/视频焦点）。
 - 软件 KVM 紧急回到本机：macOS 按 `Control+Option+Esc`，Windows / Linux 按 `Ctrl+Alt+Esc`。
 
@@ -67,7 +71,7 @@ cargo run -p rustflows -- snapshot preview.png --page desktop --size 960x640 --d
 | **Android / Meta Quest** | `cdylib`（`librustflows.so` + APK） | 统一 UI 远程桌面观看端（图块编码）、Horizon OS / Quest 识别与 1.25× 放大适配 | 通过 `xtask check` 校验，未在真机运行；MediaProjection 录屏、无障碍手势与内置 SSH 尚未实现 |
 | **iOS / iPadOS** | `staticlib`（`librustflows.a` + XCFramework） | 统一 UI 远程桌面观看端、**VideoToolbox H.264 硬件解码**、**UIPasteboard 剪贴板** | 通过 `xtask check` 校验，未在真机运行；系统不允许被控注入，ReplayKit 与内置 SSH 尚未实现 |
 
-**尚未实现的产品域**：UDP P2P 打洞与 QUIC 传输、国密 TLCP / SM2 / SM3 / SM4、远程音频、图片/文件剪贴板、多台真机跨网联调及外部安全审计。
+**尚未实现的产品域**：QUIC 多路传输与路径热迁移、国密 TLCP / SM2 / SM3 / SM4、远程音频、图片/文件剪贴板、多台真机跨网联调及外部安全审计。
 
 ## 架构与目录结构
 
@@ -103,10 +107,10 @@ rustflows/
 │   ├── rf-terminal/            # VT 终端网格与转义解析（sans-IO）
 │   ├── rf-ssh/                 # SSH 端点验证与无 shell 参数数组命令构造（sans-IO）
 │   ├── rf-transfer/            # 剪贴板与文件分块/SHA-256 校验规则（sans-IO）
-│   ├── rf-link/                # TLS 1.3 直连、指纹固定、6 位承诺验证码、盲中继服务器与待命
-│   ├── rf-session/             # 会话引擎、直连优先/中继回退、剪贴板/文件与受限 SSH 隧道
-│   ├── rf-git-provider/        # GitHub / Gitee / GitLab / 自建 Gitea & Forgejo 适配器
-│   ├── rf-personal/            # 私有仓库设备目录、中继发现与同账号免确认互信
+│   ├── rf-link/                # TLS 1.3 直连、指纹固定、6 位承诺验证码、STUN/UDP P2P 打洞与盲中继
+│   ├── rf-session/             # 会话引擎、双栈监听、直连/P2P/中继/Git 智能回退、剪贴板/文件与受限 SSH 隧道
+│   ├── rf-git-provider/        # GitHub / Gitee / GitLab / 自建 Gitea & Forgejo 仓库与 Issue 适配器
+│   ├── rf-personal/            # 私有仓库设备目录、跨账号共享仓库、Git Issue 打洞信令与密文通道兜底
 │   ├── rf-platform-api/        # 平台能力、权限与音视频/输入 trait
 │   ├── rf-platform/            # 按编译目标选择 rf-sys-* 与跨系统快捷键适配
 │   ├── rf-sys-{mac,win,linux,android,ios}/  # 各平台 FFI 边界（unsafe 仅集中于此）

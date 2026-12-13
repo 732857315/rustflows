@@ -13,8 +13,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use rf_core::{ControllerConfig, ControllerOutput, ControllerSession};
-use rf_link::{ChannelKind, Link, LinkEvent};
+use rf_core::{ControllerOutput, ControllerSession};
+use rf_link::{ChannelKind, Link, LinkEvent, PathKind};
 use rf_proto::{Capability, CapabilitySet};
 
 use crate::wire;
@@ -153,12 +153,17 @@ impl LocalSshProxy {
     /// 完成 `SshForward` 会话握手并在本机回环开启一次性代理端口，供 OpenSSH 连接。
     pub fn open(link: Arc<Link>) -> Result<Self, String> {
         let mut session = ControllerSession::new(
-            ControllerConfig {
-                requested: CapabilitySet::EMPTY.with(Capability::SshForward),
-                ..ControllerConfig::default()
-            },
+            crate::controller_config_for(
+                link.path_kind(),
+                CapabilitySet::EMPTY.with(Capability::SshForward),
+            ),
             0,
         );
+        let consent_limit = if link.path_kind() == PathKind::Git {
+            Duration::from_secs(60)
+        } else {
+            CONSENT_TIMEOUT
+        };
         let start = Instant::now();
         let mut active = false;
         let mut granted = CapabilitySet::EMPTY;
@@ -186,7 +191,7 @@ impl LocalSshProxy {
 
         pump(&mut session, &mut active, &mut granted, &mut closed_reason);
         while !active && closed_reason.is_none() {
-            if start.elapsed() > CONSENT_TIMEOUT {
+            if start.elapsed() > consent_limit {
                 return Err("等待对方授权 SSH 转发超时".to_owned());
             }
             let now = start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;

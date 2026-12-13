@@ -2027,6 +2027,7 @@ dependencies = [
 name = "rf-personal"
 version = "0.0.0"
 dependencies = [
+ "base64",
  "gethostname",
  "if-addrs",
  "rf-git-provider",
@@ -2110,6 +2111,7 @@ version = "0.0.0"
 dependencies = [
  "portable-pty",
  "rf-link",
+ "rf-personal",
  "rf-plugin",
  "rf-session",
  "rf-ssh",

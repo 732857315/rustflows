@@ -19,7 +19,10 @@ pub mod wire;
 
 pub use agent::{Agent, AgentConn, AgentOptions, ViewStarter, ViewStream};
 pub use clipboard::{ClipboardSync, MAX_CLIPBOARD_BYTES, is_clipboard_message};
-pub use connect::{Connecting, RelayTarget, connect_in_background, connect_with_relay, normalize_addr};
+pub use connect::{
+    Connecting, GitConnector, RelayTarget, connect_in_background, connect_smart,
+    connect_with_relay, format_host_port, normalize_addr,
+};
 pub use files::{
     CHUNK, FileReceiver, MAX_FILE_BYTES, Outbox, Outgoing, downloads_dir, is_file_ack,
 };
@@ -29,7 +32,60 @@ pub use screen::{Screen, local_screens};
 pub use ssh_tunnel::{LocalSshProxy, LoopbackAddr};
 pub use trust::{AllowedControllers, KnownPeers, host_of};
 
+use rf_core::{AgentConfig, ControllerConfig};
+use rf_link::PathKind;
+use rf_proto::CapabilitySet;
 use rf_proto::msg::CloseReason;
+
+/// 按传输路径生成合适的控制端会话超时与心跳参数。
+///
+/// Git 兜底通道往返延迟较高，适当放宽超时并降低空闲心跳频率以避免无意义评论风暴。
+pub fn controller_config_for(path: PathKind, requested: CapabilitySet) -> ControllerConfig {
+    match path {
+        PathKind::Direct | PathKind::Relay => ControllerConfig {
+            requested,
+            ..ControllerConfig::default()
+        },
+        PathKind::P2p => ControllerConfig {
+            requested,
+            heartbeat_interval_ms: 500,
+            reply_timeout_ms: 15_000,
+            consent_timeout_ms: 40_000,
+            ..ControllerConfig::default()
+        },
+        PathKind::Git => ControllerConfig {
+            requested,
+            heartbeat_interval_ms: 4_000,
+            reply_timeout_ms: 45_000,
+            consent_timeout_ms: 90_000,
+            ..ControllerConfig::default()
+        },
+    }
+}
+
+/// 按传输路径生成合适的被控端会话超时与看门狗参数。
+pub fn agent_config_for(path: PathKind, capability_ceiling: CapabilitySet) -> AgentConfig {
+    match path {
+        PathKind::Direct | PathKind::Relay => AgentConfig {
+            capability_ceiling,
+            ..AgentConfig::default()
+        },
+        PathKind::P2p => AgentConfig {
+            capability_ceiling,
+            hello_timeout_ms: 15_000,
+            consent_timeout_ms: 35_000,
+            watchdog_timeout_ms: 2_000,
+            ..AgentConfig::default()
+        },
+        PathKind::Git => AgentConfig {
+            capability_ceiling,
+            hello_timeout_ms: 45_000,
+            consent_timeout_ms: 90_000,
+            watchdog_timeout_ms: 12_000,
+            ..AgentConfig::default()
+        },
+    }
+}
 
 /// 会话结束原因的提示文字。
 pub fn close_text(reason: CloseReason) -> String {

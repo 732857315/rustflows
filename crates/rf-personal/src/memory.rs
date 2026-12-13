@@ -1,21 +1,33 @@
-//! 内存中的代码托管平台，供测试和演示使用：令牌 `"alice"` 属于账号 alice，其他令牌无效。
+//! 内存中的代码托管平台，供测试和演示使用：
+//! 令牌 `"alice"` 属于账号 alice，`"bob"` 属于账号 bob（可用于测试跨账号共享仓库互联），其他令牌无效。
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
-use rf_git_provider::{ProviderError, RepoApi, RepoFile};
+use rf_git_provider::{ProviderError, RepoApi, RepoComment, RepoFile, RepoIssue};
 
 /// 路径 → (内容, sha)。
 pub type Files = Arc<Mutex<BTreeMap<String, (Vec<u8>, String)>>>;
 
-/// 内存中的仓库。令牌 "alice" 属于账号 alice。
+#[derive(Debug, Clone)]
+struct StoredIssue {
+    number: String,
+    title: String,
+    body: String,
+    open: bool,
+    comments: Vec<RepoComment>,
+}
+
+/// 内存中的仓库（含文件、Issue 与评论）。
 #[derive(Debug, Clone, Default)]
 pub struct MemoryHub {
     /// 全部文件。
     pub files: Files,
     /// 已创建的仓库。
     pub repos: Arc<Mutex<Vec<String>>>,
+    /// 仓库 → Issue 列表。
+    issues: Arc<Mutex<BTreeMap<String, Vec<StoredIssue>>>>,
     /// 写入次数。
     pub writes: Arc<AtomicU32>,
     counter: Arc<AtomicU32>,
@@ -28,6 +40,17 @@ impl MemoryHub {
             hub: self.clone(),
             token,
         })
+    }
+
+    /// 统计某个仓库当前仍处于开启状态的 Issue 数（用于测试验证会话结束后自动关闭）。
+    pub fn open_issue_count(&self, owner: &str, repo: &str) -> usize {
+        let key = format!("{owner}/{repo}");
+        self.issues
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&key)
+            .map(|list| list.iter().filter(|i| i.open).count())
+            .unwrap_or(0)
     }
 }
 
@@ -44,12 +67,17 @@ impl MemoryRepo {
     fn key(owner: &str, repo: &str, path: &str) -> String {
         format!("{owner}/{repo}/{path}")
     }
+
+    fn repo_key(owner: &str, repo: &str) -> String {
+        format!("{owner}/{repo}")
+    }
 }
 
 impl RepoApi for MemoryRepo {
     fn login(&self) -> Result<String, ProviderError> {
         match self.token.as_str() {
             "alice" => Ok("alice".to_owned()),
+            "bob" => Ok("bob".to_owned()),
             _ => Err(ProviderError::Unauthorized),
         }
     }
@@ -66,7 +94,7 @@ impl RepoApi for MemoryRepo {
             .repos
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let name = format!("{owner}/{repo}");
+        let name = Self::repo_key(owner, repo);
         if repos.contains(&name) {
             Ok(false)
         } else {
@@ -154,5 +182,131 @@ impl RepoApi for MemoryRepo {
         }
         files.remove(&key);
         Ok(())
+    }
+
+    fn list_open_issues(&self, owner: &str, repo: &str) -> Result<Vec<RepoIssue>, ProviderError> {
+        self.login()?;
+        let key = Self::repo_key(owner, repo);
+        Ok(self
+            .hub
+            .issues
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&key)
+            .map(|list| {
+                list.iter()
+                    .filter(|i| i.open)
+                    .map(|i| RepoIssue {
+                        number: i.number.clone(),
+                        title: i.title.clone(),
+                        body: i.body.clone(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default())
+    }
+
+    fn create_issue(
+        &self,
+        owner: &str,
+        repo: &str,
+        title: &str,
+        body: &str,
+    ) -> Result<RepoIssue, ProviderError> {
+        self.login()?;
+        let key = Self::repo_key(owner, repo);
+        let num = self.hub.counter.fetch_add(1, Ordering::SeqCst) + 1;
+        let issue = StoredIssue {
+            number: num.to_string(),
+            title: title.to_owned(),
+            body: body.to_owned(),
+            open: true,
+            comments: Vec::new(),
+        };
+        let out = RepoIssue {
+            number: issue.number.clone(),
+            title: issue.title.clone(),
+            body: issue.body.clone(),
+        };
+        self.hub
+            .issues
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(key)
+            .or_default()
+            .push(issue);
+        Ok(out)
+    }
+
+    fn close_issue(&self, owner: &str, repo: &str, number: &str) -> Result<(), ProviderError> {
+        self.login()?;
+        let key = Self::repo_key(owner, repo);
+        let mut issues = self
+            .hub
+            .issues
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let list = issues.get_mut(&key).ok_or(ProviderError::NotFound)?;
+        let item = list
+            .iter_mut()
+            .find(|i| i.number == number)
+            .ok_or(ProviderError::NotFound)?;
+        item.open = false;
+        Ok(())
+    }
+
+    fn list_issue_comments(
+        &self,
+        owner: &str,
+        repo: &str,
+        number: &str,
+        page: usize,
+    ) -> Result<Vec<RepoComment>, ProviderError> {
+        self.login()?;
+        let key = Self::repo_key(owner, repo);
+        let issues = self
+            .hub
+            .issues
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let list = issues.get(&key).ok_or(ProviderError::NotFound)?;
+        let item = list
+            .iter()
+            .find(|i| i.number == number)
+            .ok_or(ProviderError::NotFound)?;
+        let start = page.saturating_sub(1) * 100;
+        if start >= item.comments.len() {
+            return Ok(Vec::new());
+        }
+        let end = (start + 100).min(item.comments.len());
+        Ok(item.comments[start..end].to_vec())
+    }
+
+    fn create_issue_comment(
+        &self,
+        owner: &str,
+        repo: &str,
+        number: &str,
+        body: &str,
+    ) -> Result<RepoComment, ProviderError> {
+        self.login()?;
+        let key = Self::repo_key(owner, repo);
+        let id = self.hub.counter.fetch_add(1, Ordering::SeqCst) + 1;
+        let comment = RepoComment {
+            id: id.to_string(),
+            body: body.to_owned(),
+        };
+        let mut issues = self
+            .hub
+            .issues
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let list = issues.get_mut(&key).ok_or(ProviderError::NotFound)?;
+        let item = list
+            .iter_mut()
+            .find(|i| i.number == number)
+            .ok_or(ProviderError::NotFound)?;
+        item.comments.push(comment.clone());
+        Ok(comment)
     }
 }

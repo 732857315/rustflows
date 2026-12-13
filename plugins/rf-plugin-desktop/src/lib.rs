@@ -22,8 +22,9 @@ use rf_plugin::{
     PageId, PageSpec, Plugin, Tile, Tone, VideoGridTile, VideoInput, View, Waker,
 };
 use rf_session::{
-    Agent, AgentOptions, AllowedControllers, Connecting, KnownPeers, Prefs, RelayTarget,
-    connect_in_background, connect_with_relay, normalize_addr, prefs_path,
+    Agent, AgentOptions, AllowedControllers, Connecting, GitConnector, KnownPeers, Prefs,
+    RelayTarget, connect_in_background, connect_smart, format_host_port, normalize_addr,
+    prefs_path,
 };
 
 use crate::stream::{DecoderFactory, Media};
@@ -219,6 +220,8 @@ impl DesktopPlugin {
         if let Some(addr) = self.agent.listening() {
             self.sync_relay(&id);
             if let Some(p) = &self.personal {
+                let rx = p.register_issue_listener("desktop", id.clone(), self.waker.clone());
+                self.agent.set_external_incoming(Some(rx));
                 p.set_service("desktop", Some(addr.port()));
             }
             if self.share_off {
@@ -249,6 +252,7 @@ impl DesktopPlugin {
     fn stop_sharing(&mut self) {
         self.agent.stop();
         if let Some(p) = &self.personal {
+            p.unregister_issue_listener("desktop");
             p.set_service("desktop", None);
         }
         self.share_off = true;
@@ -259,19 +263,15 @@ impl DesktopPlugin {
         let _ = std::fs::write(path, b"");
     }
 
-    /// 同一账号中提供远程桌面的设备。
+    /// 同一账号及共享仓库中提供远程桌面的设备（支持直连、P2P 打洞、中继与 Git 兜底通道）。
     fn my_devices(&self) -> Vec<DeviceRecord> {
-        let local_relay = Prefs::load(&prefs_path(&self.data_dir)).relay_addr();
         let mut d: Vec<DeviceRecord> = self
             .personal
             .as_ref()
             .map(|p| p.view().devices)
             .unwrap_or_default()
             .into_iter()
-            .filter(|d| {
-                d.services.contains_key("desktop")
-                    && (!d.addrs.is_empty() || d.relay.is_some() || local_relay.is_some())
-            })
+            .filter(|d| d.services.contains_key("desktop"))
             .collect();
         d.truncate(VIEW_DEVICE.len());
         d
@@ -362,7 +362,7 @@ impl DesktopPlugin {
         let targets = device
             .addrs
             .iter()
-            .filter_map(|a| normalize_addr(&format!("{a}:{port}"), DEFAULT_PORT))
+            .filter_map(|a| format_host_port(a, port))
             .collect();
         let relay = device
             .relay
@@ -374,9 +374,34 @@ impl DesktopPlugin {
                 service: RelayService::Desktop,
                 token: prefs.relay_secret(),
             });
-        match connect_with_relay(
+        let git_connector: Option<GitConnector> = self.personal.clone().map(|personal| {
+            Box::new(
+                move |id: Arc<Identity>,
+                      target: Fingerprint,
+                      waker: Option<Waker>,
+                      relay_opt: Option<RelayTarget>| {
+                    let relay_cb = relay_opt.map(|r| {
+                        let id2 = id.clone();
+                        let w2 = waker.clone();
+                        move || {
+                            rf_link::connect_via_relay(
+                                &r.addr,
+                                target,
+                                r.service,
+                                r.token.as_deref(),
+                                &id2,
+                                w2,
+                            )
+                        }
+                    });
+                    personal.connect_via_git("desktop", target, &id, waker, relay_cb)
+                },
+            ) as GitConnector
+        });
+        match connect_smart(
             targets,
             relay,
+            git_connector,
             identity,
             Some(fp),
             self.waker.clone(),
@@ -520,7 +545,7 @@ impl DesktopPlugin {
     fn peer_name(&self, fp: Fingerprint, ip: String) -> String {
         self.personal
             .as_ref()
-            .and_then(|p| p.same_account(fp))
+            .and_then(|p| p.same_account(fp).or_else(|| p.shared_peer(fp)))
             .map_or(ip, |d| d.name)
     }
 
@@ -657,20 +682,28 @@ impl DesktopPlugin {
             let tiles = devices
                 .iter()
                 .enumerate()
-                .map(|(i, d)| Tile {
-                    kind: DeviceKind::guess(&d.os),
-                    title: d.name.clone(),
-                    detail: if let Some(ip) = d.addrs.first() {
-                        format!("{} · {ip}", d.os)
-                    } else if d.relay.is_some() {
-                        format!("{} · 经中继可达", d.os)
-                    } else {
-                        d.os.clone()
-                    },
-                    online: None,
-                    badge: None,
-                    action: Some(("查看".to_owned(), VIEW_DEVICE[i])),
-                    highlight: false,
+                .map(|(i, d)| {
+                    let is_shared = self.personal.as_ref().is_some_and(|p| {
+                        Fingerprint::parse(&d.fingerprint)
+                            .ok()
+                            .and_then(|fp| p.shared_peer(fp))
+                            .is_some()
+                    });
+                    Tile {
+                        kind: DeviceKind::guess(&d.os),
+                        title: d.name.clone(),
+                        detail: if let Some(ip) = d.addrs.first() {
+                            format!("{} · {ip}", d.os)
+                        } else if d.relay.is_some() {
+                            format!("{} · 经中继可达", d.os)
+                        } else {
+                            format!("{} · 经 P2P / Git 跨网可达", d.os)
+                        },
+                        online: None,
+                        badge: is_shared.then(|| Badge::new("共享设备", Tone::Neutral)),
+                        action: Some(("查看".to_owned(), VIEW_DEVICE[i])),
+                        highlight: false,
+                    }
                 })
                 .collect();
             view = view.tiles(tiles);

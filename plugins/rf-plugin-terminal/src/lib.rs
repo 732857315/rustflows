@@ -129,6 +129,8 @@ struct TerminalPlugin {
         allow(dead_code)
     )]
     data_dir: Option<PathBuf>,
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    personal: Option<rf_personal::Personal>,
     target: String,
     error: Option<String>,
     cols: u16,
@@ -147,6 +149,21 @@ pub fn plugin() -> Box<dyn Plugin> {
 pub fn plugin_with_data_dir(data_dir: Option<PathBuf>) -> Box<dyn Plugin> {
     Box::new(TerminalPlugin {
         data_dir,
+        cols: 80,
+        rows: 24,
+        ..TerminalPlugin::default()
+    })
+}
+
+/// 创建支持经 RustFlows 加密隧道与 Git 账号 P2P / 兜底通道的桌面终端插件。
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+pub fn plugin_with_personal(
+    data_dir: Option<PathBuf>,
+    personal: Option<rf_personal::Personal>,
+) -> Box<dyn Plugin> {
+    Box::new(TerminalPlugin {
+        data_dir,
+        personal,
         cols: 80,
         rows: 24,
         ..TerminalPlugin::default()
@@ -206,18 +223,69 @@ impl TerminalPlugin {
             let prefs = Prefs::load(&prefs_path(&dir));
 
             let link = if let Ok(fp) = Fingerprint::parse(dest) {
-                let relay = prefs
-                    .relay_addr()
-                    .ok_or_else(|| "按指纹连接需要先在设置中配置中继服务器地址".to_owned())?;
-                rf_link::connect_via_relay(
-                    &relay,
-                    fp,
-                    RelayService::Terminal,
-                    prefs.relay_secret().as_deref(),
-                    &id,
-                    None,
-                )
-                .map_err(|e| e.to_string())?
+                let relay_addr = prefs.relay_addr();
+                let relay_secret = prefs.relay_secret();
+                // 若有 Git 账号目录，优先尝试设备直连 → Git Issue STUN+UDP P2P 打洞 → 中继 → Git 密文兜底。
+                let mut direct = None;
+                if let Some(p) = &self.personal
+                    && let Some(rec) = p.same_account(fp).or_else(|| p.shared_peer(fp))
+                {
+                    let port = rec
+                        .services
+                        .get("terminal")
+                        .copied()
+                        .unwrap_or(DEFAULT_AGENT_PORT);
+                    for a in &rec.addrs {
+                        if let Some(target) = rf_session::format_host_port(a, port)
+                            && let Ok(l) = rf_link::connect_with_timeout(
+                                &target,
+                                std::time::Duration::from_millis(1200),
+                                &id,
+                                Some(fp),
+                                None,
+                            )
+                        {
+                            direct = Some(l);
+                            break;
+                        }
+                    }
+                }
+                if let Some(l) = direct {
+                    l
+                } else if let Some(p) = &self.personal
+                    && p.endpoint_for_peer(fp).is_some()
+                {
+                    let relay_cb = relay_addr.map(|r| {
+                        let id_ref = &id;
+                        let sec = relay_secret.clone();
+                        move || {
+                            rf_link::connect_via_relay(
+                                &r,
+                                fp,
+                                RelayService::Terminal,
+                                sec.as_deref(),
+                                id_ref,
+                                None,
+                            )
+                        }
+                    });
+                    p.connect_via_git("terminal", fp, &id, None, relay_cb)
+                        .map_err(|e| e.to_string())?
+                } else {
+                    let relay = relay_addr.ok_or_else(|| {
+                        "按指纹连接需要登录 Git 账号（P2P/Git 通道）或在设置中配置中继服务器"
+                            .to_owned()
+                    })?;
+                    rf_link::connect_via_relay(
+                        &relay,
+                        fp,
+                        RelayService::Terminal,
+                        relay_secret.as_deref(),
+                        &id,
+                        None,
+                    )
+                    .map_err(|e| e.to_string())?
+                }
             } else {
                 let addr = normalize_addr(dest, DEFAULT_AGENT_PORT)
                     .ok_or_else(|| format!("无效的 RustFlows 目标：{dest}"))?;

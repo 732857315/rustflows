@@ -13,7 +13,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use rf_codec::tiles::{BgraRef, TileEncoder};
-use rf_link::{ChannelKind, Link};
+use rf_link::{ChannelKind, Link, PathKind};
 use rf_platform::{PlatformError, ScreenFrame, ScreenStream, VideoDecoder, VideoEncoder};
 use rf_session::{Screen, ViewStream};
 
@@ -37,6 +37,10 @@ pub(crate) struct Media {
 
 /// 画面最大宽度（逻辑像素）。
 const MAX_WIDTH: u32 = 1920;
+/// Git 密文兜底通道下的画面最大宽度（减小单帧体积，提升可用性）。
+const GIT_MAX_WIDTH: u32 = 960;
+/// Git 密文兜底通道下两帧之间的最小发送间隔。
+const GIT_FRAME_INTERVAL: Duration = Duration::from_millis(1200);
 /// 每个图块包的目标大小。
 const PACKET: usize = 256 * 1024;
 /// 两次检查新画面之间的间隔（约 60 次每秒；实际帧率由采集决定）。
@@ -187,11 +191,16 @@ struct H264State {
 }
 
 fn run(link: &Link, controls: &Controls, media: &Media) {
+    let git_mode = link.path_kind() == PathKind::Git;
+    let max_width = if git_mode { GIT_MAX_WIDTH } else { MAX_WIDTH };
     let mut tiles = TileEncoder::new();
     let mut h264: Option<H264State> = None;
     let mut h264_failed = false;
     let mut current: Option<(u32, Box<dyn ScreenStream>)> = None;
     let mut last_frame: Option<ScreenFrame> = None;
+    let mut last_git_send = Instant::now()
+        .checked_sub(GIT_FRAME_INTERVAL)
+        .unwrap_or_else(Instant::now);
     let mut retry_at = Instant::now();
     // 有新画面，或上一帧没有完整送达时才编码；静止画面不做任何工作。
     let mut pending = false;
@@ -201,7 +210,7 @@ fn run(link: &Link, controls: &Controls, media: &Media) {
         if current.as_ref().is_none_or(|(d, _)| *d != want) && Instant::now() >= retry_at {
             current = None;
             last_frame = None;
-            match (media.capture)(want, MAX_WIDTH) {
+            match (media.capture)(want, max_width) {
                 Ok(s) => {
                     current = Some((want, s));
                     tiles.reset();
@@ -222,10 +231,16 @@ fn run(link: &Link, controls: &Controls, media: &Media) {
             pending = last_frame.is_some();
             tiles.reset();
         }
-        let want_h264 = controls.caps.load(Ordering::SeqCst) & CAP_H264 != 0
+        let want_h264 = !git_mode
+            && controls.caps.load(Ordering::SeqCst) & CAP_H264 != 0
             && media.encoder.is_some()
             && !h264_failed;
         if pending && let Some(f) = &last_frame {
+            if git_mode && (link.bulk_backlog() > 0 || last_git_send.elapsed() < GIT_FRAME_INTERVAL)
+            {
+                thread::sleep(POLL * 4);
+                continue;
+            }
             if want_h264 {
                 if link.bulk_backlog() >= MAX_BACKLOG {
                     // 发送队列积压：等它消化，稍后编码最新的画面。
@@ -271,6 +286,7 @@ fn run(link: &Link, controls: &Controls, media: &Media) {
                 }
             } else {
                 h264 = None;
+                let packet_limit = if git_mode { 36 * 1024 } else { PACKET };
                 let stats = tiles.encode(
                     BgraRef {
                         width: f.width,
@@ -278,9 +294,12 @@ fn run(link: &Link, controls: &Controls, media: &Media) {
                         stride: f.stride,
                         data: &f.data,
                     },
-                    PACKET,
+                    packet_limit,
                     |p| link.send(ChannelKind::Video, p).is_ok(),
                 );
+                if git_mode {
+                    last_git_send = Instant::now();
+                }
                 pending = stats.backlogged;
             }
         }

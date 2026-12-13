@@ -177,15 +177,18 @@ pub fn run_agent(opts: AgentCliOptions) -> Result<(), RunError> {
         agent.sync_relay(identity.clone(), None, service, Some(r.clone()), relay_token);
         personal.set_relay(Some(r));
     }
+    let issue_rx = personal.register_issue_listener(service.as_str(), identity.clone(), None);
+    agent.set_external_incoming(Some(issue_rx));
     personal.set_service(service.as_str(), Some(listening.port()));
     personal.sync();
 
     eprintln!("RustFlows 独立被控端已启动");
     eprintln!("  设备指纹  {}", identity.fingerprint());
-    eprintln!("  直连监听  {listening}");
+    eprintln!("  直连监听  {listening}（支持 IPv4 / 公网 IPv6 双栈）");
+    eprintln!("  跨网通道  Git Issue P2P 打洞优先 + Git 密文兜底（已就绪）");
     eprintln!(
         "  密文中继  {}",
-        relay.as_deref().unwrap_or("未启用（仅局域网直连）")
+        relay.as_deref().unwrap_or("未启用（仅直连 / P2P / Git 通道）")
     );
     eprintln!(
         "  SSH 转发  {}",

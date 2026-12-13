@@ -26,6 +26,19 @@ pub(crate) const TOGGLE_ACCOUNT: ActionId = ActionId("kvm-account");
 pub(crate) const TOKEN: FieldId = FieldId("kvm-token");
 /// 设置：自建 Git 实例地址输入框。
 pub(crate) const CUSTOM_GIT_URL: FieldId = FieldId("kvm-custom-git-url");
+/// 设置：跨账号共享仓库（通过 Git 协作者权限互联）。
+pub(crate) const SHARED_REPO: FieldId = FieldId("kvm-shared-repo");
+pub(crate) const ADD_SHARED_REPO: ActionId = ActionId("kvm-shared-repo-add");
+pub(crate) const REMOVE_SHARED_REPO: [ActionId; 8] = [
+    ActionId("kvm-shared-repo-rm-0"),
+    ActionId("kvm-shared-repo-rm-1"),
+    ActionId("kvm-shared-repo-rm-2"),
+    ActionId("kvm-shared-repo-rm-3"),
+    ActionId("kvm-shared-repo-rm-4"),
+    ActionId("kvm-shared-repo-rm-5"),
+    ActionId("kvm-shared-repo-rm-6"),
+    ActionId("kvm-shared-repo-rm-7"),
+];
 /// 设置：中继服务器地址与访问口令。
 pub(crate) const RELAY_ADDR: FieldId = FieldId("kvm-relay-addr");
 pub(crate) const RELAY_TOKEN: FieldId = FieldId("kvm-relay-token");
@@ -352,6 +365,19 @@ impl KvmPlugin {
             } else {
                 None
             };
+            let is_shared = self.personal.as_ref().is_some_and(|p| {
+                rf_link::Fingerprint::parse(&d.fingerprint)
+                    .ok()
+                    .and_then(|fp| p.shared_peer(fp))
+                    .is_some()
+            });
+            let badge = if this {
+                Some(Badge::new("已连接", Tone::Positive))
+            } else if is_shared {
+                Some(Badge::new("共享设备", Tone::Neutral))
+            } else {
+                None
+            };
             tiles.push(Tile {
                 kind: DeviceKind::guess(&d.os),
                 title: d.name.clone(),
@@ -361,7 +387,7 @@ impl KvmPlugin {
                     format!("{} · {addr}", d.os)
                 },
                 online: if this { None } else { online },
-                badge: this.then(|| Badge::new("已连接", Tone::Positive)),
+                badge,
                 action,
                 highlight: this,
             });
@@ -427,7 +453,7 @@ impl KvmPlugin {
                 RELAY_ADDR,
                 "中继服务器",
                 self.relay_addr.clone(),
-                "例如 relay.example.com:47800（留空仅局域网直连）",
+                "例如 relay.example.com:47800（留空则自动 P2P 打洞 / Git 兜底）",
                 Some(SAVE_RELAY),
             )
             .secret_field(
@@ -508,6 +534,27 @@ impl KvmPlugin {
                     (a.provider.label().to_owned(), act)
                 };
                 view = view.button(format!("这台电脑不再使用 {label}"), action, false);
+            }
+            if !v.accounts.is_empty() {
+                view = view
+                    .section("跨账号共享仓库（通过 Git 协作者权限互联）")
+                    .text("把协作方加入同一个私有仓库（如 alice/rustflows-team）即可跨账号发现、P2P 打洞与 Git 兜底互联；共享仓库设备默认仍需本机同意，移出协作者即撤销。")
+                    .field(
+                        SHARED_REPO,
+                        "共享仓库",
+                        self.shared_repo.clone(),
+                        "例如 alice/rustflows-team 或 gitee:alice/team",
+                        Some(ADD_SHARED_REPO),
+                    )
+                    .button("添加共享仓库", ADD_SHARED_REPO, false);
+                for (i, sr) in v.shared_repos.iter().take(REMOVE_SHARED_REPO.len()).enumerate() {
+                    let title = if sr.account_key.is_empty() {
+                        format!("{}/{}", sr.owner, sr.repo)
+                    } else {
+                        format!("{}:{}/{}", sr.account_key, sr.owner, sr.repo)
+                    };
+                    view = view.button(format!("移除共享仓库 {title}"), REMOVE_SHARED_REPO[i], false);
+                }
             }
             if let Some(e) = &v.error {
                 view = view.notice(Tone::Negative, "同步设备列表失败", e.clone(), None, vec![]);

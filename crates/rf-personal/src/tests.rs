@@ -119,6 +119,7 @@ fn same_account_devices_recognize_each_other_without_pairing() {
     let impostor = fingerprint_hex(fp(&dc));
     let forged = DeviceRecord {
         fingerprint: impostor.clone(),
+        owner: None,
         name: "x".to_owned(),
         os: "x".to_owned(),
         addrs: vec![],
@@ -223,4 +224,202 @@ fn custom_self_hosted_git_and_relay_sync() {
     assert!(a.view().accounts.is_empty());
     let _ = std::fs::remove_dir_all(dir_a);
     let _ = std::fs::remove_dir_all(dir_b);
+}
+
+#[test]
+fn git_issue_p2p_punch_and_closes_issue() {
+    use rf_link::{ChannelKind, LinkEvent, PathKind};
+
+    let hub = FakeHub::default();
+    let logged_in = Arc::new(AtomicBool::new(true));
+    let (a, da) = device("p2p-a", &hub, logged_in.clone());
+    let (b, db) = device("p2p-b", &hub, logged_in);
+
+    // 使用本地快速时序（无外部 STUN，使用本机局域网 IPv4 候选并发 UDP 打洞）。
+    a.set_tunnel_timing(TunnelTiming::fast_for_test(true, vec!["127.0.0.1:1".to_owned()]));
+    b.set_tunnel_timing(TunnelTiming::fast_for_test(true, vec!["127.0.0.1:1".to_owned()]));
+    sync(&a);
+    sync(&b);
+    sync(&a);
+
+    let id_a = Arc::new(Identity::load_or_create(&da.join("identity")).unwrap());
+    let id_b = Arc::new(Identity::load_or_create(&db.join("identity")).unwrap());
+    let rx_b = b.register_issue_listener("desktop", id_b.clone(), None);
+
+    let ctl = a
+        .connect_via_git::<fn() -> Result<Link, LinkError>>(
+            "desktop",
+            id_b.fingerprint(),
+            &id_a,
+            None,
+            None,
+        )
+        .expect("经 Git Issue 协商并完成 UDP P2P 打洞");
+    let agent = rx_b
+        .recv_timeout(Duration::from_secs(5))
+        .expect("被控端应收到 P2P 连接");
+
+    // 若运行环境没有非回环 IPv4 网卡（极端沙箱），则自动无缝兜底到 Git 通道；常规环境直接打洞为 P2p。
+    assert!(matches!(ctl.path_kind(), PathKind::P2p | PathKind::Git));
+    assert_eq!(ctl.path_kind(), agent.path_kind());
+    assert_eq!(ctl.peer_fingerprint(), id_b.fingerprint());
+    assert_eq!(agent.peer_fingerprint(), id_a.fingerprint());
+
+    ctl.send(ChannelKind::Control, b"hello-p2p".to_vec())
+        .unwrap();
+    let ev = agent.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(matches!(ev, LinkEvent::Frame { kind: ChannelKind::Control, payload } if payload == b"hello-p2p"));
+
+    if ctl.path_kind() == PathKind::P2p {
+        assert_eq!(
+            hub.open_issue_count("alice", REPO),
+            0,
+            "P2P 打洞成功后临时信令 Issue 应自动关闭"
+        );
+    }
+
+    b.unregister_issue_listener("desktop");
+    drop(ctl);
+    drop(agent);
+    let _ = std::fs::remove_dir_all(da);
+    let _ = std::fs::remove_dir_all(db);
+}
+
+#[test]
+fn git_issue_ciphertext_fallback_end_to_end() {
+    use rf_link::{ChannelKind, LinkEvent, PathKind};
+
+    let hub = FakeHub::default();
+    let logged_in = Arc::new(AtomicBool::new(true));
+    let (a, da) = device("git-a", &hub, logged_in.clone());
+    let (b, db) = device("git-b", &hub, logged_in);
+
+    // 模拟 UDP 被防火墙完全阻断：直接走 Git Issue 评论密文通道兜底。
+    a.set_tunnel_timing(TunnelTiming::fast_for_test(false, Vec::new()));
+    b.set_tunnel_timing(TunnelTiming::fast_for_test(false, Vec::new()));
+    sync(&a);
+    sync(&b);
+    sync(&a);
+
+    let id_a = Arc::new(Identity::load_or_create(&da.join("identity")).unwrap());
+    let id_b = Arc::new(Identity::load_or_create(&db.join("identity")).unwrap());
+    let rx_b = b.register_issue_listener("desktop", id_b.clone(), None);
+
+    let ctl = a
+        .connect_via_git::<fn() -> Result<Link, LinkError>>(
+            "desktop",
+            id_b.fingerprint(),
+            &id_a,
+            None,
+            None,
+        )
+        .expect("经 Git Issue 密文通道建连");
+    let agent = rx_b
+        .recv_timeout(Duration::from_secs(5))
+        .expect("被控端应收到 Git 密文连接");
+
+    assert_eq!(ctl.path_kind(), PathKind::Git);
+    assert_eq!(agent.path_kind(), PathKind::Git);
+    assert_eq!(ctl.peer_fingerprint(), id_b.fingerprint());
+    assert_eq!(agent.peer_fingerprint(), id_a.fingerprint());
+    assert_eq!(ctl.verification_code(), agent.verification_code());
+
+    // 双向传输大载荷与控制消息（验证分片、合批与 TLS 1.3 端到端加密）。
+    let big: Vec<u8> = (0..(90 * 1024)).map(|i| (i % 251) as u8).collect();
+    agent.send(ChannelKind::Video, big.clone()).unwrap();
+    ctl.send(ChannelKind::Input, b"click".to_vec()).unwrap();
+
+    let ev_c = ctl.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(matches!(ev_c, LinkEvent::Frame { kind: ChannelKind::Video, payload } if payload == big));
+    let ev_a = agent.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(matches!(ev_a, LinkEvent::Frame { kind: ChannelKind::Input, payload } if payload == b"click"));
+
+    // 断开连接后临时 Issue 自动关闭，不残留开启状态的 Issue。
+    ctl.close();
+    agent.close();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while hub.open_issue_count("alice", REPO) > 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(hub.open_issue_count("alice", REPO), 0);
+
+    b.unregister_issue_listener("desktop");
+    let _ = std::fs::remove_dir_all(da);
+    let _ = std::fs::remove_dir_all(db);
+}
+
+#[test]
+fn cross_account_shared_repo_interconnect_requires_consent() {
+    use rf_link::PathKind;
+
+    let hub = FakeHub::default();
+    let make_for = |name: &str, token: &'static str, hub: FakeHub| {
+        let dir = std::env::temp_dir().join(format!("rf-personal-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let p = Personal::with_backend(
+            &dir,
+            "macOS",
+            Box::new(move |prov| (prov == Provider::GitHub).then(|| token.to_owned())),
+            Box::new(move |_, t| {
+                Box::new(FakeRepo {
+                    hub: hub.clone(),
+                    token: t,
+                }) as Box<dyn RepoApi>
+            }),
+        );
+        (p, dir)
+    };
+
+    let (alice, dir_alice) = make_for("shared-alice", "alice", hub.clone());
+    let (bob, dir_bob) = make_for("shared-bob", "bob", hub);
+    alice.set_tunnel_timing(TunnelTiming::fast_for_test(false, Vec::new()));
+    bob.set_tunnel_timing(TunnelTiming::fast_for_test(false, Vec::new()));
+
+    // Alice 与 Bob 把同一个共享协作仓库 alice/rustflows-team 加入共享列表。
+    sync(&alice);
+    sync(&bob);
+    alice.add_shared_repo("alice/rustflows-team").unwrap();
+    settle(&alice);
+    bob.add_shared_repo("alice/rustflows-team").unwrap();
+    settle(&bob);
+    sync(&alice);
+
+    // 双方互相发现对方设备；且跨账号共享仓库设备在双方都不会绕过本机同意（auto_accept 必须为 None）。
+    assert!(bob.shared_peer(fp(&dir_alice)).is_some());
+    assert!(bob.auto_accept(fp(&dir_alice)).is_none());
+    assert!(alice.shared_peer(fp(&dir_bob)).is_some());
+    assert!(alice.auto_accept(fp(&dir_bob)).is_none());
+    assert_eq!(bob.view().shared_repos.len(), 1);
+
+    // Bob 经共享仓库 alice/rustflows-team 向 Alice 建立端到端加密连接。
+    let id_alice = Arc::new(Identity::load_or_create(&dir_alice.join("identity")).unwrap());
+    let id_bob = Arc::new(Identity::load_or_create(&dir_bob.join("identity")).unwrap());
+    let rx_alice = alice.register_issue_listener("kvm", id_alice.clone(), None);
+
+    let ctl = bob
+        .connect_via_git::<fn() -> Result<Link, LinkError>>(
+            "kvm",
+            id_alice.fingerprint(),
+            &id_bob,
+            None,
+            None,
+        )
+        .expect("跨账号经共享仓库建连");
+    let agent = rx_alice
+        .recv_timeout(Duration::from_secs(5))
+        .expect("Alice 应收到来自 Bob 的跨账号连接");
+    assert_eq!(ctl.path_kind(), PathKind::Git);
+    assert_eq!(ctl.peer_fingerprint(), id_alice.fingerprint());
+    assert_eq!(agent.peer_fingerprint(), id_bob.fingerprint());
+
+    // Bob 移除共享仓库后，Alice 的设备从 Bob 列表中消失。
+    bob.remove_shared_repo("alice", "rustflows-team");
+    assert!(bob.shared_peer(fp(&dir_alice)).is_none());
+    assert!(bob.view().shared_repos.is_empty());
+
+    ctl.close();
+    agent.close();
+    alice.unregister_issue_listener("kvm");
+    let _ = std::fs::remove_dir_all(dir_alice);
+    let _ = std::fs::remove_dir_all(dir_bob);
 }

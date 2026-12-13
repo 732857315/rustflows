@@ -14,7 +14,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use rf_core::{AgentConfig, AgentOutput, AgentSession, ConsentDecision, LeaseArbiter, SessionId};
+use rf_core::{AgentOutput, AgentSession, ConsentDecision, LeaseArbiter, SessionId};
 use rf_input::InputEvent;
 use rf_link::{
     ChannelKind, Fingerprint, Identity, Link, LinkEvent, Listener, PathKind, RelayService,
@@ -59,7 +59,8 @@ pub struct AgentOptions {
 struct ListenerHandle {
     stop: Arc<AtomicBool>,
     addr: SocketAddr,
-    thread: Option<JoinHandle<()>>,
+    has_v6: bool,
+    threads: Vec<JoinHandle<()>>,
 }
 
 impl Drop for ListenerHandle {
@@ -67,7 +68,10 @@ impl Drop for ListenerHandle {
         self.stop.store(true, Ordering::SeqCst);
         // 连接一次自己，唤醒阻塞在 accept 上的线程。
         let _ = TcpStream::connect(SocketAddr::from(([127, 0, 0, 1], self.addr.port())));
-        if let Some(t) = self.thread.take() {
+        if self.has_v6 {
+            let _ = TcpStream::connect(SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], self.addr.port())));
+        }
+        for t in self.threads.drain(..) {
             let _ = t.join();
         }
     }
@@ -124,11 +128,13 @@ impl AgentConn {
         self.link.verification_code()
     }
 
-    /// 对方地址（IP）或中继标识。
+    /// 对方地址（IP）或跨网路径标识。
     pub fn remote(&self) -> String {
         match self.link.path_kind() {
             PathKind::Direct => self.link.remote_addr().ip().to_string(),
+            PathKind::P2p => format!("P2P {}", self.link.remote_addr().ip()),
             PathKind::Relay => format!("经中继 {}", self.link.remote_addr().ip()),
+            PathKind::Git => "经 Git 密文通道".to_owned(),
         }
     }
 
@@ -154,6 +160,7 @@ pub struct Agent {
     listener: Option<ListenerHandle>,
     incoming_tx: Option<Sender<Link>>,
     incoming: Option<Receiver<Link>>,
+    external_incoming: Option<Receiver<Link>>,
     relay: Option<RelayStandby>,
     relay_spec: Option<(String, Option<String>, RelayService)>,
     /// 当前连接。
@@ -187,6 +194,7 @@ impl Agent {
             listener: None,
             incoming_tx: None,
             incoming: None,
+            external_incoming: None,
             relay: None,
             relay_spec: None,
             conn: None,
@@ -259,57 +267,107 @@ impl Agent {
         }
     }
 
-    /// 开始监听。
+    /// 挂载额外的跨网接入连接源（例如 `rf-personal` 的 Git Issue 打洞 / 密文通道监听）。
+    pub fn set_external_incoming(&mut self, rx: Option<Receiver<Link>>) {
+        self.external_incoming = rx;
+    }
+
+    /// 是否已挂载外部接入连接源。
+    pub fn has_external_incoming(&self) -> bool {
+        self.external_incoming.is_some()
+    }
+
+    /// 开始监听（自动尝试 IPv4 + IPv6 双栈监听，以便公网 IPv6 直连）。
     pub fn start(&mut self, identity: &Identity, waker: Option<Waker>, port: u16) {
         if self.listener.is_some() {
             return;
         }
-        let listener = match Listener::bind(SocketAddr::from(([0, 0, 0, 0], port)), identity) {
-            Ok(l) => l,
-            Err(e) => {
-                self.message = Some(format!("无法监听端口 {port}：{e}"));
-                return;
+        let mut listeners = Vec::new();
+        let mut has_v6 = false;
+        let primary = {
+            #[cfg(target_os = "linux")]
+            {
+                // Linux 默认允许 [::] 双栈同时接收 IPv4 和 IPv6。
+                match Listener::bind(SocketAddr::from(([0u16; 8], port)), identity) {
+                    Ok(l) => {
+                        has_v6 = true;
+                        l
+                    }
+                    Err(_) => match Listener::bind(SocketAddr::from(([0, 0, 0, 0], port)), identity) {
+                        Ok(l) => l,
+                        Err(e) => {
+                            self.message = Some(format!("无法监听端口 {port}：{e}"));
+                            return;
+                        }
+                    },
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                match Listener::bind(SocketAddr::from(([0, 0, 0, 0], port)), identity) {
+                    Ok(l) => l,
+                    Err(e) => {
+                        self.message = Some(format!("无法监听端口 {port}：{e}"));
+                        return;
+                    }
+                }
             }
         };
-        let addr = match listener.local_addr() {
+        let addr = match primary.local_addr() {
             Ok(a) => a,
             Err(e) => {
                 self.message = Some(e.to_string());
                 return;
             }
         };
+        listeners.push(primary);
+        #[cfg(not(target_os = "linux"))]
+        if let Ok(v6) = Listener::bind(SocketAddr::from(([0u16; 8], addr.port())), identity) {
+            has_v6 = true;
+            listeners.push(v6);
+        }
+
         let stop = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::channel();
-        let accept_tx = tx.clone();
-        let flag = stop.clone();
-        let thread = thread::Builder::new()
-            .name(self.options.thread_name.to_owned())
-            .spawn(move || {
+        let mut threads = Vec::new();
+        for (idx, listener) in listeners.into_iter().enumerate() {
+            let accept_tx = tx.clone();
+            let flag = stop.clone();
+            let w = waker.clone();
+            let name = if idx == 0 {
+                self.options.thread_name.to_owned()
+            } else {
+                format!("{}-v6", self.options.thread_name)
+            };
+            match thread::Builder::new().name(name).spawn(move || {
                 while !flag.load(Ordering::SeqCst) {
-                    // 握手失败（端口扫描、指纹不符等）只影响这一个连接。
-                    if let Ok(link) = listener.accept(waker.clone()) {
+                    if let Ok(link) = listener.accept(w.clone()) {
                         if flag.load(Ordering::SeqCst) || accept_tx.send(link).is_err() {
                             break;
                         }
-                        if let Some(w) = &waker {
+                        if let Some(w) = &w {
                             w();
                         }
                     }
                 }
-            });
-        match thread {
-            Ok(t) => {
-                self.listener = Some(ListenerHandle {
-                    stop,
-                    addr,
-                    thread: Some(t),
-                });
-                self.incoming_tx = Some(tx);
-                self.incoming = Some(rx);
-                self.message = None;
+            }) {
+                Ok(t) => threads.push(t),
+                Err(e) if idx == 0 => {
+                    self.message = Some(e.to_string());
+                    return;
+                }
+                Err(_) => {}
             }
-            Err(e) => self.message = Some(e.to_string()),
         }
+        self.listener = Some(ListenerHandle {
+            stop,
+            addr,
+            has_v6,
+            threads,
+        });
+        self.incoming_tx = Some(tx);
+        self.incoming = Some(rx);
+        self.message = None;
     }
 
     /// 停止监听并断开当前连接。
@@ -317,6 +375,7 @@ impl Agent {
         self.disconnect();
         self.relay = None;
         self.relay_spec = None;
+        self.external_incoming = None;
         self.listener = None;
         self.incoming_tx = None;
         self.incoming = None;
@@ -425,40 +484,49 @@ impl Agent {
 
     /// 处理新连接、收到的消息、超时，并注入输入。
     pub fn tick(&mut self, platform: &dyn PlatformBackend) {
+        let mut arrived = Vec::new();
         if let Some(rx) = &self.incoming {
             while let Ok(link) = rx.try_recv() {
-                if self.conn.is_some() {
-                    // 已有控制端：直接关闭新的连接。
-                    link.close();
-                    continue;
-                }
-                self.next_session += 1;
-                self.message = None;
-                let config = AgentConfig {
-                    capability_ceiling: Os::current()
-                        .agent_capability_ceiling()
-                        .intersection(self.options.grantable),
-                    ..AgentConfig::default()
-                };
-                self.conn = Some(AgentConn {
-                    link: Arc::new(link),
-                    session: AgentSession::new(SessionId(self.next_session), config, 0),
-                    start: Instant::now(),
-                    injector: None,
-                    view: None,
-                    prompt: None,
-                    active: false,
-                    granted: CapabilitySet::EMPTY,
-                    injected: 0,
-                    trusted: None,
-                    lost: None,
-                    displays: Vec::new(),
-                    displays_polled: Instant::now(),
-                    clipboard: None,
-                    files: None,
-                    ssh: None,
-                });
+                arrived.push(link);
             }
+        }
+        if let Some(rx) = &self.external_incoming {
+            while let Ok(link) = rx.try_recv() {
+                arrived.push(link);
+            }
+        }
+        for link in arrived {
+            if self.conn.is_some() {
+                // 已有控制端：直接关闭新的连接。
+                link.close();
+                continue;
+            }
+            self.next_session += 1;
+            self.message = None;
+            let config = crate::agent_config_for(
+                link.path_kind(),
+                Os::current()
+                    .agent_capability_ceiling()
+                    .intersection(self.options.grantable),
+            );
+            self.conn = Some(AgentConn {
+                link: Arc::new(link),
+                session: AgentSession::new(SessionId(self.next_session), config, 0),
+                start: Instant::now(),
+                injector: None,
+                view: None,
+                prompt: None,
+                active: false,
+                granted: CapabilitySet::EMPTY,
+                injected: 0,
+                trusted: None,
+                lost: None,
+                displays: Vec::new(),
+                displays_polled: Instant::now(),
+                clipboard: None,
+                files: None,
+                ssh: None,
+            });
         }
         if let Some(conn) = &mut self.conn {
             while let Some(event) = conn.link.try_recv() {

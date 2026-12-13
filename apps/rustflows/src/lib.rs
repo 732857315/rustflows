@@ -102,8 +102,12 @@ pub fn host() -> Result<Host, HostError> {
     )
     .info(info)
     .reserved_commands(RESERVED_COMMANDS);
-    // 本人设备目录：键鼠共享与远程桌面共用（同一账号的设备之间直接连接）。
-    #[cfg(any(feature = "plugin-kvm", feature = "plugin-desktop"))]
+    // 本人设备目录：键鼠共享、远程桌面与 SSH 终端共用（支持同账号与跨账号共享仓库互联）。
+    #[cfg(any(
+        feature = "plugin-kvm",
+        feature = "plugin-desktop",
+        feature = "plugin-terminal"
+    ))]
     let personal = {
         let profile = rf_platform::device_profile();
         let personal = rf_personal::Personal::open(&data_dir(), &profile.os_label);
@@ -126,7 +130,17 @@ pub fn host() -> Result<Host, HostError> {
     }
     #[cfg(feature = "plugin-terminal")]
     {
-        builder = builder.plugin(rf_plugin_terminal::plugin_with_data_dir(Some(data_dir())));
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        {
+            builder = builder.plugin(rf_plugin_terminal::plugin_with_personal(
+                Some(data_dir()),
+                Some(personal.clone()),
+            ));
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+        {
+            builder = builder.plugin(rf_plugin_terminal::plugin_with_data_dir(Some(data_dir())));
+        }
     }
     #[cfg(feature = "plugin-transfer")]
     {

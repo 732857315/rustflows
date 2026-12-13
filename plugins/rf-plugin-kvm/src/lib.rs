@@ -29,8 +29,9 @@ use rf_plugin::{
 
 use crate::controller::ControllerCore;
 use rf_session::{
-    Agent, AgentOptions, AllowedControllers, Connecting, KnownPeers, Prefs, RelayTarget,
-    connect_in_background, connect_with_relay, local_screens, normalize_addr, prefs_path,
+    Agent, AgentOptions, AllowedControllers, Connecting, GitConnector, KnownPeers, Prefs,
+    RelayTarget, connect_in_background, connect_smart, format_host_port, local_screens,
+    normalize_addr, prefs_path,
 };
 
 const SUPPORTED: bool = cfg!(any(
@@ -129,6 +130,8 @@ struct KvmPlugin {
     token: String,
     /// 设置页中输入的自建 Git 实例地址。
     custom_git_url: String,
+    /// 设置页中输入的跨账号共享仓库（如 `alice/rustflows-team`）。
+    shared_repo: String,
     /// 设置页中编辑中的中继服务器地址与访问口令。
     relay_addr: String,
     relay_token: String,
@@ -165,6 +168,7 @@ pub fn plugin(data_dir: PathBuf, personal: Option<Personal>) -> Box<dyn Plugin> 
         probe_updated: None,
         token: String::new(),
         custom_git_url: String::new(),
+        shared_repo: String::new(),
         relay_addr: prefs.relay,
         relay_token: prefs.relay_token,
         data_dir: data_dir.clone(),
@@ -309,6 +313,8 @@ impl KvmPlugin {
         if let Some(addr) = self.agent.listening() {
             self.sync_relay(&id);
             if let Some(p) = &self.personal {
+                let rx = p.register_issue_listener("kvm", id.clone(), self.waker.clone());
+                self.agent.set_external_incoming(Some(rx));
                 p.set_service("kvm", Some(addr.port()));
             }
             if self.share_off {
@@ -339,6 +345,7 @@ impl KvmPlugin {
     fn stop_sharing(&mut self) {
         self.agent.stop();
         if let Some(p) = &self.personal {
+            p.unregister_issue_listener("kvm");
             p.set_service("kvm", None);
         }
         self.share_off = true;
@@ -386,7 +393,8 @@ impl KvmPlugin {
         self.prober.set_targets(targets);
     }
 
-    /// 连接我的某台设备：按账号中的公钥指纹核对身份，不需要验证码；优先直连局域网，失败时走密文中继。
+    /// 连接账号或共享仓库中的某台设备：
+    /// 按公钥指纹核对身份；优先局域网/公网 IPv6 直连 → Git Issue STUN+UDP P2P 打洞 → 可选中继 → Git 密文通道兜底。
     fn connect_device(&mut self, index: usize) {
         if self.core.is_some() || self.connecting.is_some() {
             return;
@@ -397,10 +405,7 @@ impl KvmPlugin {
             .my_devices()
             .into_iter()
             .nth(index)
-            .filter(|d| {
-                d.services.contains_key("kvm")
-                    && (!d.addrs.is_empty() || d.relay.is_some() || local_relay.is_some())
-            })
+            .filter(|d| d.services.contains_key("kvm"))
         else {
             return;
         };
@@ -412,7 +417,7 @@ impl KvmPlugin {
         let targets: Vec<String> = device
             .addrs
             .iter()
-            .filter_map(|a| normalize_addr(&format!("{a}:{port}"), DEFAULT_PORT))
+            .filter_map(|a| format_host_port(a, port))
             .collect();
         let relay = device
             .relay
@@ -424,9 +429,34 @@ impl KvmPlugin {
                 service: RelayService::Kvm,
                 token: prefs.relay_secret(),
             });
-        match connect_with_relay(
+        let git_connector: Option<GitConnector> = self.personal.clone().map(|personal| {
+            Box::new(
+                move |id: Arc<Identity>,
+                      target: Fingerprint,
+                      waker: Option<Waker>,
+                      relay_opt: Option<RelayTarget>| {
+                    let relay_cb = relay_opt.map(|r| {
+                        let id2 = id.clone();
+                        let w2 = waker.clone();
+                        move || {
+                            rf_link::connect_via_relay(
+                                &r.addr,
+                                target,
+                                r.service,
+                                r.token.as_deref(),
+                                &id2,
+                                w2,
+                            )
+                        }
+                    });
+                    personal.connect_via_git("kvm", target, &id, waker, relay_cb)
+                },
+            ) as GitConnector
+        });
+        match connect_smart(
             targets,
             relay,
+            git_connector,
             identity,
             Some(fp),
             self.waker.clone(),
@@ -685,12 +715,31 @@ impl Plugin for KvmPlugin {
 
     fn settings_act(&mut self, action: ActionId) {
         use crate::page::{
-            FORGET_CUSTOM, FORGET_GITEE, FORGET_GITHUB, FORGET_GITLAB, SAVE_RELAY, TOGGLE_ACCOUNT,
-            TOGGLE_AUTO, TOGGLE_SHARE, TOGGLE_SWAP, USE_CUSTOM_GITEA, USE_CUSTOM_GITLAB,
-            USE_GITEE, USE_GITHUB, USE_GITLAB,
+            ADD_SHARED_REPO, FORGET_CUSTOM, FORGET_GITEE, FORGET_GITHUB, FORGET_GITLAB,
+            REMOVE_SHARED_REPO, SAVE_RELAY, TOGGLE_ACCOUNT, TOGGLE_AUTO, TOGGLE_SHARE,
+            TOGGLE_SWAP, USE_CUSTOM_GITEA, USE_CUSTOM_GITLAB, USE_GITEE, USE_GITHUB, USE_GITLAB,
         };
         use rf_personal::AccountProvider;
+        if let Some(idx) = REMOVE_SHARED_REPO.iter().position(|a| *a == action) {
+            if let Some(p) = &self.personal
+                && let Some(sr) = p.view().shared_repos.get(idx).cloned()
+            {
+                p.remove_shared_repo(&sr.owner, &sr.repo);
+            }
+            return;
+        }
         match action {
+            ADD_SHARED_REPO => {
+                if let Some(p) = &self.personal {
+                    match p.add_shared_repo(&self.shared_repo) {
+                        Ok(()) => {
+                            self.shared_repo.clear();
+                            self.ctl_message = None;
+                        }
+                        Err(e) => self.ctl_message = Some(e),
+                    }
+                }
+            }
             TOGGLE_SHARE => {
                 if self.agent.listening().is_some() {
                     self.stop_sharing();
@@ -782,6 +831,7 @@ impl Plugin for KvmPlugin {
         match field {
             f if f == crate::page::TOKEN => self.token = trimmed,
             f if f == crate::page::CUSTOM_GIT_URL => self.custom_git_url = trimmed,
+            f if f == crate::page::SHARED_REPO => self.shared_repo = trimmed,
             f if f == crate::page::RELAY_ADDR => self.relay_addr = trimmed,
             f if f == crate::page::RELAY_TOKEN => self.relay_token = trimmed,
             _ => {}

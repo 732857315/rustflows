@@ -9,7 +9,7 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use rf_core::{ControllerConfig, ControllerOutput, ControllerSession};
+use rf_core::{ControllerOutput, ControllerSession};
 use rf_input::{EscapeHotkey, HidUsage, InputEvent, MouseButton};
 use rf_kvm::{
     ActiveTarget, CrossingPolicy, DesktopTopology, DeviceId, DisplayId, DisplayInfo, DisplayScale,
@@ -130,14 +130,14 @@ impl ControllerCore {
         }
         let engine = build_engine(local_dev, remote_dev, &local, &[])?;
         let session = ControllerSession::new(
-            ControllerConfig {
-                requested: CapabilitySet::EMPTY
+            rf_session::controller_config_for(
+                link.path_kind(),
+                CapabilitySet::EMPTY
                     .with(Capability::Input)
                     .with(Capability::ClipboardIn)
                     .with(Capability::ClipboardOut)
                     .with(Capability::FileIn),
-                ..ControllerConfig::default()
-            },
+            ),
             0,
         );
         let mut core = Self {

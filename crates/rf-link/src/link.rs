@@ -29,9 +29,73 @@ pub type Waker = Arc<dyn Fn() + Send + Sync>;
 
 const HEADER: usize = 5;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const GIT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(60);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_HIGH_FRAMES: usize = 4096;
 const MAX_BULK_FRAMES: usize = 4;
+
+/// 底层传输控制句柄（用于并发关闭与写出 TLS `close_notify`）。
+pub trait StreamControl: Send + Sync {
+    /// 立即中断底层读写。
+    fn shutdown(&self);
+    /// 关闭前尽量写出少量收尾密文（如 TLS `close_notify`）；失败可忽略。
+    fn write_close_bytes(&self, _data: &[u8]) {}
+}
+
+/// 拆分后的读端、写端与控制句柄三元组。
+pub type SplitStream = (
+    Box<dyn Read + Send>,
+    Box<dyn Write + Send>,
+    Arc<dyn StreamControl>,
+);
+
+/// 底层双向字节流（TCP 直连、中继连接、UDP P2P 可靠流、Git 密文通道及未来 QUIC 传输）。
+///
+/// `rf-link` 在任何实现之上均运行完全相同的端到端 TLS 1.3 + SPKI SHA-256 指纹固定
+/// 与 6 位承诺验证码流程；底层传输始终只能看到密文。
+pub trait ByteStream: Read + Write + Send + 'static {
+    /// 对端网络地址（非 IP 传输如 Git 通道可返回未指定地址）。
+    fn peer_addr(&self) -> SocketAddr;
+    /// 设置读超时（`None` 表示阻塞直到收到数据或关闭）。
+    fn set_read_timeout(&mut self, dur: Option<Duration>) -> io::Result<()>;
+    /// 设置写超时。
+    fn set_write_timeout(&mut self, dur: Option<Duration>) -> io::Result<()>;
+    /// 拆分为独立读端、写端与控制句柄，供并发读写线程使用。
+    fn split(self: Box<Self>) -> io::Result<SplitStream>;
+}
+
+struct TcpControl(TcpStream);
+
+impl StreamControl for TcpControl {
+    fn shutdown(&self) {
+        let _ = self.0.shutdown(Shutdown::Both);
+    }
+
+    fn write_close_bytes(&self, data: &[u8]) {
+        let _ = (&self.0).write_all(data);
+    }
+}
+
+impl ByteStream for TcpStream {
+    fn peer_addr(&self) -> SocketAddr {
+        TcpStream::peer_addr(self)
+            .unwrap_or_else(|_| SocketAddr::from(([0, 0, 0, 0], 0)))
+    }
+
+    fn set_read_timeout(&mut self, dur: Option<Duration>) -> io::Result<()> {
+        TcpStream::set_read_timeout(self, dur)
+    }
+
+    fn set_write_timeout(&mut self, dur: Option<Duration>) -> io::Result<()> {
+        TcpStream::set_write_timeout(self, dur)
+    }
+
+    fn split(self: Box<Self>) -> io::Result<SplitStream> {
+        let reader = self.try_clone()?;
+        let writer = self.try_clone()?;
+        Ok((Box::new(reader), Box::new(writer), Arc::new(TcpControl(*self))))
+    }
+}
 
 fn kind_code(kind: ChannelKind) -> u8 {
     ChannelKind::ALL
@@ -93,10 +157,14 @@ impl Shared {
 /// 连接经过的网络路径。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PathKind {
-    /// 局域网或公网 IP 直连。
+    /// 局域网、VPN 或公网 IPv4 / IPv6 直连。
     Direct,
+    /// 经 STUN + Git 信令打洞的端到端 UDP P2P 直连。
+    P2p,
     /// 经零信任密文中继转发。
     Relay,
+    /// 经 Git Issue 评论端到端密文通道兜底（零服务器、任意 NAT 可用）。
+    Git,
 }
 
 impl PathKind {
@@ -104,7 +172,23 @@ impl PathKind {
     pub const fn label(self) -> &'static str {
         match self {
             PathKind::Direct => "直连",
+            PathKind::P2p => "P2P 打洞",
             PathKind::Relay => "中继",
+            PathKind::Git => "Git 通道",
+        }
+    }
+
+    fn handshake_timeout(self) -> Duration {
+        match self {
+            PathKind::Git => GIT_HANDSHAKE_TIMEOUT,
+            PathKind::Direct | PathKind::P2p | PathKind::Relay => HANDSHAKE_TIMEOUT,
+        }
+    }
+
+    fn write_timeout(self) -> Duration {
+        match self {
+            PathKind::Git => Duration::from_secs(60),
+            PathKind::Direct | PathKind::P2p | PathKind::Relay => Duration::from_secs(30),
         }
     }
 }
@@ -114,7 +198,7 @@ pub struct Link {
     shared: Arc<Shared>,
     /// 放在互斥锁中，使 `Link` 可以在线程间共享。
     inbound: Mutex<Receiver<LinkEvent>>,
-    tcp: TcpStream,
+    control: Arc<dyn StreamControl>,
     peer: Fingerprint,
     remote: SocketAddr,
     path: PathKind,
@@ -140,17 +224,22 @@ fn tls_error(e: &io::Error) -> LinkError {
     }
 }
 
-fn handshake(conn: &mut Connection, tcp: &mut TcpStream) -> Result<(), LinkError> {
-    tcp.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
-    tcp.set_write_timeout(Some(HANDSHAKE_TIMEOUT))?;
+fn handshake(
+    conn: &mut Connection,
+    stream: &mut Box<dyn ByteStream>,
+    path: PathKind,
+) -> Result<(), LinkError> {
+    let ht = path.handshake_timeout();
+    stream.set_read_timeout(Some(ht))?;
+    stream.set_write_timeout(Some(ht))?;
     while conn.is_handshaking() {
-        conn.complete_io(tcp).map_err(|e| tls_error(&e))?;
+        conn.complete_io(stream).map_err(|e| tls_error(&e))?;
     }
     while conn.wants_write() {
-        conn.write_tls(tcp)?;
+        conn.write_tls(stream)?;
     }
-    tcp.set_read_timeout(None)?;
-    tcp.set_write_timeout(Some(Duration::from_secs(30)))?;
+    stream.set_read_timeout(None)?;
+    stream.set_write_timeout(Some(path.write_timeout()))?;
     Ok(())
 }
 
@@ -161,6 +250,13 @@ fn peer_fingerprint(
         .and_then(|c| c.first())
         .ok_or_else(|| LinkError::Tls("对方没有出示证书".to_owned()))?;
     Fingerprint::of_certificate(cert)
+}
+
+/// 生成 8 字节密码学安全随机标识（用于 P2P / Git 会话隔离）。
+pub fn random_id() -> [u8; 8] {
+    let mut out = [0u8; 8];
+    let _ = provider().secure_random.fill(&mut out);
+    out
 }
 
 /// 连接到被控端（可指定 TCP 建连超时）。
@@ -204,14 +300,14 @@ pub fn connect(
     connect_with_timeout(addr, CONNECT_TIMEOUT, identity, expected, waker)
 }
 
-pub(crate) fn client_on_stream(
-    mut tcp: TcpStream,
+/// 在任意双向字节流上作为控制端建立端到端 TLS 1.3 + 公钥指纹固定连接。
+pub fn connect_on_stream(
+    mut stream: Box<dyn ByteStream>,
     identity: &Identity,
     expected: Option<Fingerprint>,
     path: PathKind,
     waker: Option<Waker>,
 ) -> Result<Link, LinkError> {
-    tcp.set_nodelay(true)?;
     let provider = provider();
     let algorithms = provider.signature_verification_algorithms;
     let mut config = ClientConfig::builder_with_provider(provider)
@@ -233,16 +329,28 @@ pub(crate) fn client_on_stream(
         ClientConnection::new(Arc::new(config), name).map_err(|e| LinkError::Tls(e.to_string()))?;
     client.set_buffer_limit(None);
     let mut conn = Connection::Client(client);
-    handshake(&mut conn, &mut tcp)?;
+    handshake(&mut conn, &mut stream, path)?;
     let peer = peer_fingerprint(conn.peer_certificates())?;
     if expected.is_some_and(|e| e != peer) {
         return Err(LinkError::FingerprintMismatch);
     }
-    let code = exchange_code(&mut conn, &mut tcp, Role::Initiator)?;
-    Link::start(conn, tcp, peer, path, code, waker)
+    let code = exchange_code(&mut conn, &mut stream, Role::Initiator, path)?;
+    Link::start(conn, stream, peer, path, code, waker)
 }
 
-pub(crate) fn server_config(identity: &Identity) -> Result<Arc<ServerConfig>, LinkError> {
+pub(crate) fn client_on_stream(
+    tcp: TcpStream,
+    identity: &Identity,
+    expected: Option<Fingerprint>,
+    path: PathKind,
+    waker: Option<Waker>,
+) -> Result<Link, LinkError> {
+    tcp.set_nodelay(true)?;
+    connect_on_stream(Box::new(tcp), identity, expected, path, waker)
+}
+
+/// 生成被控端 TLS 1.3 服务端配置（用于监听器、中继待命或外部字节流接入）。
+pub fn server_config(identity: &Identity) -> Result<Arc<ServerConfig>, LinkError> {
     let provider = provider();
     let algorithms = provider.signature_verification_algorithms;
     let mut config = ServerConfig::builder_with_provider(provider)
@@ -257,21 +365,31 @@ pub(crate) fn server_config(identity: &Identity) -> Result<Arc<ServerConfig>, Li
     Ok(Arc::new(config))
 }
 
+/// 在任意双向字节流上作为被控端完成端到端 TLS 1.3 握手。
+pub fn accept_on_stream(
+    mut stream: Box<dyn ByteStream>,
+    config: Arc<ServerConfig>,
+    path: PathKind,
+    waker: Option<Waker>,
+) -> Result<Link, LinkError> {
+    let mut server =
+        ServerConnection::new(config).map_err(|e| LinkError::Tls(e.to_string()))?;
+    server.set_buffer_limit(None);
+    let mut conn = Connection::Server(server);
+    handshake(&mut conn, &mut stream, path)?;
+    let peer = peer_fingerprint(conn.peer_certificates())?;
+    let code = exchange_code(&mut conn, &mut stream, Role::Responder, path)?;
+    Link::start(conn, stream, peer, path, code, waker)
+}
+
 pub(crate) fn server_on_stream(
-    mut tcp: TcpStream,
+    tcp: TcpStream,
     config: Arc<ServerConfig>,
     path: PathKind,
     waker: Option<Waker>,
 ) -> Result<Link, LinkError> {
     tcp.set_nodelay(true)?;
-    let mut server =
-        ServerConnection::new(config).map_err(|e| LinkError::Tls(e.to_string()))?;
-    server.set_buffer_limit(None);
-    let mut conn = Connection::Server(server);
-    handshake(&mut conn, &mut tcp)?;
-    let peer = peer_fingerprint(conn.peer_certificates())?;
-    let code = exchange_code(&mut conn, &mut tcp, Role::Responder)?;
-    Link::start(conn, tcp, peer, path, code, waker)
+    accept_on_stream(Box::new(tcp), config, path, waker)
 }
 
 /// 被控端监听器。
@@ -335,8 +453,13 @@ fn commit(nonce: &[u8; NONCE]) -> [u8; 32] {
 ///
 /// 导出密钥把验证码绑定到这条 TLS 会话（含双方证书）；承诺让中间人在两条会话里都只有
 /// 一次机会碰撞，无法离线反复尝试，因此 6 位数字足以发现中间人（概率 10⁻⁶）。
-fn exchange_code(conn: &mut Connection, tcp: &mut TcpStream, role: Role) -> Result<u32, LinkError> {
-    tcp.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
+fn exchange_code(
+    conn: &mut Connection,
+    stream: &mut Box<dyn ByteStream>,
+    role: Role,
+    path: PathKind,
+) -> Result<u32, LinkError> {
+    stream.set_read_timeout(Some(path.handshake_timeout()))?;
     let mut mine = [0u8; NONCE];
     provider()
         .secure_random
@@ -344,22 +467,22 @@ fn exchange_code(conn: &mut Connection, tcp: &mut TcpStream, role: Role) -> Resu
         .map_err(|_| LinkError::Tls("无法生成随机数".to_owned()))?;
     let (ni, nr) = match role {
         Role::Responder => {
-            send_plain(conn, tcp, &commit(&mine))?;
-            let ni = recv_plain::<NONCE>(conn, tcp)?;
-            send_plain(conn, tcp, &mine)?;
+            send_plain(conn, stream, &commit(&mine))?;
+            let ni = recv_plain::<NONCE>(conn, stream)?;
+            send_plain(conn, stream, &mine)?;
             (ni, mine)
         }
         Role::Initiator => {
-            let promised = recv_plain::<32>(conn, tcp)?;
-            send_plain(conn, tcp, &mine)?;
-            let nr = recv_plain::<NONCE>(conn, tcp)?;
+            let promised = recv_plain::<32>(conn, stream)?;
+            send_plain(conn, stream, &mine)?;
+            let nr = recv_plain::<NONCE>(conn, stream)?;
             if commit(&nr) != promised {
                 return Err(LinkError::Tls("验证码交换失败：对方承诺不符".to_owned()));
             }
             (mine, nr)
         }
     };
-    tcp.set_read_timeout(None)?;
+    stream.set_read_timeout(None)?;
     let exported = conn
         .export_keying_material([0u8; 32], CODE_LABEL, None)
         .map_err(|e| LinkError::Tls(e.to_string()))?;
@@ -375,17 +498,21 @@ fn exchange_code(conn: &mut Connection, tcp: &mut TcpStream, role: Role) -> Resu
     Ok((value % 1_000_000) as u32)
 }
 
-fn send_plain(conn: &mut Connection, tcp: &mut TcpStream, data: &[u8]) -> Result<(), LinkError> {
+fn send_plain(
+    conn: &mut Connection,
+    stream: &mut Box<dyn ByteStream>,
+    data: &[u8],
+) -> Result<(), LinkError> {
     conn.writer().write_all(data)?;
     while conn.wants_write() {
-        conn.write_tls(tcp)?;
+        conn.write_tls(stream)?;
     }
     Ok(())
 }
 
 fn recv_plain<const N: usize>(
     conn: &mut Connection,
-    tcp: &mut TcpStream,
+    stream: &mut Box<dyn ByteStream>,
 ) -> Result<[u8; N], LinkError> {
     let mut out = [0u8; N];
     let mut got = 0;
@@ -399,13 +526,13 @@ fn recv_plain<const N: usize>(
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
             Err(e) => return Err(e.into()),
         }
-        if conn.read_tls(tcp)? == 0 {
+        if conn.read_tls(stream)? == 0 {
             return Err(LinkError::Closed);
         }
         conn.process_new_packets()
             .map_err(|e| LinkError::Tls(e.to_string()))?;
         while conn.wants_write() {
-            conn.write_tls(tcp)?;
+            conn.write_tls(stream)?;
         }
     }
     Ok(out)
@@ -463,7 +590,8 @@ fn ingest(shared: &Shared, mut input: &[u8], plain: &mut Vec<u8>) -> Result<(boo
 
 fn reader_loop(
     shared: Arc<Shared>,
-    mut tcp: TcpStream,
+    mut reader: Box<dyn Read + Send>,
+    control: Arc<dyn StreamControl>,
     tx: Sender<LinkEvent>,
     waker: Option<Waker>,
 ) {
@@ -500,7 +628,7 @@ fn reader_loop(
         if delivered {
             wake(&waker);
         }
-        let n = match tcp.read(&mut buf) {
+        let n = match reader.read(&mut buf) {
             Ok(0) => break "对方关闭了连接".to_owned(),
             Ok(n) => n,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -533,12 +661,16 @@ fn reader_loop(
         }
     };
     shared.close();
-    let _ = tcp.shutdown(Shutdown::Both);
+    control.shutdown();
     let _ = tx.send(LinkEvent::Closed(reason));
     wake(&waker);
 }
 
-fn writer_loop(shared: Arc<Shared>, mut tcp: TcpStream) {
+fn writer_loop(
+    shared: Arc<Shared>,
+    mut writer: Box<dyn Write + Send>,
+    control: Arc<dyn StreamControl>,
+) {
     loop {
         let item = {
             let Ok(mut outbox) = shared.outbox.lock() else {
@@ -574,42 +706,43 @@ fn writer_loop(shared: Arc<Shared>, mut tcp: TcpStream) {
                     || conn.writer().write_all(&payload).is_err()
                 {
                     drop(conn);
-                    fail_writer(&shared, &tcp);
+                    fail_writer(&shared, &*control);
                     return;
                 }
             }
             while conn.wants_write() {
                 if conn.write_tls(&mut wire).is_err() {
                     drop(conn);
-                    fail_writer(&shared, &tcp);
+                    fail_writer(&shared, &*control);
                     return;
                 }
             }
         }
-        if tcp.write_all(&wire).is_err() {
-            fail_writer(&shared, &tcp);
+        if writer.write_all(&wire).is_err() {
+            fail_writer(&shared, &*control);
             return;
         }
     }
 }
 
-/// 写出失败：标记关闭并断开 TCP，让本端读线程和对方都立即看到连接结束，
+/// 写出失败：标记关闭并断开传输，让本端读线程和对方都立即看到连接结束，
 /// 不会留下一端以为还连着的半死连接。
-fn fail_writer(shared: &Shared, tcp: &TcpStream) {
+fn fail_writer(shared: &Shared, control: &dyn StreamControl) {
     shared.close();
-    let _ = tcp.shutdown(Shutdown::Both);
+    control.shutdown();
 }
 
 impl Link {
     fn start(
         conn: Connection,
-        tcp: TcpStream,
+        stream: Box<dyn ByteStream>,
         peer: Fingerprint,
         path: PathKind,
         code: u32,
         waker: Option<Waker>,
     ) -> Result<Self, LinkError> {
-        let remote = tcp.peer_addr()?;
+        let remote = stream.peer_addr();
+        let (reader, writer, control) = stream.split()?;
         let shared = Arc::new(Shared {
             conn: Mutex::new(conn),
             outbox: Mutex::new(Outbox::default()),
@@ -618,20 +751,20 @@ impl Link {
             tls_pending: AtomicBool::new(false),
         });
         let (tx, rx) = mpsc::channel();
-        let read_tcp = tcp.try_clone()?;
-        let write_tcp = tcp.try_clone()?;
         let s = shared.clone();
+        let rc = control.clone();
         thread::Builder::new()
             .name("rf-link-read".to_owned())
-            .spawn(move || reader_loop(s, read_tcp, tx, waker))?;
+            .spawn(move || reader_loop(s, reader, rc, tx, waker))?;
         let s = shared.clone();
+        let wc = control.clone();
         thread::Builder::new()
             .name("rf-link-write".to_owned())
-            .spawn(move || writer_loop(s, write_tcp))?;
+            .spawn(move || writer_loop(s, writer, wc))?;
         Ok(Self {
             shared,
             inbound: Mutex::new(rx),
-            tcp,
+            control,
             peer,
             remote,
             path,
@@ -714,8 +847,8 @@ impl Link {
     /// 关闭连接：尽量发送 TLS close_notify，然后断开。
     pub fn close(&self) {
         if self.shared.closed.swap(true, Ordering::SeqCst) {
-            // 已由读写线程标记关闭：仍确保 TCP 断开。
-            let _ = self.tcp.shutdown(Shutdown::Both);
+            // 已由读写线程标记关闭：仍确保底层传输断开。
+            self.control.shutdown();
             return;
         }
         if let Ok(mut conn) = self.shared.conn.lock() {
@@ -726,10 +859,10 @@ impl Link {
                     break;
                 }
             }
-            let _ = (&self.tcp).write_all(&wire);
+            self.control.write_close_bytes(&wire);
         }
         self.shared.ready.notify_all();
-        let _ = self.tcp.shutdown(Shutdown::Both);
+        self.control.shutdown();
     }
 }
 

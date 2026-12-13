@@ -11,19 +11,21 @@
 //!
 //! 本 crate 不保存从 git 取得的令牌；手动粘贴的令牌保存在 `data_dir/personal/`（Unix 上 0600）。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::io;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rf_git_provider::{HttpRepo, Provider, ProviderError, RepoApi};
-use rf_link::{Fingerprint, Identity};
+use rf_link::{Fingerprint, Identity, Link, LinkError};
 use serde::{Deserialize, Serialize};
 
 pub use rf_git_provider::Provider as AccountProvider;
+pub use tunnel::{RepoEndpoint, TunnelTiming, connect_via_git_issue};
 
 /// 账号中的私有仓库名。
 pub const REPO: &str = "rustflows-account";
@@ -43,6 +45,9 @@ pub type Waker = Arc<dyn Fn() + Send + Sync>;
 pub struct DeviceRecord {
     /// 设备公钥指纹（64 个小写十六进制字符）。
     pub fingerprint: String,
+    /// 写入该记录的 Git 账号登录名（可选，用于区分协作共享仓库中的不同账号）。
+    #[serde(default)]
+    pub owner: Option<String>,
     /// 设备名称。
     pub name: String,
     /// 操作系统。
@@ -79,15 +84,14 @@ fn valid_hex(fp: &str) -> bool {
     fp.len() == 64 && fp.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-/// 本机可供其他设备连接的地址：局域网私有地址优先，其次是其他可路由地址（例如组网 VPN）。
-/// 排除回环、链路本地和代理软件常用的 198.18.0.0/15 虚拟网卡地址。
-pub fn lan_addresses() -> Vec<String> {
-    let mut v4: Vec<std::net::Ipv4Addr> = if_addrs::get_if_addrs()
+/// 本机局域网 / VPN IPv4 地址（排除回环、链路本地与代理软件 198.18.0.0/15 假网卡）。
+pub fn lan_ipv4_addresses() -> Vec<Ipv4Addr> {
+    let mut v4: Vec<Ipv4Addr> = if_addrs::get_if_addrs()
         .unwrap_or_default()
         .into_iter()
         .filter_map(|i| match i.ip() {
-            std::net::IpAddr::V4(ip) => Some(ip),
-            std::net::IpAddr::V6(_) => None,
+            IpAddr::V4(ip) => Some(ip),
+            IpAddr::V6(_) => None,
         })
         .filter(|ip| {
             let o = ip.octets();
@@ -97,7 +101,50 @@ pub fn lan_addresses() -> Vec<String> {
         .collect();
     v4.sort_by_key(|ip| (!ip.is_private(), *ip));
     v4.dedup();
-    v4.into_iter().take(4).map(|ip| ip.to_string()).collect()
+    v4.truncate(4);
+    v4
+}
+
+fn is_routable_v6(ip: Ipv6Addr) -> bool {
+    if ip.is_loopback()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || ip.is_unicast_link_local()
+        || ip.to_ipv4_mapped().is_some()
+    {
+        return false;
+    }
+    let seg0 = ip.segments()[0];
+    // 排除文档地址 2001:db8::/32。
+    !(seg0 == 0x2001 && ip.segments()[1] == 0x0db8)
+}
+
+fn is_global_unicast_v6(ip: Ipv6Addr) -> bool {
+    (ip.segments()[0] & 0xE000) == 0x2000
+}
+
+/// 本机可供其他设备直连的地址：
+/// 局域网私有 IPv4 优先，其次 VPN / 其他可路由 IPv4，最后附带全局单播或内网 IPv6（用于跨公网直连）。
+pub fn lan_addresses() -> Vec<String> {
+    let mut out: Vec<String> = lan_ipv4_addresses()
+        .into_iter()
+        .map(|ip| ip.to_string())
+        .collect();
+    let mut v6: Vec<Ipv6Addr> = if_addrs::get_if_addrs()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|i| match i.ip() {
+            IpAddr::V6(ip) if is_routable_v6(ip) => Some(ip),
+            _ => None,
+        })
+        .collect();
+    // 全局公网单播 IPv6（2000::/3）优先于 ULA（fc00::/7）。
+    v6.sort_by_key(|ip| (!is_global_unicast_v6(*ip), *ip));
+    v6.dedup();
+    for ip in v6.into_iter().take(2) {
+        out.push(ip.to_string());
+    }
+    out
 }
 
 /// 设备名称：macOS 上使用“电脑名称”（例如“张三的 MacBook Pro”），其他系统使用主机名。
@@ -134,6 +181,63 @@ struct CustomGit {
     base_url: String,
 }
 
+/// 跨账号共享仓库（通过 Git 协作者权限管理不同账号间的互联）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SharedRepo {
+    /// 所在托管平台键（空串表示使用首个已登录账号；或 `"github"` / `"gitee"` / `"gitlab"` / `"custom"`）。
+    #[serde(default)]
+    pub account_key: String,
+    /// 仓库拥有者（对方账号或组织名）。
+    pub owner: String,
+    /// 仓库名（默认 `rustflows-account`）。
+    pub repo: String,
+}
+
+impl SharedRepo {
+    fn cache_key(&self) -> String {
+        format!("shared:{}:{}/{}", self.account_key, self.owner, self.repo)
+    }
+
+    /// 规范化解析用户输入：支持 `owner`、`owner/repo` 或 `gitee:owner/repo`。
+    pub fn parse(input: &str) -> Option<Self> {
+        let trimmed = input.trim().trim_end_matches('/');
+        if trimmed.is_empty() {
+            return None;
+        }
+        let (account_key, rest) = if let Some((prefix, after)) = trimmed.split_once(':') {
+            let p = prefix.trim().to_ascii_lowercase();
+            let key = match p.as_str() {
+                "github" | "gitee" | "gitlab" | "custom" => p,
+                "gitea" | "forgejo" => CUSTOM_KEY.to_owned(),
+                _ => return None,
+            };
+            (key, after.trim())
+        } else {
+            (String::new(), trimmed)
+        };
+        let (owner, repo) = match rest.split_once('/') {
+            Some((o, r)) => (o.trim(), r.trim()),
+            None => (rest, REPO),
+        };
+        let valid_seg = |s: &str| {
+            !s.is_empty()
+                && s.len() <= 100
+                && s != "."
+                && s != ".."
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        };
+        if !valid_seg(owner) || !valid_seg(repo) {
+            return None;
+        }
+        Some(Self {
+            account_key,
+            owner: owner.to_owned(),
+            repo: repo.to_owned(),
+        })
+    }
+}
+
 /// 本机设置。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Settings {
@@ -149,6 +253,9 @@ struct Settings {
     /// 可选的自建 Git 实例配置。
     #[serde(default)]
     custom: Option<CustomGit>,
+    /// 跨账号共享仓库列表（通过 Git 协作者权限互联）。
+    #[serde(default)]
+    shared_repos: Vec<SharedRepo>,
 }
 
 impl Default for Settings {
@@ -158,6 +265,7 @@ impl Default for Settings {
             auto_accept: true,
             ignored: Vec::new(),
             custom: None,
+            shared_repos: Vec::new(),
         }
     }
 }
@@ -166,16 +274,26 @@ fn yes() -> bool {
     true
 }
 
-/// 一个账号的缓存。
+/// 一个账号（或共享仓库）的缓存。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct CachedAccount {
     login: String,
+    /// 仓库名（默认 `rustflows-account`）。
+    #[serde(default = "default_repo_name")]
+    repo: String,
     /// 令牌来源：`"git"`（本机已有登录）或 `"token"`（手动）。
     source: String,
+    /// 是否为跨账号共享仓库（共享仓库中的设备默认需要本机同意，不静默自动授权）。
+    #[serde(default)]
+    shared: bool,
     /// 指纹 → (sha, 记录)。
     devices: BTreeMap<String, (String, DeviceRecord)>,
     /// 上次写入的本机记录与其 sha。
     own: Option<(String, DeviceRecord)>,
+}
+
+fn default_repo_name() -> String {
+    REPO.to_owned()
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -205,7 +323,9 @@ pub struct PersonalView {
     pub auto_accept: bool,
     /// 已识别的账号。
     pub accounts: Vec<AccountInfo>,
-    /// 本账号的其他设备（按名称排序，去重）。
+    /// 已配置的跨账号共享仓库。
+    pub shared_repos: Vec<SharedRepo>,
+    /// 本账号及共享仓库中的其他设备（按名称排序，去重）。
     pub devices: Vec<DeviceRecord>,
     /// 后台正在进行的操作。
     pub busy: bool,
@@ -215,11 +335,23 @@ pub struct PersonalView {
     pub synced: bool,
 }
 
+struct IssueListener {
+    identity: Arc<Identity>,
+    tx: Sender<Link>,
+    waker: Option<Waker>,
+}
+
 struct State {
     dir: PathBuf,
     me: DeviceRecord,
     settings: Settings,
     cache: Cache,
+    /// 当前活跃账号与共享仓库的内存访问句柄（绝不落盘）。
+    endpoints: BTreeMap<String, RepoEndpoint>,
+    /// 已注册的 Git Issue 跨网接入监听服务（`"desktop"` / `"kvm"` / `"terminal"`）。
+    issue_listeners: BTreeMap<String, IssueListener>,
+    /// Git Issue 信令与密文通道时序参数。
+    timing: TunnelTiming,
     synced_at: Option<Instant>,
     requested_at: Option<Instant>,
     busy: bool,
@@ -284,12 +416,13 @@ enum Cmd {
 }
 
 type Discover = dyn Fn(Provider) -> Option<String> + Send;
-type MakeApi = dyn Fn(Provider, Option<&str>, String) -> Box<dyn RepoApi> + Send;
+type MakeApi = dyn Fn(Provider, Option<&str>, String) -> Box<dyn RepoApi> + Send + Sync;
 
 /// 个人设备目录服务。可克隆，在插件之间共享。
 #[derive(Clone)]
 pub struct Personal {
     state: Arc<Mutex<State>>,
+    hub_cv: Arc<Condvar>,
     tx: Arc<Mutex<Sender<Cmd>>>,
 }
 
@@ -324,7 +457,7 @@ impl Personal {
         data_dir: &Path,
         os: &str,
         discover: Box<Discover>,
-        make: Box<dyn Fn(Provider, String) -> Box<dyn RepoApi> + Send>,
+        make: Box<dyn Fn(Provider, String) -> Box<dyn RepoApi> + Send + Sync>,
     ) -> Self {
         Self::with_custom_backend(
             data_dir,
@@ -354,6 +487,7 @@ impl Personal {
             .unwrap_or_default();
         let me = DeviceRecord {
             fingerprint,
+            owner: None,
             name: device_name(),
             os: os.to_owned(),
             addrs: lan_addresses(),
@@ -366,19 +500,31 @@ impl Personal {
             me,
             settings,
             cache,
+            endpoints: BTreeMap::new(),
+            issue_listeners: BTreeMap::new(),
+            timing: TunnelTiming::default(),
             synced_at: None,
             requested_at: None,
             busy: false,
             error: None,
             waker: None,
         }));
+        let hub_cv = Arc::new(Condvar::new());
         let (tx, rx) = mpsc::channel();
         let worker_state = state.clone();
+        let worker_cv = hub_cv.clone();
+        let make: Arc<MakeApi> = Arc::from(make);
         let _ = thread::Builder::new()
             .name("rf-personal".to_owned())
-            .spawn(move || worker(worker_state, rx, discover, make));
+            .spawn(move || worker(worker_state, worker_cv, rx, discover, make));
+        let hub_state = state.clone();
+        let poll_cv = hub_cv.clone();
+        let _ = thread::Builder::new()
+            .name("rf-issue-hub".to_owned())
+            .spawn(move || issue_hub_loop(hub_state, poll_cv));
         Self {
             state,
+            hub_cv,
             tx: Arc::new(Mutex::new(tx)),
         }
     }
@@ -418,26 +564,28 @@ impl Personal {
         let mut accounts = Vec::new();
         let mut devices: BTreeMap<String, DeviceRecord> = BTreeMap::new();
         for (key, acc) in &s.cache.accounts {
-            let (provider, host) = if key == CUSTOM_KEY {
-                let Some(c) = &s.settings.custom else {
-                    continue;
+            if !acc.shared {
+                let (provider, host) = if key == CUSTOM_KEY {
+                    let Some(c) = &s.settings.custom else {
+                        continue;
+                    };
+                    let Some(p) = Provider::from_key(&c.provider) else {
+                        continue;
+                    };
+                    (p, Some(c.base_url.clone()))
+                } else {
+                    let Some(p) = Provider::from_key(key) else {
+                        continue;
+                    };
+                    (p, None)
                 };
-                let Some(p) = Provider::from_key(&c.provider) else {
-                    continue;
-                };
-                (p, Some(c.base_url.clone()))
-            } else {
-                let Some(p) = Provider::from_key(key) else {
-                    continue;
-                };
-                (p, None)
-            };
-            accounts.push(AccountInfo {
-                provider,
-                host,
-                login: acc.login.clone(),
-                from_git: acc.source == "git",
-            });
+                accounts.push(AccountInfo {
+                    provider,
+                    host,
+                    login: acc.login.clone(),
+                    from_git: acc.source == "git",
+                });
+            }
             for (fp, (_, rec)) in &acc.devices {
                 if *fp != s.me.fingerprint {
                     devices.entry(fp.clone()).or_insert_with(|| rec.clone());
@@ -450,6 +598,7 @@ impl Personal {
             enabled: s.settings.enabled,
             auto_accept: s.settings.auto_accept,
             accounts,
+            shared_repos: s.settings.shared_repos.clone(),
             devices,
             busy: s.busy,
             error: s.error.clone(),
@@ -523,6 +672,137 @@ impl Personal {
         self.send(Cmd::ForgetCustom);
     }
 
+    /// 添加一个跨账号共享仓库（支持 `owner`、`owner/repo` 或 `gitee:owner/repo`）。
+    ///
+    /// 在 Git 平台给对方账号添加仓库协作者权限即可双向发现并跨网互联；移出协作者即撤销权限。
+    pub fn add_shared_repo(&self, spec: &str) -> Result<(), String> {
+        let repo = SharedRepo::parse(spec).ok_or_else(|| {
+            "格式应为 对方账号/仓库名（例如 alice/rustflows-account 或 gitee:alice/team）"
+                .to_owned()
+        })?;
+        {
+            let mut s = self.lock();
+            if !s.settings.shared_repos.contains(&repo) {
+                s.settings.shared_repos.push(repo);
+                s.save_settings();
+                s.wake();
+            }
+        }
+        self.sync();
+        Ok(())
+    }
+
+    /// 移除一个跨账号共享仓库（同时清理其本地设备缓存与监听）。
+    pub fn remove_shared_repo(&self, owner: &str, repo: &str) {
+        let mut s = self.lock();
+        let removed: Vec<String> = s
+            .settings
+            .shared_repos
+            .iter()
+            .filter(|r| r.owner == owner && r.repo == repo)
+            .map(SharedRepo::cache_key)
+            .collect();
+        s.settings
+            .shared_repos
+            .retain(|r| !(r.owner == owner && r.repo == repo));
+        for k in removed {
+            s.cache.accounts.remove(&k);
+            s.endpoints.remove(&k);
+        }
+        s.save_settings();
+        s.save_cache();
+        s.wake();
+    }
+
+    /// 调整 Git Issue 信令与密文通道时序参数（测试用）。
+    pub fn set_tunnel_timing(&self, timing: TunnelTiming) {
+        self.lock().timing = timing;
+        self.hub_cv.notify_all();
+    }
+
+    /// 注册被控服务的 Git Issue 跨网接入监听（支持 STUN+UDP P2P 打洞与 Git 密文通道兜底）。
+    ///
+    /// 多个服务共用同一个后台轮询线程，不产生重复 API 请求。
+    pub fn register_issue_listener(
+        &self,
+        service: &str,
+        identity: Arc<Identity>,
+        waker: Option<Waker>,
+    ) -> Receiver<Link> {
+        let (tx, rx) = mpsc::channel();
+        {
+            let mut s = self.lock();
+            s.issue_listeners.insert(
+                service.to_owned(),
+                IssueListener {
+                    identity,
+                    tx,
+                    waker,
+                },
+            );
+        }
+        self.hub_cv.notify_all();
+        rx
+    }
+
+    /// 取消被控服务的 Git Issue 监听。
+    pub fn unregister_issue_listener(&self, service: &str) {
+        self.lock().issue_listeners.remove(service);
+        self.hub_cv.notify_all();
+    }
+
+    /// 查找某个目标设备所属的 Git 仓库访问句柄（优先匹配该设备所在的本人或共享仓库）。
+    pub fn endpoint_for_peer(&self, peer: Fingerprint) -> Option<RepoEndpoint> {
+        let s = self.lock();
+        if !s.settings.enabled {
+            return None;
+        }
+        let hex = fingerprint_hex(peer);
+        for (key, acc) in &s.cache.accounts {
+            if acc.devices.contains_key(&hex)
+                && let Some(ep) = s.endpoints.get(key)
+            {
+                return Some(ep.clone());
+            }
+        }
+        // 未在缓存命中时，优先回退到首个本人活跃仓库（例如按指纹直连尚未刷新的设备）。
+        s.endpoints
+            .iter()
+            .find(|(k, _)| !k.starts_with("shared:"))
+            .or_else(|| s.endpoints.iter().next())
+            .map(|(_, ep)| ep.clone())
+    }
+
+    /// 经目标设备所在的 Git 仓库发起跨网连接：优先 STUN + UDP P2P 打洞，其次可选中继，最终无缝兜底到 Git Issue 密文通道。
+    pub fn connect_via_git<F>(
+        &self,
+        service: &str,
+        target_fp: Fingerprint,
+        identity: &Identity,
+        waker: Option<Waker>,
+        relay_fallback: Option<F>,
+    ) -> Result<Link, LinkError>
+    where
+        F: FnOnce() -> Result<Link, LinkError>,
+    {
+        let (endpoint, timing) = {
+            let ep = self.endpoint_for_peer(target_fp).ok_or_else(|| {
+                LinkError::Relay("当前没有可用的 Git 账号用于跨网打洞或通道连接".to_owned())
+            })?;
+            let timing = self.lock().timing.clone();
+            (ep, timing)
+        };
+        tunnel::connect_via_git_issue(
+            &endpoint,
+            service,
+            target_fp,
+            identity,
+            waker,
+            relay_fallback,
+            &timing,
+        )
+    }
+
     /// 设置本机登记的中继服务器地址（不含口令）；变化时同步到账号设备目录。
     pub fn set_relay(&self, relay: Option<&str>) {
         let next = relay
@@ -560,7 +840,7 @@ impl Personal {
         }
     }
 
-    /// 对方是否是本账号中的其他设备。
+    /// 对方是否是本人同一账号中的其他设备（不含跨账号共享仓库设备）。
     pub fn same_account(&self, peer: Fingerprint) -> Option<DeviceRecord> {
         let s = self.lock();
         if !s.settings.enabled {
@@ -573,10 +853,33 @@ impl Personal {
         s.cache
             .accounts
             .values()
+            .filter(|a| !a.shared)
+            .find_map(|a| {
+                a.devices
+                    .get(&hex)
+                    .filter(|(_, r)| r.owner.as_deref().is_none_or(|o| o == a.login))
+                    .map(|(_, r)| r.clone())
+            })
+    }
+
+    /// 对方是否是跨账号共享仓库中的协作设备（已固定公钥指纹，但仍需本机显式同意）。
+    pub fn shared_peer(&self, peer: Fingerprint) -> Option<DeviceRecord> {
+        let s = self.lock();
+        if !s.settings.enabled {
+            return None;
+        }
+        let hex = fingerprint_hex(peer);
+        if hex == s.me.fingerprint {
+            return None;
+        }
+        s.cache
+            .accounts
+            .values()
+            .filter(|a| a.shared)
             .find_map(|a| a.devices.get(&hex).map(|(_, r)| r.clone()))
     }
 
-    /// 对方是本账号的设备，且本机允许它直接控制。
+    /// 对方是本人账号的设备，且本机允许它直接控制（跨账号共享仓库设备绝不静默自动同意）。
     pub fn auto_accept(&self, peer: Fingerprint) -> Option<DeviceRecord> {
         if !self.lock().settings.auto_accept {
             return None;
@@ -587,9 +890,10 @@ impl Personal {
 
 fn worker(
     state: Arc<Mutex<State>>,
+    hub_cv: Arc<Condvar>,
     rx: Receiver<Cmd>,
     discover: Box<Discover>,
-    make: Box<MakeApi>,
+    make: Arc<MakeApi>,
 ) {
     let lock = || state.lock().unwrap_or_else(PoisonError::into_inner);
     // 第一次同步由使用方触发（例如插件的定时驱动），之后定期同步。
@@ -611,7 +915,7 @@ fn worker(
             s.wake();
         }
         let error = match cmd {
-            Cmd::Sync => sync_all(&state, &*discover, &*make),
+            Cmd::Sync => sync_all(&state, &*discover, &make),
             Cmd::UseToken(p, t) => {
                 let dir = {
                     let mut s = lock();
@@ -620,7 +924,7 @@ fn worker(
                     s.dir.clone()
                 };
                 match write_private(&token_path(&dir, p.key()), &t) {
-                    Ok(()) => sync_all(&state, &*discover, &*make),
+                    Ok(()) => sync_all(&state, &*discover, &make),
                     Err(e) => Some(format!("无法保存令牌：{e}")),
                 }
             }
@@ -635,7 +939,7 @@ fn worker(
                     s.dir.clone()
                 };
                 match write_private(&token_path(&dir, CUSTOM_KEY), &t) {
-                    Ok(()) => sync_all(&state, &*discover, &*make),
+                    Ok(()) => sync_all(&state, &*discover, &make),
                     Err(e) => Some(format!("无法保存令牌：{e}")),
                 }
             }
@@ -646,6 +950,8 @@ fn worker(
         s.busy = false;
         s.error = error;
         s.wake();
+        drop(s);
+        hub_cv.notify_all();
     }
 }
 
@@ -674,23 +980,53 @@ fn token_for(
     discover(p).map(|t| (t, "git"))
 }
 
-/// 同步全部平台（含可选的自建 Git 实例）。返回需要提示的错误。
-fn sync_all(state: &Arc<Mutex<State>>, discover: &Discover, make: &MakeApi) -> Option<String> {
+fn make_endpoint(
+    make: &Arc<MakeApi>,
+    provider: Provider,
+    base_url: Option<String>,
+    token: String,
+    owner: String,
+    repo: String,
+) -> RepoEndpoint {
+    let make = make.clone();
+    RepoEndpoint {
+        owner,
+        repo,
+        make: Arc::new(move || make(provider, base_url.as_deref(), token.clone())),
+    }
+}
+
+/// 同步全部平台（含自建 Git 实例与跨账号共享仓库）。返回需要提示的错误。
+fn sync_all(state: &Arc<Mutex<State>>, discover: &Discover, make: &Arc<MakeApi>) -> Option<String> {
     let mut errors = Vec::new();
+    // 记录本轮活跃的 (account_key -> (provider, base_url, token))，供共享仓库复用。
+    let mut active_creds: BTreeMap<String, (Provider, Option<String>, String)> = BTreeMap::new();
+
     for p in Provider::ALL {
         let Some((token, source)) = token_for(state, discover, p) else {
             // 本机已不再登录该平台：不再信任其中的设备。
             let mut s = state.lock().unwrap_or_else(PoisonError::into_inner);
+            s.endpoints.remove(p.key());
             if s.cache.accounts.remove(p.key()).is_some() {
                 s.save_cache();
             }
             continue;
         };
-        match sync_one(state, &*make(p, None, token), p.key(), source) {
-            Ok(()) => {}
+        let api = make(p, None, token.clone());
+        match sync_one(state, &*api, p.key(), source, None) {
+            Ok(owner) => {
+                let ep = make_endpoint(make, p, None, token.clone(), owner, REPO.to_owned());
+                state
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .endpoints
+                    .insert(p.key().to_owned(), ep);
+                active_creds.insert(p.key().to_owned(), (p, None, token));
+            }
             Err(ProviderError::Unauthorized) if source == "git" => {
                 // 本机的 git 登录不能用于接口（例如 Gitee 保存的是账号密码）：忽略该平台。
                 let mut s = state.lock().unwrap_or_else(PoisonError::into_inner);
+                s.endpoints.remove(p.key());
                 if s.cache.accounts.remove(p.key()).is_some() {
                     s.save_cache();
                 }
@@ -698,25 +1034,85 @@ fn sync_all(state: &Arc<Mutex<State>>, discover: &Discover, make: &MakeApi) -> O
             Err(e) => errors.push(format!("{}：{e}", p.label())),
         }
     }
+
     // 同步自建 Git 实例（Gitea / Forgejo / 自建 GitLab）。
-    let custom = {
+    let (dir, custom, shared_repos) = {
         let s = state.lock().unwrap_or_else(PoisonError::into_inner);
-        (s.dir.clone(), s.settings.custom.clone())
+        (
+            s.dir.clone(),
+            s.settings.custom.clone(),
+            s.settings.shared_repos.clone(),
+        )
     };
-    if let (dir, Some(c)) = custom
+    if let Some(c) = custom
         && let Some(p) = Provider::from_key(&c.provider)
     {
         let token = std::fs::read_to_string(token_path(&dir, CUSTOM_KEY))
             .ok()
             .map(|t| t.trim().to_owned())
             .filter(|t| !t.is_empty());
-        if let Some(token) = token
-            && let Err(e) =
-                sync_one(state, &*make(p, Some(&c.base_url), token), CUSTOM_KEY, "token")
-        {
-            errors.push(format!("{}（{}）：{e}", p.label(), c.base_url));
+        if let Some(token) = token {
+            let api = make(p, Some(&c.base_url), token.clone());
+            match sync_one(state, &*api, CUSTOM_KEY, "token", None) {
+                Ok(owner) => {
+                    let ep = make_endpoint(
+                        make,
+                        p,
+                        Some(c.base_url.clone()),
+                        token.clone(),
+                        owner,
+                        REPO.to_owned(),
+                    );
+                    state
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .endpoints
+                        .insert(CUSTOM_KEY.to_owned(), ep);
+                    active_creds.insert(CUSTOM_KEY.to_owned(), (p, Some(c.base_url), token));
+                }
+                Err(e) => errors.push(format!("{}（{}）：{e}", p.label(), c.base_url)),
+            }
         }
     }
+
+    // 同步跨账号共享仓库（复用已登录的平台凭据）。
+    for sr in &shared_repos {
+        let cred = if sr.account_key.is_empty() {
+            active_creds.values().next()
+        } else {
+            active_creds.get(&sr.account_key)
+        };
+        let Some((p, base_url, token)) = cred else {
+            continue;
+        };
+        let cache_key = sr.cache_key();
+        let api = make(*p, base_url.as_deref(), token.clone());
+        match sync_one(
+            state,
+            &*api,
+            &cache_key,
+            "shared",
+            Some((&sr.owner, &sr.repo)),
+        ) {
+            Ok(_) => {
+                let ep = make_endpoint(
+                    make,
+                    *p,
+                    base_url.clone(),
+                    token.clone(),
+                    sr.owner.clone(),
+                    sr.repo.clone(),
+                );
+                state
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .endpoints
+                    .insert(cache_key, ep);
+            }
+            Err(e) => errors.push(format!("共享仓库 {}/{}：{e}", sr.owner, sr.repo)),
+        }
+    }
+
     let mut s = state.lock().unwrap_or_else(PoisonError::into_inner);
     s.synced_at = Some(Instant::now());
     (!errors.is_empty()).then(|| errors.join("；"))
@@ -731,23 +1127,34 @@ fn sync_one(
     api: &dyn RepoApi,
     cache_key: &str,
     source: &str,
-) -> Result<(), ProviderError> {
+    shared_target: Option<(&str, &str)>,
+) -> Result<String, ProviderError> {
     let lock = || state.lock().unwrap_or_else(PoisonError::into_inner);
-    let login = api.login()?;
-    api.ensure_private_repo(&login, REPO, REPO_DESCRIPTION)?;
+    let is_shared = shared_target.is_some();
+    let (owner, repo_name, my_login) = match shared_target {
+        Some((o, r)) => (o.to_owned(), r.to_owned(), api.login().ok()),
+        None => {
+            let login = api.login()?;
+            api.ensure_private_repo(&login, REPO, REPO_DESCRIPTION)?;
+            (login.clone(), REPO.to_owned(), Some(login))
+        }
+    };
     let (me, previous) = {
-        let s = lock();
+        let mut s = lock();
+        s.me.addrs = lan_addresses();
+        let mut mine_rec = s.me.clone();
+        mine_rec.owner = my_login;
         let prev = s
             .cache
             .accounts
             .get(cache_key)
-            .filter(|a| a.login == login)
+            .filter(|a| a.login == owner && a.repo == repo_name)
             .cloned()
             .unwrap_or_default();
-        (s.me.clone(), prev)
+        (mine_rec, prev)
     };
     let mine = format!("{}.json", me.fingerprint);
-    let mut files = api.list(&login, REPO, DEVICES_DIR)?;
+    let mut files = api.list(&owner, &repo_name, DEVICES_DIR)?;
 
     // 本机记录：内容变化、远端缺失或被改动、或超过一天时写入。
     let remote_own = files.iter().find(|f| f.name == mine).map(|f| f.sha.clone());
@@ -765,21 +1172,35 @@ fn sync_one(
         let body = serde_json::to_vec_pretty(&record).unwrap_or_default();
         let message = format!("更新设备 {}", record.name);
         let path = own_path(&me.fingerprint);
-        match api.write(&login, REPO, &path, &body, remote_own.as_deref(), &message) {
+        let write_res = match api.write(
+            &owner,
+            &repo_name,
+            &path,
+            &body,
+            remote_own.as_deref(),
+            &message,
+        ) {
             Err(ProviderError::Conflict) => {
                 // 远端在列出后被修改：取最新版本再写一次。
-                let (_, sha) = api.read(&login, REPO, &path)?;
-                api.write(&login, REPO, &path, &body, Some(&sha), &message)?;
+                let (_, sha) = api.read(&owner, &repo_name, &path)?;
+                api.write(&owner, &repo_name, &path, &body, Some(&sha), &message)
             }
-            other => other?,
+            other => other,
+        };
+        match write_res {
+            Ok(()) => {
+                files = api.list(&owner, &repo_name, DEVICES_DIR)?;
+                let sha = files
+                    .iter()
+                    .find(|f| f.name == mine)
+                    .map(|f| f.sha.clone())
+                    .unwrap_or_default();
+                own = Some((sha, record));
+            }
+            // 跨账号共享仓库若仅有只读权限，仍继续读取对方的设备列表。
+            Err(ProviderError::Forbidden(_)) if is_shared => {}
+            Err(e) => return Err(e),
         }
-        files = api.list(&login, REPO, DEVICES_DIR)?;
-        let sha = files
-            .iter()
-            .find(|f| f.name == mine)
-            .map(|f| f.sha.clone())
-            .unwrap_or_default();
-        own = Some((sha, record));
     }
 
     // 其他设备：只读取有变化的文件。文件名必须是指纹，内容中的指纹必须与文件名一致。
@@ -794,7 +1215,7 @@ fn sync_one(
             devices.insert(fp.to_owned(), (sha.clone(), rec.clone()));
             continue;
         }
-        let (bytes, sha) = api.read(&login, REPO, &format!("{DEVICES_DIR}/{}", f.name))?;
+        let (bytes, sha) = api.read(&owner, &repo_name, &format!("{DEVICES_DIR}/{}", f.name))?;
         if let Ok(mut rec) = serde_json::from_slice::<DeviceRecord>(&bytes) {
             rec.fingerprint.make_ascii_lowercase();
             if rec.fingerprint == fp {
@@ -809,14 +1230,102 @@ fn sync_one(
     s.cache.accounts.insert(
         cache_key.to_owned(),
         CachedAccount {
-            login,
+            login: owner.clone(),
+            repo: repo_name,
             source: source.to_owned(),
+            shared: is_shared,
             devices,
             own,
         },
     );
     s.save_cache();
-    Ok(())
+    Ok(owner)
+}
+
+/// 单线程共享 Git Issue 轮询中心：发现发往本机的连接邀约后派发给对应服务（P2P 优先，Git 通道兜底）。
+fn issue_hub_loop(state: Arc<Mutex<State>>, cv: Arc<Condvar>) {
+    let mut handled: HashSet<(String, String, String)> = HashSet::new();
+    loop {
+        let (my_fp16, endpoints, timing, services) = {
+            let mut s = state.lock().unwrap_or_else(PoisonError::into_inner);
+            loop {
+                let ready = s.settings.enabled
+                    && !s.issue_listeners.is_empty()
+                    && !s.endpoints.is_empty()
+                    && s.me.fingerprint.len() >= 16;
+                if ready {
+                    break;
+                }
+                s = match cv.wait_timeout(s, Duration::from_secs(10)) {
+                    Ok((g, _)) => g,
+                    Err(e) => e.into_inner().0,
+                };
+            }
+            let fp16: String = s.me.fingerprint.chars().take(16).collect();
+            let eps: Vec<RepoEndpoint> = s.endpoints.values().cloned().collect();
+            let timing = s.timing.clone();
+            let services: Vec<String> = s.issue_listeners.keys().cloned().collect();
+            (fp16, eps, timing, services)
+        };
+
+        // 按 (owner, repo) 去重，避免同一仓库被轮询多次。
+        let mut polled: HashSet<(String, String)> = HashSet::new();
+        for ep in endpoints {
+            if !polled.insert((ep.owner.clone(), ep.repo.clone())) {
+                continue;
+            }
+            let api = (ep.make)();
+            let Ok(issues) = api.list_open_issues(&ep.owner, &ep.repo) else {
+                continue;
+            };
+            for issue in issues {
+                let Some(offer) = tunnel::parse_offer_title(&issue.title) else {
+                    continue;
+                };
+                if offer.target_fp16 != my_fp16 || !services.contains(&offer.service) {
+                    continue;
+                }
+                let dedup = (ep.owner.clone(), ep.repo.clone(), issue.number.clone());
+                if !handled.insert(dedup) {
+                    continue;
+                }
+                if handled.len() > 2048 {
+                    handled.clear();
+                }
+                let listener = {
+                    let s = state.lock().unwrap_or_else(PoisonError::into_inner);
+                    s.issue_listeners
+                        .get(&offer.service)
+                        .map(|l| (l.identity.clone(), l.tx.clone(), l.waker.clone()))
+                };
+                let Some((identity, tx, waker)) = listener else {
+                    continue;
+                };
+                let ep_clone = ep.clone();
+                let timing_clone = timing.clone();
+                let _ = thread::Builder::new()
+                    .name(format!("rf-issue-acc-{}", offer.service))
+                    .spawn(move || {
+                        if let Some(link) = tunnel::accept_incoming_issue(
+                            ep_clone,
+                            issue,
+                            offer,
+                            identity,
+                            waker.clone(),
+                            timing_clone,
+                        ) {
+                            let _ = tx.send(link);
+                            if let Some(w) = waker {
+                                w();
+                            }
+                        }
+                    });
+            }
+        }
+
+        let s = state.lock().unwrap_or_else(PoisonError::into_inner);
+        let _ = cv.wait_timeout(s, timing.issue_poll);
+    }
 }
 
 fn forget(
@@ -844,6 +1353,7 @@ fn forget(
     let mut s = lock();
     let _ = std::fs::remove_file(token_path(&s.dir, p.key()));
     s.cache.accounts.remove(p.key());
+    s.endpoints.remove(p.key());
     s.save_cache();
     // 不再自动使用本机 git 对该平台的登录，直到用户重新登录。
     if !s.settings.ignored.iter().any(|k| k == p.key()) {
@@ -881,12 +1391,14 @@ fn forget_custom(state: &Arc<Mutex<State>>, make: &MakeApi) -> Option<String> {
     let _ = std::fs::remove_file(token_path(&s.dir, CUSTOM_KEY));
     s.settings.custom = None;
     s.cache.accounts.remove(CUSTOM_KEY);
+    s.endpoints.remove(CUSTOM_KEY);
     s.save_cache();
     s.save_settings();
     error
 }
 
 pub mod memory;
+pub mod tunnel;
 
 #[cfg(test)]
 mod tests;

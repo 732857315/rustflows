@@ -31,6 +31,31 @@ impl std::fmt::Debug for RelayTarget {
     }
 }
 
+/// 由上层注入的 Git Issue 跨网连接器（先尝试 STUN + UDP P2P 打洞，再尝试可选中继，最终兜底 Git 密文通道）。
+pub type GitConnector = Box<
+    dyn FnOnce(Arc<Identity>, Fingerprint, Option<Waker>, Option<RelayTarget>) -> Result<Link, LinkError>
+        + Send,
+>;
+
+/// 拼接主机地址与端口，自动为裸 IPv6 地址加方括号。
+pub fn format_host_port(host: &str, port: u16) -> Option<String> {
+    let h = host.trim();
+    if h.is_empty() {
+        return None;
+    }
+    if h.starts_with('[') {
+        if h.ends_with(']') {
+            Some(format!("{h}:{port}"))
+        } else {
+            Some(h.to_owned())
+        }
+    } else if h.contains(':') {
+        Some(format!("[{h}]:{port}"))
+    } else {
+        Some(format!("{h}:{port}"))
+    }
+}
+
 /// 补全默认端口；空地址返回 None。支持 IPv4、主机名和 IPv6（带或不带方括号）。
 pub fn normalize_addr(input: &str, default_port: u16) -> Option<String> {
     let addr = input.trim();
@@ -78,14 +103,31 @@ pub fn connect_with_relay(
     waker: Option<Waker>,
     remember_as: String,
 ) -> std::io::Result<Connecting> {
+    connect_smart(targets, relay, None, identity, expected, waker, remember_as)
+}
+
+/// 智能跨网建连：
+/// 1. 局域网 IPv4 / VPN / 公网 IPv6 直连；
+/// 2. Git Issue 信令 + STUN + UDP P2P 打洞（优先于中继与 Git 兜底）；
+/// 3. 已配置的零信任密文中继；
+/// 4. Git Issue 评论端到端密文通道终极兜底。
+pub fn connect_smart(
+    targets: Vec<String>,
+    relay: Option<RelayTarget>,
+    git_connector: Option<GitConnector>,
+    identity: Arc<Identity>,
+    expected: Option<Fingerprint>,
+    waker: Option<Waker>,
+    remember_as: String,
+) -> std::io::Result<Connecting> {
     let (tx, rx) = mpsc::channel();
     thread::Builder::new()
         .name("rf-session-connect".to_owned())
         .spawn(move || {
-            let has_relay = relay.is_some() && expected.is_some();
+            let has_fallback = (relay.is_some() || git_connector.is_some()) && expected.is_some();
             let mut result = Err(LinkError::Closed);
             for t in &targets {
-                result = if has_relay {
+                result = if has_fallback {
                     rf_link::connect_with_timeout(
                         t,
                         DIRECT_FAST_TIMEOUT,
@@ -101,16 +143,20 @@ pub fn connect_with_relay(
                 }
             }
             if result.is_err()
-                && let (Some(r), Some(target_fp)) = (relay, expected)
+                && let Some(target_fp) = expected
             {
-                result = rf_link::connect_via_relay(
-                    &r.addr,
-                    target_fp,
-                    r.service,
-                    r.token.as_deref(),
-                    &identity,
-                    waker.clone(),
-                );
+                if let Some(git_fn) = git_connector {
+                    result = git_fn(identity.clone(), target_fp, waker.clone(), relay);
+                } else if let Some(r) = relay {
+                    result = rf_link::connect_via_relay(
+                        &r.addr,
+                        target_fp,
+                        r.service,
+                        r.token.as_deref(),
+                        &identity,
+                        waker.clone(),
+                    );
+                }
             }
             let _ = tx.send(result);
             if let Some(w) = waker {

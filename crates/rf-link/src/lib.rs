@@ -11,16 +11,23 @@
 
 mod identity;
 mod link;
+pub mod p2p;
 mod relay;
+pub mod stun;
 mod verify;
 
 pub use identity::{Fingerprint, Identity};
-pub use link::{Link, LinkEvent, Listener, PathKind, Waker, connect, connect_with_timeout};
+pub use link::{
+    ByteStream, Link, LinkEvent, Listener, PathKind, SplitStream, StreamControl, Waker,
+    accept_on_stream, connect, connect_on_stream, connect_with_timeout, random_id, server_config,
+};
+pub use p2p::{PunchResult, PunchRole, UdpStream, punch_udp};
 pub use relay::{
     DEFAULT_RELAY_PORT, RelayConfig, RelayServer, RelayService, RelayStandby, RelayStats,
     connect_via_relay,
 };
 pub use rf_proto::ChannelKind;
+pub use stun::{DEFAULT_STUN_SERVERS, discover_reflexive, discover_reflexive_with_servers};
 
 /// 连接错误。
 #[derive(Debug, thiserror::Error)]

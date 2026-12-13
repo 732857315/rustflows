@@ -83,7 +83,7 @@ impl Provider {
             Provider::GitHub => {
                 "GitHub → Settings → Developer settings → Personal access tokens，勾选 repo 权限"
             }
-            Provider::Gitee => "Gitee → 设置 → 私人令牌，勾选 projects 权限",
+            Provider::Gitee => "Gitee → 设置 → 私人令牌，勾选 projects 与 issues 权限",
             Provider::GitLab => "GitLab → Preferences → Access Tokens，勾选 api 权限",
             Provider::Gitea => "Gitea/Forgejo → 设置 → 应用 → 生成新令牌，勾选 repository 读写权限",
         }
@@ -99,9 +99,12 @@ pub enum ProviderError {
     /// 令牌无效或已过期。
     #[error("登录已失效")]
     Unauthorized,
-    /// 权限不足或请求过于频繁。
+    /// 权限不足或请求被拒绝。
     #[error("没有权限：{0}")]
     Forbidden(String),
+    /// 触发平台接口限流，需要稍后重试。
+    #[error("请求过于频繁：{0}")]
+    RateLimited(String),
     /// 不存在。
     #[error("不存在")]
     NotFound,
@@ -120,6 +123,26 @@ pub struct RepoFile {
     pub name: String,
     /// 内容的版本标识。
     pub sha: String,
+}
+
+/// 仓库中的一个 Issue（用于 P2P 打洞信令与 Git 密文通道兜底）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepoIssue {
+    /// Issue 编号（GitHub / Gitea / GitLab 为数字字符串，Gitee 为字符串编号）。
+    pub number: String,
+    /// 标题。
+    pub title: String,
+    /// 正文。
+    pub body: String,
+}
+
+/// Issue 下的一条评论。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepoComment {
+    /// 评论唯一标识。
+    pub id: String,
+    /// 评论正文。
+    pub body: String,
 }
 
 /// 仓库读写接口（便于测试替换）。所有路径相对仓库根目录，使用 `/` 分隔。
@@ -157,4 +180,32 @@ pub trait RepoApi: Send {
         sha: &str,
         message: &str,
     ) -> Result<(), ProviderError>;
+    /// 列出仓库中处于开启状态的 Issue（按时间返回最近一批）。
+    fn list_open_issues(&self, owner: &str, repo: &str) -> Result<Vec<RepoIssue>, ProviderError>;
+    /// 创建一个新 Issue。
+    fn create_issue(
+        &self,
+        owner: &str,
+        repo: &str,
+        title: &str,
+        body: &str,
+    ) -> Result<RepoIssue, ProviderError>;
+    /// 关闭指定 Issue。
+    fn close_issue(&self, owner: &str, repo: &str, number: &str) -> Result<(), ProviderError>;
+    /// 按页（1-based，每页最多 100 条，按时间正序）列出 Issue 评论。
+    fn list_issue_comments(
+        &self,
+        owner: &str,
+        repo: &str,
+        number: &str,
+        page: usize,
+    ) -> Result<Vec<RepoComment>, ProviderError>;
+    /// 在指定 Issue 下发表一条评论。
+    fn create_issue_comment(
+        &self,
+        owner: &str,
+        repo: &str,
+        number: &str,
+        body: &str,
+    ) -> Result<RepoComment, ProviderError>;
 }
