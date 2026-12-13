@@ -5,7 +5,7 @@
 use std::io::Write;
 use std::process::ExitCode;
 
-use rustflows::{CommandOutcome, Host, Role, build_info, host, run};
+use rustflows::{CommandOutcome, Host, Role, build_info, host_readonly, run};
 
 const USAGE: &str = "\
 用法：rustflows [命令]
@@ -47,25 +47,52 @@ fn usage_error(host: Option<&Host>, msg: &str) -> ExitCode {
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let mut host = match host() {
+    let command = args.first().map(String::as_str);
+    let rest = args.get(1..).unwrap_or_default();
+
+    // 启动 GUI / 独立后台服务 / 离屏截图 / 版本查询时不预先构造多余的插件宿主，
+    // 避免双重初始化后台线程与重复读写账号缓存。
+    match command {
+        None => {
+            if let Some(extra) = rest.first() {
+                return usage_error(None, &format!("多余的参数：{extra}"));
+            }
+            return match Role::ALL.into_iter().find(|r| r.compiled()) {
+                Some(role) => start(role),
+                None => usage_error(None, "此构建没有可启动的角色"),
+            };
+        }
+        Some("controller") => {
+            if let Some(extra) = rest.first() {
+                return usage_error(None, &format!("多余的参数：{extra}"));
+            }
+            return start(Role::Controller);
+        }
+        Some("agent") => return start_agent(None, rest),
+        Some("server") => return start_server(None, rest),
+        Some("snapshot") => return snapshot(None, rest),
+        Some("--version" | "-V") => {
+            if let Some(extra) = rest.first() {
+                return usage_error(None, &format!("多余的参数：{extra}"));
+            }
+            println!("rustflows {}", env!("CARGO_PKG_VERSION"));
+            return ExitCode::SUCCESS;
+        }
+        _ => {}
+    }
+
+    let mut host = match host_readonly() {
         Ok(h) => h,
         Err(e) => {
             eprintln!("rustflows: 插件装配失败：{e}");
             return ExitCode::FAILURE;
         }
     };
-    let command = args.first().map(String::as_str);
-    let rest = args.get(1..).unwrap_or_default();
-    let takes_args = matches!(command, Some("snapshot" | "server" | "agent"))
-        || command.is_some_and(|c| host.commands().iter().any(|s| s.name == c));
+    let takes_args = command.is_some_and(|c| host.commands().iter().any(|s| s.name == c));
     if !takes_args && let Some(extra) = rest.first() {
         return usage_error(Some(&host), &format!("多余的参数：{extra}"));
     }
     match command {
-        None => match Role::ALL.into_iter().find(|r| r.compiled()) {
-            Some(role) => start(role),
-            None => usage_error(Some(&host), "此构建没有可启动的角色"),
-        },
         Some("info") => {
             println!("{}", build_info());
             println!("\n插件");
@@ -74,19 +101,13 @@ fn main() -> ExitCode {
             }
             ExitCode::SUCCESS
         }
-        Some("agent") => start_agent(&host, rest),
-        Some("server") => start_server(&host, rest),
-        Some("snapshot") => snapshot(&host, rest),
-        Some("--version" | "-V") => {
-            println!("rustflows {}", env!("CARGO_PKG_VERSION"));
-            ExitCode::SUCCESS
-        }
         Some("--help" | "-h" | "help") => {
             println!("{}", usage(Some(&host)));
             ExitCode::SUCCESS
         }
         Some(name) => {
             if let Some(role) = Role::parse(name) {
+                drop(host);
                 return start(role);
             }
             let mut out = std::io::stdout().lock();
@@ -106,6 +127,7 @@ fn main() -> ExitCode {
                 }
             }
         }
+        None => ExitCode::SUCCESS,
     }
 }
 
@@ -120,15 +142,15 @@ fn start(role: Role) -> ExitCode {
 }
 
 #[cfg(not(feature = "agent"))]
-fn start_agent(host: &Host, _args: &[String]) -> ExitCode {
-    usage_error(Some(host), "此构建未包含 agent 角色")
+fn start_agent(host: Option<&Host>, _args: &[String]) -> ExitCode {
+    usage_error(host, "此构建未包含 agent 角色")
 }
 
 #[cfg(feature = "agent")]
-fn start_agent(host: &Host, args: &[String]) -> ExitCode {
+fn start_agent(host: Option<&Host>, args: &[String]) -> ExitCode {
     let opts = match rustflows::AgentCliOptions::parse(args) {
         Ok(o) => o,
-        Err(e) => return usage_error(Some(host), &e),
+        Err(e) => return usage_error(host, &e),
     };
     match rustflows::run_agent(opts) {
         Ok(()) => ExitCode::SUCCESS,
@@ -140,15 +162,15 @@ fn start_agent(host: &Host, args: &[String]) -> ExitCode {
 }
 
 #[cfg(not(feature = "server"))]
-fn start_server(host: &Host, _args: &[String]) -> ExitCode {
-    usage_error(Some(host), "此构建未包含 server 角色")
+fn start_server(host: Option<&Host>, _args: &[String]) -> ExitCode {
+    usage_error(host, "此构建未包含 server 角色")
 }
 
 #[cfg(feature = "server")]
-fn start_server(host: &Host, args: &[String]) -> ExitCode {
+fn start_server(host: Option<&Host>, args: &[String]) -> ExitCode {
     let opts = match rustflows::ServerOptions::parse(args) {
         Ok(o) => o,
-        Err(e) => return usage_error(Some(host), &e),
+        Err(e) => return usage_error(host, &e),
     };
     match rustflows::run_server(opts) {
         Ok(()) => ExitCode::SUCCESS,
@@ -160,12 +182,12 @@ fn start_server(host: &Host, args: &[String]) -> ExitCode {
 }
 
 #[cfg(not(feature = "controller"))]
-fn snapshot(host: &Host, _args: &[String]) -> ExitCode {
-    usage_error(Some(host), "此构建不包含界面（controller）")
+fn snapshot(host: Option<&Host>, _args: &[String]) -> ExitCode {
+    usage_error(host, "此构建不包含界面（controller）")
 }
 
 #[cfg(feature = "controller")]
-fn snapshot(host: &Host, args: &[String]) -> ExitCode {
+fn snapshot(host: Option<&Host>, args: &[String]) -> ExitCode {
     use rustflows::{SnapshotOptions, ui_snapshot};
 
     let mut out: Option<&str> = None;
@@ -176,19 +198,19 @@ fn snapshot(host: &Host, args: &[String]) -> ExitCode {
             "--dark" => opts.dark = true,
             "--page" => match it.next() {
                 Some(p) => opts.page = Some(p.clone()),
-                None => return usage_error(Some(host), "--page 需要页面标识"),
+                None => return usage_error(host, "--page 需要页面标识"),
             },
             "--invoke" => match it.next() {
                 Some(a) => opts.invoke.push(a.clone()),
-                None => return usage_error(Some(host), "--invoke 需要操作标识"),
+                None => return usage_error(host, "--invoke 需要操作标识"),
             },
             "--set" => match it.next().and_then(|v| v.split_once('=')) {
                 Some((k, v)) => opts.fields.push((k.to_owned(), v.to_owned())),
-                None => return usage_error(Some(host), "--set 需要 输入框=值"),
+                None => return usage_error(host, "--set 需要 输入框=值"),
             },
             "--wait" => match it.next().and_then(|v| v.parse::<u64>().ok()) {
                 Some(ms) if ms <= 60_000 => opts.wait_ms = ms,
-                _ => return usage_error(Some(host), "--wait 需要 0–60000 毫秒"),
+                _ => return usage_error(host, "--wait 需要 0–60000 毫秒"),
             },
             "--size" => {
                 let parsed = it.next().and_then(|v| {
@@ -202,7 +224,7 @@ fn snapshot(host: &Host, args: &[String]) -> ExitCode {
                     }
                     _ => {
                         return usage_error(
-                            Some(host),
+                            host,
                             "--size 需要 宽x高，例如 960x640（200–4096）",
                         );
                     }
@@ -210,14 +232,14 @@ fn snapshot(host: &Host, args: &[String]) -> ExitCode {
             }
             "--scale" => match it.next().and_then(|v| v.parse::<f32>().ok()) {
                 Some(s) if (0.5..=4.0).contains(&s) => opts.scale = s,
-                _ => return usage_error(Some(host), "--scale 需要 0.5–4 之间的数"),
+                _ => return usage_error(host, "--scale 需要 0.5–4 之间的数"),
             },
             path if out.is_none() && !path.starts_with('-') => out = Some(path),
-            other => return usage_error(Some(host), &format!("无法识别的参数：{other}")),
+            other => return usage_error(host, &format!("无法识别的参数：{other}")),
         }
     }
     let Some(out) = out else {
-        return usage_error(Some(host), "snapshot 需要输出文件路径");
+        return usage_error(host, "snapshot 需要输出文件路径");
     };
     match ui_snapshot(&opts) {
         Ok(shot) => match std::fs::write(out, &shot.png) {

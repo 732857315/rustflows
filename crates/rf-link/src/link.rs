@@ -228,8 +228,9 @@ fn handshake(
     conn: &mut Connection,
     stream: &mut Box<dyn ByteStream>,
     path: PathKind,
+    timeout_override: Option<Duration>,
 ) -> Result<(), LinkError> {
-    let ht = path.handshake_timeout();
+    let ht = timeout_override.unwrap_or_else(|| path.handshake_timeout());
     stream.set_read_timeout(Some(ht))?;
     stream.set_write_timeout(Some(ht))?;
     while conn.is_handshaking() {
@@ -283,7 +284,17 @@ pub fn connect_with_timeout(
         (None, Some(e)) => return Err(e.into()),
         (None, None) => return Err(LinkError::Tls("地址无法解析".to_owned())),
     };
-    client_on_stream(tcp, identity, expected, PathKind::Direct, waker)
+    let hs_timeout = timeout
+        .max(Duration::from_millis(1500))
+        .min(HANDSHAKE_TIMEOUT);
+    client_on_stream_with_timeout(
+        tcp,
+        identity,
+        expected,
+        PathKind::Direct,
+        waker,
+        Some(hs_timeout),
+    )
 }
 
 /// 连接到被控端。
@@ -302,11 +313,22 @@ pub fn connect(
 
 /// 在任意双向字节流上作为控制端建立端到端 TLS 1.3 + 公钥指纹固定连接。
 pub fn connect_on_stream(
+    stream: Box<dyn ByteStream>,
+    identity: &Identity,
+    expected: Option<Fingerprint>,
+    path: PathKind,
+    waker: Option<Waker>,
+) -> Result<Link, LinkError> {
+    connect_on_stream_with_timeout(stream, identity, expected, path, waker, None)
+}
+
+fn connect_on_stream_with_timeout(
     mut stream: Box<dyn ByteStream>,
     identity: &Identity,
     expected: Option<Fingerprint>,
     path: PathKind,
     waker: Option<Waker>,
+    handshake_timeout: Option<Duration>,
 ) -> Result<Link, LinkError> {
     let provider = provider();
     let algorithms = provider.signature_verification_algorithms;
@@ -329,12 +351,12 @@ pub fn connect_on_stream(
         ClientConnection::new(Arc::new(config), name).map_err(|e| LinkError::Tls(e.to_string()))?;
     client.set_buffer_limit(None);
     let mut conn = Connection::Client(client);
-    handshake(&mut conn, &mut stream, path)?;
+    handshake(&mut conn, &mut stream, path, handshake_timeout)?;
     let peer = peer_fingerprint(conn.peer_certificates())?;
     if expected.is_some_and(|e| e != peer) {
         return Err(LinkError::FingerprintMismatch);
     }
-    let code = exchange_code(&mut conn, &mut stream, Role::Initiator, path)?;
+    let code = exchange_code(&mut conn, &mut stream, Role::Initiator, path, handshake_timeout)?;
     Link::start(conn, stream, peer, path, code, waker)
 }
 
@@ -345,8 +367,26 @@ pub(crate) fn client_on_stream(
     path: PathKind,
     waker: Option<Waker>,
 ) -> Result<Link, LinkError> {
+    client_on_stream_with_timeout(tcp, identity, expected, path, waker, None)
+}
+
+fn client_on_stream_with_timeout(
+    tcp: TcpStream,
+    identity: &Identity,
+    expected: Option<Fingerprint>,
+    path: PathKind,
+    waker: Option<Waker>,
+    handshake_timeout: Option<Duration>,
+) -> Result<Link, LinkError> {
     tcp.set_nodelay(true)?;
-    connect_on_stream(Box::new(tcp), identity, expected, path, waker)
+    connect_on_stream_with_timeout(
+        Box::new(tcp),
+        identity,
+        expected,
+        path,
+        waker,
+        handshake_timeout,
+    )
 }
 
 /// 生成被控端 TLS 1.3 服务端配置（用于监听器、中继待命或外部字节流接入）。
@@ -376,9 +416,9 @@ pub fn accept_on_stream(
         ServerConnection::new(config).map_err(|e| LinkError::Tls(e.to_string()))?;
     server.set_buffer_limit(None);
     let mut conn = Connection::Server(server);
-    handshake(&mut conn, &mut stream, path)?;
+    handshake(&mut conn, &mut stream, path, None)?;
     let peer = peer_fingerprint(conn.peer_certificates())?;
-    let code = exchange_code(&mut conn, &mut stream, Role::Responder, path)?;
+    let code = exchange_code(&mut conn, &mut stream, Role::Responder, path, None)?;
     Link::start(conn, stream, peer, path, code, waker)
 }
 
@@ -458,8 +498,11 @@ fn exchange_code(
     stream: &mut Box<dyn ByteStream>,
     role: Role,
     path: PathKind,
+    timeout_override: Option<Duration>,
 ) -> Result<u32, LinkError> {
-    stream.set_read_timeout(Some(path.handshake_timeout()))?;
+    stream.set_read_timeout(Some(
+        timeout_override.unwrap_or_else(|| path.handshake_timeout()),
+    ))?;
     let mut mine = [0u8; NONCE];
     provider()
         .secure_random

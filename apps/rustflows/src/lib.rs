@@ -89,8 +89,23 @@ pub fn data_dir() -> std::path::PathBuf {
     }
 }
 
-/// 按编译选项装配插件宿主。
+/// 按编译选项装配插件宿主（完整运行模式，会向账号目录发布本机服务端口）。
 pub fn host() -> Result<Host, HostError> {
+    build_host(true)
+}
+
+/// 按编译选项装配只读插件宿主（用于离屏截图、CLI 查询与诊断命令，不改写账号中的本机端口记录）。
+pub fn host_readonly() -> Result<Host, HostError> {
+    build_host(false)
+}
+
+fn build_host(publish_self: bool) -> Result<Host, HostError> {
+    #[cfg(not(any(
+        feature = "plugin-kvm",
+        feature = "plugin-desktop",
+        feature = "plugin-terminal"
+    )))]
+    let _ = publish_self;
     let info = build_info()
         .rows()
         .into_iter()
@@ -115,6 +130,7 @@ pub fn host() -> Result<Host, HostError> {
     let personal = {
         let profile = rf_platform::device_profile();
         let personal = rf_personal::Personal::open(&data_dir(), &profile.os_label);
+        personal.set_publish_self(publish_self);
         // 手机和头显的主机名没有意义，用型号作为设备名称（例如“Meta Quest 3”）。
         if let (Os::Android | Os::Ios, Some(model)) = (Os::current(), &profile.model) {
             personal.set_name(model);

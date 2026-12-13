@@ -52,13 +52,13 @@ jobs:
       matrix:
         include:
           - label: macOS arm64
-            os: macos-14
+            os: macos-15
             target: aarch64-apple-darwin
             asset_suffix: macos-arm64
             archive: tar.gz
             features: controller,agent,server,cli,plugin-diagnostics,plugin-desktop,plugin-kvm,plugin-terminal,plugin-transfer
           - label: macOS x86_64
-            os: macos-14
+            os: macos-15
             target: x86_64-apple-darwin
             asset_suffix: macos-x86_64
             archive: tar.gz
@@ -95,6 +95,8 @@ jobs:
         with:
           key: release-${{ matrix.asset_suffix }}
       - name: Build release binary
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
         run: |
           cargo build --release -p rustflows \
             --target ${{ matrix.target }} \

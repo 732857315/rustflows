@@ -792,7 +792,7 @@ impl KvmPlugin {
             } else {
                 None
             };
-            let addr = d.addrs.first().cloned().unwrap_or_default();
+            let addr = rf_personal::preferred_peer_addr(&d.addrs).unwrap_or_default();
             let this = connected_to.as_deref() == Some(d.fingerprint.as_str());
 
             let mut chips = Vec::new();

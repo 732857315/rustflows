@@ -110,6 +110,10 @@ const PREFERRED_FAMILIES: &[&str] = &[
     "Hiragino Sans GB",
     "Microsoft YaHei UI",
     "Microsoft YaHei",
+    "微软雅黑 UI",
+    "微软雅黑",
+    "SimHei",
+    "黑体",
     "Noto Sans CJK SC",
     "Noto Sans SC",
     "Source Han Sans SC",
@@ -117,6 +121,7 @@ const PREFERRED_FAMILIES: &[&str] = &[
     "WenQuanYi Micro Hei",
     "Droid Sans Fallback",
     "STHeiti",
+    "Segoe UI",
 ];
 
 impl TextEngine {

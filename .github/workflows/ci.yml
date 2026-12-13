@@ -21,10 +21,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Install Rust toolchain & musl target
+      - name: Install Rust toolchain, musl target & musl-tools
         run: |
           rustup show active-toolchain
           rustup target add x86_64-unknown-linux-musl
+          sudo apt-get update && sudo apt-get install -y musl-tools
       - name: Cache Cargo registry & build
         uses: Swatinem/rust-cache@v2
       - name: Check architecture invariants
@@ -34,6 +35,8 @@ jobs:
       - name: Workspace tests
         run: cargo test --workspace
       - name: Check Linux headless musl build (zero UI)
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
         run: |
           cargo check -p rustflows \
             --target x86_64-unknown-linux-musl \
@@ -44,7 +47,7 @@ jobs:
 
   macos:
     name: macOS (Clippy, Tests, Mobile Targets & Release Check)
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
       - name: Install Rust targets

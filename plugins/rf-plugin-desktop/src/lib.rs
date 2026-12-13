@@ -376,16 +376,24 @@ impl DesktopPlugin {
             return;
         };
         self.agent.start(&id, self.waker.clone(), DEFAULT_PORT);
-        if self.agent.listening().is_none() {
+        let fell_back_ephemeral = if self.agent.listening().is_none() {
             self.agent.message = None;
             self.agent.start(&id, self.waker.clone(), 0);
-        }
+            true
+        } else {
+            false
+        };
         if let Some(addr) = self.agent.listening() {
             self.sync_relay(&id);
             if let Some(p) = &self.personal {
-                let rx = p.register_issue_listener("desktop", id.clone(), self.waker.clone());
-                self.agent.set_external_incoming(Some(rx));
-                p.set_service("desktop", Some(addr.port()));
+                // 默认端口已被同机主实例占用（非独立测试目录）时，不覆盖主实例在账号目录中的默认端口。
+                let publish_port =
+                    !fell_back_ephemeral || std::env::var_os("RUSTFLOWS_DATA_DIR").is_some();
+                if publish_port {
+                    let rx = p.register_issue_listener("desktop", id.clone(), self.waker.clone());
+                    self.agent.set_external_incoming(Some(rx));
+                    p.set_service("desktop", Some(addr.port()));
+                }
             }
             if self.share_off {
                 self.share_off = false;
@@ -635,10 +643,9 @@ impl DesktopPlugin {
             .copied()
             .unwrap_or(DEFAULT_PORT);
         let prefs = Prefs::load(&prefs_path(&self.data_dir));
-        let targets = device
-            .addrs
-            .iter()
-            .filter_map(|a| format_host_port(a, port))
+        let targets = rf_personal::sort_peer_addrs(&device.addrs)
+            .into_iter()
+            .filter_map(|a| format_host_port(&a, port))
             .collect();
         let relay = device
             .relay
@@ -1122,7 +1129,7 @@ impl DesktopPlugin {
                     Tile {
                         kind: DeviceKind::guess(&d.os),
                         title: d.name.clone(),
-                        detail: if let Some(ip) = d.addrs.first() {
+                        detail: if let Some(ip) = rf_personal::preferred_peer_addr(&d.addrs) {
                             format!("{} · {ip}", d.os)
                         } else {
                             format!("{} · 跨网可达", d.os)

@@ -462,7 +462,7 @@ impl KvmPlugin {
                 || device.addrs.is_empty()
             {
                 format!("{user}@rf://{}", device.fingerprint)
-            } else if let Some(ip) = device.addrs.first() {
+            } else if let Some(ip) = rf_personal::preferred_peer_addr(&device.addrs) {
                 format!("{user}@{ip}")
             } else {
                 format!("{user}@rf://{}", device.fingerprint)
@@ -523,16 +523,24 @@ impl KvmPlugin {
             return;
         };
         self.agent.start(&id, self.waker.clone(), DEFAULT_PORT);
-        if self.agent.listening().is_none() {
+        let fell_back_ephemeral = if self.agent.listening().is_none() {
             self.agent.message = None;
             self.agent.start(&id, self.waker.clone(), 0);
-        }
+            true
+        } else {
+            false
+        };
         if let Some(addr) = self.agent.listening() {
             self.sync_relay(&id);
             if let Some(p) = &self.personal {
-                let rx = p.register_issue_listener("kvm", id.clone(), self.waker.clone());
-                self.agent.set_external_incoming(Some(rx));
-                p.set_service("kvm", Some(addr.port()));
+                // 默认端口已被同机主实例占用（非独立测试目录）时，不覆盖主实例在账号目录中的默认端口。
+                let publish_port =
+                    !fell_back_ephemeral || std::env::var_os("RUSTFLOWS_DATA_DIR").is_some();
+                if publish_port {
+                    let rx = p.register_issue_listener("kvm", id.clone(), self.waker.clone());
+                    self.agent.set_external_incoming(Some(rx));
+                    p.set_service("kvm", Some(addr.port()));
+                }
             }
             if self.share_off {
                 self.share_off = false;
@@ -598,9 +606,8 @@ impl KvmPlugin {
             .into_iter()
             .filter_map(|d| {
                 let port = *d.services.get("kvm")?;
-                let addrs: Vec<std::net::SocketAddr> = d
-                    .addrs
-                    .iter()
+                let addrs: Vec<std::net::SocketAddr> = rf_personal::sort_peer_addrs(&d.addrs)
+                    .into_iter()
                     .filter_map(|a| a.parse::<std::net::IpAddr>().ok())
                     .map(|ip| std::net::SocketAddr::new(ip, port))
                     .collect();
@@ -631,10 +638,9 @@ impl KvmPlugin {
             return;
         };
         let port = device.services.get("kvm").copied().unwrap_or(DEFAULT_PORT);
-        let targets: Vec<String> = device
-            .addrs
-            .iter()
-            .filter_map(|a| format_host_port(a, port))
+        let targets: Vec<String> = rf_personal::sort_peer_addrs(&device.addrs)
+            .into_iter()
+            .filter_map(|a| format_host_port(&a, port))
             .collect();
         let relay = device
             .relay

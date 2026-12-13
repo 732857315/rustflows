@@ -9,13 +9,14 @@
 
 use std::cell::RefCell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 
 use rf_platform_api::{
     CaptureHandler, CaptureVerdict, CapturedInput, InputCapture, InputInjector, PlatformError,
 };
-use windows_sys::Win32::Foundation::{LPARAM, LRESULT, POINT, WPARAM};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
@@ -25,12 +26,18 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK,
     MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, SendInput, VK_PAUSE,
 };
+use windows_sys::Win32::UI::Input::{
+    GetRawInputData, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RID_INPUT,
+    RIDEV_INPUTSINK, RIM_TYPEMOUSE, RegisterRawInputDevices,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, GetCursorPos, GetMessageW, HC_ACTION, HHOOK, KBDLLHOOKSTRUCT, LLKHF_EXTENDED,
-    LLKHF_UP, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE, PeekMessageW, PostThreadMessageW, SetCursorPos,
-    SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_XBUTTONDOWN, WM_XBUTTONUP, XBUTTON1, XBUTTON2,
+    CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+    GetCursorPos, GetMessageW, HC_ACTION, HHOOK, HWND_MESSAGE, KBDLLHOOKSTRUCT, LLKHF_EXTENDED,
+    LLKHF_UP, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE, PeekMessageW, PostThreadMessageW, RegisterClassW,
+    SetCursorPos, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, UnregisterClassW,
+    WH_KEYBOARD_LL, WH_MOUSE_LL, WM_INPUT, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
+    WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN,
+    WM_RBUTTONUP, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW, XBUTTON1, XBUTTON2,
 };
 
 use crate::convert::{hwheel_from_windows, wheel_from_windows, wheel_to_windows};
@@ -39,6 +46,10 @@ use crate::keymap::{HID_PAUSE, ScanCode, hid_to_scan, scan_to_hid, vk_to_hid};
 
 /// 本程序注入事件的标记（`dwExtraInfo`）。
 const INJECT_MARK: usize = 0x5246_4C57; // "RFLW"
+/// `RAWMOUSE.usFlags` 绝对坐标标志位。
+const RAW_MOUSE_MOVE_ABSOLUTE: u16 = 0x0001;
+/// 正在向远端转发输入（系统指针停泊在主屏中心，避免贴边被 Windows 钳位丢方向）。
+static FROZEN: AtomicBool = AtomicBool::new(false);
 
 fn send(inputs: &[INPUT]) {
     if inputs.is_empty() {
@@ -347,6 +358,134 @@ impl Drop for WinCapture {
     }
 }
 
+/// 通过原始鼠标输入（`WM_INPUT`）补发贴边继续外推时的真实相对位移。
+///
+/// Windows 在 `WH_MOUSE_LL` 回调前会把坐标钳位在虚拟桌面边界内，光标顶到屏幕边缘继续往外推时
+/// `MSLLHOOKSTRUCT.pt == GetCursorPos()` 导致 `dx == 0`。本回调只在光标正贴边且方向朝外时
+/// 补发未钳位的硬件位移，既能让 KVM 顺滑越边切换，又绝不会在屏幕内部造成双倍位移。
+fn handle_raw_mouse_input(lparam: LPARAM) {
+    if FROZEN.load(Ordering::Relaxed) {
+        return;
+    }
+    let mut raw = RAWINPUT::default();
+    let mut size = std::mem::size_of::<RAWINPUT>() as u32;
+    let header_size = std::mem::size_of::<RAWINPUTHEADER>() as u32;
+    let handle = lparam as HRAWINPUT;
+    // SAFETY: `raw` 与 `size` 均指向本栈帧有效缓冲区，大小如实传入。
+    let got = unsafe {
+        GetRawInputData(
+            handle,
+            RID_INPUT,
+            (&mut raw as *mut RAWINPUT).cast(),
+            &mut size,
+            header_size,
+        )
+    };
+    if got == u32::MAX || raw.header.dwType != RIM_TYPEMOUSE {
+        return;
+    }
+    // SAFETY: 已检查 `raw.header.dwType == RIM_TYPEMOUSE`，读取 `mouse` 联合体字段合法。
+    let mouse = unsafe { raw.data.mouse };
+    if (mouse.usFlags & RAW_MOUSE_MOVE_ABSOLUTE) != 0 {
+        return;
+    }
+    let (raw_dx, raw_dy) = (mouse.lLastX, mouse.lLastY);
+    if raw_dx == 0 && raw_dy == 0 {
+        return;
+    }
+    let from = cursor();
+    let l = layout();
+    if !l.is_clamped_edge_push(from.0, from.1, raw_dx, raw_dy) {
+        return;
+    }
+    let (lx, ly) = l.to_logical(from.0, from.1, from);
+    let scale = l.scale_at(from.0, from.1);
+    let mut fx = f64::from(raw_dx) / scale;
+    let mut fy = f64::from(raw_dy) / scale;
+    STATE.with(|s| {
+        if let Ok(mut s) = s.try_borrow_mut()
+            && let Some(st) = s.as_mut()
+        {
+            fx += st.rest.0;
+            fy += st.rest.1;
+            st.rest = (fx - fx.trunc(), fy - fy.trunc());
+        }
+    });
+    let dx = fx.trunc() as i32;
+    let dy = fy.trunc() as i32;
+    if dx != 0 || dy != 0 {
+        let _ = dispatch(CapturedInput::PointerMove {
+            x: lx,
+            y: ly,
+            dx,
+            dy,
+        });
+    }
+}
+
+unsafe extern "system" fn raw_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_INPUT {
+        handle_raw_mouse_input(lparam);
+        return 0;
+    }
+    // SAFETY: 标准窗口默认消息分发，参数由系统回调传入。
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+fn create_raw_input_window(module: *mut core::ffi::c_void) -> Option<(HWND, Vec<u16>)> {
+    // 唯一窗口类名（以 UTF-16 NUL 结尾）。
+    let class_name: Vec<u16> = "RustFlowsRawInputSink\0".encode_utf16().collect();
+    let wc = WNDCLASSW {
+        lpfnWndProc: Some(raw_wnd_proc),
+        hInstance: module,
+        lpszClassName: class_name.as_ptr(),
+        ..WNDCLASSW::default()
+    };
+    // SAFETY: `wc` 字段有效且 `class_name` 在本次注册调用期间有效。
+    let _ = unsafe { RegisterClassW(&wc) };
+    // SAFETY: 创建仅用于接收 `WM_INPUT` 的不可见消息窗口，调用结束后在同线程销毁。
+    let hwnd = unsafe {
+        CreateWindowExW(
+            0,
+            class_name.as_ptr(),
+            class_name.as_ptr(),
+            0,
+            0,
+            0,
+            0,
+            0,
+            HWND_MESSAGE,
+            std::ptr::null_mut(),
+            module,
+            std::ptr::null(),
+        )
+    };
+    if hwnd.is_null() {
+        return None;
+    }
+    let rid = RAWINPUTDEVICE {
+        usUsagePage: 0x01, // Generic Desktop Controls
+        usUsage: 0x02,     // Mouse
+        dwFlags: RIDEV_INPUTSINK,
+        hwndTarget: hwnd,
+    };
+    // SAFETY: `rid` 为有效单元素数组，大小与结构定义一致。
+    let ok = unsafe {
+        RegisterRawInputDevices(&rid, 1, std::mem::size_of::<RAWINPUTDEVICE>() as u32)
+    };
+    if ok == 0 {
+        // SAFETY: `hwnd` 由上方 CreateWindowExW 成功创建。
+        unsafe { DestroyWindow(hwnd) };
+        return None;
+    }
+    Some((hwnd, class_name))
+}
+
 fn hook_thread(handler: CaptureHandler, ready: &mpsc::Sender<Result<u32, PlatformError>>) {
     ensure_dpi_aware();
     let mut msg = MSG::default();
@@ -360,6 +499,7 @@ fn hook_thread(handler: CaptureHandler, ready: &mpsc::Sender<Result<u32, Platfor
     });
     // SAFETY: 取本进程模块句柄，不增加引用计数。
     let module = unsafe { GetModuleHandleW(std::ptr::null()) };
+    let raw_sink = create_raw_input_window(module);
     // SAFETY: 回调是本模块中的函数；钩子在本线程卸载。
     let mouse_hook: HHOOK = unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), module, 0) };
     // SAFETY: 同上。
@@ -372,18 +512,36 @@ fn hook_thread(handler: CaptureHandler, ready: &mpsc::Sender<Result<u32, Platfor
                 unsafe { UnhookWindowsHookEx(h) };
             }
         }
+        if let Some((hwnd, class_name)) = raw_sink {
+            // SAFETY: hwnd 属于本线程。
+            unsafe { DestroyWindow(hwnd) };
+            // SAFETY: class_name 与注册时一致且窗口已销毁。
+            unsafe { UnregisterClassW(class_name.as_ptr(), module) };
+        }
         let _ = ready.send(Err(PlatformError::Failed("无法安装键鼠钩子".to_owned())));
         return;
     }
     // SAFETY: 无参数。
     let _ = ready.send(Ok(unsafe { GetCurrentThreadId() }));
-    // 低级钩子的回调在本线程的消息循环中调用；收到 WM_QUIT 时 GetMessageW 返回 0。
+    // 低级钩子与 Raw Input（WM_INPUT）均在本线程的消息循环中分发；收到 WM_QUIT 时退出。
     // SAFETY: msg 是有效的输出参数。
-    while unsafe { GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) } > 0 {}
+    while unsafe { GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) } > 0 {
+        // SAFETY: msg 由 GetMessageW 填充。
+        unsafe { TranslateMessage(&msg) };
+        // SAFETY: msg 由 GetMessageW 填充。
+        unsafe { DispatchMessageW(&msg) };
+    }
     // SAFETY: 本线程安装的钩子。
     unsafe { UnhookWindowsHookEx(mouse_hook) };
     // SAFETY: 本线程安装的钩子。
     unsafe { UnhookWindowsHookEx(key_hook) };
+    if let Some((hwnd, class_name)) = raw_sink {
+        // SAFETY: hwnd 属于本线程。
+        unsafe { DestroyWindow(hwnd) };
+        // SAFETY: class_name 与注册时一致且窗口已销毁。
+        unsafe { UnregisterClassW(class_name.as_ptr(), module) };
+    }
+    FROZEN.store(false, Ordering::SeqCst);
     STATE.with(|s| s.borrow_mut().take());
 }
 
@@ -405,6 +563,19 @@ pub(crate) fn start_capture(handler: CaptureHandler) -> Result<WinCapture, Platf
         }
         Err(_) => Err(PlatformError::Failed("键鼠钩子线程未就绪".to_owned())),
     }
+}
+
+/// 冻结/解冻指针：向远端转发输入时把系统光标停泊在主屏中心，
+/// 确保 `WH_MOUSE_LL` 回调计算的 `pt - from` 在四个方向都不会被屏幕边缘钳位。
+pub(crate) fn set_frozen(frozen: bool) -> Result<(), PlatformError> {
+    FROZEN.store(frozen, Ordering::SeqCst);
+    if frozen
+        && let Some((cx, cy)) = layout().primary_center()
+    {
+        // SAFETY: 坐标为主显示器中心。
+        let _ = unsafe { SetCursorPos(cx, cy) };
+    }
+    Ok(())
 }
 
 /// 把光标移到逻辑点。

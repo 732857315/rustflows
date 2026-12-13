@@ -107,6 +107,17 @@ impl Header {
     }
 }
 
+/// 判断 `UdpSocket::recv_from` 错误是否为可忽略的瞬态错误。
+///
+/// Windows Winsock 上向任意未监听的候选 UDP 端口发包后收到 ICMP Port Unreachable，
+/// 下一次 `recv_from` 会返回 `WSAECONNRESET (10054 / ConnectionReset)`，绝不能因此中断打洞或连接。
+fn is_ignorable_udp_err(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionRefused
+    ) || matches!(e.raw_os_error(), Some(10054 | 10040))
+}
+
 fn encode_packet(hdr: Header, payload: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(HEADER_LEN + payload.len());
     let mut raw = [0u8; HEADER_LEN];
@@ -203,7 +214,7 @@ pub fn punch_udp(
                 if matches!(
                     e.kind(),
                     io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted
-                ) =>
+                ) || is_ignorable_udp_err(&e) =>
             {
                 continue;
             }
@@ -498,6 +509,9 @@ fn rx_loop(shared: Arc<Shared>, socket: UdpSocket) {
                     shared.mark_dead("UDP P2P 连接超时");
                     return;
                 }
+            }
+            Err(e) if is_ignorable_udp_err(&e) => {
+                continue;
             }
             Err(e) => {
                 if !shared.closed.load(Ordering::SeqCst) {
@@ -1021,5 +1035,18 @@ mod tests {
         assert_eq!(s.sack_mask(), 0);
         let got: Vec<u8> = s.recv_buf.iter().copied().collect();
         assert_eq!(got, b"AAABBBCCC");
+    }
+
+    #[test]
+    fn ignores_windows_connection_reset_udp_error() {
+        assert!(is_ignorable_udp_err(&io::Error::new(
+            io::ErrorKind::ConnectionReset,
+            "WSAECONNRESET"
+        )));
+        assert!(is_ignorable_udp_err(&io::Error::from_raw_os_error(10054)));
+        assert!(!is_ignorable_udp_err(&io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "denied"
+        )));
     }
 }

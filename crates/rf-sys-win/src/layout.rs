@@ -121,6 +121,36 @@ impl Layout {
             .or_else(|| self.monitors.first().map(|(m, _)| m))
     }
 
+    /// 主显示器物理中心坐标（转发输入到远端时用于将系统指针停泊在远离四边的位置）。
+    pub fn primary_center(&self) -> Option<(i32, i32)> {
+        self.primary()
+            .map(|m| (m.x + m.width / 2, m.y + m.height / 2))
+    }
+
+    /// 判断物理坐标 `(x, y)` 是否正贴在虚拟桌面的外边缘且原始位移 `(dx, dy)` 正试图继续向外推。
+    ///
+    /// Windows 的 `WH_MOUSE_LL` 在贴边时会把目标点钳位在屏幕边界内导致 `dx == 0`，
+    /// 只有这种真正撞到虚拟桌面外缘的方向才需要由 Raw Input（`WM_INPUT`）补发位移，
+    /// 避免在屏幕内部或跨本地双屏时重复计入位移。
+    pub fn is_clamped_edge_push(&self, x: i32, y: i32, dx: i32, dy: i32) -> bool {
+        if self.monitors.is_empty() || (dx == 0 && dy == 0) {
+            return false;
+        }
+        let step_x = dx.signum();
+        let step_y = dy.signum();
+        let next_x_out = step_x != 0
+            && !self
+                .monitors
+                .iter()
+                .any(|(m, _)| m.contains(x.saturating_add(step_x), y));
+        let next_y_out = step_y != 0
+            && !self
+                .monitors
+                .iter()
+                .any(|(m, _)| m.contains(x, y.saturating_add(step_y)));
+        next_x_out || next_y_out
+    }
+
     /// 包含物理点的显示器；不在任何显示器上时取最近的一块。
     fn at_physical(&self, x: i32, y: i32) -> Option<&(Monitor, ScreenRect)> {
         self.monitors
@@ -311,5 +341,26 @@ mod tests {
         assert_eq!(display_number("\\\\.\\DISPLAY12\0\0"), Some(12));
         assert_eq!(display_number(r"\\.\DISPLAY"), None);
         assert_eq!(display_number("7"), None);
+    }
+
+    #[test]
+    fn detects_clamped_outer_edge_push_without_firing_on_interior_or_neighbor_monitor() {
+        let l = Layout::new(vec![
+            mon(1, 0, 0, 1920, 1080, 1.0, true),
+            mon(2, 1920, 0, 1920, 1080, 1.0, false),
+        ]);
+        assert_eq!(l.primary_center(), Some((960, 540)));
+        // 主屏内部移动：不是贴边。
+        assert!(!l.is_clamped_edge_push(500, 500, 10, 0));
+        // 主屏右缘往右推：紧邻副屏 2，未被系统钳位。
+        assert!(!l.is_clamped_edge_push(1919, 500, 5, 0));
+        // 主屏左缘往左推：已贴虚拟桌面外缘且方向朝外，必须补发 Raw Input。
+        assert!(l.is_clamped_edge_push(0, 500, -5, 0));
+        // 主屏左缘往右退回屏幕内：不应补发。
+        assert!(!l.is_clamped_edge_push(0, 500, 5, 0));
+        // 副屏最右缘往右推：外缘。
+        assert!(l.is_clamped_edge_push(3839, 500, 3, 0));
+        // 顶边往上推：外缘。
+        assert!(l.is_clamped_edge_push(500, 0, 0, -2));
     }
 }

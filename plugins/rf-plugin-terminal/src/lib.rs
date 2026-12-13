@@ -548,8 +548,8 @@ impl TerminalPlugin {
                         .get("terminal")
                         .copied()
                         .unwrap_or(DEFAULT_AGENT_PORT);
-                    for a in &rec.addrs {
-                        if let Some(target) = rf_session::format_host_port(a, port)
+                    for a in rf_personal::sort_peer_addrs(&rec.addrs) {
+                        if let Some(target) = rf_session::format_host_port(&a, port)
                             && let Ok(l) = rf_link::connect_with_timeout(
                                 &target,
                                 std::time::Duration::from_millis(1200),

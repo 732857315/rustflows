@@ -5,13 +5,17 @@
 //! - 文件下载直接复用 [`crate::Outbox`]（逐块 + 整文件 SHA-256 校验，经 `ChannelKind::File` 回传，
 //!   并在控制端写入受保护的下载目录，不覆盖已有文件）。
 
-use std::path::{Path, PathBuf};
+#[cfg(target_os = "windows")]
+use std::path::Path;
+use std::path::PathBuf;
 
 const MAGIC: &[u8; 4] = b"RFFB";
 const OP_LIST_REQ: u8 = 1;
 const OP_LIST_RESP: u8 = 2;
 const OP_DOWNLOAD_REQ: u8 = 3;
 const MAX_ENTRIES: usize = 200;
+/// Windows 盘符根目录哨兵路径：在 `C:\` 点“上一级”时切换到该视图列举全部可用磁盘驱动器。
+const WIN_DRIVES_SENTINEL: &str = "__DRIVES__";
 
 /// 远端目录中的一项。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -159,20 +163,68 @@ pub fn default_browse_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("/"))
 }
 
+/// 去掉 Windows `canonicalize()` 自动添加的 `\\?\` / `\\?\UNC\` 逐字路径前缀。
+///
+/// 带 `\\?\` 前缀的路径会禁用 Win32 路径规范化，跨平台拼接出 `/` 时会直接被内核拒绝，
+/// 且界面展示不够友好。
+pub(crate) fn strip_verbatim_prefix(path: &str) -> String {
+    if let Some(unc) = path.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(rest) = path.strip_prefix(r"\\?\") {
+        rest.to_owned()
+    } else {
+        path.to_owned()
+    }
+}
+
+/// 判断一个远端路径是否为 Windows 风格路径（如 `C:\Users` 或含反斜杠）。
+fn is_windows_remote_path(path: &str) -> bool {
+    let b = path.as_bytes();
+    (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':') || path.contains('\\')
+}
+
 /// 在本机安全列举指定目录内容。
 pub fn list_local_dir(requested: &str) -> RemoteDirListing {
-    let target = if requested.trim().is_empty() {
+    let req = requested.trim();
+    #[cfg(target_os = "windows")]
+    if req == WIN_DRIVES_SENTINEL {
+        let mut entries = Vec::new();
+        for letter in b'A'..=b'Z' {
+            let root = format!("{}:\\", letter as char);
+            if Path::new(&root).is_dir() {
+                entries.push(RemoteFileEntry {
+                    name: root,
+                    is_dir: true,
+                    size: 0,
+                });
+            }
+        }
+        return RemoteDirListing {
+            path: WIN_DRIVES_SENTINEL.to_owned(),
+            parent: String::new(),
+            error: None,
+            entries,
+        };
+    }
+
+    let target = if req.is_empty() {
         default_browse_dir()
     } else {
-        PathBuf::from(requested.trim())
+        PathBuf::from(req)
     };
     let canonical = target.canonicalize().unwrap_or(target);
-    let path_str = canonical.to_string_lossy().into_owned();
-    let parent_str = canonical
+    let path_str = strip_verbatim_prefix(&canonical.to_string_lossy());
+    #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
+    let mut parent_str = canonical
         .parent()
-        .map(|p| p.to_string_lossy().into_owned())
+        .map(|p| strip_verbatim_prefix(&p.to_string_lossy()))
         .filter(|p| p != &path_str)
         .unwrap_or_default();
+    // Windows 磁盘根目录（如 `C:\`）没有父目录时，提供切换到全部盘符视图的入口。
+    #[cfg(target_os = "windows")]
+    if parent_str.is_empty() && is_windows_remote_path(&path_str) {
+        parent_str = WIN_DRIVES_SENTINEL.to_owned();
+    }
 
     let rd = match std::fs::read_dir(&canonical) {
         Ok(r) => r,
@@ -217,9 +269,24 @@ pub fn list_local_dir(requested: &str) -> RemoteDirListing {
     }
 }
 
-/// 拼接远端子路径。
+/// 拼接远端子路径（自动按对端操作系统风格选择 `\` 或 `/` 分隔符，避免 macOS 控制 Windows 拼出混斜杠路径）。
 pub fn join_remote_path(dir: &str, name: &str) -> String {
-    Path::new(dir).join(name).to_string_lossy().into_owned()
+    let dir = strip_verbatim_prefix(dir.trim());
+    let name = name.trim();
+    if dir.is_empty() || dir == WIN_DRIVES_SENTINEL {
+        return name.to_owned();
+    }
+    if is_windows_remote_path(&dir) {
+        let sep = if dir.ends_with('\\') || dir.ends_with('/') {
+            ""
+        } else {
+            "\\"
+        };
+        format!("{dir}{sep}{name}")
+    } else {
+        let sep = if dir.ends_with('/') { "" } else { "/" };
+        format!("{dir}{sep}{name}")
+    }
 }
 
 /// 人类可读的文件大小格式。
@@ -290,5 +357,25 @@ mod tests {
         assert!(listed.entries[0].is_dir && listed.entries[0].name == "sub");
         assert!(!listed.entries[1].is_dir && listed.entries[1].size == 5);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn windows_verbatim_prefix_and_cross_os_join_remote_path() {
+        assert_eq!(
+            strip_verbatim_prefix(r"\\?\C:\Users\admin"),
+            r"C:\Users\admin"
+        );
+        assert_eq!(
+            strip_verbatim_prefix(r"\\?\UNC\server\share"),
+            r"\\server\share"
+        );
+        assert_eq!(
+            join_remote_path(r"\\?\C:\Users\admin", "Desktop"),
+            r"C:\Users\admin\Desktop"
+        );
+        assert_eq!(join_remote_path(r"C:\", "Windows"), r"C:\Windows");
+        assert_eq!(join_remote_path(WIN_DRIVES_SENTINEL, r"D:\"), r"D:\");
+        assert_eq!(join_remote_path("/Users/admin", "Desktop"), "/Users/admin/Desktop");
+        assert_eq!(join_remote_path("/", "tmp"), "/tmp");
     }
 }

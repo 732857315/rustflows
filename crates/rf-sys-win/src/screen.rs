@@ -12,12 +12,13 @@ use std::time::{Duration, Instant};
 
 use rf_platform_api::{PlatformError, ScreenFrame, ScreenStream};
 use windows_sys::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, CreateCompatibleDC, CreateDIBSection,
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleDC, CreateDIBSection,
     DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, HALFTONE, HBITMAP, HDC, HGDIOBJ, ReleaseDC,
     SRCCOPY, SelectObject, SetBrushOrgEx, SetStretchBltMode, StretchBlt,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CURSOR_SHOWING, CURSORINFO, DI_NORMAL, DrawIconEx, GetCursorInfo, GetIconInfo, ICONINFO,
+    CURSOR_SHOWING, CURSORINFO, DI_NORMAL, DrawIconEx, GetCursorInfo, GetIconInfo,
+    GetSystemMetrics, ICONINFO, SM_CXCURSOR, SM_CYCURSOR,
 };
 
 use crate::convert::output_size;
@@ -103,7 +104,8 @@ impl Grabber {
     /// 复制一帧到内存位图并画上指针。
     fn grab(&mut self) -> bool {
         let m = self.source;
-        let rop = SRCCOPY | CAPTUREBLT;
+        // 不使用 CAPTUREBLT：Windows 10/11 DWM 下 CAPTUREBLT 会导致硬件光标每秒闪烁 30 次且帧率骤降。
+        let rop = SRCCOPY;
         let ok = if (self.width, self.height) == (m.width, m.height) {
             // SAFETY: 两个设备上下文有效，目标区域在位图范围内。
             unsafe {
@@ -174,20 +176,35 @@ impl Grabber {
         let m = self.source;
         let sx = f64::from(self.width) / f64::from(m.width);
         let sy = f64::from(self.height) / f64::from(m.height);
-        let x = (f64::from(ci.ptScreenPos.x - m.x) * sx) as i32 - icon.xHotspot as i32;
-        let y = (f64::from(ci.ptScreenPos.y - m.y) * sy) as i32 - icon.yHotspot as i32;
+        let hot_x = (f64::from(icon.xHotspot) * sx).round() as i32;
+        let hot_y = (f64::from(icon.yHotspot) * sy).round() as i32;
+        let x = (f64::from(ci.ptScreenPos.x - m.x) * sx).round() as i32 - hot_x;
+        let y = (f64::from(ci.ptScreenPos.y - m.y) * sy).round() as i32 - hot_y;
         if x < -64 || y < -64 || x > self.width || y > self.height {
             return;
         }
-        // SAFETY: memory 有效，hCursor 有效；按指针原始大小绘制。
+        // 缩放采集时同步缩放指针尺寸，保持热点与画面比例一致。
+        let (draw_w, draw_h) = if (self.width, self.height) == (m.width, m.height) {
+            (0, 0)
+        } else {
+            // SAFETY: SM_CXCURSOR 是只读系统指标。
+            let base_w = unsafe { GetSystemMetrics(SM_CXCURSOR) }.max(16);
+            // SAFETY: SM_CYCURSOR 是只读系统指标。
+            let base_h = unsafe { GetSystemMetrics(SM_CYCURSOR) }.max(16);
+            (
+                (f64::from(base_w) * sx).round().max(8.0) as i32,
+                (f64::from(base_h) * sy).round().max(8.0) as i32,
+            )
+        };
+        // SAFETY: memory 有效，hCursor 有效；按对应缩放尺寸绘制指针。
         unsafe {
             DrawIconEx(
                 self.memory,
                 x,
                 y,
                 ci.hCursor,
-                0,
-                0,
+                draw_w,
+                draw_h,
                 0,
                 std::ptr::null_mut(),
                 DI_NORMAL,

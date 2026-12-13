@@ -49,6 +49,8 @@ mod backend {
             inject_keyboard: true,
             inject_pointer: true,
             global_input_capture: true,
+            terminal: true,
+            file_transfer: true,
             ..BackendCapabilities::NONE
         },
     };
@@ -111,9 +113,9 @@ mod backend {
             input::warp(x, y)
         }
 
-        /// 转发到其他设备时，捕获回调拦截鼠标移动，系统光标本来就不会动，因此这里无需额外操作。
-        fn freeze_pointer(&self, _frozen: bool) -> Result<(), PlatformError> {
-            Ok(())
+        /// 转发到其他设备时把本机光标停泊在主屏中心，避免 `WH_MOUSE_LL` 在屏幕边缘被 Windows 钳位丢方向。
+        fn freeze_pointer(&self, frozen: bool) -> Result<(), PlatformError> {
+            input::set_frozen(frozen)
         }
     }
 }

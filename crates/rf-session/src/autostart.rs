@@ -50,7 +50,16 @@ pub fn status() -> AutostartStatus {
             location: String::new(),
         };
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(target_os = "windows")]
+fn win_reg_cmd() -> std::process::Command {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let mut cmd = std::process::Command::new("reg");
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd
+}
+
+#[cfg(target_os = "macos")]
     {
         let path = macos_plist_path();
         let (enabled, mode) = match &path {
@@ -100,7 +109,7 @@ pub fn status() -> AutostartStatus {
     }
     #[cfg(target_os = "windows")]
     {
-        let out = std::process::Command::new("reg")
+        let out = win_reg_cmd()
             .args([
                 "query",
                 r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
@@ -144,7 +153,16 @@ pub fn set(enabled: bool, mode: LaunchMode) -> Result<AutostartStatus, String> {
         return Err("当前系统不支持开机自动启动".to_owned());
     }
     let exe = std::env::current_exe().map_err(|e| format!("无法获取当前程序路径：{e}"))?;
-    #[cfg(target_os = "macos")]
+    #[cfg(target_os = "windows")]
+fn win_reg_cmd() -> std::process::Command {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let mut cmd = std::process::Command::new("reg");
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd
+}
+
+#[cfg(target_os = "macos")]
     {
         let path = macos_plist_path().ok_or_else(|| "无法定位用户主目录".to_owned())?;
         if enabled {
@@ -180,7 +198,7 @@ pub fn set(enabled: bool, mode: LaunchMode) -> Result<AutostartStatus, String> {
                 LaunchMode::App => format!("\"{}\"", exe.display()),
                 LaunchMode::Agent => format!("\"{}\" agent", exe.display()),
             };
-            let out = std::process::Command::new("reg")
+            let out = win_reg_cmd()
                 .args(["add", key, "/v", "RustFlows", "/t", "REG_SZ", "/d", &cmd, "/f"])
                 .output()
                 .map_err(|e| format!("无法调用 reg.exe：{e}"))?;
@@ -191,7 +209,7 @@ pub fn set(enabled: bool, mode: LaunchMode) -> Result<AutostartStatus, String> {
                 ));
             }
         } else {
-            let _ = std::process::Command::new("reg")
+            let _ = win_reg_cmd()
                 .args(["delete", key, "/v", "RustFlows", "/f"])
                 .output();
         }
@@ -201,6 +219,15 @@ pub fn set(enabled: bool, mode: LaunchMode) -> Result<AutostartStatus, String> {
         let _ = (exe, enabled, mode);
     }
     Ok(status())
+}
+
+#[cfg(target_os = "windows")]
+fn win_reg_cmd() -> std::process::Command {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let mut cmd = std::process::Command::new("reg");
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd
 }
 
 #[cfg(target_os = "macos")]

@@ -423,3 +423,67 @@ fn cross_account_shared_repo_interconnect_requires_consent() {
     let _ = std::fs::remove_dir_all(dir_alice);
     let _ = std::fs::remove_dir_all(dir_bob);
 }
+
+#[test]
+fn sort_peer_addrs_prefers_same_subnet_over_wsl_virtual_nic() {
+    let local = vec![Ipv4Addr::new(192, 168, 31, 145)];
+    let addrs = vec![
+        "172.21.80.1".to_owned(),
+        "192.168.31.161".to_owned(),
+        "240e::1".to_owned(),
+    ];
+    let sorted = sort_peer_addrs_with_local(&addrs, &local);
+    assert_eq!(sorted[0], "192.168.31.161");
+    assert_eq!(sorted[1], "172.21.80.1");
+    assert_eq!(sorted[2], "240e::1");
+}
+
+#[test]
+fn endpoint_for_peer_hydrates_from_cache_before_first_sync() {
+    let hub = FakeHub::default();
+    let dir = std::env::temp_dir().join(format!("rf-personal-hydrate-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let peer_dir =
+        std::env::temp_dir().join(format!("rf-personal-hydrate-peer-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&peer_dir);
+
+    let make = |d: &Path, hub: FakeHub| {
+        Personal::with_backend(
+            d,
+            "macOS",
+            Box::new(|prov| (prov == Provider::GitHub).then(|| "alice".to_owned())),
+            Box::new(move |_, t| {
+                Box::new(FakeRepo {
+                    hub: hub.clone(),
+                    token: t,
+                }) as Box<dyn RepoApi>
+            }),
+        )
+    };
+
+    // 先由两台设备各自同步一次，落盘 cache.json。
+    let peer = make(&peer_dir, hub.clone());
+    sync(&peer);
+    let me = make(&dir, hub.clone());
+    sync(&me);
+    let peer_fp = fp(&peer_dir);
+    assert!(me.same_account(peer_fp).is_some());
+    drop(me);
+
+    // 模拟刚重启应用、尚未执行任何 sync() 之前立即发起连接：应从缓存+本地凭据即时构造 endpoint。
+    let fresh = make(&dir, hub.clone());
+    assert!(!fresh.view().synced);
+    let ep = fresh
+        .endpoint_for_peer(peer_fp)
+        .expect("首轮同步完成前也应立即解析出可用 Git endpoint");
+    assert_eq!(ep.owner, "alice");
+    assert_eq!(ep.repo, REPO);
+
+    // publish_self = false 时不应把临时端口覆盖写回远端仓库。
+    let ro = make(&dir, hub);
+    ro.set_publish_self(false);
+    ro.set_service("desktop", Some(55555));
+    settle(&ro);
+    let _ = std::fs::remove_dir_all(dir);
+    let _ = std::fs::remove_dir_all(peer_dir);
+}

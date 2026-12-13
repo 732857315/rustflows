@@ -67,8 +67,25 @@ mod desktop {
         let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
             .map(|p| std::env::split_paths(&p).collect())
             .unwrap_or_default();
-        for extra in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"] {
-            dirs.push(PathBuf::from(extra));
+        if cfg!(windows) {
+            for extra in [
+                r"C:\Program Files\Git\cmd",
+                r"C:\Program Files\Git\bin",
+                r"C:\Program Files (x86)\Git\cmd",
+                r"C:\Program Files\GitHub CLI",
+                r"C:\Program Files (x86)\GitHub CLI",
+            ] {
+                dirs.push(PathBuf::from(extra));
+            }
+            if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+                let base = PathBuf::from(local);
+                dirs.push(base.join("Programs").join("Git").join("cmd"));
+                dirs.push(base.join("GitHub CLI"));
+            }
+        } else {
+            for extra in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"] {
+                dirs.push(PathBuf::from(extra));
+            }
         }
         dirs.into_iter()
             .map(|d| d.join(&exe))
@@ -94,6 +111,13 @@ mod desktop {
         if cfg!(unix) {
             // 任何询问密码的程序都直接失败，不会弹出窗口。
             cmd.env("GIT_ASKPASS", "false").env("SSH_ASKPASS", "false");
+        }
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            // CREATE_NO_WINDOW：阻止 Windows 后台调用 git/gh 时闪烁黑框控制台窗口。
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
         }
         let mut child = cmd.spawn().ok()?;
         if let Some(mut stdin) = child.stdin.take() {

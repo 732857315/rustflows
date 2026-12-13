@@ -18,7 +18,7 @@ use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, Touch, TouchPhase, WindowEvent};
 use winit::event::{Ime, KeyEvent, StartCause};
 use winit::event_loop::{ActiveEventLoop, ControlFlow};
-use winit::keyboard::{Key as WinitKey, ModifiersState, NamedKey, PhysicalKey};
+use winit::keyboard::{Key as WinitKey, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 use winit::window::{Fullscreen, Theme as WindowTheme, Window, WindowId};
 
 use crate::UiError;
@@ -47,6 +47,8 @@ struct Gfx {
     device: wgpu::Device,
     queue: wgpu::Queue,
     renderer: Renderer,
+    /// Windows 最小化时会发出 `Resized(0, 0)`；此时跳过 `configure` 与渲染，避免 DX12/Vulkan 校验失败退出。
+    minimized: bool,
 }
 
 impl Gfx {
@@ -99,7 +101,10 @@ impl Gfx {
             desired_maximum_frame_latency: 2,
             color_space: wgpu::SurfaceColorSpace::Auto,
         };
-        surface.configure(&device, &config);
+        let minimized = size.width == 0 || size.height == 0;
+        if !minimized {
+            surface.configure(&device, &config);
+        }
         let renderer = Renderer::new(&device, &queue, format);
         Ok(Self {
             window,
@@ -109,12 +114,18 @@ impl Gfx {
             device,
             queue,
             renderer,
+            minimized,
         })
     }
 
     fn resize(&mut self, size: PhysicalSize<u32>) {
-        self.config.width = size.width.max(1);
-        self.config.height = size.height.max(1);
+        if size.width == 0 || size.height == 0 {
+            self.minimized = true;
+            return;
+        }
+        self.minimized = false;
+        self.config.width = size.width;
+        self.config.height = size.height;
         self.surface.configure(&self.device, &self.config);
     }
 }
@@ -478,10 +489,9 @@ impl App {
         let mods = to_modifiers(self.modifiers);
         // Ctrl+Alt+F（在任何焦点下）或 F11（非文字/视频焦点下）切换无边框全屏。
         if event.state == ElementState::Pressed && !event.repeat {
-            let ctrl_alt_f = mods.ctrl
-                && mods.alt
-                && !mods.meta
-                && matches!(&event.logical_key, WinitKey::Character(s) if s.eq_ignore_ascii_case("f"));
+            let is_f = matches!(&event.logical_key, WinitKey::Character(s) if s.eq_ignore_ascii_case("f"))
+                || matches!(event.physical_key, PhysicalKey::Code(KeyCode::KeyF));
+            let ctrl_alt_f = mods.ctrl && mods.alt && !mods.meta && is_f;
             let plain_f11 = !matches!(self.focus, Some(Focus::Video(_) | Focus::Field(_, _)))
                 && matches!(&event.logical_key, WinitKey::Named(NamedKey::F11));
             if ctrl_alt_f || plain_f11 {
@@ -524,10 +534,13 @@ impl App {
             return;
         }
         // 剪贴板粘贴（Cmd+V / Ctrl+V in Field；Cmd+V / Ctrl+Shift+V in Terminal）与复制/清空。
-        if cmd
-            && let WinitKey::Character(s) = &event.logical_key
-        {
-            if s.eq_ignore_ascii_case("v") {
+        // Windows 下按住 Ctrl 或开启中文输入法时 logical_key 可能变成控制字符，因此同时兼容物理键。
+        if cmd {
+            let is_v = matches!(&event.logical_key, WinitKey::Character(s) if s.eq_ignore_ascii_case("v"))
+                || matches!(event.physical_key, PhysicalKey::Code(KeyCode::KeyV));
+            let is_c = matches!(&event.logical_key, WinitKey::Character(s) if s.eq_ignore_ascii_case("c"))
+                || matches!(event.physical_key, PhysicalKey::Code(KeyCode::KeyC));
+            if is_v {
                 match self.focus {
                     Some(Focus::Field(page, field)) => {
                         if let Some(clip) = self.host.clipboard_read() {
@@ -556,7 +569,7 @@ impl App {
                     }
                     _ => {}
                 }
-            } else if s.eq_ignore_ascii_case("c")
+            } else if is_c
                 && let Some(Focus::Field(_, field)) = self.focus
             {
                 if let Some((val, secret)) = field_value_and_secret(&self.last_view, field)
@@ -571,11 +584,12 @@ impl App {
         }
         // 清空输入框：Cmd+Backspace（macOS）或 Ctrl+U（通用）。
         if let Some(Focus::Field(page, field)) = self.focus {
+            let is_u = matches!(&event.logical_key, WinitKey::Character(s) if s.eq_ignore_ascii_case("u"))
+                || matches!(event.physical_key, PhysicalKey::Code(KeyCode::KeyU));
             let clear = (cfg!(target_os = "macos")
                 && mods.meta
                 && matches!(&event.logical_key, WinitKey::Named(NamedKey::Backspace)))
-                || (mods.ctrl
-                    && matches!(&event.logical_key, WinitKey::Character(s) if s.eq_ignore_ascii_case("u")));
+                || (mods.ctrl && is_u);
             if clear {
                 self.host.field_changed(page, field, String::new());
                 self.request_redraw();
@@ -645,7 +659,7 @@ impl App {
     }
 
     fn redraw(&mut self, event_loop: &ActiveEventLoop) {
-        if self.gfx.is_none() {
+        if self.gfx.as_ref().is_none_or(|g| g.minimized) {
             return;
         }
         let page = self.state.current().map(|p| p.id);
@@ -898,7 +912,9 @@ impl ApplicationHandler<Wake> for App {
             WindowEvent::Resized(size) => {
                 if let Some(g) = &mut self.gfx {
                     g.resize(size);
-                    g.window.request_redraw();
+                    if !g.minimized {
+                        g.window.request_redraw();
+                    }
                 }
             }
             WindowEvent::ScaleFactorChanged { .. }

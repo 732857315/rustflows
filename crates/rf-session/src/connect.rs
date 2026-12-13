@@ -106,8 +106,70 @@ pub fn connect_with_relay(
     connect_smart(targets, relay, None, identity, expected, waker, remember_as)
 }
 
+fn try_direct_targets(
+    targets: &[String],
+    has_fallback: bool,
+    identity: &Arc<Identity>,
+    expected: Option<Fingerprint>,
+    waker: &Option<Waker>,
+) -> Result<Link, LinkError> {
+    if targets.is_empty() {
+        return Err(LinkError::Closed);
+    }
+    if targets.len() == 1 {
+        let t = &targets[0];
+        return if has_fallback {
+            rf_link::connect_with_timeout(
+                t,
+                DIRECT_FAST_TIMEOUT,
+                identity,
+                expected,
+                waker.clone(),
+            )
+        } else {
+            rf_link::connect(t, identity, expected, waker.clone())
+        };
+    }
+    // 多候选地址（例如同局域网 IP + 虚拟网卡 / IPv6）并发竞速：
+    // 任意一个真实可达地址立即胜出，避免假代理 TUN 或不可达虚拟网卡白白拖延。
+    let (rtx, rrx) = mpsc::channel();
+    let count = targets.len().min(6);
+    for t in targets.iter().take(count) {
+        let target = t.clone();
+        let id = identity.clone();
+        let w = waker.clone();
+        let tx = rtx.clone();
+        let _ = thread::Builder::new()
+            .name("rf-dial".to_owned())
+            .spawn(move || {
+                let res = if has_fallback {
+                    rf_link::connect_with_timeout(
+                        &target,
+                        DIRECT_FAST_TIMEOUT,
+                        &id,
+                        expected,
+                        w,
+                    )
+                } else {
+                    rf_link::connect(&target, &id, expected, w)
+                };
+                let _ = tx.send(res);
+            });
+    }
+    drop(rtx);
+    let mut last_err = LinkError::Closed;
+    for _ in 0..count {
+        match rrx.recv() {
+            Ok(Ok(link)) => return Ok(link),
+            Ok(Err(e)) => last_err = e,
+            Err(_) => break,
+        }
+    }
+    Err(last_err)
+}
+
 /// 智能跨网建连：
-/// 1. 局域网 IPv4 / VPN / 公网 IPv6 直连；
+/// 1. 局域网 IPv4 / VPN / 公网 IPv6 并发直连竞速；
 /// 2. Git Issue 信令 + STUN + UDP P2P 打洞（优先于中继与 Git 兜底）；
 /// 3. 已配置的零信任密文中继；
 /// 4. Git Issue 评论端到端密文通道终极兜底。
@@ -125,23 +187,8 @@ pub fn connect_smart(
         .name("rf-session-connect".to_owned())
         .spawn(move || {
             let has_fallback = (relay.is_some() || git_connector.is_some()) && expected.is_some();
-            let mut result = Err(LinkError::Closed);
-            for t in &targets {
-                result = if has_fallback {
-                    rf_link::connect_with_timeout(
-                        t,
-                        DIRECT_FAST_TIMEOUT,
-                        &identity,
-                        expected,
-                        waker.clone(),
-                    )
-                } else {
-                    rf_link::connect(t, &identity, expected, waker.clone())
-                };
-                if result.is_ok() {
-                    break;
-                }
-            }
+            let mut result =
+                try_direct_targets(&targets, has_fallback, &identity, expected, &waker);
             if result.is_err()
                 && let Some(target_fp) = expected
             {

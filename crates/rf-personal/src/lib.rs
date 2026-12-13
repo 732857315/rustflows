@@ -84,25 +84,190 @@ fn valid_hex(fp: &str) -> bool {
     fp.len() == 64 && fp.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-/// 本机局域网 / VPN IPv4 地址（排除回环、链路本地与代理软件 198.18.0.0/15 假网卡）。
+fn is_virtual_iface_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    [
+        "wsl",
+        "vethernet",
+        "hyper-v",
+        "docker",
+        "podman",
+        "veth",
+        "br-",
+        "virbr",
+        "vmnet",
+        "vmware",
+        "vbox",
+        "virtualbox",
+        "utun",
+        "tun",
+        "tap",
+        "wg",
+        "tailscale",
+        "zerotier",
+        "mihomo",
+        "clash",
+        "flclash",
+        "sing-box",
+        "loopback",
+    ]
+    .iter()
+    .any(|k| lower.contains(k))
+}
+
+fn is_proxy_tun_v4(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    o[0] == 198 && (o[1] & 0xFE) == 18
+}
+
+/// 查询操作系统默认路由出口的本机 IPv4（不发出任何真实网络包）。
+fn default_route_ipv4() -> Option<Ipv4Addr> {
+    for probe in ["223.5.5.5:80", "8.8.8.8:80", "1.1.1.1:80"] {
+        let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0") else {
+            return None;
+        };
+        if sock.connect(probe).is_ok()
+            && let Ok(std::net::SocketAddr::V4(v4)) = sock.local_addr()
+        {
+            let ip = *v4.ip();
+            if !(ip.is_loopback()
+                || ip.is_link_local()
+                || ip.is_unspecified()
+                || is_proxy_tun_v4(ip))
+            {
+                return Some(ip);
+            }
+        }
+    }
+    None
+}
+
+fn ipv4_priority(ip: Ipv4Addr, iface_name: &str, default_ip: Option<Ipv4Addr>) -> u8 {
+    let virt = is_virtual_iface_name(iface_name);
+    if default_ip == Some(ip) && !virt {
+        return 0;
+    }
+    let o = ip.octets();
+    if !virt {
+        if o[0] == 192 && o[1] == 168 {
+            return 1;
+        }
+        if o[0] == 10 {
+            return 2;
+        }
+        if ip.is_private() {
+            return 3;
+        }
+        return 4;
+    }
+    if default_ip == Some(ip) {
+        return 5;
+    }
+    6
+}
+
+/// 本机局域网 / VPN IPv4 地址：
+/// 优先把默认路由真实物理网卡（Wi-Fi / 以太网）排在最前，将 WSL / Hyper-V / Docker / 代理虚拟网卡后置，
+/// 并排除回环、链路本地与代理软件 198.18.0.0/15 假网卡。
 pub fn lan_ipv4_addresses() -> Vec<Ipv4Addr> {
-    let mut v4: Vec<Ipv4Addr> = if_addrs::get_if_addrs()
+    let default_ip = default_route_ipv4();
+    let mut ranked: Vec<(u8, Ipv4Addr)> = if_addrs::get_if_addrs()
         .unwrap_or_default()
         .into_iter()
         .filter_map(|i| match i.ip() {
-            IpAddr::V4(ip) => Some(ip),
-            IpAddr::V6(_) => None,
-        })
-        .filter(|ip| {
-            let o = ip.octets();
-            let proxy_tun = o[0] == 198 && (o[1] & 0xFE) == 18;
-            !(ip.is_loopback() || ip.is_link_local() || ip.is_unspecified() || proxy_tun)
+            IpAddr::V4(ip)
+                if !(ip.is_loopback()
+                    || ip.is_link_local()
+                    || ip.is_unspecified()
+                    || is_proxy_tun_v4(ip)) =>
+            {
+                Some((ipv4_priority(ip, &i.name, default_ip), ip))
+            }
+            _ => None,
         })
         .collect();
-    v4.sort_by_key(|ip| (!ip.is_private(), *ip));
-    v4.dedup();
-    v4.truncate(4);
-    v4
+    if let Some(ip) = default_ip
+        && !ranked.iter().any(|(_, existing)| *existing == ip)
+    {
+        ranked.push((0, ip));
+    }
+    ranked.sort_by_key(|(prio, ip)| (*prio, *ip));
+    let mut out = Vec::new();
+    for (_, ip) in ranked {
+        if !out.contains(&ip) {
+            out.push(ip);
+            if out.len() >= 4 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// 按本机局域网子网亲和度排序对端地址列表（纯逻辑，便于单测）：
+/// 同 `/24` 局域网 IP > 同 `/16` IP > `192.168.x.x` / `10.x.x.x` > 其他 IPv4 > 全局单播 IPv6 > 其他地址。
+pub fn sort_peer_addrs_with_local(addrs: &[String], local_v4: &[Ipv4Addr]) -> Vec<String> {
+    let score = |raw: &str| -> (u8, usize) {
+        if let Ok(ip) = raw.trim().parse::<IpAddr>() {
+            match ip {
+                IpAddr::V4(v4) => {
+                    let o = v4.octets();
+                    if local_v4.iter().any(|l| l.octets()[..3] == o[..3]) {
+                        return (0, 0);
+                    }
+                    if local_v4.iter().any(|l| l.octets()[..2] == o[..2]) {
+                        return (1, 0);
+                    }
+                    if o[0] == 192 && o[1] == 168 {
+                        return (2, 0);
+                    }
+                    if o[0] == 10 {
+                        return (3, 0);
+                    }
+                    if is_proxy_tun_v4(v4) {
+                        return (7, 0);
+                    }
+                    if v4.is_private() {
+                        return (4, 0);
+                    }
+                    (5, 0)
+                }
+                IpAddr::V6(v6) => {
+                    if is_global_unicast_v6(v6) {
+                        (5, 1)
+                    } else {
+                        (6, 0)
+                    }
+                }
+            }
+        } else {
+            (8, 0)
+        }
+    };
+    let mut indexed: Vec<(usize, String)> = addrs
+        .iter()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .enumerate()
+        .collect();
+    indexed.sort_by_key(|(idx, addr)| (score(addr), *idx));
+    let mut out = Vec::with_capacity(indexed.len());
+    for (_, addr) in indexed {
+        if !out.contains(&addr) {
+            out.push(addr);
+        }
+    }
+    out
+}
+
+/// 按当前本机网卡子网排序对端候选地址（同网段局域网 IP 排在虚拟网卡前）。
+pub fn sort_peer_addrs(addrs: &[String]) -> Vec<String> {
+    sort_peer_addrs_with_local(addrs, &lan_ipv4_addresses())
+}
+
+/// 挑选最适合界面展示与 SSH 直连的对端首选地址。
+pub fn preferred_peer_addr(addrs: &[String]) -> Option<String> {
+    sort_peer_addrs(addrs).into_iter().next()
 }
 
 fn is_routable_v6(ip: Ipv6Addr) -> bool {
@@ -352,6 +517,8 @@ struct State {
     issue_listeners: BTreeMap<String, IssueListener>,
     /// Git Issue 信令与密文通道时序参数。
     timing: TunnelTiming,
+    /// 是否将本机记录写入远端 Git 仓库（离屏截图 / 只读模式设为 false，避免污染主实例端口）。
+    publish_self: bool,
     synced_at: Option<Instant>,
     requested_at: Option<Instant>,
     busy: bool,
@@ -385,7 +552,7 @@ fn write_private(path: &Path, text: &str) -> io::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let tmp = path.with_extension("tmp");
+    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
     {
         let mut opts = std::fs::OpenOptions::new();
         opts.write(true).create(true).truncate(true);
@@ -424,6 +591,8 @@ pub struct Personal {
     state: Arc<Mutex<State>>,
     hub_cv: Arc<Condvar>,
     tx: Arc<Mutex<Sender<Cmd>>>,
+    discover: Arc<Mutex<Box<Discover>>>,
+    make: Arc<MakeApi>,
 }
 
 impl std::fmt::Debug for Personal {
@@ -503,6 +672,7 @@ impl Personal {
             endpoints: BTreeMap::new(),
             issue_listeners: BTreeMap::new(),
             timing: TunnelTiming::default(),
+            publish_self: true,
             synced_at: None,
             requested_at: None,
             busy: false,
@@ -513,10 +683,13 @@ impl Personal {
         let (tx, rx) = mpsc::channel();
         let worker_state = state.clone();
         let worker_cv = hub_cv.clone();
+        let discover: Arc<Mutex<Box<Discover>>> = Arc::new(Mutex::new(discover));
+        let worker_discover = discover.clone();
         let make: Arc<MakeApi> = Arc::from(make);
+        let worker_make = make.clone();
         let _ = thread::Builder::new()
             .name("rf-personal".to_owned())
-            .spawn(move || worker(worker_state, worker_cv, rx, discover, make));
+            .spawn(move || worker(worker_state, worker_cv, rx, worker_discover, worker_make));
         let hub_state = state.clone();
         let poll_cv = hub_cv.clone();
         let _ = thread::Builder::new()
@@ -526,7 +699,15 @@ impl Personal {
             state,
             hub_cv,
             tx: Arc::new(Mutex::new(tx)),
+            discover,
+            make,
         }
+    }
+
+    /// 控制是否允许将本机设备信息与端口写回远端 Git 仓库。
+    /// 离屏截图等临时进程设为 `false`，避免把临时随机端口覆盖主实例记录。
+    pub fn set_publish_self(&self, publish: bool) {
+        self.lock().publish_self = publish;
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -752,25 +933,111 @@ impl Personal {
     }
 
     /// 查找某个目标设备所属的 Git 仓库访问句柄（优先匹配该设备所在的本人或共享仓库）。
+    /// 若后台首轮同步尚未完成导致内存句柄尚未就绪，按需即时结合本地缓存与本机凭据构造句柄，
+    /// 避免启动刚点连接就误报“没有可用的 Git 账号”。
     pub fn endpoint_for_peer(&self, peer: Fingerprint) -> Option<RepoEndpoint> {
-        let s = self.lock();
-        if !s.settings.enabled {
-            return None;
-        }
         let hex = fingerprint_hex(peer);
-        for (key, acc) in &s.cache.accounts {
-            if acc.devices.contains_key(&hex)
-                && let Some(ep) = s.endpoints.get(key)
+        let cached_candidates: Vec<(String, String, String, bool)> = {
+            let s = self.lock();
+            if !s.settings.enabled {
+                return None;
+            }
+            for (key, acc) in &s.cache.accounts {
+                if acc.devices.contains_key(&hex)
+                    && let Some(ep) = s.endpoints.get(key)
+                {
+                    return Some(ep.clone());
+                }
+            }
+            if let Some(ep) = s
+                .endpoints
+                .iter()
+                .find(|(k, _)| !k.starts_with("shared:"))
+                .or_else(|| s.endpoints.iter().next())
+                .map(|(_, ep)| ep.clone())
             {
-                return Some(ep.clone());
+                return Some(ep);
+            }
+            // 内存 endpoints 尚未填充（例如刚启动首轮同步还在路上）：先按缓存中的账号顺序尝试即时补齐。
+            let mut list: Vec<(String, String, String, bool)> = Vec::new();
+            for (key, acc) in &s.cache.accounts {
+                if acc.devices.contains_key(&hex) {
+                    list.push((key.clone(), acc.login.clone(), acc.repo.clone(), acc.shared));
+                }
+            }
+            for (key, acc) in &s.cache.accounts {
+                if !acc.devices.contains_key(&hex) {
+                    list.push((key.clone(), acc.login.clone(), acc.repo.clone(), acc.shared));
+                }
+            }
+            list
+        };
+
+        for (key, owner, repo, is_shared) in cached_candidates {
+            if let Some(ep) = self.hydrate_cached_endpoint(&key, &owner, &repo, is_shared) {
+                self.lock().endpoints.insert(key, ep.clone());
+                self.hub_cv.notify_all();
+                return Some(ep);
             }
         }
-        // 未在缓存命中时，优先回退到首个本人活跃仓库（例如按指纹直连尚未刷新的设备）。
-        s.endpoints
-            .iter()
-            .find(|(k, _)| !k.starts_with("shared:"))
-            .or_else(|| s.endpoints.iter().next())
-            .map(|(_, ep)| ep.clone())
+        None
+    }
+
+    fn hydrate_cached_endpoint(
+        &self,
+        key: &str,
+        owner: &str,
+        repo: &str,
+        is_shared: bool,
+    ) -> Option<RepoEndpoint> {
+        if owner.is_empty() || repo.is_empty() {
+            return None;
+        }
+        let (dir, custom, shared_account_key) = {
+            let s = self.lock();
+            let sr_key = if is_shared {
+                s.settings
+                    .shared_repos
+                    .iter()
+                    .find(|r| r.cache_key() == key)
+                    .map(|r| r.account_key.clone())
+                    .unwrap_or_default()
+            } else {
+                key.to_owned()
+            };
+            (s.dir.clone(), s.settings.custom.clone(), sr_key)
+        };
+        let resolve_provider = |account_key: &str| -> Option<(Provider, Option<String>, String)> {
+            if account_key == CUSTOM_KEY {
+                let c = custom.as_ref()?;
+                let p = Provider::from_key(&c.provider)?;
+                let token = std::fs::read_to_string(token_path(&dir, CUSTOM_KEY))
+                    .ok()
+                    .map(|t| t.trim().to_owned())
+                    .filter(|t| !t.is_empty())?;
+                return Some((p, Some(c.base_url.clone()), token));
+            }
+            let p = Provider::from_key(account_key)?;
+            let (token, _) = token_for(&self.state, &self.discover, p)?;
+            Some((p, None, token))
+        };
+
+        let (provider, base_url, token) = if shared_account_key.is_empty() {
+            Provider::ALL
+                .into_iter()
+                .find_map(|p| resolve_provider(p.key()))
+                .or_else(|| resolve_provider(CUSTOM_KEY))?
+        } else {
+            resolve_provider(&shared_account_key)?
+        };
+        Some(make_endpoint(
+            &self.make,
+            provider,
+            base_url,
+            token,
+            owner.to_owned(),
+            repo.to_owned(),
+        ))
     }
 
     /// 经目标设备所在的 Git 仓库发起跨网连接：优先 STUN + UDP P2P 打洞，其次可选中继，最终无缝兜底到 Git Issue 密文通道。
@@ -892,7 +1159,7 @@ fn worker(
     state: Arc<Mutex<State>>,
     hub_cv: Arc<Condvar>,
     rx: Receiver<Cmd>,
-    discover: Box<Discover>,
+    discover: Arc<Mutex<Box<Discover>>>,
     make: Arc<MakeApi>,
 ) {
     let lock = || state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -915,7 +1182,7 @@ fn worker(
             s.wake();
         }
         let error = match cmd {
-            Cmd::Sync => sync_all(&state, &*discover, &make),
+            Cmd::Sync => sync_all(&state, &discover, &make),
             Cmd::UseToken(p, t) => {
                 let dir = {
                     let mut s = lock();
@@ -924,7 +1191,7 @@ fn worker(
                     s.dir.clone()
                 };
                 match write_private(&token_path(&dir, p.key()), &t) {
-                    Ok(()) => sync_all(&state, &*discover, &make),
+                    Ok(()) => sync_all(&state, &discover, &make),
                     Err(e) => Some(format!("无法保存令牌：{e}")),
                 }
             }
@@ -939,11 +1206,11 @@ fn worker(
                     s.dir.clone()
                 };
                 match write_private(&token_path(&dir, CUSTOM_KEY), &t) {
-                    Ok(()) => sync_all(&state, &*discover, &make),
+                    Ok(()) => sync_all(&state, &discover, &make),
                     Err(e) => Some(format!("无法保存令牌：{e}")),
                 }
             }
-            Cmd::Forget(p) => forget(&state, &*discover, &*make, p),
+            Cmd::Forget(p) => forget(&state, &discover, &*make, p),
             Cmd::ForgetCustom => forget_custom(&state, &*make),
         };
         let mut s = lock();
@@ -957,7 +1224,7 @@ fn worker(
 
 fn token_for(
     state: &Arc<Mutex<State>>,
-    discover: &Discover,
+    discover: &Arc<Mutex<Box<Discover>>>,
     p: Provider,
 ) -> Option<(String, &'static str)> {
     let (dir, ignored) = {
@@ -977,7 +1244,10 @@ fn token_for(
     {
         return Some((t, "token"));
     }
-    discover(p).map(|t| (t, "git"))
+    let found = discover
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)(p);
+    found.map(|t| (t, "git"))
 }
 
 fn make_endpoint(
@@ -997,7 +1267,11 @@ fn make_endpoint(
 }
 
 /// 同步全部平台（含自建 Git 实例与跨账号共享仓库）。返回需要提示的错误。
-fn sync_all(state: &Arc<Mutex<State>>, discover: &Discover, make: &Arc<MakeApi>) -> Option<String> {
+fn sync_all(
+    state: &Arc<Mutex<State>>,
+    discover: &Arc<Mutex<Box<Discover>>>,
+    make: &Arc<MakeApi>,
+) -> Option<String> {
     let mut errors = Vec::new();
     // 记录本轮活跃的 (account_key -> (provider, base_url, token))，供共享仓库复用。
     let mut active_creds: BTreeMap<String, (Provider, Option<String>, String)> = BTreeMap::new();
@@ -1139,7 +1413,7 @@ fn sync_one(
             (login.clone(), REPO.to_owned(), Some(login))
         }
     };
-    let (me, previous) = {
+    let (me, previous, publish_self) = {
         let mut s = lock();
         s.me.addrs = lan_addresses();
         let mut mine_rec = s.me.clone();
@@ -1151,12 +1425,12 @@ fn sync_one(
             .filter(|a| a.login == owner && a.repo == repo_name)
             .cloned()
             .unwrap_or_default();
-        (mine_rec, prev)
+        (mine_rec, prev, s.publish_self)
     };
     let mine = format!("{}.json", me.fingerprint);
     let mut files = api.list(&owner, &repo_name, DEVICES_DIR)?;
 
-    // 本机记录：内容变化、远端缺失或被改动、或超过一天时写入。
+    // 本机记录：仅在允许发布模式，且内容变化、远端缺失或被改动、或超过一天时写入。
     let remote_own = files.iter().find(|f| f.name == mine).map(|f| f.sha.clone());
     let fresh = previous.own.as_ref().is_some_and(|(sha, rec)| {
         Some(sha) == remote_own.as_ref()
@@ -1164,7 +1438,7 @@ fn sync_one(
             && unix_now().saturating_sub(rec.updated) < 86_400
     });
     let mut own = previous.own.clone();
-    if !me.fingerprint.is_empty() && !fresh {
+    if publish_self && !me.fingerprint.is_empty() && !fresh {
         let record = DeviceRecord {
             updated: unix_now(),
             ..me.clone()
@@ -1330,7 +1604,7 @@ fn issue_hub_loop(state: Arc<Mutex<State>>, cv: Arc<Condvar>) {
 
 fn forget(
     state: &Arc<Mutex<State>>,
-    discover: &Discover,
+    discover: &Arc<Mutex<Box<Discover>>>,
     make: &MakeApi,
     p: Provider,
 ) -> Option<String> {
