@@ -1,29 +1,170 @@
-//! Linux FFI 与平台能力
+//! Linux FFI 与平台能力（X11 采集/多屏/XTest 注入/全局捕获与 X11/Wayland 剪贴板）。
 //!
-//! 平台 unsafe 集中在本 crate，需维护所有权、线程、回调和生命周期说明（README §3、§5.2）。
-//! 本 crate 尚未实现；非 linux 目标上编译为空库。
-#![cfg(target_os = "linux")]
+//! 平台 unsafe 集中于本 crate，按运行时动态加载 X11 库：
+//! - 有图形桌面的 Linux（`$DISPLAY` 且存在 `libX11.so.6`）自动启用多显示器、屏幕采集、键鼠注入与捕获；
+//! - 无图形 Linux（服务器 / musl 静态构建）零依赖优雅降级，不报错不崩溃；
+//! - 与系统调用无关的键码表、按钮与坐标换算在所有目标上编译并单元测试。
 
-/// 后端名称。
-pub const NAME: &str = "rf-sys-linux";
+pub mod convert;
+pub mod keymap;
 
-/// 平台层是否已实现。实现采集、注入、编解码等平台能力后改为 true。
-pub const IMPLEMENTED: bool = false;
+#[cfg(target_os = "linux")]
+mod clipboard;
+#[cfg(all(target_os = "linux", not(target_env = "musl")))]
+mod x11;
 
-pub const INFO: rf_platform_api::BackendInfo = rf_platform_api::BackendInfo::unimplemented(NAME);
+#[cfg(target_os = "linux")]
+pub use backend::*;
 
-#[derive(Debug, Default)]
-pub struct Backend;
+#[cfg(target_os = "linux")]
+mod backend {
+    use rf_platform_api::{
+        BackendCapabilities, BackendInfo, CaptureHandler, DisplayDesc, InputCapture, InputInjector,
+        Permission, PermissionState, PlatformError, ScreenStream,
+    };
 
-impl rf_platform_api::PlatformBackend for Backend {
-    fn info(&self) -> rf_platform_api::BackendInfo {
-        INFO
-    }
+    use crate::clipboard;
 
-    fn permission(
-        &self,
-        _permission: rf_platform_api::Permission,
-    ) -> rf_platform_api::PermissionState {
-        rf_platform_api::PermissionState::Unsupported
+    /// 后端名称。
+    pub const NAME: &str = "rf-sys-linux";
+
+    /// 平台层是否已完整实现（Wayland 采集/输入 Portal 与 VA-API 硬件编解码尚未接入，因此为 false）。
+    pub const IMPLEMENTED: bool = false;
+
+    /// 静态能力描述（实际可用性在运行时按 `$DISPLAY` 检测，无图形环境返回 `NONE`）。
+    pub const INFO: BackendInfo = BackendInfo {
+        name: NAME,
+        implemented: IMPLEMENTED,
+        capabilities: BackendCapabilities {
+            capture: cfg!(not(target_env = "musl")),
+            inject_keyboard: cfg!(not(target_env = "musl")),
+            inject_pointer: cfg!(not(target_env = "musl")),
+            global_input_capture: cfg!(not(target_env = "musl")),
+            ..BackendCapabilities::NONE
+        },
+    };
+
+    /// Linux 后端。
+    #[derive(Debug, Default)]
+    pub struct Backend;
+
+    impl rf_platform_api::PlatformBackend for Backend {
+        fn info(&self) -> BackendInfo {
+            #[cfg(not(target_env = "musl"))]
+            {
+                let (has_x11, has_xtest) = crate::x11::available();
+                BackendInfo {
+                    name: NAME,
+                    implemented: IMPLEMENTED,
+                    capabilities: BackendCapabilities {
+                        capture: has_x11,
+                        inject_keyboard: has_x11 && has_xtest,
+                        inject_pointer: has_x11 && has_xtest,
+                        global_input_capture: has_x11,
+                        ..BackendCapabilities::NONE
+                    },
+                }
+            }
+            #[cfg(target_env = "musl")]
+            {
+                BackendInfo::unimplemented(NAME)
+            }
+        }
+
+        fn permission(&self, permission: Permission) -> PermissionState {
+            let caps = self.info().capabilities;
+            match permission {
+                Permission::ScreenCapture if caps.capture => PermissionState::Granted,
+                Permission::Accessibility | Permission::InputMonitoring
+                    if caps.global_input_capture =>
+                {
+                    PermissionState::Granted
+                }
+                _ => PermissionState::Unsupported,
+            }
+        }
+
+        fn displays(&self) -> Vec<DisplayDesc> {
+            #[cfg(not(target_env = "musl"))]
+            {
+                crate::x11::displays()
+            }
+            #[cfg(target_env = "musl")]
+            {
+                Vec::new()
+            }
+        }
+
+        fn screen_stream(
+            &self,
+            display: u32,
+            max_width: u32,
+        ) -> Result<Box<dyn ScreenStream>, PlatformError> {
+            #[cfg(not(target_env = "musl"))]
+            {
+                Ok(Box::new(crate::x11::X11ScreenStream::start(
+                    display, max_width,
+                )?))
+            }
+            #[cfg(target_env = "musl")]
+            {
+                let _ = (display, max_width);
+                Err(PlatformError::Unsupported)
+            }
+        }
+
+        fn input_injector(&self) -> Result<Box<dyn InputInjector>, PlatformError> {
+            #[cfg(not(target_env = "musl"))]
+            {
+                Ok(Box::new(crate::x11::X11Injector::open()?))
+            }
+            #[cfg(target_env = "musl")]
+            {
+                Err(PlatformError::Unsupported)
+            }
+        }
+
+        fn capture_input(
+            &self,
+            handler: CaptureHandler,
+        ) -> Result<Box<dyn InputCapture>, PlatformError> {
+            #[cfg(not(target_env = "musl"))]
+            {
+                Ok(Box::new(crate::x11::X11InputCapture::start(handler)?))
+            }
+            #[cfg(target_env = "musl")]
+            {
+                let _ = handler;
+                Err(PlatformError::Unsupported)
+            }
+        }
+
+        fn warp_pointer(&self, x: f64, y: f64) -> Result<(), PlatformError> {
+            #[cfg(not(target_env = "musl"))]
+            {
+                crate::x11::warp(x, y)
+            }
+            #[cfg(target_env = "musl")]
+            {
+                let _ = (x, y);
+                Err(PlatformError::Unsupported)
+            }
+        }
+
+        fn freeze_pointer(&self, _frozen: bool) -> Result<(), PlatformError> {
+            Ok(())
+        }
+
+        fn clipboard_change_count(&self) -> Option<u64> {
+            clipboard::change_count()
+        }
+
+        fn clipboard_text(&self) -> Option<String> {
+            clipboard::text()
+        }
+
+        fn set_clipboard_text(&self, text: &str) -> Result<(), PlatformError> {
+            clipboard::set_text(text)
+        }
     }
 }

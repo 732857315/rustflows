@@ -1,29 +1,67 @@
-//! iOS FFI 与平台能力（ReplayKit、VideoToolbox、UIKit 输入）
+//! iOS / iPadOS FFI 与平台能力（VideoToolbox H.264 硬解、UIPasteboard 剪贴板）。
 //!
-//! 平台 unsafe 集中在本 crate，需维护所有权、线程、回调和生命周期说明（README §3、§5.2）。
-//! 本 crate 尚未实现；非 ios 目标上编译为空库。
-#![cfg(target_os = "ios")]
+//! 平台 unsafe 集中在本 crate；iOS 系统策略不允许第三方 App 注入全局键鼠，
+//! 因此 iOS 作为控制端使用（查看并操作远端桌面、同步剪贴板与 SSH）。
 
-/// 后端名称。
-pub const NAME: &str = "rf-sys-ios";
+pub mod video;
 
-/// 平台层是否已实现。实现采集、注入、编解码等平台能力后改为 true。
-pub const IMPLEMENTED: bool = false;
+#[cfg(target_os = "ios")]
+mod clipboard;
 
-pub const INFO: rf_platform_api::BackendInfo = rf_platform_api::BackendInfo::unimplemented(NAME);
+#[cfg(target_os = "ios")]
+pub use backend::*;
 
-#[derive(Debug, Default)]
-pub struct Backend;
+#[cfg(target_os = "ios")]
+mod backend {
+    use rf_platform_api::{
+        BackendCapabilities, BackendInfo, Permission, PermissionState, PlatformError, VideoDecoder,
+    };
 
-impl rf_platform_api::PlatformBackend for Backend {
-    fn info(&self) -> rf_platform_api::BackendInfo {
-        INFO
-    }
+    use crate::{clipboard, video};
 
-    fn permission(
-        &self,
-        _permission: rf_platform_api::Permission,
-    ) -> rf_platform_api::PermissionState {
-        rf_platform_api::PermissionState::Unsupported
+    /// 后端名称。
+    pub const NAME: &str = "rf-sys-ios";
+
+    /// ReplayKit 录屏扩展尚未接入，因此完整实现标记保持 false。
+    pub const IMPLEMENTED: bool = false;
+
+    /// 后端信息与已实现的能力。
+    pub const INFO: BackendInfo = BackendInfo {
+        name: NAME,
+        implemented: IMPLEMENTED,
+        capabilities: BackendCapabilities {
+            hardware_decode: true,
+            ..BackendCapabilities::NONE
+        },
+    };
+
+    /// iOS 后端。
+    #[derive(Debug, Default)]
+    pub struct Backend;
+
+    impl rf_platform_api::PlatformBackend for Backend {
+        fn info(&self) -> BackendInfo {
+            INFO
+        }
+
+        fn permission(&self, _permission: Permission) -> PermissionState {
+            PermissionState::Unsupported
+        }
+
+        fn h264_decoder(&self) -> Result<Box<dyn VideoDecoder>, PlatformError> {
+            Ok(Box::new(video::VtDecoder::new()))
+        }
+
+        fn clipboard_change_count(&self) -> Option<u64> {
+            clipboard::change_count()
+        }
+
+        fn clipboard_text(&self) -> Option<String> {
+            clipboard::text()
+        }
+
+        fn set_clipboard_text(&self, text: &str) -> Result<(), PlatformError> {
+            clipboard::set_text(text)
+        }
     }
 }

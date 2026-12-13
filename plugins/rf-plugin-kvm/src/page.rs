@@ -80,7 +80,9 @@ impl KvmPlugin {
                 FormFactor::Phone | FormFactor::Tablet => {
                     "手机和平板系统不允许应用捕获或注入全局键鼠。你可以在这里查看和管理自己的设备。"
                 }
-                FormFactor::Computer => "这个系统的键鼠捕获与注入尚未实现，目前支持 macOS 和 Windows。",
+                FormFactor::Computer => {
+                    "当前图形会话不支持全局键鼠捕获或注入（Linux 需在 X11 会话并安装 libXtst）。"
+                }
             };
             return view.notice(Tone::Neutral, "这台设备不能共享键鼠", detail, None, vec![]);
         }
