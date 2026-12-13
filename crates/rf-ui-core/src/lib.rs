@@ -145,7 +145,7 @@ pub struct RemoteOverlay {
 }
 
 /// 视频画面上的输入。坐标归一化到画面 0..=1。
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum VideoInput {
     /// 指针移动到画面中的位置。
     PointerMove {
@@ -175,6 +175,8 @@ pub enum VideoInput {
         /// true 为按下。
         pressed: bool,
     },
+    /// 移动/头显软键盘或系统输入法提交的文字（ASCII 自动按 HID 键序输入，中文/Unicode 经剪贴板安全粘贴）。
+    Text(String),
     /// 画面失去键盘焦点：应释放所有按住的键和按钮。
     FocusLost,
 }

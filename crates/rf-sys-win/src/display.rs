@@ -83,18 +83,24 @@ fn enumerate() -> Layout {
     Layout::new(monitors)
 }
 
-/// 当前显示器布局。注入每个事件都要用到，结果缓存一秒，显示器变化后最多延迟一秒生效。
+/// 当前显示器布局。注入与捕获每个事件都要用到，结果缓存两秒且刷新时不持有缓存锁，
+/// 避免后台轮询 `EnumDisplayMonitors` 阻塞全局低级键鼠钩子线程。
 pub(crate) fn layout() -> Layout {
     static CACHE: Mutex<Option<(Instant, Layout)>> = Mutex::new(None);
+    {
+        let cache = CACHE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((at, l)) = cache.as_ref()
+            && at.elapsed() < Duration::from_secs(2)
+        {
+            return l.clone();
+        }
+    }
+    let l = enumerate();
     let mut cache = CACHE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some((at, l)) = cache.as_ref()
-        && at.elapsed() < Duration::from_secs(1)
-    {
-        return l.clone();
-    }
-    let l = enumerate();
     *cache = Some((Instant::now(), l.clone()));
     l
 }

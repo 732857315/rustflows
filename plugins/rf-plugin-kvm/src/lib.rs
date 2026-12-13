@@ -269,6 +269,8 @@ struct KvmPlugin {
     core: Option<Arc<Mutex<ControllerCore>>>,
     /// 控制端剪贴板同步器（放在 `core` 锁之外，避免系统剪贴板阻塞全局键盘钩子）。
     clipboard: Option<rf_session::ClipboardSync>,
+    /// 控制端无缝切屏画面解码器（独占于界面线程，完全在 `core` 锁之外，绝不阻塞全局键鼠钩子）。
+    video_decoder: controller::KvmVideoDecoder,
     capture: Option<Box<dyn InputCapture>>,
     /// 本机收到的文件（最新的在后）。
     received: Vec<PathBuf>,
@@ -283,6 +285,11 @@ struct KvmPlugin {
     prober: probe::Prober,
     /// 上次更新探测目标的时间（毫秒）。
     probe_updated: Option<u64>,
+    /// 上次同步中继偏好与缓存 KVM 界面的时间（毫秒），避免每次网络唤醒都读磁盘。
+    relay_synced_ms: Option<u64>,
+    pub(crate) cached_dwell_ms: u32,
+    pub(crate) cached_pointer_scale: u16,
+    pub(crate) cached_remote_screen: bool,
     /// 设置页中输入的令牌（只在内存中，登录后清空）。
     token: String,
     /// 设置页中输入的备份账号备注（如 `"备用GitHub"` / `"公司Gitea"`）。
@@ -406,6 +413,10 @@ pub fn plugin_with_bus(
         auto_share: !share_off,
         prober: probe::Prober::default(),
         probe_updated: None,
+        relay_synced_ms: None,
+        cached_dwell_ms: prefs.kvm_edge_dwell_ms,
+        cached_pointer_scale: prefs.kvm_pointer_scale,
+        cached_remote_screen: prefs.kvm_remote_screen,
         token: String::new(),
         backup_label: String::new(),
         custom_git_url: String::new(),
@@ -441,6 +452,7 @@ pub fn plugin_with_bus(
         mismatch: None,
         core: None,
         clipboard: None,
+        video_decoder: controller::KvmVideoDecoder::new(),
         capture: None,
         received: Vec::new(),
         ctl_message: None,
@@ -684,6 +696,9 @@ impl KvmPlugin {
 
     fn sync_relay(&mut self, id: &Arc<Identity>) {
         let prefs = Prefs::load(&prefs_path(&self.data_dir));
+        self.cached_dwell_ms = prefs.kvm_edge_dwell_ms;
+        self.cached_pointer_scale = prefs.kvm_pointer_scale;
+        self.cached_remote_screen = prefs.kvm_remote_screen;
         let relay = prefs.relay_addr();
         let token = prefs.relay_secret();
         if let Some(p) = &self.personal {
@@ -1107,6 +1122,7 @@ impl KvmPlugin {
         self.pending_locked_restore = false;
         self.remote_settings_open = false;
         self.clipboard = None;
+        self.video_decoder.release_memory();
         self.capture = None;
         if let Some(core) = self.core.take()
             && let Ok(mut c) = core.lock()
@@ -1132,15 +1148,19 @@ impl KvmPlugin {
                     let saved = load_layout(&layout_path(&self.data_dir, peer_fp));
                     match (local.is_empty(), self.identity.clone()) {
                         (false, Some(id)) => {
-                            match ControllerCore::new(
+                            match ControllerCore::with_h264_decoder(
                                 Arc::new(link),
                                 local,
                                 id.fingerprint(),
                                 saved,
+                                self.video_decoder.has_h264(),
                             ) {
                                 Some(mut core) => {
                                     let prefs =
                                         rf_session::Prefs::load(&rf_session::prefs_path(&self.data_dir));
+                                    self.cached_dwell_ms = prefs.kvm_edge_dwell_ms;
+                                    self.cached_pointer_scale = prefs.kvm_pointer_scale;
+                                    self.cached_remote_screen = prefs.kvm_remote_screen;
                                     core.swap_keys = prefs.swap_shortcut_keys;
                                     core.set_dwell_ms(u64::from(prefs.kvm_edge_dwell_ms));
                                     core.set_pointer_scale_pct(prefs.kvm_pointer_scale);
@@ -1149,6 +1169,7 @@ impl KvmPlugin {
                                     if std::mem::take(&mut self.pending_locked_restore) {
                                         core.set_locked(true, &platform());
                                     }
+                                    self.video_decoder.release_memory();
                                     self.core = Some(Arc::new(Mutex::new(core)));
                                     self.clipboard = None;
                                     if reconnected.is_some() {
@@ -1195,18 +1216,33 @@ impl KvmPlugin {
             return;
         };
         let p = platform();
-        // 先在锁外轮询显示器列表，避免 Win32 EnumDisplayMonitors / CoreGraphics 占用全局键盘钩子共享锁。
+        // 先在锁外轮询显示器列表与网络收包，把重耗时的视频解码彻底移出 `core.lock()`，
+        // 确保 Windows/macOS 全局键鼠钩子拿锁耗时恒在微秒级。
         let polled_local = if now_ms.saturating_sub(self.displays_polled) >= DISPLAY_POLL_MS {
             self.displays_polled = now_ms;
             Some(local_screens(&p))
         } else {
             None
         };
-        let (active, locked, closed, peer, remote_addr, path_kind, clip_work) = {
+        let Some(link) = core.lock().ok().map(|c| c.link_arc()) else {
+            return;
+        };
+        let mut control_events = Vec::new();
+        let mut video_frames = Vec::new();
+        while let Some(event) = link.try_recv() {
+            match event {
+                rf_link::LinkEvent::Frame {
+                    kind: rf_link::ChannelKind::Video,
+                    payload,
+                } => video_frames.push(payload),
+                other => control_events.push(other),
+            }
+        }
+        let (active, locked, closed, peer, remote_addr, path_kind, clip_work, video_dir) = {
             let Ok(mut c) = core.lock() else {
                 return;
             };
-            while let Some(event) = c.link().try_recv() {
+            for event in control_events {
                 c.on_link(event, &p);
             }
             c.tick();
@@ -1217,6 +1253,7 @@ impl KvmPlugin {
                 self.bus.toast(msg);
             }
             let clip_work = c.take_clipboard_work();
+            let video_dir = c.take_video_directive();
             (
                 c.active,
                 c.is_locked(),
@@ -1225,11 +1262,22 @@ impl KvmPlugin {
                 c.link().remote_addr(),
                 c.link().path_kind(),
                 clip_work,
+                video_dir,
             )
         };
-        // 锁外执行双向剪贴板同步，确保全局键盘钩子拿锁耗时恒在微秒级。
-        if let Some((link, granted, incoming)) = clip_work {
-            controller::sync_clipboard(&mut self.clipboard, &link, granted, incoming, &p);
+        // 锁外执行双向剪贴板同步与无缝切屏视频解码，彻底杜绝阻塞全局键鼠钩子。
+        if let Some((clip_link, granted, incoming)) = clip_work {
+            controller::sync_clipboard(&mut self.clipboard, &clip_link, granted, incoming, &p);
+        }
+        if video_dir.release_memory {
+            self.video_decoder.release_memory();
+        } else {
+            self.video_decoder.sync_reset(video_dir.reset_gen);
+            if video_dir.want_video {
+                for payload in video_frames {
+                    self.video_decoder.on_video_frame(&payload, &link);
+                }
+            }
         }
         // 对方同意后记住这个地址上的设备，以后连接自动核对。
         if active
@@ -1241,6 +1289,7 @@ impl KvmPlugin {
         if let Some(reason) = closed {
             self.capture = None;
             self.clipboard = None;
+            self.video_decoder.release_memory();
             self.core = None;
             self.ctl_message = None;
             if active
@@ -1297,6 +1346,7 @@ impl KvmPlugin {
             _ => 0,
         };
         if prefs.save(&path).is_ok() {
+            self.cached_dwell_ms = prefs.kvm_edge_dwell_ms;
             if let Some(core) = &self.core
                 && let Ok(mut c) = core.lock()
             {
@@ -1322,6 +1372,7 @@ impl KvmPlugin {
             _ => 60,
         };
         if prefs.save(&path).is_ok() {
+            self.cached_pointer_scale = prefs.kvm_pointer_scale;
             if let Some(core) = &self.core
                 && let Ok(mut c) = core.lock()
             {
@@ -1643,12 +1694,16 @@ impl KvmPlugin {
         let mut prefs = Prefs::load(&path);
         prefs.kvm_remote_screen = !prefs.kvm_remote_screen;
         if prefs.save(&path).is_ok() {
+            self.cached_remote_screen = prefs.kvm_remote_screen;
             let mut peer_supports = true;
             if let Some(core) = &self.core
                 && let Ok(mut c) = core.lock()
             {
                 c.set_remote_screen_mode(prefs.kvm_remote_screen);
                 peer_supports = c.supports_remote_screen();
+            }
+            if !prefs.kvm_remote_screen {
+                self.video_decoder.release_memory();
             }
             if prefs.kvm_remote_screen {
                 if peer_supports {
@@ -2050,7 +2105,12 @@ impl Plugin for KvmPlugin {
             self.restore_checked = true;
             self.load_update_restore_state();
         }
-        if let Some(id) = self.identity.clone() {
+        if self
+            .relay_synced_ms
+            .is_none_or(|t| now_ms.saturating_sub(t) >= DISPLAY_POLL_MS)
+            && let Some(id) = self.identity.clone()
+        {
+            self.relay_synced_ms = Some(now_ms);
             self.sync_relay(&id);
         }
         if let Some(p) = &self.personal {
@@ -2102,12 +2162,16 @@ impl Plugin for KvmPlugin {
     }
 
     fn remote_overlay(&mut self) -> Option<rf_plugin::RemoteOverlay> {
-        let core = self.core.as_ref()?;
-        let c = core.lock().ok()?;
-        let peer = c.link().peer_fingerprint();
-        let ip = c.link().remote_addr().ip().to_string();
+        let meta = self
+            .core
+            .as_ref()
+            .and_then(|core| core.lock().ok().and_then(|c| c.remote_overlay_meta()))?;
+        let (peer, ip, edge_hint) = meta;
         let name = self.peer_label(peer, ip);
-        c.remote_overlay(&name)
+        Some(
+            self.video_decoder
+                .overlay(ControllerCore::format_overlay_banner(&name, edge_hint)),
+        )
     }
 
     fn arrange_drag(&mut self, _page: PageId, group: u32, dx: f64, dy: f64) {
@@ -2914,6 +2978,10 @@ mod tests {
             auto_share: false,
             prober: probe::Prober::default(),
             probe_updated: None,
+            relay_synced_ms: None,
+            cached_dwell_ms: 0,
+            cached_pointer_scale: 100,
+            cached_remote_screen: false,
             token: String::new(),
             backup_label: String::new(),
             custom_git_url: String::new(),
@@ -2949,6 +3017,7 @@ mod tests {
             mismatch: None,
             core: None,
             clipboard: None,
+            video_decoder: controller::KvmVideoDecoder::new(),
             capture: None,
             received: Vec::new(),
             ctl_message: None,
@@ -3048,9 +3117,10 @@ mod tests {
         }
         assert!(core.active);
         assert!(core.supports_remote_screen(), "被控端应授予按需画面能力");
+        let mut decoder = controller::KvmVideoDecoder::new();
         // 把对方屏幕排列在本机上方，此时光标仍在本机，不应弹出叠加层。
         assert!(core.snap_side(crate::layout::SnapSide::Top).is_some());
-        assert!(core.remote_overlay("StudioMac").is_none());
+        assert!(core.remote_overlay_meta().is_none());
 
         // 鼠标穿过本机顶部边缘（y = 0 继续上推 dy = -12）进入上方远端电脑底部。
         let verdict = core.on_input(
@@ -3064,26 +3134,42 @@ mod tests {
         );
         assert_eq!(verdict, CaptureVerdict::Swallow);
         assert!(core.remote_active());
-        let ov = core
-            .remote_overlay("StudioMac")
+        let (_, _, edge_hint) = core
+            .remote_overlay_meta()
             .expect("越边进入上方电脑时应立即弹出无缝切屏叠加层");
-        assert!(ov.banner.contains("移回下边缘"), "banner={}", ov.banner);
+        let banner = ControllerCore::format_overlay_banner("StudioMac", edge_hint);
+        assert!(banner.contains("移回下边缘"), "banner={banner}");
 
-        // 等待远端按需推流送达首帧真实画面（64x64）。
+        // 等待远端按需推流送达首帧真实画面（64x64），由锁外 `KvmVideoDecoder` 独立解码。
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut got_frame = false;
         while Instant::now() < deadline {
             agent.tick(&mock);
-            while let Some(ev) = core.link().try_recv() {
-                core.on_link(ev, &mock);
+            let link = core.link_arc();
+            let mut video_frames = Vec::new();
+            while let Some(ev) = link.try_recv() {
+                match ev {
+                    rf_link::LinkEvent::Frame {
+                        kind: rf_link::ChannelKind::Video,
+                        payload,
+                    } => video_frames.push(payload),
+                    other => core.on_link(other, &mock),
+                }
             }
             core.tick();
-            if let Some(ov) = core.remote_overlay("StudioMac")
-                && ov.width == 64
-                && ov.height == 64
-            {
-                got_frame = true;
-                break;
+            let dir = core.take_video_directive();
+            decoder.sync_reset(dir.reset_gen);
+            if dir.want_video {
+                for payload in video_frames {
+                    decoder.on_video_frame(&payload, &link);
+                }
+            }
+            if let Some((_, _, hint)) = core.remote_overlay_meta() {
+                let ov = decoder.overlay(ControllerCore::format_overlay_banner("StudioMac", hint));
+                if ov.width == 64 && ov.height == 64 {
+                    got_frame = true;
+                    break;
+                }
             }
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -3092,7 +3178,7 @@ mod tests {
         // 鼠标穿回下边缘回到本机：叠加层瞬间消失。
         core.return_local(&mock);
         assert!(!core.remote_active());
-        assert!(core.remote_overlay("StudioMac").is_none());
+        assert!(core.remote_overlay_meta().is_none());
 
         core.disconnect(&mock);
         agent.stop();

@@ -85,6 +85,16 @@ static JAVA_VM: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 static ACTIVITY: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 static CLIPBOARD_CACHE: Mutex<Option<String>> = Mutex::new(None);
 static CLIPBOARD_GEN: AtomicU64 = AtomicU64::new(0);
+static LAST_CLIP_POLL_MS: AtomicU64 = AtomicU64::new(0);
+
+fn mono_ms() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_millis()
+        .min(u128::from(u64::MAX)) as u64
+}
 
 /// 由 `android_main` 在应用启动时注册 `JavaVM *` 与 NativeActivity `jobject`。
 pub fn init_android_app(vm: *mut c_void, activity: *mut c_void) {
@@ -576,7 +586,13 @@ pub(crate) fn clipboard_change_count() -> Option<u64> {
     if JAVA_VM.load(Ordering::SeqCst).is_null() {
         return None;
     }
-    let _ = clipboard_text();
+    // 节流 JNI 轮询（800ms），避免远程桌面高频刷新时反复穿透 JVM 读取系统剪贴板。
+    let now = mono_ms();
+    let prev = LAST_CLIP_POLL_MS.load(Ordering::Relaxed);
+    if prev == 0 || now.saturating_sub(prev) >= 800 {
+        LAST_CLIP_POLL_MS.store(now, Ordering::Relaxed);
+        let _ = clipboard_text();
+    }
     Some(CLIPBOARD_GEN.load(Ordering::Relaxed))
 }
 
@@ -617,8 +633,22 @@ pub(crate) fn set_soft_keyboard(visible: bool) {
         return;
     };
     if visible {
-        if let Some(m) = env.method_id(imm_cls, c"showSoftInput", c"(Landroid/view/View;I)Z") {
-            let _ = env.call_int(imm, m, &[JValue::obj(view), JValue::int(0)]);
+        // NativeActivity 的 DecorView 默认未聚焦，先请求焦点再以 SHOW_FORCED(2) 唤起软键盘，
+        // 失败时回退 toggleSoftInput(SHOW_FORCED=2, 0)，确保 Android 与 Quest 3 均能可靠弹出。
+        if let Some(v_cls) = env.object_class(view) {
+            if let Some(req) = env.method_id(v_cls, c"requestFocus", c"()Z") {
+                let _ = env.call_int(view, req, &[]);
+            }
+            env.delete_local(v_cls);
+        }
+        let shown = env
+            .method_id(imm_cls, c"showSoftInput", c"(Landroid/view/View;I)Z")
+            .and_then(|m| env.call_int(imm, m, &[JValue::obj(view), JValue::int(2)]))
+            .is_some_and(|ok| ok != 0);
+        if !shown
+            && let Some(toggle) = env.method_id(imm_cls, c"toggleSoftInput", c"(II)V")
+        {
+            let _ = env.call_void(imm, toggle, &[JValue::int(2), JValue::int(0)]);
         }
     } else if let Some(v_cls) = env.object_class(view) {
         let tok_mid = env.method_id(v_cls, c"getWindowToken", c"()Landroid/os/IBinder;");

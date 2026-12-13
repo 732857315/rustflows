@@ -23,7 +23,9 @@ pub mod video;
 pub mod wire;
 
 pub use agent::{Agent, AgentConn, AgentOptions, ViewStarter, ViewStream};
-pub use clipboard::{ClipboardSync, MAX_CLIPBOARD_BYTES, is_clipboard_message};
+pub use clipboard::{
+    ClipboardSync, MAX_CLIPBOARD_BYTES, encode_clipboard_text, is_clipboard_message,
+};
 pub use connect::{
     Connecting, GitConnector, RelayTarget, connect_in_background, connect_smart,
     connect_with_relay, format_host_port, normalize_addr,

@@ -631,6 +631,114 @@ impl Viewer {
         }
     }
 
+    /// 触控 / XR 切换远端窗口（macOS 发送 ⌘+Tab，Windows/Linux 发送 Alt+Tab）。
+    pub(crate) fn send_app_switch(&mut self) {
+        if !self.active || self.read_only || !self.granted.contains(Capability::Input) {
+            return;
+        }
+        let mod_usage = if self.keys_for_peer.peer == Some(rf_platform::Os::MacOs) {
+            0xE3 // Left GUI (⌘)
+        } else {
+            0xE2 // Left Alt
+        };
+        if let (Ok(m), Ok(tab)) = (HidUsage::new(mod_usage), HidUsage::new(0x2B)) {
+            self.send_raw(InputEvent::Key {
+                usage: m,
+                pressed: true,
+            });
+            self.send_raw(InputEvent::Key {
+                usage: tab,
+                pressed: true,
+            });
+            self.send_raw(InputEvent::Key {
+                usage: tab,
+                pressed: false,
+            });
+            self.send_raw(InputEvent::Key {
+                usage: m,
+                pressed: false,
+            });
+        }
+    }
+
+    /// 移动端 / XR 软键盘或中文输入法提交的文字发送到远端：
+    /// - 纯 ASCII 字符与换行/退格/Tab 按 US-QWERTY HID 键序逐键精准输入（兼容登录页、终端与密码框）；
+    /// - 含中文或其他 Unicode 字符时，通过剪贴板通道同步到远端并自动触发远端粘贴（⌘+V / Ctrl+V）。
+    pub(crate) fn send_text(&mut self, text: &str) {
+        if text.is_empty()
+            || !self.active
+            || self.read_only
+            || !self.granted.contains(Capability::Input)
+        {
+            return;
+        }
+        self.flush_pending_pointer();
+        if text.chars().all(|c| ascii_char_to_hid(c).is_some()) {
+            for ch in text.chars() {
+                if let Some((usage, shift)) = ascii_char_to_hid(ch)
+                    && let Ok(k) = HidUsage::new(usage)
+                {
+                    if shift {
+                        self.send_raw(InputEvent::Key {
+                            usage: HidUsage::LEFT_SHIFT,
+                            pressed: true,
+                        });
+                    }
+                    self.send_raw(InputEvent::Key {
+                        usage: k,
+                        pressed: true,
+                    });
+                    self.send_raw(InputEvent::Key {
+                        usage: k,
+                        pressed: false,
+                    });
+                    if shift {
+                        self.send_raw(InputEvent::Key {
+                            usage: HidUsage::LEFT_SHIFT,
+                            pressed: false,
+                        });
+                    }
+                }
+            }
+            return;
+        }
+        // 含中文/表情等非 ASCII 文字：优先推送远端剪贴板再触发粘贴。
+        if self.granted.contains(Capability::ClipboardIn)
+            && let Some(payload) = rf_session::encode_clipboard_text(text)
+        {
+            let _ = self.link.send(ChannelKind::Data, payload);
+            self.send_peer_primary_shortcut(0x19); // V
+        } else {
+            // 若远端关闭了剪贴板权限，仍尽量逐字发送其中的 ASCII 部分。
+            for ch in text.chars() {
+                if let Some((usage, shift)) = ascii_char_to_hid(ch)
+                    && let Ok(k) = HidUsage::new(usage)
+                {
+                    if shift {
+                        self.send_raw(InputEvent::Key {
+                            usage: HidUsage::LEFT_SHIFT,
+                            pressed: true,
+                        });
+                    }
+                    self.send_raw(InputEvent::Key {
+                        usage: k,
+                        pressed: true,
+                    });
+                    self.send_raw(InputEvent::Key {
+                        usage: k,
+                        pressed: false,
+                    });
+                    if shift {
+                        self.send_raw(InputEvent::Key {
+                            usage: HidUsage::LEFT_SHIFT,
+                            pressed: false,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
     /// 把当前远端画面保存为 PNG 截图到指定目录。
     pub(crate) fn save_screenshot(&self, dir: &Path) -> Result<PathBuf, String> {
         let (w, h, bgra) = {
@@ -785,6 +893,9 @@ impl Viewer {
                     self.send(InputEvent::Key { usage: u, pressed });
                 }
             }
+            VideoInput::Text(text) => {
+                self.send_text(&text);
+            }
             VideoInput::FocusLost => {
                 self.pending_pointer = None;
                 self.release_all();
@@ -824,5 +935,68 @@ impl Viewer {
         self.link.close();
         self.active = false;
         self.closed.get_or_insert_with(|| "已断开".to_owned());
+    }
+}
+
+/// 将常见 ASCII 字符（含大写与符号、回车/退格/Tab）映射为 `(USB HID usage, 是否需要 Shift)`。
+pub(crate) fn ascii_char_to_hid(ch: char) -> Option<(u16, bool)> {
+    let pair = match ch {
+        'a'..='z' => (0x04 + (ch as u16 - b'a' as u16), false),
+        'A'..='Z' => (0x04 + (ch as u16 - b'A' as u16), true),
+        '1'..='9' => (0x1E + (ch as u16 - b'1' as u16), false),
+        '0' => (0x27, false),
+        '\n' | '\r' => (0x28, false),
+        '\x08' => (0x2A, false),
+        '\t' => (0x2B, false),
+        ' ' => (0x2C, false),
+        '-' => (0x2D, false),
+        '_' => (0x2D, true),
+        '=' => (0x2E, false),
+        '+' => (0x2E, true),
+        '[' => (0x2F, false),
+        '{' => (0x2F, true),
+        ']' => (0x30, false),
+        '}' => (0x30, true),
+        '\\' => (0x31, false),
+        '|' => (0x31, true),
+        ';' => (0x33, false),
+        ':' => (0x33, true),
+        '\'' => (0x34, false),
+        '"' => (0x34, true),
+        '`' => (0x35, false),
+        '~' => (0x35, true),
+        ',' => (0x36, false),
+        '<' => (0x36, true),
+        '.' => (0x37, false),
+        '>' => (0x37, true),
+        '/' => (0x38, false),
+        '?' => (0x38, true),
+        '!' => (0x1E, true),
+        '@' => (0x1F, true),
+        '#' => (0x20, true),
+        '$' => (0x21, true),
+        '%' => (0x22, true),
+        '^' => (0x23, true),
+        '&' => (0x24, true),
+        '*' => (0x25, true),
+        '(' => (0x26, true),
+        ')' => (0x27, true),
+        _ => return None,
+    };
+    Some(pair)
+}
+
+#[cfg(test)]
+mod text_tests {
+    use super::ascii_char_to_hid;
+
+    #[test]
+    fn ascii_text_maps_to_hid_with_shift() {
+        assert_eq!(ascii_char_to_hid('a'), Some((0x04, false)));
+        assert_eq!(ascii_char_to_hid('A'), Some((0x04, true)));
+        assert_eq!(ascii_char_to_hid('!'), Some((0x1E, true)));
+        assert_eq!(ascii_char_to_hid('\n'), Some((0x28, false)));
+        assert_eq!(ascii_char_to_hid('\t'), Some((0x2B, false)));
+        assert_eq!(ascii_char_to_hid('中'), None);
     }
 }

@@ -8,6 +8,7 @@
 //! - Android 进入后台时释放窗口与 GPU 资源，回到前台时重建。
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use rf_ui_core::{
@@ -75,11 +76,17 @@ struct OverlayGfx {
 
 impl OverlayGfx {
     fn new(event_loop: &ActiveEventLoop, main: &Gfx) -> Result<Self, UiError> {
-        let attributes = Window::default_attributes()
+        #[allow(unused_mut)]
+        let mut attributes = Window::default_attributes()
             .with_title("RustFlows 远程无缝切屏")
             .with_decorations(false)
             .with_window_level(WindowLevel::AlwaysOnTop)
             .with_visible(false);
+        #[cfg(target_os = "windows")]
+        {
+            use winit::platform::windows::WindowAttributesExtWindows;
+            attributes = attributes.with_skip_taskbar(true);
+        }
         let window = Arc::new(event_loop.create_window(attributes)?);
         let surface = main.instance.create_surface(window.clone())?;
         let size = window.inner_size();
@@ -292,12 +299,13 @@ pub(crate) struct App {
     clock_start: Instant,
     /// 额外放大倍数（头显等需要更大的点击目标）。
     pub(crate) zoom: f32,
+    wake_pending: Arc<AtomicBool>,
     next_tick: Instant,
     pub(crate) error: Option<UiError>,
 }
 
 impl App {
-    pub(crate) fn new(host: Box<dyn UiHost>) -> Self {
+    pub(crate) fn new(host: Box<dyn UiHost>, wake_pending: Arc<AtomicBool>) -> Self {
         let state = AppState::new(host.as_ref());
         let now = Instant::now();
         Self {
@@ -340,6 +348,7 @@ impl App {
             retry_at: None,
             clock_start: now,
             zoom: 1.0,
+            wake_pending,
             next_tick: now + TICK_INTERVAL,
             error: None,
         }
@@ -400,9 +409,6 @@ impl App {
                         og.window.set_window_level(WindowLevel::AlwaysOnTop);
                         og.window.set_fullscreen(Some(Fullscreen::Borderless(monitor)));
                         og.window.set_visible(true);
-                        // Windows 上将无边框叠加窗置于前台可同步解除后台高权限窗口对 WH_KEYBOARD_LL 的 UIPI 屏蔽。
-                        #[cfg(target_os = "windows")]
-                        og.window.focus_window();
                         og.visible = true;
                         og.window.request_redraw();
                     } else if changed {
@@ -413,11 +419,13 @@ impl App {
             }
             None => {
                 self.overlay = None;
+                let mut just_hidden = false;
                 if let Some(og) = &mut self.overlay_gfx {
                     if og.visible {
                         og.window.set_fullscreen(None);
                         og.window.set_visible(false);
                         og.visible = false;
+                        just_hidden = true;
                         self.overlay_hidden_since = Some(Instant::now());
                     } else if self
                         .overlay_hidden_since
@@ -426,6 +434,9 @@ impl App {
                         og.renderer.clear_images();
                         self.overlay_hidden_since = None;
                     }
+                }
+                if just_hidden {
+                    self.request_redraw();
                 }
             }
         }
@@ -437,8 +448,15 @@ impl App {
         else {
             return;
         };
-        if !og.visible || og.config.width == 0 || og.config.height == 0 {
+        if !og.visible {
             return;
+        }
+        let cur = og.window.inner_size();
+        if cur.width == 0 || cur.height == 0 {
+            return;
+        }
+        if (og.config.width, og.config.height) != (cur.width, cur.height) {
+            og.resize(&main.device, cur);
         }
         let scale = og.window.scale_factor() as f32 * self.zoom;
         let scene = scene::build_overlay(
@@ -670,11 +688,12 @@ impl App {
         }
     }
 
-    /// 驱动插件；仅在窗口可见且当前页面内容变化时重绘，避免后台/空闲时重复构造整页 View。
+    /// 驱动插件；仅在窗口可见且未被全屏无缝切屏覆盖、且当前页面内容变化时重绘。
     fn tick_host(&mut self) {
         let elapsed = self.clock_start.elapsed().as_millis().min(u64::MAX as u128) as u64;
         self.host.tick(elapsed);
-        let visible = self.gfx.as_ref().is_some_and(|g| !g.minimized);
+        let overlay_covering = self.overlay_gfx.as_ref().is_some_and(|og| og.visible);
+        let visible = !overlay_covering && self.gfx.as_ref().is_some_and(|g| !g.minimized);
         if visible
             && let Some(page) = self.state.current().map(|p| p.id)
         {
@@ -750,6 +769,10 @@ impl App {
             Some(Focus::Terminal(page)) => {
                 self.host.key_input(page, KeyInput::Text(text.to_owned()));
             }
+            Some(Focus::Video(page)) if !text.is_empty() => {
+                self.host
+                    .video_input(page, VideoInput::Text(text.to_owned()));
+            }
             Some(Focus::Video(_)) | None => {}
         }
     }
@@ -783,7 +806,8 @@ impl App {
                 return;
             }
         }
-        // 视频画面获得焦点时按物理键发送按下与松开（支持长按连发，包括退格与方向键）。
+        // 视频画面获得焦点时优先按物理键发送按下与松开（支持长按连发，包括退格与方向键）；
+        // Android / Quest 3 / iOS 软键盘可能只上报 Unidentified 物理键 + 命名键/文字，此时自动回退转发。
         if let Some(Focus::Video(page)) = self.focus {
             if let PhysicalKey::Code(code) = event.physical_key
                 && let Some(usage) = crate::hid::hid_usage(code)
@@ -791,6 +815,31 @@ impl App {
                 let pressed = event.state == ElementState::Pressed;
                 self.host
                     .video_input(page, VideoInput::Key { usage, pressed });
+                return;
+            }
+            if event.state == ElementState::Pressed {
+                if let WinitKey::Named(named) = event.logical_key
+                    && let Some(usage) = crate::hid::named_key_hid(named)
+                {
+                    self.host.video_input(
+                        page,
+                        VideoInput::Key {
+                            usage,
+                            pressed: true,
+                        },
+                    );
+                    self.host.video_input(
+                        page,
+                        VideoInput::Key {
+                            usage,
+                            pressed: false,
+                        },
+                    );
+                } else if let Some(text) = &event.text
+                    && !text.is_empty()
+                {
+                    self.key_text(text);
+                }
             }
             return;
         }
@@ -1502,6 +1551,7 @@ impl ApplicationHandler<Wake> for App {
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, _event: Wake) {
+        self.wake_pending.store(false, Ordering::Release);
         self.tick_host();
         self.sync_overlay(event_loop);
         if self.host.should_exit() {

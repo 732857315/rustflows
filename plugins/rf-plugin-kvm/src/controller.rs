@@ -95,7 +95,176 @@ fn build_engine(
     Some(KvmEngine::new(local_dev, topology, Some(escape), policy))
 }
 
-/// 控制端核心状态。被全局捕获线程和界面线程共享（在互斥锁内）。
+/// 独立于 `ControllerCore` 互斥锁的远端无缝切屏画面解码器（仅由界面线程独占访问）。
+///
+/// 绝不放在 `core.lock()` 内，确保 60 FPS 视频帧解码、8 MB 帧缓冲复制或显存释放永远不会阻塞 Windows/macOS 全局键鼠钩子。
+pub(crate) struct KvmVideoDecoder {
+    surface: VideoSurface,
+    tiles: TileDecoder,
+    h264_factory: Option<DecoderFactory>,
+    h264: Option<Box<dyn VideoDecoder>>,
+    key_requested: Option<Instant>,
+    size: (u32, u32),
+    seq: u64,
+    reset_gen: u64,
+}
+
+impl KvmVideoDecoder {
+    pub(crate) fn new() -> Self {
+        Self {
+            surface: VideoSurface::new(),
+            tiles: TileDecoder::new(),
+            h264_factory: local_media().decoder,
+            h264: None,
+            key_requested: None,
+            size: (0, 0),
+            seq: 0,
+            reset_gen: 0,
+        }
+    }
+
+    pub(crate) fn has_h264(&self) -> bool {
+        self.h264_factory.is_some()
+    }
+
+    pub(crate) fn sync_reset(&mut self, reset_gen: u64) {
+        if self.reset_gen != reset_gen {
+            self.reset_gen = reset_gen;
+            self.tiles = TileDecoder::new();
+            self.h264 = None;
+        }
+    }
+
+    pub(crate) fn release_memory(&mut self) {
+        self.tiles.release_memory();
+        self.h264 = None;
+        self.surface.clear();
+        self.size = (0, 0);
+        self.seq = 0;
+    }
+
+    pub(crate) fn overlay(&self, banner: String) -> RemoteOverlay {
+        RemoteOverlay {
+            surface: self.surface.clone(),
+            seq: self.seq,
+            width: self.size.0,
+            height: self.size.1,
+            banner,
+        }
+    }
+
+    pub(crate) fn on_video_frame(&mut self, payload: &[u8], link: &Link) {
+        if let Some((w, h, _, annex_b)) = decode_h264(payload) {
+            self.on_h264(w, h, annex_b, link);
+        } else if self.tiles.apply(payload).is_ok() {
+            self.present_tile_frame();
+        }
+    }
+
+    fn present_tile_frame(&mut self) {
+        let (w, h) = self.tiles.size();
+        if w == 0 || h == 0 {
+            return;
+        }
+        let dirty = self.tiles.take_dirty();
+        let src = self.tiles.pixels();
+        let mut buf = self.surface.lock();
+        let full = (0, 0, w, h);
+        let rect = if (buf.width, buf.height) != (w, h) {
+            buf.width = w;
+            buf.height = h;
+            buf.pixels = vec![0; src.len()];
+            full
+        } else {
+            match dirty {
+                Some(d) => d,
+                None => return,
+            }
+        };
+        let (x, y, rw, rh) = rect;
+        let row = w as usize * 4;
+        for r in y as usize..(y + rh) as usize {
+            let a = r * row + x as usize * 4;
+            let b = a + rw as usize * 4;
+            buf.pixels[a..b].copy_from_slice(&src[a..b]);
+        }
+        buf.dirty = Some(match buf.dirty {
+            None => rect,
+            Some((dx, dy, dw, dh)) => {
+                let (x0, y0) = (dx.min(x), dy.min(y));
+                let (x1, y1) = ((dx + dw).max(x + rw), (dy + dh).max(y + rh));
+                (x0, y0, x1 - x0, y1 - y0)
+            }
+        });
+        buf.seq += 1;
+        self.size = (w, h);
+        self.seq = buf.seq;
+    }
+
+    fn on_h264(&mut self, w: u32, h: u32, annex_b: &[u8], link: &Link) {
+        if self.h264.is_none()
+            && let Some(make) = &self.h264_factory
+        {
+            match make() {
+                Ok(d) => self.h264 = Some(d),
+                Err(_) => {
+                    self.h264_factory = None;
+                    let _ = link.send(ChannelKind::Data, encode_caps(CAP_TILES | CAP_TILES_V2));
+                    return;
+                }
+            }
+        }
+        let Some(dec) = &mut self.h264 else {
+            return;
+        };
+        match dec.decode(annex_b) {
+            Ok(Some(frame)) => {
+                let mut buf = self.surface.lock();
+                buf.width = frame.width;
+                buf.height = frame.height;
+                let row = frame.width as usize * 4;
+                let need = row * frame.height as usize;
+                if buf.pixels.len() != need {
+                    buf.pixels.resize(need, 0);
+                }
+                if frame.stride == row {
+                    buf.pixels.copy_from_slice(&frame.data[..need]);
+                } else {
+                    for y in 0..frame.height as usize {
+                        let src = &frame.data[y * frame.stride..][..row];
+                        buf.pixels[y * row..][..row].copy_from_slice(src);
+                    }
+                }
+                buf.seq += 1;
+                buf.dirty = None;
+                self.size = (frame.width, frame.height);
+                self.seq = buf.seq;
+            }
+            Ok(None) => {
+                let _ = (w, h);
+            }
+            Err(_) => {
+                if self
+                    .key_requested
+                    .is_none_or(|t| t.elapsed() > Duration::from_secs(1))
+                {
+                    self.key_requested = Some(Instant::now());
+                    let _ = link.send(ChannelKind::Data, encode_keyframe_request());
+                }
+            }
+        }
+    }
+}
+
+/// 供界面线程在 `core.lock()` 之外同步无缝切屏解码器的轻量状态快照。
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct VideoDecodeDirective {
+    pub(crate) want_video: bool,
+    pub(crate) reset_gen: u64,
+    pub(crate) release_memory: bool,
+}
+
+/// 控制端核心状态。被全局捕获线程和界面线程共享（在互斥锁内，所有操作均保持微秒级完成）。
 pub(crate) struct ControllerCore {
     link: Arc<Link>,
     session: ControllerSession,
@@ -142,17 +311,13 @@ pub(crate) struct ControllerCore {
     pub(crate) remote_settings_feedback: Option<(bool, String)>,
     /// 模式二「远程无缝切屏」：鼠标越边时自动在本机全屏弹出对方实时桌面，穿回边缘瞬间隐藏。
     pub(crate) remote_screen_mode: bool,
-    /// 远端画面解码缓冲与 GPU 纹理表面（仅在无缝切屏模式激活远端时接收帧，其余时间零流量）。
-    video_surface: VideoSurface,
-    video_tiles: TileDecoder,
-    video_h264_factory: Option<DecoderFactory>,
-    video_h264: Option<Box<dyn VideoDecoder>>,
-    video_key_requested: Option<Instant>,
-    video_size: (u32, u32),
-    video_seq: u64,
+    /// 远端画面推流控制元数据（实际解码器在 `KvmVideoDecoder` 中，完全位于 `core.lock()` 之外）。
+    has_h264_decoder: bool,
     video_display: Option<u32>,
     video_paused: bool,
     video_paused_since: Option<Instant>,
+    video_reset_gen: u64,
+    video_release_pending: bool,
     /// 上次发给远端的绝对指针位置，用于坐标去重（边缘钳位或亚像素不动时零发包）。
     last_sent_pointer: Option<(u32, u16, u16)>,
     /// 被 6ms 合批暂存的最新绝对指针位置，会在下个周期或任意按键/点击/切屏前立即冲刷。
@@ -162,11 +327,22 @@ pub(crate) struct ControllerCore {
 }
 
 impl ControllerCore {
+    #[cfg(test)]
     pub(crate) fn new(
         link: Arc<Link>,
         local: Vec<Screen>,
         local_fp: Fingerprint,
         saved_offset: Option<(f64, f64)>,
+    ) -> Option<Self> {
+        Self::with_h264_decoder(link, local, local_fp, saved_offset, local_media().decoder.is_some())
+    }
+
+    pub(crate) fn with_h264_decoder(
+        link: Arc<Link>,
+        local: Vec<Screen>,
+        local_fp: Fingerprint,
+        saved_offset: Option<(f64, f64)>,
+        has_h264_decoder: bool,
     ) -> Option<Self> {
         let local_dev = device_id(local_fp)?;
         let remote_dev = device_id(link.peer_fingerprint())?;
@@ -217,16 +393,12 @@ impl ControllerCore {
             remote_settings_relay: String::new(),
             remote_settings_feedback: None,
             remote_screen_mode: false,
-            video_surface: VideoSurface::new(),
-            video_tiles: TileDecoder::new(),
-            video_h264_factory: local_media().decoder,
-            video_h264: None,
-            video_key_requested: None,
-            video_size: (0, 0),
-            video_seq: 0,
+            has_h264_decoder,
             video_display: None,
             video_paused: true,
             video_paused_since: None,
+            video_reset_gen: 0,
+            video_release_pending: false,
             last_sent_pointer: None,
             pending_pointer: None,
             last_pointer_sent_at: None,
@@ -279,19 +451,21 @@ impl ControllerCore {
     pub(crate) fn set_remote_screen_mode(&mut self, on: bool) {
         self.remote_screen_mode = on;
         if !on {
-            self.release_video_memory();
+            self.video_release_pending = true;
+            self.video_paused_since = None;
         }
         self.sync_video_stream();
         self.wake_ui();
     }
 
-    fn release_video_memory(&mut self) {
-        self.video_tiles.release_memory();
-        self.video_h264 = None;
-        self.video_surface.clear();
-        self.video_size = (0, 0);
-        self.video_seq = 0;
-        self.video_paused_since = None;
+    /// 取出待在 `core.lock()` 之外由界面线程执行的视频解码指令。
+    pub(crate) fn take_video_directive(&mut self) -> VideoDecodeDirective {
+        let release_memory = std::mem::take(&mut self.video_release_pending);
+        VideoDecodeDirective {
+            want_video: self.active && self.remote_screen_mode && self.remote_active(),
+            reset_gen: self.video_reset_gen,
+            release_memory,
+        }
     }
 
     /// 对方是否支持远程无缝切屏（已授予 `View` 画面能力）。
@@ -317,8 +491,7 @@ impl ControllerCore {
                 && self.video_display != Some(remote_id)
             {
                 self.video_display = Some(remote_id);
-                self.video_tiles = TileDecoder::new();
-                self.video_h264 = None;
+                self.video_reset_gen = self.video_reset_gen.wrapping_add(1);
                 let _ = self.link.send(ChannelKind::Data, encode_select(remote_id));
                 let _ = self
                     .link
@@ -377,8 +550,9 @@ impl ControllerCore {
         }
     }
 
-    /// 远程无缝切屏全屏叠加层快照（仅在启用模式二且当前控制远端且对方支持画面时返回 `Some`）。
-    pub(crate) fn remote_overlay(&self, peer_name: &str) -> Option<RemoteOverlay> {
+    /// 远程无缝切屏全屏叠加层元数据（仅在启用模式二且当前控制远端且对方支持画面时返回 `Some`）。
+    /// 返回 `(对端指纹, 对端 IP 字符串, 边缘返回提示)`，供界面线程在释放 `core.lock()` 后再拼接名称与画面。
+    pub(crate) fn remote_overlay_meta(&self) -> Option<(Fingerprint, String, &'static str)> {
         if !self.active
             || !self.remote_screen_mode
             || !self.remote_active()
@@ -386,119 +560,21 @@ impl ControllerCore {
         {
             return None;
         }
+        Some((
+            self.link.peer_fingerprint(),
+            self.link.remote_addr().ip().to_string(),
+            self.return_edge_hint(),
+        ))
+    }
+
+    /// 构造无缝切屏顶栏提示文案。
+    pub(crate) fn format_overlay_banner(peer_name: &str, edge_hint: &str) -> String {
         let escape_hint = if rf_platform::Os::current().is_apple() {
             "Control+Option+Esc"
         } else {
             "Ctrl+Alt+Esc"
         };
-        let edge_hint = self.return_edge_hint();
-        Some(RemoteOverlay {
-            surface: self.video_surface.clone(),
-            seq: self.video_seq,
-            width: self.video_size.0,
-            height: self.video_size.1,
-            banner: format!(
-                "无缝切屏 · 正在控制 {peer_name} · {edge_hint}或按 {escape_hint} 返回本机"
-            ),
-        })
-    }
-
-    fn present_tile_frame(&mut self) {
-        let (w, h) = self.video_tiles.size();
-        if w == 0 || h == 0 {
-            return;
-        }
-        let dirty = self.video_tiles.take_dirty();
-        let src = self.video_tiles.pixels();
-        let mut buf = self.video_surface.lock();
-        let full = (0, 0, w, h);
-        let rect = if (buf.width, buf.height) != (w, h) {
-            buf.width = w;
-            buf.height = h;
-            buf.pixels = vec![0; src.len()];
-            full
-        } else {
-            match dirty {
-                Some(d) => d,
-                None => return,
-            }
-        };
-        let (x, y, rw, rh) = rect;
-        let row = w as usize * 4;
-        for r in y as usize..(y + rh) as usize {
-            let a = r * row + x as usize * 4;
-            let b = a + rw as usize * 4;
-            buf.pixels[a..b].copy_from_slice(&src[a..b]);
-        }
-        buf.dirty = Some(match buf.dirty {
-            None => rect,
-            Some((dx, dy, dw, dh)) => {
-                let (x0, y0) = (dx.min(x), dy.min(y));
-                let (x1, y1) = ((dx + dw).max(x + rw), (dy + dh).max(y + rh));
-                (x0, y0, x1 - x0, y1 - y0)
-            }
-        });
-        buf.seq += 1;
-        self.video_size = (w, h);
-        self.video_seq = buf.seq;
-    }
-
-    fn on_h264(&mut self, w: u32, h: u32, annex_b: &[u8]) {
-        if self.video_h264.is_none()
-            && let Some(make) = &self.video_h264_factory
-        {
-            match make() {
-                Ok(d) => self.video_h264 = Some(d),
-                Err(_) => {
-                    self.video_h264_factory = None;
-                    let _ = self
-                        .link
-                        .send(ChannelKind::Data, encode_caps(CAP_TILES | CAP_TILES_V2));
-                    return;
-                }
-            }
-        }
-        let Some(dec) = &mut self.video_h264 else {
-            return;
-        };
-        match dec.decode(annex_b) {
-            Ok(Some(frame)) => {
-                let mut buf = self.video_surface.lock();
-                buf.width = frame.width;
-                buf.height = frame.height;
-                let row = frame.width as usize * 4;
-                let need = row * frame.height as usize;
-                if buf.pixels.len() != need {
-                    buf.pixels.resize(need, 0);
-                }
-                if frame.stride == row {
-                    buf.pixels.copy_from_slice(&frame.data[..need]);
-                } else {
-                    for y in 0..frame.height as usize {
-                        let src = &frame.data[y * frame.stride..][..row];
-                        buf.pixels[y * row..][..row].copy_from_slice(src);
-                    }
-                }
-                buf.seq += 1;
-                buf.dirty = None;
-                self.video_size = (frame.width, frame.height);
-                self.video_seq = buf.seq;
-            }
-            Ok(None) => {
-                let _ = (w, h);
-            }
-            Err(_) => {
-                if self
-                    .video_key_requested
-                    .is_none_or(|t| t.elapsed() > Duration::from_secs(1))
-                {
-                    self.video_key_requested = Some(Instant::now());
-                    let _ = self
-                        .link
-                        .send(ChannelKind::Data, encode_keyframe_request());
-                }
-            }
-        }
+        format!("无缝切屏 · 正在控制 {peer_name} · {edge_hint}或按 {escape_hint} 返回本机")
     }
 
     /// 请求读取远端设备设置快照。
@@ -536,7 +612,7 @@ impl ControllerCore {
                     if !self.active {
                         self.closed = Some("对方没有授予键鼠控制权限".to_owned());
                     } else if granted.contains(Capability::View) {
-                        let caps = if self.video_h264_factory.is_some() {
+                        let caps = if self.has_h264_decoder {
                             CAP_TILES | CAP_TILES_V2 | CAP_H264
                         } else {
                             CAP_TILES | CAP_TILES_V2
@@ -680,15 +756,9 @@ impl ControllerCore {
             }
             LinkEvent::Frame {
                 kind: ChannelKind::Video,
-                payload,
+                ..
             } => {
-                if self.active && self.remote_screen_mode && self.remote_active() {
-                    if let Some((w, h, _, annex_b)) = decode_h264(&payload) {
-                        self.on_h264(w, h, annex_b);
-                    } else if self.video_tiles.apply(&payload).is_ok() {
-                        self.present_tile_frame();
-                    }
-                }
+                // 视频帧已在 `core.lock()` 之外由 `KvmVideoDecoder` 独占解码，绝不在此阻塞全局键鼠钩子。
             }
             LinkEvent::Frame {
                 kind: ChannelKind::Data,
@@ -762,7 +832,8 @@ impl ControllerCore {
                 .video_paused_since
                 .is_some_and(|t| t.elapsed() >= VIDEO_RAM_RELEASE_TTL)
         {
-            self.release_video_memory();
+            self.video_paused_since = None;
+            self.video_release_pending = true;
         }
         self.session.handle_timeout(now);
         self.pump();
@@ -1052,7 +1123,8 @@ impl ControllerCore {
     /// 主动断开。
     pub(crate) fn disconnect(&mut self, platform: &dyn PlatformBackend) {
         self.return_local(platform);
-        self.release_video_memory();
+        self.video_release_pending = true;
+        self.video_paused_since = None;
         self.session.close(CloseReason::LocalDisconnect);
         self.pump();
         self.link.close();
@@ -1062,6 +1134,10 @@ impl ControllerCore {
 
     pub(crate) fn link(&self) -> &Link {
         &self.link
+    }
+
+    pub(crate) fn link_arc(&self) -> Arc<Link> {
+        self.link.clone()
     }
 }
 

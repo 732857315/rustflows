@@ -614,18 +614,30 @@ impl Drop for FileReceiver {
     }
 }
 
-/// 接收文件的默认目录：用户“下载”文件夹下的 RustFlows。
+/// 接收文件的默认目录：桌面为用户“下载/RustFlows”，Android 若公共下载目录可写则写入其中，否则回退到沙盒目录。
 /// Windows 优先使用 `USERPROFILE`，避免外部工程软件（如 Cadence/EDA/MSYS）设置的 `HOME` 劫持下载目录。
 pub fn downloads_dir(fallback: &Path) -> PathBuf {
-    #[cfg(target_os = "windows")]
-    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"));
-    #[cfg(not(target_os = "windows"))]
-    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
-    match home {
-        Some(h) if cfg!(not(any(target_os = "android", target_os = "ios"))) => {
-            PathBuf::from(h).join("Downloads").join("RustFlows")
+    #[cfg(target_os = "android")]
+    {
+        let pub_dl = PathBuf::from("/storage/emulated/0/Download/RustFlows");
+        if std::fs::create_dir_all(&pub_dl).is_ok() {
+            pub_dl
+        } else {
+            fallback.join("received")
         }
-        _ => fallback.join("received"),
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        #[cfg(target_os = "windows")]
+        let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"));
+        #[cfg(not(target_os = "windows"))]
+        let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+        match home {
+            Some(h) if cfg!(not(target_os = "ios")) => {
+                PathBuf::from(h).join("Downloads").join("RustFlows")
+            }
+            _ => fallback.join("received"),
+        }
     }
 }
 

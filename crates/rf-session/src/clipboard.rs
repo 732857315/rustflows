@@ -30,6 +30,14 @@ pub fn is_clipboard_message(payload: &[u8]) -> bool {
     payload.starts_with(MAGIC)
 }
 
+/// 编码一条纯文本剪贴板同步载荷（空文本或超过上限时返回 `None`）。
+pub fn encode_clipboard_text(text: &str) -> Option<Vec<u8>> {
+    if text.is_empty() || text.len() > MAX_CLIPBOARD_BYTES {
+        return None;
+    }
+    Some(encode(text))
+}
+
 fn encode(text: &str) -> Vec<u8> {
     let mut out = MAGIC.to_vec();
     out.push(FORMAT_TEXT);

@@ -71,6 +71,12 @@ const SEND_SUPER: ActionId = ActionId("desktop-send-super");
 const SEND_COPY: ActionId = ActionId("desktop-send-copy");
 const SEND_PASTE: ActionId = ActionId("desktop-send-paste");
 const SHOW_SOFT_KBD: ActionId = ActionId("desktop-show-soft-kbd");
+const MOBILE_TEXT_FIELD: FieldId = FieldId("desktop-mobile-text");
+const SEND_MOBILE_TEXT: ActionId = ActionId("desktop-send-mobile-text");
+const SEND_ENTER: ActionId = ActionId("desktop-send-enter");
+const SEND_BACKSPACE: ActionId = ActionId("desktop-send-backspace");
+const SEND_TAB: ActionId = ActionId("desktop-send-tab");
+const SEND_SWITCH_APP: ActionId = ActionId("desktop-send-switch-app");
 const SCREENSHOT: ActionId = ActionId("desktop-screenshot");
 const TOGGLE_FILES: ActionId = ActionId("desktop-files");
 const FILES_HOME: ActionId = ActionId("desktop-files-home");
@@ -243,6 +249,11 @@ struct DesktopPlugin {
     adding_peer: bool,
     /// 工具栏折叠的扩展操作抽屉（缩放/只读/组合键/截图/远程设置）是否展开。
     more_open: bool,
+    /// 移动端 / XR 头显内联软键盘文字发送栏是否展开及待发送文字。
+    mobile_kbd_open: bool,
+    mobile_text: String,
+    /// 上次同步中继偏好的时间戳（毫秒），避免每次视频帧唤醒都读磁盘。
+    relay_synced_ms: Option<u64>,
     message: Option<String>,
     decoder: Option<DecoderFactory>,
     /// 本机收到的文件（最新的在后）。
@@ -406,6 +417,9 @@ impl DesktopPlugin {
             grid_mode: false,
             adding_peer: false,
             more_open: false,
+            mobile_kbd_open: false,
+            mobile_text: String::new(),
+            relay_synced_ms: None,
             message: None,
             decoder,
             received: Vec::new(),
@@ -1853,9 +1867,33 @@ impl DesktopPlugin {
                             ToolbarAction::new("Win / ⌘", SEND_SUPER),
                             ToolbarAction::new("复制", SEND_COPY),
                             ToolbarAction::new("粘贴", SEND_PASTE),
-                            ToolbarAction::new("软键盘", SHOW_SOFT_KBD),
+                            ToolbarAction::new(
+                                if self.mobile_kbd_open { "收起键盘" } else { "输入文字" },
+                                SHOW_SOFT_KBD,
+                            )
+                            .with_active(self.mobile_kbd_open),
                         ],
                     );
+                    if self.mobile_kbd_open {
+                        view = view
+                            .field_button(
+                                MOBILE_TEXT_FIELD,
+                                "",
+                                self.mobile_text.clone(),
+                                "用系统软键盘输入英文、符号或中文，按回车或点发送即可输入到远端电脑",
+                                "发送文字",
+                                SEND_MOBILE_TEXT,
+                            )
+                            .toolbar(
+                                vec![Badge::new("常用键", Tone::Accent)],
+                                vec![
+                                    ToolbarAction::new("回车", SEND_ENTER),
+                                    ToolbarAction::new("退格", SEND_BACKSPACE),
+                                    ToolbarAction::new("Tab", SEND_TAB),
+                                    ToolbarAction::new("切换窗口", SEND_SWITCH_APP),
+                                ],
+                            );
+                    }
                 }
 
                 if self.more_open {
@@ -2118,7 +2156,38 @@ impl Plugin for DesktopPlugin {
                 }
             }
             SHOW_SOFT_KBD => {
-                rf_platform::platform_backend().set_soft_keyboard(true);
+                self.mobile_kbd_open = !self.mobile_kbd_open;
+                rf_platform::platform_backend().set_soft_keyboard(self.mobile_kbd_open);
+            }
+            SEND_MOBILE_TEXT => {
+                let text = std::mem::take(&mut self.mobile_text);
+                if text.is_empty() {
+                    if let Some(v) = self.current_viewer_mut() {
+                        v.send_key_tap(0x28); // Enter
+                    }
+                } else if let Some(v) = self.current_viewer_mut() {
+                    v.send_text(&text);
+                }
+            }
+            SEND_ENTER => {
+                if let Some(v) = self.current_viewer_mut() {
+                    v.send_key_tap(0x28);
+                }
+            }
+            SEND_BACKSPACE => {
+                if let Some(v) = self.current_viewer_mut() {
+                    v.send_key_tap(0x2A);
+                }
+            }
+            SEND_TAB => {
+                if let Some(v) = self.current_viewer_mut() {
+                    v.send_key_tap(0x2B);
+                }
+            }
+            SEND_SWITCH_APP => {
+                if let Some(v) = self.current_viewer_mut() {
+                    v.send_app_switch();
+                }
             }
             SCREENSHOT => {
                 let dir = downloads_dir(&self.data_dir);
@@ -2406,6 +2475,8 @@ impl Plugin for DesktopPlugin {
         } else if field == DEVICE_SEARCH {
             self.device_search = value.chars().take(MAX_FIELD).collect();
             self.device_page = 0;
+        } else if field == MOBILE_TEXT_FIELD {
+            self.mobile_text = value.chars().take(2048).collect();
         } else if field == RS_RELAY_FIELD
             && let Some(v) = self.current_viewer_mut()
         {
@@ -2413,7 +2484,7 @@ impl Plugin for DesktopPlugin {
         }
     }
 
-    fn tick(&mut self, _now_ms: u64) {
+    fn tick(&mut self, now_ms: u64) {
         if std::mem::take(&mut self.auto_share) {
             self.start_sharing();
         }
@@ -2421,7 +2492,12 @@ impl Plugin for DesktopPlugin {
             self.restore_checked = true;
             self.load_update_restore_state();
         }
-        if let Some(id) = self.identity.clone() {
+        if self
+            .relay_synced_ms
+            .is_none_or(|t| now_ms.saturating_sub(t) >= 2_000)
+            && let Some(id) = self.identity.clone()
+        {
+            self.relay_synced_ms = Some(now_ms);
             self.sync_relay(&id);
         }
         if let Some(p) = &self.personal {

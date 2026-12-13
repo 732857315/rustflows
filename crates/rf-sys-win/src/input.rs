@@ -9,7 +9,7 @@
 
 use std::cell::RefCell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -21,14 +21,13 @@ use windows_sys::Win32::Foundation::{
     ERROR_ACCESS_DENIED, GetLastError, HWND, LPARAM, LRESULT, POINT, WPARAM,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
     KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL,
     MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
     MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK,
-    MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, SendInput, SetFocus,
-    VK_PAUSE,
+    MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, SendInput, VK_PAUSE,
 };
 use windows_sys::Win32::UI::Input::{
     GetRawInputData, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RID_INPUT,
@@ -36,16 +35,13 @@ use windows_sys::Win32::UI::Input::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowThreadProcessId, HC_ACTION, HHOOK,
-    HWND_MESSAGE, IsWindow, KBDLLHOOKSTRUCT, KillTimer, LLKHF_EXTENDED, LLKHF_UP, LWA_ALPHA, MSG,
-    MSLLHOOKSTRUCT, PM_NOREMOVE, PeekMessageW, PostThreadMessageW, RegisterClassW,
-    SPI_GETMOUSESPEED, SW_HIDE, SW_SHOW, SetCursorPos, SetForegroundWindow,
-    SetLayeredWindowAttributes, SetTimer, SetWindowsHookExW, ShowWindow, SystemParametersInfoW,
-    TranslateMessage, UnhookWindowsHookEx, UnregisterClassW, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP,
-    WM_INPUT, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_TIMER, WM_XBUTTONDOWN,
-    WM_XBUTTONUP, WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
-    XBUTTON1, XBUTTON2,
+    GetCursorPos, GetMessageW, HC_ACTION, HHOOK, HWND_MESSAGE, KBDLLHOOKSTRUCT, KillTimer,
+    LLKHF_EXTENDED, LLKHF_UP, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE, PeekMessageW, PostThreadMessageW,
+    RegisterClassW, SPI_GETMOUSESPEED, SetCursorPos, SetTimer, SetWindowsHookExW,
+    SystemParametersInfoW, TranslateMessage, UnhookWindowsHookEx, UnregisterClassW, WH_KEYBOARD_LL,
+    WH_MOUSE_LL, WM_APP, WM_INPUT, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
+    WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_TIMER,
+    WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW, XBUTTON1, XBUTTON2,
 };
 
 use crate::convert::{hwheel_from_windows, wheel_from_windows, wheel_to_windows};
@@ -67,18 +63,26 @@ static RAW_INPUT_SEEN: AtomicBool = AtomicBool::new(false);
 static WARP_SUPPRESS_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
 /// 最近一次本程序调用 `SendInput` 的时间戳（毫秒），用于过滤 `hDevice == null` 的自身回声。
 static LAST_SELF_INJECT_MS: AtomicU64 = AtomicU64::new(0);
-/// 当前全局钩子线程编号（用于在 Windows 静默卸载低级键盘钩子后按需重新挂载）。
+/// 当前全局钩子线程编号（用于在 Windows 静默卸载低级钩子后按需重新挂载）。
 static HOOK_THREAD_ID: AtomicU32 = AtomicU32::new(0);
+/// 最近一次 `WH_MOUSE_LL` 收到系统回调的时间戳（毫秒）。
+static LAST_MOUSE_HOOK_MS: AtomicU64 = AtomicU64::new(0);
 /// 最近一次 `WH_KEYBOARD_LL` 收到系统回调的时间戳（毫秒）。
 static LAST_KBD_HOOK_MS: AtomicU64 = AtomicU64::new(0);
-/// 最近一次请求重挂键盘钩子的时间戳（毫秒），避免高频越边重复触发。
+/// 最近一次请求重挂钩子的时间戳（毫秒），避免高频越边重复触发。
 static LAST_REARM_MS: AtomicU64 = AtomicU64::new(0);
+/// 待钩子线程在顶层消息循环中异步执行的 `SetCursorPos` 目标坐标（避免在业务互斥锁或重入钩子内同步调 Win32）。
+static HAS_PENDING_CURSOR: AtomicBool = AtomicBool::new(false);
+static PENDING_CURSOR_X: AtomicI32 = AtomicI32::new(0);
+static PENDING_CURSOR_Y: AtomicI32 = AtomicI32::new(0);
 /// 通知钩子线程无缝重挂 `WH_KEYBOARD_LL` 的私有线程消息。
 const WM_REARM_KBD_HOOK: u32 = WM_APP + 1;
-/// 越边到远端时将 Windows 前台焦点无缝停泊到隐藏 1×1 工具窗口，脱离输入法/管理员/系统焦点干扰。
-const WM_PARK_FOCUS: u32 = WM_APP + 2;
-/// 回到本机时隐藏焦点停泊窗口并恢复原先的前台窗口，同时清理未到期 Raw Input 键盘队列。
-const WM_RESTORE_FOCUS: u32 = WM_APP + 3;
+/// 通知钩子线程异步执行 `SetCursorPos`（零锁、零跨线程同步消息）。
+const WM_SET_CURSOR_POS: u32 = WM_APP + 2;
+/// 回到本机时清理未到期 Raw Input 键盘去重队列与定时器（纯本线程操作，绝不调用跨线程窗口激活）。
+const WM_CLEAR_KBD: u32 = WM_APP + 3;
+/// 若 `WH_MOUSE_LL` 也被系统静默移除，同时无缝重挂鼠标与键盘低级钩子。
+const WM_REARM_ALL_HOOKS: u32 = WM_APP + 4;
 /// Raw Input 键盘 15ms 去重兜底定时器编号。
 const TIMER_RAW_KBD: usize = 1;
 /// 连续相对注入时沿用软件追踪坐标的窗口，规避 `SendInput` 异步导致 `GetCursorPos` 读旧值漂移。
@@ -365,9 +369,8 @@ impl Drop for WinInjector {
     }
 }
 
-/// 捕获线程中的状态（钩子回调没有用户数据参数，只能放在线程局部变量里）。
+/// 捕获线程中的状态（与回调分离，调用上层回调时不持有 `RefCell` 借用，避免重入漏键）。
 struct HookState {
-    handler: CaptureHandler,
     /// `WH_MOUSE_LL` 换算成逻辑点后不足一点的位移，留到下次累加。
     hook_rest: (f64, f64),
     /// `WM_INPUT` Raw Input 独立的亚像素累加器，避免与 `WH_MOUSE_LL` 相互污染。
@@ -377,20 +380,26 @@ struct HookState {
 }
 
 thread_local! {
+    static HANDLER: RefCell<Option<CaptureHandler>> = const { RefCell::new(None) };
     static STATE: RefCell<Option<HookState>> = const { RefCell::new(None) };
 }
 
 fn dispatch(input: CapturedInput) -> CaptureVerdict {
-    STATE.with(|s| {
-        // 回调里再次触发钩子（例如回调中注入了输入）时直接放行，不能重入。
-        let Ok(mut s) = s.try_borrow_mut() else {
-            return CaptureVerdict::Pass;
+    HANDLER.with(|h| {
+        // 回调与 HookState 分离，避免读取 Raw Input / 键盘去重器状态时发生借用冲突；
+        // 若极端情况下系统重入本回调，冻结态仍吞掉事件以防漏键，非冻结态放行。
+        let Ok(mut guard) = h.try_borrow_mut() else {
+            return if FROZEN.load(Ordering::Acquire) {
+                CaptureVerdict::Swallow
+            } else {
+                CaptureVerdict::Pass
+            };
         };
-        let Some(state) = s.as_mut() else {
+        let Some(handler) = guard.as_mut() else {
             return CaptureVerdict::Pass;
         };
         // 回调由上层提供；它 panic 时放行事件，不能让 panic 穿过系统回调。
-        catch_unwind(AssertUnwindSafe(|| (state.handler)(input))).unwrap_or(CaptureVerdict::Pass)
+        catch_unwind(AssertUnwindSafe(|| (handler)(input))).unwrap_or(CaptureVerdict::Pass)
     })
 }
 
@@ -448,6 +457,7 @@ fn translate_mouse(message: u32, info: &MSLLHOOKSTRUCT) -> Option<CapturedInput>
 
 unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 {
+        LAST_MOUSE_HOOK_MS.store(mono_ms(), Ordering::Relaxed);
         // SAFETY: HC_ACTION 时 lparam 指向回调期间有效的 MSLLHOOKSTRUCT。
         let info = unsafe { *(lparam as *const MSLLHOOKSTRUCT) };
         if info.dwExtraInfo != INJECT_MARK {
@@ -489,25 +499,34 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
         LAST_KBD_HOOK_MS.store(now, Ordering::Relaxed);
         // SAFETY: HC_ACTION 时 lparam 指向回调期间有效的 KBDLLHOOKSTRUCT。
         let info = unsafe { *(lparam as *const KBDLLHOOKSTRUCT) };
-        let usage = hook_key_to_hid(info.vkCode, info.scanCode, info.flags & LLKHF_EXTENDED != 0);
-        if info.dwExtraInfo != INJECT_MARK
-            && let Some(usage) = usage
-        {
-            let pressed = info.flags & LLKHF_UP == 0;
+        if info.dwExtraInfo != INJECT_MARK {
             let frozen = FROZEN.load(Ordering::Acquire);
-            let action = STATE.with(|s| {
-                s.try_borrow_mut()
-                    .ok()
-                    .and_then(|mut g| g.as_mut().map(|st| st.kbd.on_hook(now, usage, pressed, frozen)))
-                    .unwrap_or(HookKeyAction::Dispatch)
-            });
-            match action {
-                HookKeyAction::SwallowDuplicate => return 1,
-                HookKeyAction::Dispatch => {
-                    if dispatch(CapturedInput::Key { usage, pressed }) == CaptureVerdict::Swallow {
-                        return 1;
+            let usage =
+                hook_key_to_hid(info.vkCode, info.scanCode, info.flags & LLKHF_EXTENDED != 0);
+            if let Some(usage) = usage {
+                let pressed = info.flags & LLKHF_UP == 0;
+                let action = STATE.with(|s| {
+                    s.try_borrow_mut()
+                        .ok()
+                        .and_then(|mut g| {
+                            g.as_mut().map(|st| st.kbd.on_hook(now, usage, pressed, frozen))
+                        })
+                        .unwrap_or(HookKeyAction::Dispatch)
+                });
+                match action {
+                    HookKeyAction::SwallowDuplicate => return 1,
+                    HookKeyAction::Dispatch => {
+                        if dispatch(CapturedInput::Key { usage, pressed })
+                            == CaptureVerdict::Swallow
+                        {
+                            return 1;
+                        }
                     }
                 }
+            } else if frozen {
+                // 远端控制期间同时拦截未映射的合成前缀键（如 AltGr 假左 Ctrl、NumLock 假扩展 Shift），
+                // 防止本机 Windows 残留半套修饰键或泄漏输入。
+                return 1;
             }
         }
     }
@@ -600,6 +619,19 @@ fn handle_raw_input(hwnd: HWND, lparam: LPARAM) {
         return;
     }
     RAW_INPUT_SEEN.store(true, Ordering::Release);
+    // 若鼠标持续产出 Raw Input 而 WH_MOUSE_LL 超过 2 秒未触发（如经历 UAC / 锁屏后被系统移除），
+    // 立刻无缝重挂鼠标与键盘双钩子以恢复完整拦截。
+    let now = mono_ms();
+    if now.saturating_sub(LAST_MOUSE_HOOK_MS.load(Ordering::Relaxed)) > 2_000
+        && now.saturating_sub(LAST_REARM_MS.load(Ordering::Relaxed)) > 2_000
+    {
+        let tid = HOOK_THREAD_ID.load(Ordering::Acquire);
+        if tid != 0 {
+            LAST_REARM_MS.store(now, Ordering::Relaxed);
+            // SAFETY: tid 为当前存活的钩子线程编号。
+            unsafe { PostThreadMessageW(tid, WM_REARM_ALL_HOOKS, 0, 0) };
+        }
+    }
 
     let from = cursor();
     let l = layout();
@@ -665,9 +697,9 @@ fn flush_raw_keyboard_fallback(hwnd: HWND) {
     for (usage, pressed) in expired {
         let _ = dispatch(CapturedInput::Key { usage, pressed });
     }
-    // 既然触发了 Raw Input 键盘兜底，说明 WH_KEYBOARD_LL 未响应：节流请求重挂钩子以恢复完整拦截。
+    // 既然触发了 Raw Input 键盘兜底，说明 WH_KEYBOARD_LL 未响应：快速节流请求重挂钩子以恢复完整拦截。
     let tid = HOOK_THREAD_ID.load(Ordering::Acquire);
-    if tid != 0 && now.saturating_sub(LAST_REARM_MS.load(Ordering::Relaxed)) > 3_000 {
+    if tid != 0 && now.saturating_sub(LAST_REARM_MS.load(Ordering::Relaxed)) > 1_000 {
         LAST_REARM_MS.store(now, Ordering::Relaxed);
         // SAFETY: tid 为当前存活的钩子线程编号。
         unsafe { PostThreadMessageW(tid, WM_REARM_KBD_HOOK, 0, 0) };
@@ -764,51 +796,16 @@ fn create_raw_input_window(module: *mut core::ffi::c_void) -> Option<(HWND, Vec<
     Some((hwnd, class_name))
 }
 
-/// 创建不可见 1×1 工具窗口，用于在控制远端期间承接 Windows 前台焦点，
-/// 避免原前台窗口、系统任务栏或中文输入法候选窗干扰键盘拦截。
-fn create_focus_park_window(module: *mut core::ffi::c_void) -> Option<(HWND, Vec<u16>)> {
-    let class_name: Vec<u16> = "RustFlowsFocusPark\0".encode_utf16().collect();
-    let wc = WNDCLASSW {
-        lpfnWndProc: Some(DefWindowProcW),
-        hInstance: module,
-        lpszClassName: class_name.as_ptr(),
-        ..WNDCLASSW::default()
-    };
-    // SAFETY: `wc` 与 `class_name` 在本次注册期间有效。
-    let _ = unsafe { RegisterClassW(&wc) };
-    // SAFETY: 位于屏外 1×1 完全透明且不在任务栏/Alt+Tab 出现的工具窗口。
-    let hwnd = unsafe {
-        CreateWindowExW(
-            WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_TRANSPARENT,
-            class_name.as_ptr(),
-            class_name.as_ptr(),
-            WS_POPUP,
-            -32000,
-            -32000,
-            1,
-            1,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            module,
-            std::ptr::null(),
-        )
-    };
-    if hwnd.is_null() {
-        return None;
-    }
-    // SAFETY: `hwnd` 带有 WS_EX_LAYERED 样式，alpha=0 使其完全不可见。
-    unsafe { SetLayeredWindowAttributes(hwnd, 0, 0, LWA_ALPHA) };
-    Some((hwnd, class_name))
-}
-
 fn hook_thread(handler: CaptureHandler, ready: &mpsc::Sender<Result<u32, PlatformError>>) {
     ensure_dpi_aware();
     let mut msg = MSG::default();
     // SAFETY: 让本线程建立消息队列，之后 PostThreadMessageW 才能送达。
     unsafe { PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_NOREMOVE) };
+    HANDLER.with(|h| {
+        *h.borrow_mut() = Some(handler);
+    });
     STATE.with(|s| {
         *s.borrow_mut() = Some(HookState {
-            handler,
             hook_rest: (0.0, 0.0),
             raw_rest: (0.0, 0.0),
             kbd: KbdCoalescer::default(),
@@ -817,9 +814,9 @@ fn hook_thread(handler: CaptureHandler, ready: &mpsc::Sender<Result<u32, Platfor
     // SAFETY: 取本进程模块句柄，不增加引用计数。
     let module = unsafe { GetModuleHandleW(std::ptr::null()) };
     let raw_sink = create_raw_input_window(module);
-    let focus_park = create_focus_park_window(module);
     // SAFETY: 回调是本模块中的函数；钩子在本线程卸载。
-    let mouse_hook: HHOOK = unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), module, 0) };
+    let mut mouse_hook: HHOOK =
+        unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), module, 0) };
     // SAFETY: 同上。
     let mut key_hook: HHOOK =
         unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_proc), module, 0) };
@@ -836,22 +833,21 @@ fn hook_thread(handler: CaptureHandler, ready: &mpsc::Sender<Result<u32, Platfor
             // SAFETY: class_name 与注册时一致且窗口已销毁。
             unsafe { UnregisterClassW(class_name.as_ptr(), module) };
         }
-        if let Some((hwnd, class_name)) = focus_park {
-            // SAFETY: hwnd 属于本线程。
-            unsafe { DestroyWindow(hwnd) };
-            // SAFETY: class_name 与注册时一致且窗口已销毁。
-            unsafe { UnregisterClassW(class_name.as_ptr(), module) };
-        }
+        HANDLER.with(|h| h.borrow_mut().take());
+        STATE.with(|s| s.borrow_mut().take());
         let _ = ready.send(Err(PlatformError::Failed("无法安装键鼠钩子".to_owned())));
         return;
     }
     // SAFETY: 无参数。
     let tid = unsafe { GetCurrentThreadId() };
     HOOK_THREAD_ID.store(tid, Ordering::Release);
-    LAST_KBD_HOOK_MS.store(mono_ms(), Ordering::Relaxed);
+    let now = mono_ms();
+    LAST_MOUSE_HOOK_MS.store(now, Ordering::Relaxed);
+    LAST_KBD_HOOK_MS.store(now, Ordering::Relaxed);
     let _ = ready.send(Ok(tid));
-    let mut prev_fg: HWND = std::ptr::null_mut();
     // 低级钩子与 Raw Input（WM_INPUT）均在本线程的消息循环中分发；收到 WM_QUIT 时退出。
+    // 严禁在本线程调用 AttachThreadInput / SetForegroundWindow / ShowWindow 等跨线程同步消息 API，
+    // 否则与本进程 UI 线程或外部应用并发时会立即触发 Win32 死锁并导致系统移除 WH_KEYBOARD_LL。
     // SAFETY: msg 是有效的输出参数。
     while unsafe { GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) } > 0 {
         if msg.hwnd.is_null() && msg.message == WM_REARM_KBD_HOOK {
@@ -866,40 +862,38 @@ fn hook_thread(handler: CaptureHandler, ready: &mpsc::Sender<Result<u32, Platfor
             }
             continue;
         }
-        if msg.hwnd.is_null() && msg.message == WM_PARK_FOCUS {
-            if let Some((park_hwnd, _)) = &focus_park {
-                let park_hwnd = *park_hwnd;
-                // SAFETY: 只读查询当前前台窗口。
-                let cur_fg = unsafe { GetForegroundWindow() };
-                if !cur_fg.is_null() && cur_fg != park_hwnd {
-                    prev_fg = cur_fg;
-                }
-                // SAFETY: 显示完全透明的屏外 1×1 工具窗口承接焦点。
-                unsafe { ShowWindow(park_hwnd, SW_SHOW) };
-                let fg_tid = if !cur_fg.is_null() {
-                    // SAFETY: cur_fg 是刚查询到的前台窗口句柄。
-                    unsafe { GetWindowThreadProcessId(cur_fg, std::ptr::null_mut()) }
-                } else {
-                    0
-                };
-                let attached = if fg_tid != 0 && fg_tid != tid {
-                    // SAFETY: 临时关联输入线程以合法接管焦点，随后立即解除。
-                    unsafe { AttachThreadInput(tid, fg_tid, 1) != 0 }
-                } else {
-                    false
-                };
-                // SAFETY: park_hwnd 归本线程所有。
-                unsafe { SetForegroundWindow(park_hwnd) };
-                // SAFETY: park_hwnd 归本线程所有。
-                unsafe { SetFocus(park_hwnd) };
-                if attached {
-                    // SAFETY: 解除上方建立的线程输入关联。
-                    unsafe { AttachThreadInput(tid, fg_tid, 0) };
-                }
+        if msg.hwnd.is_null() && msg.message == WM_REARM_ALL_HOOKS {
+            // SAFETY: 回调是本模块中的函数，钩子归本线程管理。
+            let fresh_mouse =
+                unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), module, 0) };
+            if !fresh_mouse.is_null() {
+                // SAFETY: mouse_hook 是本线程此前挂载的钩子句柄。
+                unsafe { UnhookWindowsHookEx(mouse_hook) };
+                mouse_hook = fresh_mouse;
+                LAST_MOUSE_HOOK_MS.store(mono_ms(), Ordering::Relaxed);
+            }
+            // SAFETY: 回调是本模块中的函数，钩子归本线程管理。
+            let fresh_key =
+                unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_proc), module, 0) };
+            if !fresh_key.is_null() {
+                // SAFETY: key_hook 是本线程此前挂载的钩子句柄。
+                unsafe { UnhookWindowsHookEx(key_hook) };
+                key_hook = fresh_key;
+                LAST_KBD_HOOK_MS.store(mono_ms(), Ordering::Relaxed);
             }
             continue;
         }
-        if msg.hwnd.is_null() && msg.message == WM_RESTORE_FOCUS {
+        if msg.hwnd.is_null() && msg.message == WM_SET_CURSOR_POS {
+            if HAS_PENDING_CURSOR.swap(false, Ordering::AcqRel) {
+                let px = PENDING_CURSOR_X.load(Ordering::Acquire);
+                let py = PENDING_CURSOR_Y.load(Ordering::Acquire);
+                suppress_warp_window(80);
+                // SAFETY: 在顶层消息循环（零锁、零借用）中执行物理坐标移动。
+                let _ = unsafe { SetCursorPos(px, py) };
+            }
+            continue;
+        }
+        if msg.hwnd.is_null() && msg.message == WM_CLEAR_KBD {
             STATE.with(|s| {
                 if let Ok(mut g) = s.try_borrow_mut()
                     && let Some(st) = g.as_mut()
@@ -911,22 +905,6 @@ fn hook_thread(handler: CaptureHandler, ready: &mpsc::Sender<Result<u32, Platfor
                 // SAFETY: raw_hwnd 属于本线程。
                 unsafe { KillTimer(*raw_hwnd, TIMER_RAW_KBD) };
             }
-            if let Some((park_hwnd, _)) = &focus_park {
-                let park_hwnd = *park_hwnd;
-                // SAFETY: 只读查询当前前台窗口。
-                let was_parked = unsafe { GetForegroundWindow() } == park_hwnd;
-                // SAFETY: 隐藏焦点停泊窗口。
-                unsafe { ShowWindow(park_hwnd, SW_HIDE) };
-                if was_parked && !prev_fg.is_null() {
-                    // SAFETY: 检查原窗口句柄是否依然有效。
-                    let valid = unsafe { IsWindow(prev_fg) != 0 };
-                    if valid {
-                        // SAFETY: 原窗口有效，交还前台焦点。
-                        unsafe { SetForegroundWindow(prev_fg) };
-                    }
-                }
-                prev_fg = std::ptr::null_mut();
-            }
             continue;
         }
         // SAFETY: msg 由 GetMessageW 填充。
@@ -935,6 +913,7 @@ fn hook_thread(handler: CaptureHandler, ready: &mpsc::Sender<Result<u32, Platfor
         unsafe { DispatchMessageW(&msg) };
     }
     HOOK_THREAD_ID.store(0, Ordering::Release);
+    HAS_PENDING_CURSOR.store(false, Ordering::Release);
     // SAFETY: 本线程安装的钩子。
     unsafe { UnhookWindowsHookEx(mouse_hook) };
     // SAFETY: 本线程安装的钩子。
@@ -945,14 +924,9 @@ fn hook_thread(handler: CaptureHandler, ready: &mpsc::Sender<Result<u32, Platfor
         // SAFETY: class_name 与注册时一致且窗口已销毁。
         unsafe { UnregisterClassW(class_name.as_ptr(), module) };
     }
-    if let Some((hwnd, class_name)) = focus_park {
-        // SAFETY: hwnd 属于本线程。
-        unsafe { DestroyWindow(hwnd) };
-        // SAFETY: class_name 与注册时一致且窗口已销毁。
-        unsafe { UnregisterClassW(class_name.as_ptr(), module) };
-    }
     FROZEN.store(false, Ordering::SeqCst);
     RAW_INPUT_SEEN.store(false, Ordering::SeqCst);
+    HANDLER.with(|h| h.borrow_mut().take());
     STATE.with(|s| s.borrow_mut().take());
 }
 
@@ -976,21 +950,33 @@ pub(crate) fn start_capture(handler: CaptureHandler) -> Result<WinCapture, Platf
     }
 }
 
+fn schedule_cursor_pos(px: i32, py: i32, suppress_ms: u64) -> bool {
+    suppress_warp_window(suppress_ms);
+    let tid = HOOK_THREAD_ID.load(Ordering::Acquire);
+    if tid != 0 {
+        PENDING_CURSOR_X.store(px, Ordering::Release);
+        PENDING_CURSOR_Y.store(py, Ordering::Release);
+        HAS_PENDING_CURSOR.store(true, Ordering::Release);
+        // SAFETY: tid 为当前存活的钩子线程编号，异步投递绝不阻塞或重入业务锁。
+        unsafe { PostThreadMessageW(tid, WM_SET_CURSOR_POS, 0, 0) != 0 }
+    } else {
+        // SAFETY: 无钩子线程运行时直接移动光标。
+        unsafe { SetCursorPos(px, py) != 0 }
+    }
+}
+
 /// 冻结/解冻指针：
-/// - 正常情况下 Raw Input（`WM_INPUT`）接管冻结态相对位移，并将本机指针安全停泊到主屏右下不可见 1px 角落，
-///   避免屏幕边缘残留可见光标或误触任务栏悬停，且绝不修改全局系统光标资源；
+/// - 正常情况下 Raw Input（`WM_INPUT`）接管冻结态相对位移，并将本机指针异步停泊到主屏右侧 1px 处，
+///   避免屏幕边缘残留可见光标或误触任务栏悬停，且绝不修改全局系统光标资源或抢占窗口焦点；
 /// - 若系统环境未收到 Raw Input（极少数虚拟指针设备），回退为停泊到主屏中心并短暂屏蔽合成位移。
 pub(crate) fn set_frozen(frozen: bool) -> Result<(), PlatformError> {
     let was_frozen = FROZEN.swap(frozen, Ordering::SeqCst);
     let tid = HOOK_THREAD_ID.load(Ordering::Acquire);
     if frozen {
         if !was_frozen && tid != 0 {
-            // 立即将 Windows 前台焦点停泊到屏外不可见工具窗口，摆脱管理员/系统/输入法焦点干扰。
-            // SAFETY: tid 为当前存活的钩子线程编号，消息队列已创建。
-            unsafe { PostThreadMessageW(tid, WM_PARK_FOCUS, 0, 0) };
             let now = mono_ms();
-            if now.saturating_sub(LAST_KBD_HOOK_MS.load(Ordering::Relaxed)) > 4_000
-                && now.saturating_sub(LAST_REARM_MS.load(Ordering::Relaxed)) > 3_000
+            if now.saturating_sub(LAST_KBD_HOOK_MS.load(Ordering::Relaxed)) > 1_500
+                && now.saturating_sub(LAST_REARM_MS.load(Ordering::Relaxed)) > 1_000
             {
                 LAST_REARM_MS.store(now, Ordering::Relaxed);
                 // SAFETY: tid 为当前存活的钩子线程编号，消息队列已创建。
@@ -1006,13 +992,11 @@ pub(crate) fn set_frozen(frozen: bool) -> Result<(), PlatformError> {
             layout().primary_center()
         };
         if let Some((px, py)) = target {
-            suppress_warp_window(80);
-            // SAFETY: 坐标位于主显示器物理范围内。
-            let _ = unsafe { SetCursorPos(px, py) };
+            let _ = schedule_cursor_pos(px, py, 80);
         }
     } else if was_frozen && tid != 0 {
-        // SAFETY: tid 为当前存活的钩子线程编号，通知归还原前台焦点并清理待定队列。
-        unsafe { PostThreadMessageW(tid, WM_RESTORE_FOCUS, 0, 0) };
+        // SAFETY: tid 为当前存活的钩子线程编号，仅清理本线程键盘待定队列与定时器。
+        unsafe { PostThreadMessageW(tid, WM_CLEAR_KBD, 0, 0) };
     }
     Ok(())
 }
@@ -1020,9 +1004,7 @@ pub(crate) fn set_frozen(frozen: bool) -> Result<(), PlatformError> {
 /// 把光标移到逻辑点，并短暂屏蔽 `SetCursorPos` 自身触发的合成 `WM_MOUSEMOVE` 假位移。
 pub(crate) fn warp(x: f64, y: f64) -> Result<(), PlatformError> {
     let (px, py) = layout().to_physical(x, y);
-    suppress_warp_window(60);
-    // SAFETY: 无指针参数。
-    if unsafe { SetCursorPos(px, py) } != 0 {
+    if schedule_cursor_pos(px, py, 60) {
         Ok(())
     } else {
         Err(PlatformError::Failed("无法移动光标".to_owned()))

@@ -129,6 +129,11 @@ pub(crate) fn can_share() -> bool {
     c.inject_pointer && c.inject_keyboard
 }
 
+/// 本机是否支持 SSH 终端（桌面平台支持，移动/头显隐藏不可用入口）。
+fn can_ssh() -> bool {
+    platform().info().capabilities.terminal
+}
+
 fn short_fp_display(hex: &str) -> String {
     let up = hex.to_ascii_uppercase();
     if up.len() >= 8 {
@@ -230,15 +235,14 @@ impl KvmPlugin {
         view = self.permission_notice(view);
         let (mut view, connected) = self.outgoing(view);
         if !connected && self.core.is_none() && self.connecting.is_none() {
-            let prefs = rf_session::Prefs::load(&rf_session::prefs_path(&self.data_dir));
             let sharing = self.agent.listening().is_some();
-            let dwell_short = match prefs.kvm_edge_dwell_ms {
+            let dwell_short = match self.cached_dwell_ms {
                 0 => "即时 (0ms)",
                 1..=160 => "120ms 防误触",
                 _ => "250ms 防误触",
             };
-            let scale_label = format_scale_label(prefs.kvm_pointer_scale);
-            let mode_label = if prefs.kvm_remote_screen {
+            let scale_label = format_scale_label(self.cached_pointer_scale);
+            let mode_label = if self.cached_remote_screen {
                 "模式：无缝切屏"
             } else {
                 "模式：本地直控"
@@ -254,7 +258,7 @@ impl KvmPlugin {
                 ),
                 Badge::new(
                     mode_label,
-                    if prefs.kvm_remote_screen {
+                    if self.cached_remote_screen {
                         Tone::Accent
                     } else {
                         Tone::Neutral
@@ -265,14 +269,14 @@ impl KvmPlugin {
             ];
             let mut actions = vec![
                 ToolbarAction::new(
-                    if prefs.kvm_remote_screen {
+                    if self.cached_remote_screen {
                         "切回本地直控"
                     } else {
                         "开启无缝切屏"
                     },
                     TOGGLE_REMOTE_SCREEN,
                 )
-                .with_active(prefs.kvm_remote_screen),
+                .with_active(self.cached_remote_screen),
                 ToolbarAction::new(format!("灵敏度 {scale_label}"), CYCLE_SCALE),
                 ToolbarAction::new("越边延时", CYCLE_DWELL),
             ];
@@ -282,7 +286,7 @@ impl KvmPlugin {
                     TOGGLE_SHARE_QUICK,
                 ));
             }
-            view = view.toolbar(badges, actions).text(if prefs.kvm_remote_screen {
+            view = view.toolbar(badges, actions).text(if self.cached_remote_screen {
                 "当前为「远程无缝切屏模式」：适合对方电脑不在身边，鼠标穿过排列边缘（如顶部）时自动全屏弹出对方画面并正常键鼠控制，穿回边缘或按退出热键瞬间回到本机。"
             } else {
                 "当前为「本地多屏直控模式」：适合两台电脑放在一起，鼠标越边直接控制对方；若对方电脑不在身边，可点上方「开启无缝切屏」。"
@@ -326,25 +330,27 @@ impl KvmPlugin {
                 ],
             );
         }
-        let Some(core) = &self.core else {
+        let Some((peer, ip, locked, remote)) = self.core.as_ref().and_then(|core| {
+            let c = core.lock().ok()?;
+            c.active.then(|| {
+                (
+                    c.link().peer_fingerprint(),
+                    c.link().remote_addr().ip().to_string(),
+                    c.is_locked(),
+                    c.remote_active(),
+                )
+            })
+        }) else {
             return view;
         };
-        let Ok(c) = core.lock() else {
-            return view;
-        };
-        if !c.active {
-            return view;
-        }
-        let peer = c.link().peer_fingerprint();
-        let ip = c.link().remote_addr().ip().to_string();
         let name = self
             .personal
             .as_ref()
             .and_then(|p| p.same_account(peer))
             .map_or(ip, |d| d.name);
-        let state = if c.is_locked() {
+        let state = if locked {
             "已锁定本机"
-        } else if c.remote_active() {
+        } else if remote {
             "正在控制对方"
         } else {
             "鼠标在本机"
@@ -357,10 +363,10 @@ impl KvmPlugin {
             vec![
                 ToolbarAction::primary("打开屏幕排布", OPEN_KVM_PAGE),
                 ToolbarAction::new(
-                    if c.is_locked() { "恢复越边" } else { "锁定本机" },
+                    if locked { "恢复越边" } else { "锁定本机" },
                     TOGGLE_KVM_LOCK,
                 )
-                .with_active(c.is_locked()),
+                .with_active(locked),
                 ToolbarAction::danger(
                     if self.is_armed(DISCONNECT) {
                         "确认断开?"
@@ -647,14 +653,21 @@ impl KvmPlugin {
         if can_control() {
             actions.push(ToolbarAction::new("键鼠共享 (KVM)", CONNECT));
         }
-        actions.push(ToolbarAction::new("SSH 终端", LAUNCH_SSH_ADDR));
+        if can_ssh() {
+            actions.push(ToolbarAction::new("SSH 终端", LAUNCH_SSH_ADDR));
+        }
 
+        let placeholder = if can_ssh() {
+            "输入对方 IP（192.168.1.20）、设备短码 / 64 位指纹，或 user@host"
+        } else {
+            "输入电脑 IP（192.168.1.20）、设备短码或 64 位指纹"
+        };
         view.section("快速直连")
             .field_button(
                 ADDR,
                 "",
                 self.addr.clone(),
-                "输入对方 IP（192.168.1.20）、设备短码 / 64 位指纹，或 user@host",
+                placeholder,
                 "远程桌面",
                 LAUNCH_DESKTOP_ADDR,
             )
@@ -664,18 +677,18 @@ impl KvmPlugin {
     fn permission_notice(&self, view: View) -> View {
         let p = platform();
         if !can_control() && !can_share() {
-            let detail = match rf_platform::device_profile().form {
-                FormFactor::Headset => {
-                    "头显系统不允许应用捕获或注入全局键鼠，仍可使用远程桌面与设备目录。"
-                }
-                FormFactor::Phone | FormFactor::Tablet => {
-                    "手机和平板系统不允许应用捕获或注入全局键鼠，仍可使用远程桌面与设备目录。"
-                }
-                FormFactor::Computer => {
-                    "当前图形会话不支持全局键鼠捕获或注入（Linux 需在 X11 会话并安装 libXtst）。"
-                }
-            };
-            return view.notice(Tone::Neutral, "这台设备仅限查看模式", detail, None, vec![]);
+            // 手机、平板与 XR 头显作为控制端使用远程桌面，无需每次启动都在首页弹出灰色受限提示；
+            // 仅在桌面计算机（如 Linux Wayland 缺少 X11/libXtst）时给出明确提示。
+            if rf_platform::device_profile().form == FormFactor::Computer {
+                return view.notice(
+                    Tone::Neutral,
+                    "这台设备仅限查看模式",
+                    "当前图形会话不支持全局键鼠捕获或注入（Linux 需在 X11 会话并安装 libXtst）。",
+                    None,
+                    vec![],
+                );
+            }
+            return view;
         }
         if p.permission(Permission::Accessibility) != PermissionState::Granted {
             let detail = match rf_platform::Os::current() {
@@ -780,34 +793,39 @@ impl KvmPlugin {
 
     /// 连接中发给对方的文件（最近 3 个）与提示。
     fn transfers(&self, mut view: View) -> View {
-        let Some(core) = &self.core else {
+        let Some((can_send, rows)) = self.core.as_ref().and_then(|core| {
+            let c = core.lock().ok()?;
+            let can_send = c.can_send_files();
+            let mut rows = Vec::with_capacity(3);
+            let items: Vec<_> = c.outbox.items.iter().rev().take(3).collect();
+            for o in items.into_iter().rev() {
+                let row = match (&o.result, o.error().as_ref()) {
+                    (Some(Ok(saved)), _) => (
+                        Badge::new("已发送", Tone::Positive),
+                        format!("{} → {saved}", o.name),
+                    ),
+                    (Some(Err(e)), _) | (None, Some(e)) => (
+                        Badge::new("发送失败", Tone::Negative),
+                        format!("{}：{e}", o.name),
+                    ),
+                    (None, None) => {
+                        let pct = (o.sent() * 100).checked_div(o.size).unwrap_or(100);
+                        (
+                            Badge::new("发送中", Tone::Accent),
+                            format!("{} · {pct}%", o.name),
+                        )
+                    }
+                };
+                rows.push(row);
+            }
+            Some((can_send, rows))
+        }) else {
             return view;
         };
-        let Ok(c) = core.lock() else {
-            return view;
-        };
-        if c.can_send_files() {
+        if can_send {
             view = view.text("把文件拖到窗口中即可发送给对方；两台电脑之间可以直接复制粘贴。");
         }
-        let items: Vec<_> = c.outbox.items.iter().rev().take(3).collect();
-        for o in items.into_iter().rev() {
-            let (badge, text) = match (&o.result, o.error().as_ref()) {
-                (Some(Ok(saved)), _) => (
-                    Badge::new("已发送", Tone::Positive),
-                    format!("{} → {saved}", o.name),
-                ),
-                (Some(Err(e)), _) | (None, Some(e)) => (
-                    Badge::new("发送失败", Tone::Negative),
-                    format!("{}：{e}", o.name),
-                ),
-                (None, None) => {
-                    let pct = (o.sent() * 100).checked_div(o.size).unwrap_or(100);
-                    (
-                        Badge::new("发送中", Tone::Accent),
-                        format!("{} · {pct}%", o.name),
-                    )
-                }
-            };
+        for (badge, text) in rows {
             view = view.summary(badge, text);
         }
         view
@@ -875,8 +893,7 @@ impl KvmPlugin {
                 } else {
                     "Ctrl+Alt+Esc"
                 };
-                let prefs = rf_session::Prefs::load(&rf_session::prefs_path(&self.data_dir));
-                let scale_label = format_scale_label(prefs.kvm_pointer_scale);
+                let scale_label = format_scale_label(self.cached_pointer_scale);
                 view = view.toolbar(
                     vec![
                         Badge::new(
@@ -1396,11 +1413,13 @@ impl KvmPlugin {
                         if can_kvm_now {
                             actions.push(("键鼠".to_owned(), CONNECT_DEVICE[i], !has_desktop));
                         }
-                        actions.push((
-                            "SSH".to_owned(),
-                            LAUNCH_SSH_DEVICE[i],
-                            !has_desktop && !can_kvm_now,
-                        ));
+                        if can_ssh() {
+                            actions.push((
+                                "SSH".to_owned(),
+                                LAUNCH_SSH_DEVICE[i],
+                                !has_desktop && !can_kvm_now,
+                            ));
+                        }
                     }
                     rows.push(ListRow {
                         title: d.name.clone(),
@@ -1437,18 +1456,23 @@ impl KvmPlugin {
                         if can_kvm_now {
                             sec.push(("键鼠".to_owned(), CONNECT_DEVICE[i]));
                         }
-                        sec.push(("SSH".to_owned(), LAUNCH_SSH_DEVICE[i]));
+                        if can_ssh() {
+                            sec.push(("SSH".to_owned(), LAUNCH_SSH_DEVICE[i]));
+                        }
                         (
                             Some(("远程桌面".to_owned(), LAUNCH_DESKTOP_DEVICE[i])),
                             sec,
                         )
                     } else if can_kvm_now {
-                        (
-                            Some(("键鼠共享".to_owned(), CONNECT_DEVICE[i])),
-                            vec![("SSH".to_owned(), LAUNCH_SSH_DEVICE[i])],
-                        )
-                    } else {
+                        let mut sec = Vec::new();
+                        if can_ssh() {
+                            sec.push(("SSH".to_owned(), LAUNCH_SSH_DEVICE[i]));
+                        }
+                        (Some(("键鼠共享".to_owned(), CONNECT_DEVICE[i])), sec)
+                    } else if can_ssh() {
                         (Some(("SSH 终端".to_owned(), LAUNCH_SSH_DEVICE[i])), Vec::new())
+                    } else {
+                        (None, Vec::new())
                     };
                     let badge = if this {
                         Some(Badge::new("KVM 中", Tone::Positive))

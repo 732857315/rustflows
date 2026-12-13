@@ -9,6 +9,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use rf_platform::PlatformBackend;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -265,7 +266,13 @@ fn check_latest_via_web_redirect(repo: &str, current: &str) -> Result<CheckOutco
         checksums_url = Some(sums_url);
         raw_assets = assets_from_sha256sums(&text, repo, &tag);
     }
-    let asset = pick_platform_asset(&raw_assets, std::env::consts::OS, std::env::consts::ARCH);
+    let is_headset = rf_platform::device_profile().form == rf_platform::FormFactor::Headset;
+    let asset = pick_platform_asset_for(
+        &raw_assets,
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        is_headset,
+    );
     Ok(CheckOutcome::Available(Box::new(ReleaseInfo {
         title: format!("RustFlows {tag}"),
         notes: String::new(),
@@ -413,7 +420,13 @@ pub(crate) fn parse_release_response(
         }
     }
 
-    let asset = pick_platform_asset(&raw_assets, std::env::consts::OS, std::env::consts::ARCH);
+    let is_headset = rf_platform::device_profile().form == rf_platform::FormFactor::Headset;
+    let asset = pick_platform_asset_for(
+        &raw_assets,
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        is_headset,
+    );
     Ok(CheckOutcome::Available(Box::new(ReleaseInfo {
         tag,
         version: latest_ver,
@@ -426,17 +439,18 @@ pub(crate) fn parse_release_response(
     })))
 }
 
-/// 按当前操作系统与 CPU 架构挑选最匹配的 Release 安装包/压缩包。
-pub(crate) fn pick_platform_asset(
+/// 按当前操作系统、CPU 架构与设备外形（手机 vs Meta Quest / XR 头显）挑选最匹配的 Release 安装包。
+pub(crate) fn pick_platform_asset_for(
     assets: &[ReleaseAsset],
     os: &str,
     arch: &str,
+    is_headset: bool,
 ) -> Option<ReleaseAsset> {
     let os_tokens: &[&str] = match os {
         "macos" => &["macos", "darwin", "apple", "osx"],
         "windows" => &["windows", "win64", "win32", "msvc", "pc-windows"],
         "linux" => &["linux", "unknown-linux"],
-        "android" => &["android", ".apk"],
+        "android" => &["android", "quest", ".apk"],
         "ios" => &["ios", ".ipa", "xcframework"],
         _ => &[os],
     };
@@ -469,15 +483,32 @@ pub(crate) fn pick_platform_asset(
             if os == "linux" && !n.contains("headless") {
                 score += 2;
             }
-            if os == "android" && n.contains("android") && !n.contains("quest") {
-                score += 3;
+            if os == "android" && n.ends_with(".apk") {
+                score += 4;
+                if is_headset {
+                    if n.contains("quest") {
+                        score += 8;
+                    }
+                } else if n.contains("android") && !n.contains("quest") {
+                    score += 8;
+                }
             }
             if os == "ios" && n.ends_with(".ipa") {
-                score += 3;
+                score += 6;
             }
             score
         })
         .cloned()
+}
+
+/// 按当前操作系统与 CPU 架构挑选最匹配的 Release 安装包/压缩包（非头显默认）。
+#[cfg(test)]
+pub(crate) fn pick_platform_asset(
+    assets: &[ReleaseAsset],
+    os: &str,
+    arch: &str,
+) -> Option<ReleaseAsset> {
+    pick_platform_asset_for(assets, os, arch, false)
 }
 
 /// 从 `SHA256SUMS` 文本中解析目标文件的期望 SHA-256（64 位十六进制）。
@@ -933,7 +964,14 @@ pub(crate) fn updates_dir(data_dir: &Path) -> PathBuf {
 }
 
 /// 在系统浏览器或文件管理器中打开合法的 GitHub URL 或本地目录（不经过 shell）。
+///
+/// 移动端（Android / Meta Quest / iOS）通过平台后端 `open_url` 拉起系统浏览器 / 下载安装器。
 pub(crate) fn open_target(target: &str) -> Result<(), String> {
+    if (target.starts_with("https://") || target.starts_with("http://"))
+        && rf_platform::platform_backend().open_url(target).is_ok()
+    {
+        return Ok(());
+    }
     #[cfg(target_os = "macos")]
     let status = std::process::Command::new("open").arg(target).status();
     #[cfg(target_os = "linux")]
@@ -945,7 +983,7 @@ pub(crate) fn open_target(target: &str) -> Result<(), String> {
         let _ = target;
         Err(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
-            "unsupported platform",
+            "当前系统不支持打开本地目录，请使用系统浏览器或复制链接打开",
         ))
     };
     match status {
@@ -1046,6 +1084,12 @@ mod tests {
                 .unwrap()
                 .name,
             "rustflows-v0.2.0-android.apk"
+        );
+        assert_eq!(
+            pick_platform_asset_for(&assets, "android", "aarch64", true)
+                .unwrap()
+                .name,
+            "rustflows-v0.2.0-quest.apk"
         );
         assert_eq!(
             pick_platform_asset(&assets, "ios", "aarch64")

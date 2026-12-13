@@ -82,12 +82,18 @@ fn run_loop_zoomed(
     zoom: f32,
 ) -> Result<(), UiError> {
     let proxy = std::sync::Mutex::new(event_loop.create_proxy());
+    // 合并高频网络包与键鼠切换唤醒：事件队列中同时最多只排队一条 Wake，避免 Windows 消息队列洪泛卡死 UI。
+    let wake_pending = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let pending_tx = wake_pending.clone();
     host.set_waker(std::sync::Arc::new(move || {
-        if let Ok(p) = proxy.lock() {
-            let _ = p.send_event(app::Wake);
+        if !pending_tx.swap(true, std::sync::atomic::Ordering::AcqRel)
+            && let Ok(p) = proxy.lock()
+            && p.send_event(app::Wake).is_err()
+        {
+            pending_tx.store(false, std::sync::atomic::Ordering::Release);
         }
     }));
-    let mut app = app::App::new(host);
+    let mut app = app::App::new(host, wake_pending);
     app.zoom = zoom.clamp(0.5, 3.0);
     event_loop.run_app(&mut app)?;
     app.error.map_or(Ok(()), Err)

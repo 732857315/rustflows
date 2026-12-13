@@ -1,6 +1,30 @@
-//! 物理键 → USB HID usage（键盘页 0x07）。远程桌面按物理键位发送，由对方系统按它的键盘布局解释。
+//! 物理键与移动端软键盘命名键 → USB HID usage（键盘页 0x07）。
+//! 远程桌面桌面端按物理键位发送，移动端软键盘在物理键为 `Unidentified` 时回退到命名键映射。
 
-use winit::keyboard::KeyCode;
+use winit::keyboard::{KeyCode, NamedKey};
+
+/// 移动端/XR 软键盘命名键（回车、退格、Tab、方向键等）对应的 HID usage。
+pub(crate) fn named_key_hid(key: NamedKey) -> Option<u16> {
+    let u = match key {
+        NamedKey::Enter => 0x28,
+        NamedKey::Escape => 0x29,
+        NamedKey::Backspace => 0x2A,
+        NamedKey::Tab => 0x2B,
+        NamedKey::Space => 0x2C,
+        NamedKey::Delete => 0x4C,
+        NamedKey::Insert => 0x49,
+        NamedKey::Home => 0x4A,
+        NamedKey::PageUp => 0x4B,
+        NamedKey::End => 0x4D,
+        NamedKey::PageDown => 0x4E,
+        NamedKey::ArrowRight => 0x4F,
+        NamedKey::ArrowLeft => 0x50,
+        NamedKey::ArrowDown => 0x51,
+        NamedKey::ArrowUp => 0x52,
+        _ => return None,
+    };
+    Some(u)
+}
 
 /// 物理键对应的 HID usage；没有对应值的键返回 None。
 pub(crate) fn hid_usage(code: KeyCode) -> Option<u16> {
@@ -142,5 +166,8 @@ mod tests {
         assert_eq!(hid_usage(KeyCode::ArrowUp), Some(0x52));
         assert_eq!(hid_usage(KeyCode::SuperLeft), Some(0xE3));
         assert_eq!(hid_usage(KeyCode::Fn), None);
+        assert_eq!(named_key_hid(NamedKey::Enter), Some(0x28));
+        assert_eq!(named_key_hid(NamedKey::Backspace), Some(0x2A));
+        assert_eq!(named_key_hid(NamedKey::ArrowUp), Some(0x52));
     }
 }

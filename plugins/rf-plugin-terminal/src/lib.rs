@@ -1013,6 +1013,9 @@ impl Plugin for TerminalPlugin {
     }
 
     fn pages(&self) -> Vec<PageSpec> {
+        if !DESKTOP {
+            return Vec::new();
+        }
         vec![PageSpec {
             id: PAGE,
             title: "终端".to_owned(),
@@ -1282,7 +1285,7 @@ mod tests {
     fn manifest_matches_platform() {
         let p = plugin();
         assert_eq!(p.manifest().maturity == Maturity::Ready, DESKTOP);
-        assert_eq!(p.pages().len(), 1);
+        assert_eq!(p.pages().len(), usize::from(DESKTOP));
     }
 
     /// 真实 SSH 登录（默认不运行，需要一个可用的 sshd）：

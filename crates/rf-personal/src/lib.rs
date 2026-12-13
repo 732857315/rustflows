@@ -205,8 +205,17 @@ fn ipv4_priority(ip: Ipv4Addr, iface_name: &str, default_ip: Option<Ipv4Addr>) -
 
 /// 本机局域网 / VPN IPv4 地址：
 /// 优先把默认路由真实物理网卡（Wi-Fi / 以太网）排在最前，将 WSL / Hyper-V / Docker / 代理虚拟网卡后置，
-/// 并排除回环、链路本地与代理软件 198.18.0.0/15 假网卡。
+/// 并排除回环、链路本地与代理软件 198.18.0.0/15 假网卡。结果缓存 3 秒，避免界面每帧反复枚举网卡。
 pub fn lan_ipv4_addresses() -> Vec<Ipv4Addr> {
+    static CACHE: Mutex<Option<(Instant, Vec<Ipv4Addr>)>> = Mutex::new(None);
+    {
+        let guard = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((at, list)) = guard.as_ref()
+            && at.elapsed() < Duration::from_secs(3)
+        {
+            return list.clone();
+        }
+    }
     let default_ip = default_route_ipv4();
     let mut ranked: Vec<(u8, Ipv4Addr)> = if_addrs::get_if_addrs()
         .unwrap_or_default()
@@ -238,6 +247,7 @@ pub fn lan_ipv4_addresses() -> Vec<Ipv4Addr> {
             }
         }
     }
+    *CACHE.lock().unwrap_or_else(PoisonError::into_inner) = Some((Instant::now(), out.clone()));
     out
 }
 
@@ -327,7 +337,17 @@ fn is_global_unicast_v6(ip: Ipv6Addr) -> bool {
 
 /// 本机可供其他设备直连的地址：
 /// 局域网私有 IPv4 优先，其次 VPN / 其他可路由 IPv4，最后附带全局单播或内网 IPv6（用于跨公网直连）。
+/// 结果缓存 3 秒，减少桌面与移动端高频重绘时的系统网卡枚举开销。
 pub fn lan_addresses() -> Vec<String> {
+    static CACHE: Mutex<Option<(Instant, Vec<String>)>> = Mutex::new(None);
+    {
+        let guard = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((at, list)) = guard.as_ref()
+            && at.elapsed() < Duration::from_secs(3)
+        {
+            return list.clone();
+        }
+    }
     let mut out: Vec<String> = lan_ipv4_addresses()
         .into_iter()
         .map(|ip| ip.to_string())
@@ -346,6 +366,7 @@ pub fn lan_addresses() -> Vec<String> {
     for ip in v6.into_iter().take(2) {
         out.push(ip.to_string());
     }
+    *CACHE.lock().unwrap_or_else(PoisonError::into_inner) = Some((Instant::now(), out.clone()));
     out
 }
 

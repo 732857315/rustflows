@@ -255,7 +255,7 @@ fn vk_to_hid_fallback(vk: u32) -> Option<u16> {
 /// - 优先按物理扫描码识别（布局无关）；
 /// - 兼容部分 Windows 版本给右 Shift（扫描码 `0x36`）带 `LLKHF_EXTENDED` 标志位的行为；
 /// - 严格继续忽略 AltGr 假左 Ctrl（`scan > 0xFF`）与 NumLock 假扩展左 Shift（`0x2A, extended`）；
-/// - 扫描码为 0 时回退至完整虚拟键码映射。
+/// - 扫描码为 0 或少数品牌笔记本/蓝牙键盘上报非标准扫描码时，安全回退至完整虚拟键码映射，避免漏键泄漏到本机。
 pub fn hook_key_to_hid(vk: u32, scan: u32, extended: bool) -> Option<u16> {
     if vk == 0x13 {
         return Some(HID_PAUSE);
@@ -263,10 +263,15 @@ pub fn hook_key_to_hid(vk: u32, scan: u32, extended: bool) -> Option<u16> {
     if scan == 0 {
         return vk_to_hid_fallback(vk);
     }
+    if scan > 0xFF || (scan == 0x2A && extended) {
+        return None;
+    }
     if scan == 0x36 {
         return Some(0xE5);
     }
-    scan_to_hid(scan, extended).or_else(|| (scan <= 0xFF).then(|| vk_to_hid(vk)).flatten())
+    scan_to_hid(scan, extended)
+        .or_else(|| vk_to_hid(vk))
+        .or_else(|| vk_to_hid_fallback(vk))
 }
 
 /// Raw Input `RAWKEYBOARD.Flags` 位定义。
@@ -433,10 +438,11 @@ mod tests {
         assert_eq!(hid_to_scan(0x01), None);
         assert_eq!(vk_to_hid(0xAF), Some(0x80));
         assert_eq!(vk_to_hid(0x41), None);
-        // 低级钩子转换：兼容右 Shift 带扩展位、无扫描码回退，同时继续拦截 AltGr / NumLock 假键。
+        // 低级钩子转换：兼容右 Shift 带扩展位、无扫描码回退、非标准扫描码回退，同时继续拦截 AltGr / NumLock 假键。
         assert_eq!(hook_key_to_hid(0xA1, 0x36, true), Some(0xE5));
         assert_eq!(hook_key_to_hid(0xA1, 0x36, false), Some(0xE5));
         assert_eq!(hook_key_to_hid(0x41, 0, false), Some(0x04));
+        assert_eq!(hook_key_to_hid(0x41, 0x7A, false), Some(0x04));
         assert_eq!(hook_key_to_hid(0x0D, 0, false), Some(0x28));
         assert_eq!(hook_key_to_hid(0xA2, 0x21D, false), None);
         assert_eq!(hook_key_to_hid(0xA0, 0x2A, true), None);

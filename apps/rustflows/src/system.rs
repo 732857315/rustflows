@@ -9,6 +9,8 @@ use std::io::{self, Write};
 use std::path::PathBuf;
 use std::sync::mpsc;
 
+use rf_platform::PlatformBackend;
+
 use rf_plugin::{
     ActionId, AppBus, Badge, CapabilitySet, CommandOutcome, CommandSpec, Item, Manifest, Maturity,
     PageId, Plugin, Tone, ToolbarAction, View, Waker,
@@ -37,7 +39,13 @@ const CHECK_UPDATE: ActionId = ActionId("sys-update-check");
 const DOWNLOAD_UPDATE: ActionId = ActionId("sys-update-download");
 const APPLY_UPDATE: ActionId = ActionId("sys-update-apply");
 const OPEN_RELEASE_URL: ActionId = ActionId("sys-update-open-url");
+const OPEN_DOWNLOAD_URL: ActionId = ActionId("sys-update-open-dl");
+const COPY_DOWNLOAD_URL: ActionId = ActionId("sys-update-copy-url");
 const OPEN_UPDATES_DIR: ActionId = ActionId("sys-update-open-dir");
+
+fn is_mobile_sandbox() -> bool {
+    cfg!(any(target_os = "android", target_os = "ios"))
+}
 
 /// 长期运行设备后台周期静默检查间隔（30 分钟）。
 const AUTO_CHECK_INTERVAL_MS: u64 = 30 * 60 * 1000;
@@ -409,7 +417,34 @@ impl SystemPlugin {
                     Badge::new(format!("新版本 {}", info.tag), Tone::Positive),
                     format!("{}（当前 v{CURRENT_VERSION}）{date}", info.title),
                 );
-                if let Some(asset) = &info.asset {
+                if is_mobile_sandbox() {
+                    let hint = if cfg!(target_os = "android") {
+                        let is_headset = rf_platform::device_profile().form
+                            == rf_platform::FormFactor::Headset;
+                        if is_headset {
+                            "点击下方按钮在系统浏览器直接下载适配头显的 quest.apk，下载完成后点击即可覆盖升级。"
+                        } else {
+                            "点击下方按钮在系统浏览器直接下载适配本机的 android.apk，下载完成后点击通知即可覆盖升级。"
+                        }
+                    } else {
+                        "点击下方按钮在 Safari 打开最新 IPA / 发布页，下载后使用 AltStore / SideStore / TrollStore 覆盖签名更新。"
+                    };
+                    view = view.text(hint);
+                    if let Some(asset) = &info.asset {
+                        let size_suffix = if asset.size > 0 {
+                            format!("（{}）", updater::format_bytes(asset.size))
+                        } else {
+                            String::new()
+                        };
+                        let label = if cfg!(target_os = "android") {
+                            format!("浏览器下载安装新版 APK{size_suffix}")
+                        } else {
+                            format!("Safari 下载新版 IPA{size_suffix}")
+                        };
+                        actions.push(ToolbarAction::primary(label, OPEN_DOWNLOAD_URL));
+                        actions.push(ToolbarAction::new("复制下载链接", COPY_DOWNLOAD_URL));
+                    }
+                } else if let Some(asset) = &info.asset {
                     let action_prefix = if updater::can_self_update() {
                         "下载并自动更新"
                     } else {
@@ -466,7 +501,7 @@ impl SystemPlugin {
                 if updater::can_self_update() && result.verified_against_checksums {
                     actions.push(ToolbarAction::primary("立即替换并重启", APPLY_UPDATE));
                     actions.push(ToolbarAction::new("打开更新目录", OPEN_UPDATES_DIR));
-                } else {
+                } else if !is_mobile_sandbox() {
                     actions.push(ToolbarAction::primary("打开更新目录", OPEN_UPDATES_DIR));
                 }
                 actions.push(ToolbarAction::new("打开 Release 页面", OPEN_RELEASE_URL));
@@ -713,8 +748,41 @@ impl Plugin for SystemPlugin {
                     _ => format!("https://github.com/{}/releases", self.repo),
                 };
                 if let Err(e) = updater::open_target(&url) {
-                    self.bus.toast(e);
+                    let _ = rf_platform::platform_backend().set_clipboard_text(&url);
+                    self.bus.toast(format!("{e}（已复制发布页链接）"));
                 }
+            }
+            OPEN_DOWNLOAD_URL => {
+                let url = match &self.update_state {
+                    UpdateState::Available(i)
+                    | UpdateState::Downloading { info: i, .. }
+                    | UpdateState::Downloaded { info: i, .. } => i
+                        .asset
+                        .as_ref()
+                        .map(|a| a.download_url.clone())
+                        .unwrap_or_else(|| i.html_url.clone()),
+                    _ => format!("https://github.com/{}/releases/latest", self.repo),
+                };
+                match updater::open_target(&url) {
+                    Ok(()) => self.bus.toast("已调用系统浏览器开始下载新版安装包"),
+                    Err(e) => {
+                        let _ = rf_platform::platform_backend().set_clipboard_text(&url);
+                        self.bus.toast(format!("{e}（已复制安装包直链，请粘贴到浏览器下载）"));
+                    }
+                }
+            }
+            COPY_DOWNLOAD_URL => {
+                let url = match &self.update_state {
+                    UpdateState::Available(i)
+                    | UpdateState::Downloading { info: i, .. }
+                    | UpdateState::Downloaded { info: i, .. } => i
+                        .asset
+                        .as_ref()
+                        .map(|a| a.download_url.clone())
+                        .unwrap_or_else(|| i.html_url.clone()),
+                    _ => format!("https://github.com/{}/releases/latest", self.repo),
+                };
+                self.bus.copy_text(&url, "新版安装包下载链接");
             }
             OPEN_UPDATES_DIR => {
                 let dir = updater::updates_dir(&self.data_dir);
