@@ -34,6 +34,7 @@ const TOGGLE_AUTOSTART: ActionId = ActionId("sys-autostart");
 const TOGGLE_AUTOSTART_AGENT: ActionId = ActionId("sys-autostart-agent");
 const RELAUNCH_ADMIN: ActionId = ActionId("sys-relaunch-admin");
 const OPEN_MAC_SCREEN_PERM: ActionId = ActionId("sys-mac-screen-perm");
+const RESET_MAC_TCC: ActionId = ActionId("sys-mac-reset-tcc");
 const TOGGLE_AUTO_CHECK: ActionId = ActionId("sys-update-auto");
 const TOGGLE_AUTO_INSTALL: ActionId = ActionId("sys-update-auto-install");
 const CHECK_UPDATE: ActionId = ActionId("sys-update-check");
@@ -697,15 +698,22 @@ impl Plugin for SystemPlugin {
             }
             if cfg!(target_os = "macos") {
                 let backend = rf_platform::platform_backend();
-                let screen_denied = backend.permission(rf_platform::Permission::ScreenCapture)
-                    != rf_platform::PermissionState::Granted;
-                if screen_denied {
+                let screen_ok = backend.permission(rf_platform::Permission::ScreenCapture)
+                    == rf_platform::PermissionState::Granted;
+                let ax_ok = backend.permission(rf_platform::Permission::Accessibility)
+                    == rf_platform::PermissionState::Granted;
+                if !screen_ok || !ax_ok {
+                    let s_lbl = if screen_ok { "已授权" } else { "未授权" };
+                    let a_lbl = if ax_ok { "已授权" } else { "未授权" };
                     general = general.notice(
                         Tone::Warning,
-                        "macOS 尚未授予「录屏与系统录音」权限",
-                        "其他设备连接本机时将只能移动鼠标而看不到画面。请在系统设置勾选 RustFlows 并重启应用（更新新版后若失效请取消勾选再重新勾选）。",
+                        format!("macOS 权限：录屏（{s_lbl}）· 辅助功能（{a_lbl}）"),
+                        "点击「一键请求权限」由系统弹出授权并直达设置页；若之前装过旧版导致开关点不开，先点「清理旧权限缓存」再勾选即可，后续更新将永久保留权限。",
                         None,
-                        vec![("打开系统录屏权限设置".to_owned(), OPEN_MAC_SCREEN_PERM, true)],
+                        vec![
+                            ("一键请求权限".to_owned(), OPEN_MAC_SCREEN_PERM, true),
+                            ("清理旧权限缓存".to_owned(), RESET_MAC_TCC, false),
+                        ],
                     );
                 }
             }
@@ -772,9 +780,50 @@ impl Plugin for SystemPlugin {
                 Err(e) => self.bus.toast(e),
             },
             OPEN_MAC_SCREEN_PERM => {
-                let url = "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture";
-                if let Err(e) = updater::open_target(url) {
-                    self.bus.toast(format!("无法打开系统设置：{e}"));
+                let backend = rf_platform::platform_backend();
+                let screen_ok = backend.permission(rf_platform::Permission::ScreenCapture)
+                    == rf_platform::PermissionState::Granted;
+                let ax_ok = backend.permission(rf_platform::Permission::Accessibility)
+                    == rf_platform::PermissionState::Granted;
+                if !screen_ok {
+                    let _ = backend.request_permission(rf_platform::Permission::ScreenCapture);
+                }
+                if !ax_ok {
+                    let _ = backend.request_permission(rf_platform::Permission::Accessibility);
+                }
+                let anchor = if !screen_ok {
+                    "Privacy_ScreenCapture"
+                } else {
+                    "Privacy_Accessibility"
+                };
+                let url = format!(
+                    "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?{anchor}"
+                );
+                if updater::open_target(&url).is_err() {
+                    let legacy = format!(
+                        "x-apple.systempreferences:com.apple.preference.security?{anchor}"
+                    );
+                    if let Err(e) = updater::open_target(&legacy) {
+                        self.bus.toast(format!("无法打开系统设置：{e}"));
+                    }
+                }
+            }
+            RESET_MAC_TCC => {
+                #[cfg(target_os = "macos")]
+                {
+                    let _ = std::process::Command::new("/usr/bin/tccutil")
+                        .args(["reset", "ScreenCapture", "dev.rustflows.app"])
+                        .status();
+                    let _ = std::process::Command::new("/usr/bin/tccutil")
+                        .args(["reset", "Accessibility", "dev.rustflows.app"])
+                        .status();
+                    let backend = rf_platform::platform_backend();
+                    let _ = backend.request_permission(rf_platform::Permission::ScreenCapture);
+                    let _ = backend.request_permission(rf_platform::Permission::Accessibility);
+                    let _ = updater::open_target(
+                        "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_ScreenCapture",
+                    );
+                    self.bus.toast("已清理旧签名权限缓存，请在系统设置中勾选 RustFlows 并重启");
                 }
             }
             TOGGLE_AUTO_CHECK => {

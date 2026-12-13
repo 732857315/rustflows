@@ -101,7 +101,9 @@ fn same_account_devices_recognize_each_other_without_pairing() {
         let p = Personal::with_backend(
             &db,
             "macOS",
-            Box::new(move |_| li.load(Ordering::SeqCst).then(|| "alice".to_owned())),
+            Box::new(move |p| {
+                (p == Provider::GitHub && li.load(Ordering::SeqCst)).then(|| "alice".to_owned())
+            }),
             Box::new(move |_, token| {
                 Box::new(FakeRepo {
                     hub: hub.clone(),

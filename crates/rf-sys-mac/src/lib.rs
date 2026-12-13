@@ -75,6 +75,15 @@ impl rf_platform_api::PlatformBackend for Backend {
         }
     }
 
+    fn request_permission(&self, permission: Permission) -> bool {
+        match permission {
+            Permission::Accessibility => ffi::request_accessibility_access(),
+            Permission::ScreenCapture => ffi::request_screen_capture_access(),
+            Permission::InputMonitoring => ffi::request_input_monitoring_access(),
+            _ => false,
+        }
+    }
+
     fn displays(&self) -> Vec<DisplayDesc> {
         ffi::active_displays()
             .into_iter()

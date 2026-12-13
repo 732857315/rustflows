@@ -133,8 +133,20 @@ unsafe extern "C" {
     fn CGPreflightScreenCaptureAccess() -> bool;
     fn CGRequestScreenCaptureAccess() -> bool;
     fn CGPreflightListenEventAccess() -> bool;
+    fn CGRequestListenEventAccess() -> bool;
 
     fn CFRelease(cf: CFTypeRef);
+    fn CFDictionaryCreate(
+        allocator: CFTypeRef,
+        keys: *const CFTypeRef,
+        values: *const CFTypeRef,
+        count: isize,
+        key_callbacks: *const c_void,
+        value_callbacks: *const c_void,
+    ) -> CFTypeRef;
+    static kCFBooleanTrue: CFTypeRef;
+    static kCFTypeDictionaryKeyCallBacks: c_void;
+    static kCFTypeDictionaryValueCallBacks: c_void;
     fn CFMachPortCreateRunLoopSource(
         alloc: *const c_void,
         port: CFMachPortRef,
@@ -148,6 +160,8 @@ unsafe extern "C" {
     static kCFRunLoopCommonModes: CFStringRef;
 
     fn AXIsProcessTrusted() -> u8;
+    fn AXIsProcessTrustedWithOptions(options: CFTypeRef) -> u8;
+    static kAXTrustedCheckOptionPrompt: CFTypeRef;
 }
 
 #[link(name = "CoreGraphics", kind = "framework")]
@@ -385,7 +399,13 @@ pub(crate) fn screen_capture_allowed() -> bool {
     unsafe { CGPreflightScreenCaptureAccess() }
 }
 
-/// 首次缺少录屏权限时向系统发起一次权限登记与弹窗（每进程仅触发一次，避免刷屏）。
+/// 主动触发 macOS 录屏权限登记与系统授权弹窗（用户点击按钮时调用）。
+pub(crate) fn request_screen_capture_access() -> bool {
+    // SAFETY: 公开 CoreGraphics API，将当前应用登记到「录屏与系统录音」列表并弹出系统授权框。
+    unsafe { CGRequestScreenCaptureAccess() }
+}
+
+/// 首次缺少录屏权限时向系统发起一次权限登记与弹窗（每进程仅触发一次，避免后台采集循环刷屏）。
 pub(crate) fn request_screen_capture_access_once() -> bool {
     use std::sync::atomic::{AtomicBool, Ordering};
     static REQUESTED: AtomicBool = AtomicBool::new(false);
@@ -395,8 +415,41 @@ pub(crate) fn request_screen_capture_access_once() -> bool {
     if REQUESTED.swap(true, Ordering::AcqRel) {
         return false;
     }
-    // SAFETY: 公开 CoreGraphics API，将当前应用登记到「录屏与系统录音」列表并触发系统授权提示。
-    unsafe { CGRequestScreenCaptureAccess() }
+    request_screen_capture_access()
+}
+
+/// 主动触发 macOS「辅助功能」权限登记与系统授权弹窗（用户点击按钮时调用）。
+pub(crate) fn request_accessibility_access() -> bool {
+    // SAFETY: 读取 ApplicationServices 导出的常量指针。
+    let key = unsafe { kAXTrustedCheckOptionPrompt };
+    // SAFETY: 读取 CoreFoundation 导出的常量指针。
+    let val = unsafe { kCFBooleanTrue };
+    let keys = [key];
+    let vals = [val];
+    // SAFETY: 键值数组各 1 项且有效，使用系统标准字典回调表。
+    let dict = unsafe {
+        CFDictionaryCreate(
+            std::ptr::null(),
+            keys.as_ptr(),
+            vals.as_ptr(),
+            1,
+            (&raw const kCFTypeDictionaryKeyCallBacks).cast(),
+            (&raw const kCFTypeDictionaryValueCallBacks).cast(),
+        )
+    };
+    // SAFETY: dict 由 CFDictionaryCreate 返回（空时系统等价于无选项查询）。
+    let trusted = unsafe { AXIsProcessTrustedWithOptions(dict) } != 0;
+    if !dict.is_null() {
+        // SAFETY: 释放本函数创建的字典引用。
+        unsafe { CFRelease(dict) };
+    }
+    trusted
+}
+
+/// 主动触发 macOS「输入监控」权限登记与系统授权弹窗。
+pub(crate) fn request_input_monitoring_access() -> bool {
+    // SAFETY: 公开 CoreGraphics API，将当前应用登记到「输入监控」列表。
+    unsafe { CGRequestListenEventAccess() }
 }
 
 pub(crate) fn input_monitoring_allowed() -> bool {

@@ -301,6 +301,11 @@ pub trait PlatformBackend {
     fn info(&self) -> BackendInfo;
     fn permission(&self, permission: Permission) -> PermissionState;
 
+    /// 主动向操作系统发起某项权限的登记与授权提示（例如 macOS 录屏与辅助功能）；返回当前是否已获授权。
+    fn request_permission(&self, _permission: Permission) -> bool {
+        false
+    }
+
     /// 运行时识别到的设备。无法识别时返回 None，由上层按编译目标给出默认值。
     fn device_profile(&self) -> Option<DeviceProfile> {
         None

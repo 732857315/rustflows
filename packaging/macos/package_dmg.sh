@@ -104,11 +104,15 @@ cat > "${APP_BUNDLE}/Contents/Info.plist" <<EOF
 </plist>
 EOF
 
-# 若配置了 Apple Developer ID 证书则使用正式签名，否则使用 ad-hoc 签名（Apple Silicon 必需）。
+# 若配置了 Apple Developer ID 证书则使用正式签名，否则使用固定 Identifier 的 ad-hoc 签名：
+# 固定 designated => identifier "dev.rustflows.app" 后，用户授权一次录屏/辅助功能即可跨后续自动更新永久保持有效。
 if [[ -n "${APPLE_SIGN_IDENTITY:-}" ]]; then
   codesign --force --deep --options runtime --timestamp --sign "${APPLE_SIGN_IDENTITY}" "${APP_BUNDLE}"
 else
-  codesign --force --deep --sign - "${APP_BUNDLE}"
+  codesign --force --deep --sign - \
+    --identifier dev.rustflows.app \
+    -r='designated => identifier "dev.rustflows.app"' \
+    "${APP_BUNDLE}"
 fi
 codesign --verify --deep --strict "${APP_BUNDLE}"
 

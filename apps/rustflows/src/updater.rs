@@ -919,8 +919,18 @@ fn refresh_macos_app_bundle(current_exe: &Path, tag: &str) {
             .arg(&plist)
             .status();
     }
+    // 固定以 Bundle Identifier 作为 Designated Requirement，确保自动更新替换二进制后
+    // macOS TCC（录屏与辅助功能权限）持续有效，不再因 cdhash 变化导致权限失效或开关点不开。
     let _ = hidden_command("/usr/bin/codesign")
-        .args(["--force", "--sign", "-"])
+        .args([
+            "--force",
+            "--deep",
+            "--sign",
+            "-",
+            "--identifier",
+            "dev.rustflows.app",
+            "-r=designated => identifier \"dev.rustflows.app\"",
+        ])
         .arg(app_bundle)
         .status();
 }
@@ -1048,7 +1058,7 @@ pub(crate) fn open_target(target: &str) -> Result<(), String> {
         return Ok(());
     }
     #[cfg(target_os = "macos")]
-    let status = std::process::Command::new("open").arg(target).status();
+    let status = std::process::Command::new("/usr/bin/open").arg(target).status();
     #[cfg(target_os = "linux")]
     let status = std::process::Command::new("xdg-open").arg(target).status();
     #[cfg(target_os = "windows")]
