@@ -146,9 +146,101 @@ jobs:
             release-out/*.tar.gz
             release-out/*.zip
 
+  build-android:
+    name: Build Android & Meta Quest APKs
+    needs: prepare
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust Android targets
+        run: rustup target add aarch64-linux-android x86_64-linux-android
+      - name: Cache Cargo registry & build
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-android-quest
+      - name: Build & sign Android + Meta Quest APKs
+        shell: bash
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          RUSTFLOWS_ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          RUSTFLOWS_ANDROID_KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASS }}
+          RUSTFLOWS_ANDROID_KEY_PASS: ${{ secrets.ANDROID_KEY_PASS }}
+        run: |
+          if [[ -n "${ANDROID_KEYSTORE_BASE64}" ]]; then
+            printf '%s' "${ANDROID_KEYSTORE_BASE64}" | base64 --decode > "${RUNNER_TEMP}/release.keystore"
+            export RUSTFLOWS_ANDROID_KEYSTORE="${RUNNER_TEMP}/release.keystore"
+          fi
+          cargo xtask dist android quest
+          mkdir -p release-out
+          cp dist/rustflows-*-android.apk "release-out/rustflows-${TAG}-android.apk"
+          cp dist/rustflows-*-quest.apk "release-out/rustflows-${TAG}-quest.apk"
+          ls -lh release-out/
+      - name: Upload Android & Quest APKs
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-android-quest
+          path: release-out/*.apk
+
+  build-ios:
+    name: Build iOS XCFramework & Unsigned IPA
+    needs: prepare
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust iOS targets
+        run: rustup target add aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios
+      - name: Cache Cargo registry & build
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-ios
+      - name: Build iOS XCFramework & XcodeGen project
+        shell: bash
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          cargo xtask dist ios
+          PKG="rustflows-${TAG}-ios-xcframework"
+          mkdir -p "release-out/${PKG}"
+          cp -R dist/ios/* "release-out/${PKG}/"
+          cp README.md "release-out/${PKG}/README.md"
+          cp assets/icon.svg "release-out/${PKG}/icon.svg"
+          tar -C release-out -czf "release-out/${PKG}.tar.gz" "${PKG}"
+      - name: Build unsigned iOS IPA (sideloadable)
+        shell: bash
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          brew install xcodegen
+          pushd dist/ios
+          xcodegen generate
+          xcodebuild \
+            -project RustFlows.xcodeproj \
+            -scheme RustFlows \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination "generic/platform=iOS" \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            CONFIGURATION_BUILD_DIR="${PWD}/build-ios" \
+            build
+          mkdir -p ipa-stage/Payload
+          cp -R build-ios/RustFlows.app ipa-stage/Payload/
+          popd
+          (cd dist/ios/ipa-stage && zip -qr "${GITHUB_WORKSPACE}/release-out/rustflows-${TAG}-ios-unsigned.ipa" Payload)
+          ls -lh release-out/
+      - name: Upload iOS artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-ios
+          path: |
+            release-out/*.ipa
+            release-out/*.tar.gz
+
   publish:
     name: Generate SHA256SUMS & Publish GitHub Release
-    needs: [prepare, build]
+    needs: [prepare, build, build-android, build-ios]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

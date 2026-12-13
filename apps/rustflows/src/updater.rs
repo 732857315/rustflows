@@ -166,17 +166,39 @@ fn http_agent(timeout_secs: u64) -> ureq::Agent {
         .into()
 }
 
+/// 带短暂重试的 GET 请求，缓解本地代理/网络偶发 EOF 或 TLS 握手中断。
+fn http_get_with_retry(
+    url: &str,
+    timeout_secs: u64,
+    github_api: bool,
+) -> Result<ureq::http::Response<ureq::Body>, String> {
+    let mut last_err = String::new();
+    for attempt in 0..3u8 {
+        if attempt > 0 {
+            std::thread::sleep(Duration::from_millis(600 * u64::from(attempt)));
+        }
+        let agent = http_agent(timeout_secs);
+        let mut req = agent.get(url);
+        if github_api {
+            req = req
+                .header("Accept", "application/vnd.github+json")
+                .header("X-GitHub-Api-Version", "2022-11-28");
+        }
+        match req.call() {
+            Ok(resp) => return Ok(resp),
+            Err(e) => last_err = e.to_string(),
+        }
+    }
+    Err(last_err)
+}
+
 /// 查询 GitHub Latest Release 并与当前版本比较。
 pub(crate) fn check_latest(repo: &str, current: &str) -> Result<CheckOutcome, String> {
     if !is_valid_repo(repo) {
         return Err(format!("无效的 GitHub 仓库名：{repo}"));
     }
     let url = format!("https://api.github.com/repos/{repo}/releases/latest");
-    let mut resp = http_agent(12)
-        .get(&url)
-        .header("Accept", "application/vnd.github+json")
-        .header("X-GitHub-Api-Version", "2022-11-28")
-        .call()
+    let mut resp = http_get_with_retry(&url, 15, true)
         .map_err(|e| format!("无法连接 GitHub：{e}"))?;
     let status = resp.status().as_u16();
     let body = resp
@@ -300,7 +322,7 @@ pub(crate) fn pick_platform_asset(
         "windows" => &["windows", "win64", "win32", "msvc", "pc-windows"],
         "linux" => &["linux", "unknown-linux"],
         "android" => &["android", ".apk"],
-        "ios" => &["ios", "xcframework"],
+        "ios" => &["ios", ".ipa", "xcframework"],
         _ => &[os],
     };
     let arch_tokens: &[&str] = match arch {
@@ -331,6 +353,12 @@ pub(crate) fn pick_platform_asset(
             }
             if os == "linux" && !n.contains("headless") {
                 score += 2;
+            }
+            if os == "android" && n.contains("android") && !n.contains("quest") {
+                score += 3;
+            }
+            if os == "ios" && n.ends_with(".ipa") {
+                score += 3;
             }
             score
         })
@@ -394,8 +422,7 @@ pub(crate) fn download_release(info: &ReleaseInfo, dest_dir: &Path) -> Result<Do
     let expected_hash = if let Some(sums_url) = &info.checksums_url
         && is_allowed_github_url(sums_url)
     {
-        let resp = http_agent(20).get(sums_url).call();
-        if let Ok(mut r) = resp
+        if let Ok(mut r) = http_get_with_retry(sums_url, 20, false)
             && r.status().as_u16() == 200
             && let Ok(text) = r.body_mut().read_to_string()
         {
@@ -409,9 +436,7 @@ pub(crate) fn download_release(info: &ReleaseInfo, dest_dir: &Path) -> Result<Do
 
     let part_path = dest_dir.join(format!("{filename}.part"));
     let final_path = dest_dir.join(&filename);
-    let resp = http_agent(120)
-        .get(&asset.download_url)
-        .call()
+    let resp = http_get_with_retry(&asset.download_url, 120, false)
         .map_err(|e| format!("下载更新包失败：{e}"))?;
     if resp.status().as_u16() != 200 {
         return Err(format!("下载失败：HTTP {}", resp.status().as_u16()));
@@ -471,15 +496,245 @@ pub(crate) fn download_release(info: &ReleaseInfo, dest_dir: &Path) -> Result<Do
     })
 }
 
-/// 持久化更新偏好（启动时是否自动静默检查）。
+/// 当前平台是否支持应用内自动原地替换与重启（桌面平台支持，移动平台由系统商店/侧载管理）。
+pub(crate) fn can_self_update() -> bool {
+    cfg!(any(
+        target_os = "windows",
+        target_os = "macos",
+        target_os = "linux"
+    )) && std::env::var_os("RUSTFLOWS_DISABLE_AUTO_UPDATE").is_none()
+}
+
+/// 启动时清理上一次原地自动更新遗留的 `.old` / `.new` 临时文件。
+pub(crate) fn cleanup_previous_update() {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let Some(dir) = exe.parent() else {
+        return;
+    };
+    let Some(name) = exe.file_name().and_then(|n| n.to_str()) else {
+        return;
+    };
+    let _ = std::fs::remove_file(dir.join(format!("{name}.old")));
+    let _ = std::fs::remove_file(dir.join(format!("{name}.new")));
+}
+
+fn hidden_command(program: &str) -> std::process::Command {
+    #[allow(unused_mut)]
+    let mut cmd = std::process::Command::new(program);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
+fn extract_archive(archive: &Path, staging: &Path) -> Result<(), String> {
+    if staging.exists() {
+        let _ = std::fs::remove_dir_all(staging);
+    }
+    std::fs::create_dir_all(staging).map_err(|e| format!("无法创建解压临时目录：{e}"))?;
+
+    let lower = archive
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    if lower.ends_with(".zip") {
+        #[cfg(target_os = "windows")]
+        {
+            // Windows 10/11 内置 bsdtar（tar.exe）支持直接无窗口解压 zip；失败时回退 PowerShell Expand-Archive。
+            let tar_ok = hidden_command("tar.exe")
+                .arg("-xf")
+                .arg(archive)
+                .arg("-C")
+                .arg(staging)
+                .status()
+                .is_ok_and(|s| s.success());
+            if !tar_ok {
+                let ps_ok = hidden_command("powershell.exe")
+                    .args([
+                        "-NoProfile",
+                        "-NonInteractive",
+                        "-Command",
+                        "Expand-Archive -LiteralPath $env:RF_UPDATE_ZIP -DestinationPath $env:RF_UPDATE_DEST -Force",
+                    ])
+                    .env("RF_UPDATE_ZIP", archive)
+                    .env("RF_UPDATE_DEST", staging)
+                    .status()
+                    .map_err(|e| format!("无法调用系统解压工具：{e}"))?;
+                if !ps_ok.success() {
+                    return Err("解压 Windows 更新压缩包失败".to_owned());
+                }
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let status = hidden_command("unzip")
+                .args(["-qo"])
+                .arg(archive)
+                .arg("-d")
+                .arg(staging)
+                .status()
+                .map_err(|e| format!("无法调用 unzip 解压更新包：{e}"))?;
+            if !status.success() {
+                return Err("解压 zip 更新包失败".to_owned());
+            }
+        }
+    } else if lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
+        let status = hidden_command("tar")
+            .args(["-xzf"])
+            .arg(archive)
+            .arg("-C")
+            .arg(staging)
+            .status()
+            .map_err(|e| format!("无法调用 tar 解压更新包：{e}"))?;
+        if !status.success() {
+            return Err("解压 tar.gz 更新包失败".to_owned());
+        }
+    } else {
+        return Err(format!("不支持自动解压的更新包格式：{lower}"));
+    }
+    Ok(())
+}
+
+fn find_extracted_binary(dir: &Path, expected_name: &str, depth: usize) -> Option<PathBuf> {
+    if depth > 4 {
+        return None;
+    }
+    let entries = std::fs::read_dir(dir).ok()?;
+    for entry in entries.filter_map(Result::ok) {
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_file() {
+            let matches = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case(expected_name));
+            if matches && meta.len() >= 256 * 1024 {
+                return Some(path);
+            }
+        } else if meta.is_dir()
+            && let Some(found) = find_extracted_binary(&path, expected_name, depth + 1)
+        {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// 将已通过 `SHA256SUMS` 校验的更新包原子替换当前可执行文件，并自动重启到新版本。
+///
+/// Windows NTFS 允许在程序运行期间重命名正在执行的 `.exe`：先改名为 `.old`，
+/// 再原子放入新版本并拉起新进程；若任一步失败均自动回滚旧版本。
+pub(crate) fn install_and_restart(
+    archive: &Path,
+    verified_against_checksums: bool,
+    tag: &str,
+    restart: bool,
+) -> Result<(), String> {
+    if !verified_against_checksums {
+        return Err("安全拦截：该更新包未通过 SHA256SUMS 校验，拒绝自动安装".to_owned());
+    }
+    let current_exe =
+        std::env::current_exe().map_err(|e| format!("无法定位当前程序路径：{e}"))?;
+    let exe_dir = current_exe
+        .parent()
+        .ok_or_else(|| "无法确定当前程序所在目录".to_owned())?;
+    let exe_name = current_exe
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| "当前程序文件名非法".to_owned())?;
+
+    let safe_tag: String = tag
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        .collect();
+    let staging = archive
+        .parent()
+        .unwrap_or(exe_dir)
+        .join(format!(".staging-{}", if safe_tag.is_empty() { "update" } else { &safe_tag }));
+    extract_archive(archive, &staging)?;
+
+    let expected_bin = if cfg!(target_os = "windows") {
+        "rustflows.exe"
+    } else {
+        "rustflows"
+    };
+    let extracted = match find_extracted_binary(&staging, expected_bin, 0) {
+        Some(p) => p,
+        None => {
+            let _ = std::fs::remove_dir_all(&staging);
+            return Err(format!("更新包内未找到有效的 {expected_bin} 可执行文件"));
+        }
+    };
+
+    let staged_bin = exe_dir.join(format!("{exe_name}.new"));
+    let backup_bin = exe_dir.join(format!("{exe_name}.old"));
+    if let Err(e) = std::fs::copy(&extracted, &staged_bin) {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(format!("无法写入程序目录（可能需要写入权限）：{e}"));
+    }
+    let _ = std::fs::remove_dir_all(&staging);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&staged_bin, std::fs::Permissions::from_mode(0o755));
+    }
+
+    let _ = std::fs::remove_file(&backup_bin);
+    if let Err(e) = std::fs::rename(&current_exe, &backup_bin) {
+        let _ = std::fs::remove_file(&staged_bin);
+        return Err(format!("无法备份当前程序以执行替换：{e}"));
+    }
+    if let Err(e) = std::fs::rename(&staged_bin, &current_exe) {
+        let _ = std::fs::rename(&backup_bin, &current_exe);
+        let _ = std::fs::remove_file(&staged_bin);
+        return Err(format!("替换新版本失败，已恢复旧版本：{e}"));
+    }
+
+    if restart {
+        let mut cmd = std::process::Command::new(&current_exe);
+        cmd.args(std::env::args_os().skip(1))
+            .env("RUSTFLOWS_UPDATE_RESTART", "1");
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+            cmd.creation_flags(CREATE_NEW_PROCESS_GROUP);
+        }
+        if let Err(e) = cmd.spawn() {
+            let _ = std::fs::remove_file(&current_exe);
+            let _ = std::fs::rename(&backup_bin, &current_exe);
+            return Err(format!("启动新版本失败，已回滚到旧版本：{e}"));
+        }
+    }
+    Ok(())
+}
+
+/// 持久化更新偏好（默认自动检查并在校验通过后自动强制更新重启）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct UpdatePrefs {
     pub(crate) auto_check: bool,
+    pub(crate) auto_install: bool,
 }
 
 impl Default for UpdatePrefs {
     fn default() -> Self {
-        Self { auto_check: true }
+        Self {
+            auto_check: true,
+            auto_install: true,
+        }
     }
 }
 
@@ -492,10 +747,13 @@ impl UpdatePrefs {
         let mut prefs = Self::default();
         if let Ok(text) = std::fs::read_to_string(Self::path(data_dir)) {
             for line in text.lines() {
-                if let Some((k, v)) = line.split_once('=')
-                    && k.trim() == "auto_check"
-                {
-                    prefs.auto_check = v.trim() != "false" && v.trim() != "0";
+                if let Some((k, v)) = line.split_once('=') {
+                    let val = v.trim() != "false" && v.trim() != "0";
+                    match k.trim() {
+                        "auto_check" => prefs.auto_check = val,
+                        "auto_install" => prefs.auto_install = val,
+                        _ => {}
+                    }
                 }
             }
         }
@@ -507,7 +765,13 @@ impl UpdatePrefs {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::write(path, format!("auto_check={}\n", self.auto_check))
+        std::fs::write(
+            path,
+            format!(
+                "auto_check={}\nauto_install={}\n",
+                self.auto_check, self.auto_install
+            ),
+        )
     }
 }
 
@@ -600,6 +864,26 @@ mod tests {
                 download_url: "https://github.com/a/b/releases/download/v0.2.0/3".into(),
                 size: 100,
             },
+            ReleaseAsset {
+                name: "rustflows-v0.2.0-android.apk".into(),
+                download_url: "https://github.com/a/b/releases/download/v0.2.0/4".into(),
+                size: 100,
+            },
+            ReleaseAsset {
+                name: "rustflows-v0.2.0-quest.apk".into(),
+                download_url: "https://github.com/a/b/releases/download/v0.2.0/5".into(),
+                size: 100,
+            },
+            ReleaseAsset {
+                name: "rustflows-v0.2.0-ios-xcframework.tar.gz".into(),
+                download_url: "https://github.com/a/b/releases/download/v0.2.0/6".into(),
+                size: 100,
+            },
+            ReleaseAsset {
+                name: "rustflows-v0.2.0-ios-unsigned.ipa".into(),
+                download_url: "https://github.com/a/b/releases/download/v0.2.0/7".into(),
+                size: 100,
+            },
         ];
         assert_eq!(
             pick_platform_asset(&assets, "macos", "aarch64")
@@ -619,6 +903,19 @@ mod tests {
                 .name,
             "rustflows-v0.2.0-windows-x86_64.zip"
         );
+        assert_eq!(
+            pick_platform_asset(&assets, "android", "aarch64")
+                .unwrap()
+                .name,
+            "rustflows-v0.2.0-android.apk"
+        );
+        assert_eq!(
+            pick_platform_asset(&assets, "ios", "aarch64")
+                .unwrap()
+                .name,
+            "rustflows-v0.2.0-ios-unsigned.ipa"
+        );
+        assert!(UpdatePrefs::default().auto_install);
     }
 
     #[test]

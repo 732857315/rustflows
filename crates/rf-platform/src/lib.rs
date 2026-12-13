@@ -198,6 +198,12 @@ pub fn shortcut_key(local: Os, peer: Option<Os>, usage: u16) -> u16 {
     }
 }
 
+/// Windows GUI 子系统进程执行 CLI 子命令时静默附着父终端；双击或开机自启不弹黑窗。
+pub fn attach_parent_console() {
+    #[cfg(target_os = "windows")]
+    backend::attach_parent_console();
+}
+
 /// 当前平台后端的名称。
 pub fn backend_name() -> &'static str {
     backend::INFO.name

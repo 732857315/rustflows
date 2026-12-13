@@ -127,14 +127,10 @@ impl Layout {
             .map(|m| (m.x + m.width / 2, m.y + m.height / 2))
     }
 
-    /// 判断物理坐标 `(x, y)` 是否正贴在虚拟桌面的外边缘且原始位移 `(dx, dy)` 正试图继续向外推。
-    ///
-    /// Windows 的 `WH_MOUSE_LL` 在贴边时会把目标点钳位在屏幕边界内导致 `dx == 0`，
-    /// 只有这种真正撞到虚拟桌面外缘的方向才需要由 Raw Input（`WM_INPUT`）补发位移，
-    /// 避免在屏幕内部或跨本地双屏时重复计入位移。
-    pub fn is_clamped_edge_push(&self, x: i32, y: i32, dx: i32, dy: i32) -> bool {
+    /// 返回 `(x_clamped, y_clamped)`：物理坐标 `(x, y)` 在 X / Y 轴上是否正贴虚拟桌面外缘且位移朝外。
+    pub fn clamped_edge_axes(&self, x: i32, y: i32, dx: i32, dy: i32) -> (bool, bool) {
         if self.monitors.is_empty() || (dx == 0 && dy == 0) {
-            return false;
+            return (false, false);
         }
         let step_x = dx.signum();
         let step_y = dy.signum();
@@ -148,7 +144,17 @@ impl Layout {
                 .monitors
                 .iter()
                 .any(|(m, _)| m.contains(x, y.saturating_add(step_y)));
-        next_x_out || next_y_out
+        (next_x_out, next_y_out)
+    }
+
+    /// 判断物理坐标 `(x, y)` 是否正贴在虚拟桌面的外边缘且原始位移 `(dx, dy)` 正试图继续向外推。
+    ///
+    /// Windows 的 `WH_MOUSE_LL` 在贴边时会把目标点钳位在屏幕边界内导致 `dx == 0`，
+    /// 只有这种真正撞到虚拟桌面外缘的方向才需要由 Raw Input（`WM_INPUT`）补发位移，
+    /// 避免在屏幕内部或跨本地双屏时重复计入位移。
+    pub fn is_clamped_edge_push(&self, x: i32, y: i32, dx: i32, dy: i32) -> bool {
+        let (cx, cy) = self.clamped_edge_axes(x, y, dx, dy);
+        cx || cy
     }
 
     /// 包含物理点的显示器；不在任何显示器上时取最近的一块。

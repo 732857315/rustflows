@@ -31,10 +31,15 @@ const MANIFEST: Manifest = Manifest {
 const TOGGLE_AUTOSTART: ActionId = ActionId("sys-autostart");
 const TOGGLE_AUTOSTART_AGENT: ActionId = ActionId("sys-autostart-agent");
 const TOGGLE_AUTO_CHECK: ActionId = ActionId("sys-update-auto");
+const TOGGLE_AUTO_INSTALL: ActionId = ActionId("sys-update-auto-install");
 const CHECK_UPDATE: ActionId = ActionId("sys-update-check");
 const DOWNLOAD_UPDATE: ActionId = ActionId("sys-update-download");
+const APPLY_UPDATE: ActionId = ActionId("sys-update-apply");
 const OPEN_RELEASE_URL: ActionId = ActionId("sys-update-open-url");
 const OPEN_UPDATES_DIR: ActionId = ActionId("sys-update-open-dir");
+
+/// 长期运行设备后台周期静默检查间隔（30 分钟）。
+const AUTO_CHECK_INTERVAL_MS: u64 = 30 * 60 * 1000;
 
 #[derive(Debug, Default)]
 enum UpdateState {
@@ -46,12 +51,21 @@ enum UpdateState {
     },
     NoReleaseYet,
     Available(Box<ReleaseInfo>),
-    Downloading(Box<ReleaseInfo>),
+    Downloading {
+        info: Box<ReleaseInfo>,
+        auto_apply: bool,
+    },
     Downloaded {
         info: Box<ReleaseInfo>,
         result: DownloadResult,
+        install_error: Option<String>,
     },
     Error(String),
+}
+
+struct DownloadOutcome {
+    result: Result<DownloadResult, String>,
+    install_error: Option<String>,
 }
 
 struct SystemPlugin {
@@ -64,9 +78,11 @@ struct SystemPlugin {
     repo: String,
     update_state: UpdateState,
     auto_checked: bool,
+    last_check_ms: u64,
+    auto_failed_tag: Option<String>,
     silent_check: bool,
     check_rx: Option<mpsc::Receiver<Result<CheckOutcome, String>>>,
-    download_rx: Option<mpsc::Receiver<Result<DownloadResult, String>>>,
+    download_rx: Option<mpsc::Receiver<DownloadOutcome>>,
 }
 
 pub(crate) fn plugin(data_dir: PathBuf, bus: AppBus) -> Box<dyn Plugin> {
@@ -81,6 +97,8 @@ pub(crate) fn plugin(data_dir: PathBuf, bus: AppBus) -> Box<dyn Plugin> {
         repo: updater::configured_repo(),
         update_state: UpdateState::Idle,
         auto_checked: false,
+        last_check_ms: 0,
+        auto_failed_tag: None,
         silent_check: false,
         check_rx: None,
         download_rx: None,
@@ -89,7 +107,7 @@ pub(crate) fn plugin(data_dir: PathBuf, bus: AppBus) -> Box<dyn Plugin> {
 
 impl SystemPlugin {
     fn start_check(&mut self, silent: bool) {
-        if self.check_rx.is_some() {
+        if self.check_rx.is_some() || self.download_rx.is_some() {
             return;
         }
         self.silent_check = silent;
@@ -112,7 +130,7 @@ impl SystemPlugin {
             .ok();
     }
 
-    fn start_download(&mut self) {
+    fn start_download(&mut self, auto_apply: bool) {
         if self.download_rx.is_some() {
             return;
         }
@@ -120,22 +138,77 @@ impl SystemPlugin {
             UpdateState::Available(info) => (**info).clone(),
             _ => return,
         };
-        self.update_state = UpdateState::Downloading(Box::new(info.clone()));
+        let apply = auto_apply && updater::can_self_update();
+        let tag = info.tag.clone();
+        self.update_state = UpdateState::Downloading {
+            info: Box::new(info.clone()),
+            auto_apply: apply,
+        };
         let dest = updater::updates_dir(&self.data_dir);
         let waker = self.waker.clone();
         let (tx, rx) = mpsc::channel();
         self.download_rx = Some(rx);
-        self.bus.toast("正在从 GitHub 下载更新包…");
+        self.bus.toast(if apply {
+            format!("发现新版本 {tag}，正在后台下载、校验并自动更新重启…")
+        } else {
+            format!("正在从 GitHub 下载 {tag} 更新包…")
+        });
         std::thread::Builder::new()
             .name("rf-update-download".into())
             .spawn(move || {
-                let res = updater::download_release(&info, &dest);
-                let _ = tx.send(res);
+                let outcome = match updater::download_release(&info, &dest) {
+                    Ok(res) => {
+                        let mut install_error = None;
+                        if apply {
+                            match updater::install_and_restart(
+                                &res.path,
+                                res.verified_against_checksums,
+                                &info.tag,
+                                true,
+                            ) {
+                                Ok(()) => std::process::exit(0),
+                                Err(e) => install_error = Some(e),
+                            }
+                        }
+                        DownloadOutcome {
+                            result: Ok(res),
+                            install_error,
+                        }
+                    }
+                    Err(e) => DownloadOutcome {
+                        result: Err(e),
+                        install_error: None,
+                    },
+                };
+                let _ = tx.send(outcome);
                 if let Some(w) = waker {
                     w();
                 }
             })
             .ok();
+    }
+
+    fn apply_downloaded(&mut self) {
+        let UpdateState::Downloaded {
+            info,
+            result,
+            install_error,
+        } = &mut self.update_state
+        else {
+            return;
+        };
+        match updater::install_and_restart(
+            &result.path,
+            result.verified_against_checksums,
+            &info.tag,
+            true,
+        ) {
+            Ok(()) => std::process::exit(0),
+            Err(e) => {
+                *install_error = Some(e.clone());
+                self.bus.toast(format!("自动替换失败：{e}"));
+            }
+        }
     }
 
     fn poll_jobs(&mut self) {
@@ -147,9 +220,18 @@ impl SystemPlugin {
                     match outcome {
                         CheckOutcome::Available(info) => {
                             let tag = info.tag.clone();
+                            let should_auto = self.prefs.auto_install
+                                && updater::can_self_update()
+                                && info.asset.is_some()
+                                && info.checksums_url.is_some()
+                                && self.auto_failed_tag.as_deref() != Some(tag.as_str());
                             self.update_state = UpdateState::Available(info);
-                            self.bus
-                                .toast(format!("发现新版本 {tag}，可前往「设置 → 关于」下载更新"));
+                            if should_auto {
+                                self.start_download(true);
+                            } else {
+                                self.bus
+                                    .toast(format!("发现新版本 {tag}，可前往「设置 → 关于」下载更新"));
+                            }
                         }
                         CheckOutcome::UpToDate { latest, .. } => {
                             self.update_state = UpdateState::UpToDate { latest };
@@ -181,25 +263,49 @@ impl SystemPlugin {
 
         if let Some(rx) = &self.download_rx {
             match rx.try_recv() {
-                Ok(Ok(res)) => {
+                Ok(DownloadOutcome {
+                    result: Ok(res),
+                    install_error,
+                }) => {
                     self.download_rx = None;
-                    let info = match std::mem::take(&mut self.update_state) {
-                        UpdateState::Downloading(i) => i,
+                    let (info, auto_apply) = match std::mem::take(&mut self.update_state) {
+                        UpdateState::Downloading { info, auto_apply } => (info, auto_apply),
                         other => {
                             self.update_state = other;
                             return;
                         }
                     };
-                    let verified_hint = if res.verified_against_checksums {
-                        "（SHA-256 校验通过）"
+                    if let Some(err) = &install_error {
+                        if auto_apply {
+                            self.auto_failed_tag = Some(info.tag.clone());
+                        }
+                        self.bus.toast(format!("更新包已校验保存，但自动替换未完成：{err}"));
                     } else {
-                        ""
+                        let verified_hint = if res.verified_against_checksums {
+                            "（SHA-256 校验通过）"
+                        } else {
+                            ""
+                        };
+                        self.bus.toast(format!("更新包已下载{verified_hint}"));
+                    }
+                    self.update_state = UpdateState::Downloaded {
+                        info,
+                        result: res,
+                        install_error,
                     };
-                    self.bus.toast(format!("更新包已下载{verified_hint}"));
-                    self.update_state = UpdateState::Downloaded { info, result: res };
                 }
-                Ok(Err(e)) => {
+                Ok(DownloadOutcome {
+                    result: Err(e),
+                    ..
+                }) => {
                     self.download_rx = None;
+                    if let UpdateState::Downloading {
+                        info,
+                        auto_apply: true,
+                    } = &self.update_state
+                    {
+                        self.auto_failed_tag = Some(info.tag.clone());
+                    }
                     self.update_state = UpdateState::Error(e.clone());
                     self.bus.toast(format!("下载更新失败：{e}"));
                 }
@@ -215,11 +321,19 @@ impl SystemPlugin {
         let mut view = View::new()
             .section(format!("软件更新（GitHub · {}）", self.repo))
             .toggle(
-                "启动时自动检查 GitHub 新版本",
-                format!("当前版本 v{CURRENT_VERSION}；发现正式 Release 时仅弹窗提醒，不强制重启"),
+                "启动与后台自动检查 GitHub 新版本",
+                format!("当前版本 v{CURRENT_VERSION}；启动时及运行期间每 30 分钟自动检查最新 Release"),
                 self.prefs.auto_check,
                 TOGGLE_AUTO_CHECK,
             );
+        if updater::can_self_update() {
+            view = view.toggle(
+                "发现正式新版时自动强制更新并重启（默认开启）",
+                "自动下载匹配本机架构的安装包、强制校验 SHA256SUMS、原子替换程序并重启到最新版",
+                self.prefs.auto_install,
+                TOGGLE_AUTO_INSTALL,
+            );
+        }
 
         let mut actions = Vec::new();
         match &self.update_state {
@@ -268,8 +382,13 @@ impl SystemPlugin {
                     format!("{}（当前 v{CURRENT_VERSION}）{date}", info.title),
                 );
                 if let Some(asset) = &info.asset {
+                    let action_prefix = if updater::can_self_update() {
+                        "下载并自动更新"
+                    } else {
+                        "下载更新"
+                    };
                     let dl_label = format!(
-                        "下载更新（{}）",
+                        "{action_prefix}（{}）",
                         updater::format_bytes(asset.size)
                     );
                     actions.push(ToolbarAction::primary(dl_label, DOWNLOAD_UPDATE));
@@ -277,14 +396,22 @@ impl SystemPlugin {
                 actions.push(ToolbarAction::new("打开 Release 页面", OPEN_RELEASE_URL));
                 actions.push(ToolbarAction::new("重新检查", CHECK_UPDATE));
             }
-            UpdateState::Downloading(info) => {
+            UpdateState::Downloading { info, auto_apply } => {
                 view = view.summary(
-                    Badge::new("下载中…", Tone::Accent),
-                    format!("正在下载 {} 并计算 SHA-256 校验和…", info.tag),
+                    Badge::new(if *auto_apply { "自动更新中…" } else { "下载中…" }, Tone::Accent),
+                    if *auto_apply {
+                        format!("正在下载 {}、校验 SHA-256 并准备自动替换重启…", info.tag)
+                    } else {
+                        format!("正在下载 {} 并计算 SHA-256 校验和…", info.tag)
+                    },
                 );
                 actions.push(ToolbarAction::new("打开 Release 页面", OPEN_RELEASE_URL));
             }
-            UpdateState::Downloaded { info, result } => {
+            UpdateState::Downloaded {
+                info,
+                result,
+                install_error,
+            } => {
                 let tag_badge = if result.verified_against_checksums {
                     Badge::new("SHA-256 已校验", Tone::Positive)
                 } else {
@@ -298,7 +425,21 @@ impl SystemPlugin {
                         result.path.display()
                     ),
                 );
-                actions.push(ToolbarAction::primary("打开更新目录", OPEN_UPDATES_DIR));
+                if let Some(err) = install_error {
+                    view = view.notice(
+                        Tone::Warning,
+                        "自动替换未能完成（已保留校验后的更新包）",
+                        err.clone(),
+                        None,
+                        vec![],
+                    );
+                }
+                if updater::can_self_update() && result.verified_against_checksums {
+                    actions.push(ToolbarAction::primary("立即替换并重启", APPLY_UPDATE));
+                    actions.push(ToolbarAction::new("打开更新目录", OPEN_UPDATES_DIR));
+                } else {
+                    actions.push(ToolbarAction::primary("打开更新目录", OPEN_UPDATES_DIR));
+                }
                 actions.push(ToolbarAction::new("打开 Release 页面", OPEN_RELEASE_URL));
             }
             UpdateState::Error(err) => {
@@ -327,7 +468,7 @@ impl SystemPlugin {
                     }],
                 );
             }
-            UpdateState::Downloaded { info, result } => {
+            UpdateState::Downloaded { info, result, .. } => {
                 view = view.card(
                     Some("已下载更新包"),
                     vec![
@@ -358,12 +499,13 @@ impl Plugin for SystemPlugin {
         &MANIFEST
     }
 
-    fn tick(&mut self, _now_ms: u64) {
-        // 首次真实启动应用时默认开启开机自动启动，防止电脑重启后失联；
-        // 用 `system/autostart-init` 标记只初始化一次，尊重用户后续手动关闭的选择。
-        // 注意：单元测试与离屏 snapshot 不设置 waker，不会改动本机 LaunchAgents/注册表。
+    fn tick(&mut self, now_ms: u64) {
+        // 首次真实启动应用时清理上次更新残留并默认开启开机自动启动；
+        // 注意：单元测试与离屏 snapshot 不设置 waker，不会改动本机注册表/LaunchAgents 或自动重启。
         if !self.auto_checked && self.waker.is_some() {
             self.auto_checked = true;
+            self.last_check_ms = now_ms;
+            updater::cleanup_previous_update();
             let init_marker = self.data_dir.join("system").join("autostart-init");
             if self.autostart.supported && !init_marker.exists() {
                 if !self.autostart.enabled
@@ -376,9 +518,18 @@ impl Plugin for SystemPlugin {
                 }
                 let _ = std::fs::write(&init_marker, b"1\n");
             }
-            if self.prefs.auto_check {
+            if self.prefs.auto_check || self.prefs.auto_install {
                 self.start_check(true);
             }
+        } else if self.auto_checked
+            && self.waker.is_some()
+            && (self.prefs.auto_check || self.prefs.auto_install)
+            && now_ms.saturating_sub(self.last_check_ms) >= AUTO_CHECK_INTERVAL_MS
+            && self.check_rx.is_none()
+            && self.download_rx.is_none()
+        {
+            self.last_check_ms = now_ms;
+            self.start_check(true);
         }
         self.poll_jobs();
     }
@@ -461,17 +612,34 @@ impl Plugin for SystemPlugin {
                 self.prefs.auto_check = !self.prefs.auto_check;
                 let _ = self.prefs.save(&self.data_dir);
                 self.bus.toast(if self.prefs.auto_check {
-                    "已开启启动时自动检查 GitHub 更新"
+                    "已开启自动检查 GitHub 更新"
                 } else {
-                    "已关闭启动时自动检查更新"
+                    "已关闭自动检查更新"
                 });
             }
-            CHECK_UPDATE => self.start_check(false),
-            DOWNLOAD_UPDATE => self.start_download(),
+            TOGGLE_AUTO_INSTALL => {
+                self.prefs.auto_install = !self.prefs.auto_install;
+                if self.prefs.auto_install {
+                    self.prefs.auto_check = true;
+                    self.auto_failed_tag = None;
+                }
+                let _ = self.prefs.save(&self.data_dir);
+                self.bus.toast(if self.prefs.auto_install {
+                    "已开启自动强制更新（发现新版自动校验替换并重启）"
+                } else {
+                    "已关闭自动强制更新（改为手动点击更新）"
+                });
+            }
+            CHECK_UPDATE => {
+                self.auto_failed_tag = None;
+                self.start_check(false);
+            }
+            DOWNLOAD_UPDATE => self.start_download(updater::can_self_update()),
+            APPLY_UPDATE => self.apply_downloaded(),
             OPEN_RELEASE_URL => {
                 let url = match &self.update_state {
                     UpdateState::Available(i)
-                    | UpdateState::Downloading(i)
+                    | UpdateState::Downloading { info: i, .. }
                     | UpdateState::Downloaded { info: i, .. } => i.html_url.clone(),
                     _ => format!("https://github.com/{}/releases", self.repo),
                 };
@@ -493,16 +661,17 @@ impl Plugin for SystemPlugin {
     fn commands(&self) -> Vec<CommandSpec> {
         vec![CommandSpec {
             name: "check-update",
-            summary: "检查 GitHub Releases 上是否有新版本",
+            summary: "检查 GitHub Releases 新版本（加 --apply 自动校验并替换当前程序）",
         }]
     }
 
     fn run_command(
         &mut self,
         _name: &str,
-        _args: &[String],
+        args: &[String],
         out: &mut dyn Write,
     ) -> io::Result<CommandOutcome> {
+        let apply = args.iter().any(|a| a == "--apply" || a == "--install");
         match updater::check_latest(&self.repo, CURRENT_VERSION) {
             Ok(CheckOutcome::Available(info)) => {
                 writeln!(
@@ -517,6 +686,33 @@ impl Plugin for SystemPlugin {
                         asset.name,
                         updater::format_bytes(asset.size)
                     )?;
+                }
+                if apply {
+                    let dest = updater::updates_dir(&self.data_dir);
+                    writeln!(out, "正在下载并校验更新包…")?;
+                    match updater::download_release(&info, &dest) {
+                        Ok(res) => {
+                            writeln!(out, "已下载：{}（SHA-256: {}）", res.path.display(), res.sha256)?;
+                            match updater::install_and_restart(
+                                &res.path,
+                                res.verified_against_checksums,
+                                &info.tag,
+                                false,
+                            ) {
+                                Ok(()) => {
+                                    writeln!(out, "已成功替换当前可执行文件至 {}，重新启动即可生效。", info.tag)?;
+                                }
+                                Err(e) => {
+                                    writeln!(out, "自动替换失败：{e}")?;
+                                    return Ok(CommandOutcome::Failure);
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            writeln!(out, "下载更新失败：{e}")?;
+                            return Ok(CommandOutcome::Failure);
+                        }
+                    }
                 }
                 Ok(CommandOutcome::Success)
             }

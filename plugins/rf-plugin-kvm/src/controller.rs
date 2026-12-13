@@ -7,7 +7,7 @@
 //! - 切换和断开时，在对方按住的键和按钮全部释放（rf-input 路由器与 rf-core 账本保证）。
 
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use rf_core::{ControllerOutput, ControllerSession};
 use rf_input::{EscapeHotkey, HidUsage, InputEvent, MouseButton};
@@ -102,6 +102,8 @@ pub(crate) struct ControllerCore {
     stale: bool,
     start: Instant,
     frozen: bool,
+    /// 最近一次跨设备切换的时间，用于过滤系统 warp 后的合成尖峰位移并防止边缘回弹乒乓。
+    last_switch: Option<Instant>,
     pub(crate) active: bool,
     pub(crate) awaiting_consent: bool,
     pub(crate) closed: Option<String>,
@@ -162,6 +164,7 @@ impl ControllerCore {
             stale: false,
             start: Instant::now(),
             frozen: false,
+            last_switch: None,
             active: false,
             awaiting_consent: false,
             closed: None,
@@ -472,18 +475,41 @@ impl ControllerCore {
         let now = self.now();
         let out = match input {
             CapturedInput::PointerMove { x, y, dx, dy } => {
+                // 跨设备切换/光标归位后的 100ms 内，丢弃单包超过 250 逻辑点的合成跳变尖峰（防瞬移）。
+                let recently_switched = self
+                    .last_switch
+                    .is_some_and(|at| at.elapsed() < Duration::from_millis(100));
+                if recently_switched && (dx.abs() > 250 || dy.abs() > 250) {
+                    return if was_remote {
+                        CaptureVerdict::Swallow
+                    } else {
+                        CaptureVerdict::Pass
+                    };
+                }
                 if was_remote {
                     self.engine.pointer_input(dx, dy, now)
                 } else {
                     // 跟随系统光标；只有光标顶在没有本机邻居的边缘时，才补上被挡住的位移判断越边。
                     let point = LogicalPoint::new(x.floor() as i64, y.floor() as i64);
                     self.engine.sync_local_pointer(point);
-                    let bx = if dx != 0 && !self.on_local(x + f64::from(dx.signum()), y) {
+                    // 刚回到本机的 120ms 内仅抑制 1~2px 微抖动造成的回弹越边，不阻挡用户主动外推。
+                    let micro_jitter = self
+                        .last_switch
+                        .is_some_and(|at| at.elapsed() < Duration::from_millis(120))
+                        && dx.abs() <= 2
+                        && dy.abs() <= 2;
+                    let bx = if !micro_jitter
+                        && dx != 0
+                        && !self.on_local(x + f64::from(dx.signum()), y)
+                    {
                         dx
                     } else {
                         0
                     };
-                    let by = if dy != 0 && !self.on_local(x, y + f64::from(dy.signum())) {
+                    let by = if !micro_jitter
+                        && dy != 0
+                        && !self.on_local(x, y + f64::from(dy.signum()))
+                    {
                         dy
                     } else {
                         0
@@ -543,29 +569,41 @@ impl ControllerCore {
                 self.forwarded += 1;
             }
         }
+        // 回到本机时必须先解冻光标，再归位光标（否则 macOS / Windows 会在解冻瞬间产生巨幅跳变位移）。
+        if matches!(out.switched, Some(ActiveTarget::Local)) {
+            self.last_switch = Some(Instant::now());
+            if self.frozen {
+                let _ = platform.freeze_pointer(false);
+                self.frozen = false;
+            }
+        }
         for action in &out.local {
             let LocalAction::WarpPointer { display, x, y } = *action;
             let index = usize::try_from(display.0)
                 .ok()
                 .and_then(|i| i.checked_sub(1));
             if let Some(s) = index.and_then(|i| self.local.get(i)) {
-                let px = s.x + f64::from(x) / 65535.0 * (s.w - 1.0);
-                let py = s.y + f64::from(y) / 65535.0 * (s.h - 1.0);
+                let mut px = s.x + f64::from(x) / 65535.0 * (s.w - 1.0);
+                let mut py = s.y + f64::from(y) / 65535.0 * (s.h - 1.0);
+                // 归位到本机边缘时向屏内退让 2 个逻辑点，防止手部微抖立刻回弹到对方屏幕。
+                if s.w > 6.0 {
+                    px = px.clamp(s.x + 2.0, s.x + s.w - 3.0);
+                }
+                if s.h > 6.0 {
+                    py = py.clamp(s.y + 2.0, s.y + s.h - 3.0);
+                }
                 let _ = platform.warp_pointer(px, py);
             }
         }
         match out.switched {
-            Some(ActiveTarget::Remote(_)) if !self.frozen => {
-                self.frozen = platform.freeze_pointer(true).is_ok();
+            Some(ActiveTarget::Remote(_)) => {
+                self.last_switch = Some(Instant::now());
+                if !self.frozen {
+                    self.frozen = platform.freeze_pointer(true).is_ok();
+                }
             }
-            Some(ActiveTarget::Local) => {
-                if self.frozen {
-                    let _ = platform.freeze_pointer(false);
-                    self.frozen = false;
-                }
-                if self.stale {
-                    self.rebuild();
-                }
+            Some(ActiveTarget::Local) if self.stale => {
+                self.rebuild();
             }
             _ => {}
         }

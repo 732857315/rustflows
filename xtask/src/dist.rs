@@ -407,7 +407,8 @@ fn android_version_code() -> String {
 /// Quest 版只包含 arm64-v8a。
 fn dist_apk(p: &Platform, abis: &[(&str, &str)], label: &str) -> Res<Vec<PathBuf>> {
     let sdk = env::var_os("ANDROID_HOME")
-        .or_else(|| env::var_os("ANDROID_SDK_ROOT"))
+        .filter(|v| !v.is_empty())
+        .or_else(|| env::var_os("ANDROID_SDK_ROOT").filter(|v| !v.is_empty()))
         .map(PathBuf::from)
         .ok_or("未设置 ANDROID_HOME")?;
     let build_tools = newest_build_tools(&sdk)?;
@@ -583,6 +584,19 @@ fn dist_ios(p: &Platform) -> Res<Vec<PathBuf>> {
     )?;
     for &t in p.targets {
         ensure_target(t)?;
+        if t == "aarch64-apple-ios" && !libs_file.is_file() {
+            // 若 Cargo 缓存命中导致 rustc 未重新执行，清理顶层 crate 以确保生成 native-static-libs。
+            let mut clean = cargo();
+            clean.args([
+                "clean",
+                "-p",
+                "rustflows",
+                "--target",
+                t,
+                "--release",
+            ]);
+            let _ = run(&mut clean);
+        }
         let mut cmd = cargo_release_lib(p, t, "staticlib");
         if t == "aarch64-apple-ios" {
             cmd.arg("--").arg(format!(

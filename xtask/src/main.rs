@@ -555,10 +555,22 @@ pub(crate) fn android_c_toolchain(cmd: &mut Command, target: &str) {
 }
 
 fn android_linker(target: &str) -> Option<PathBuf> {
-    let ndk = match env::var_os("ANDROID_NDK_HOME") {
-        Some(dir) => PathBuf::from(dir),
-        None => newest_ndk(&PathBuf::from(env::var_os("ANDROID_HOME")?).join("ndk"))?,
-    };
+    let ndk = [
+        "ANDROID_NDK_HOME",
+        "ANDROID_NDK_LATEST_HOME",
+        "ANDROID_NDK_ROOT",
+    ]
+    .into_iter()
+    .filter_map(env::var_os)
+    .filter(|v| !v.is_empty())
+    .map(PathBuf::from)
+    .find(|p| p.is_dir())
+    .or_else(|| {
+        let sdk = env::var_os("ANDROID_HOME")
+            .filter(|v| !v.is_empty())
+            .or_else(|| env::var_os("ANDROID_SDK_ROOT").filter(|v| !v.is_empty()))?;
+        newest_ndk(&PathBuf::from(sdk).join("ndk"))
+    })?;
     let host = match env::consts::OS {
         "macos" => "darwin-x86_64",
         "linux" => "linux-x86_64",

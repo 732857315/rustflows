@@ -1,3 +1,5 @@
+#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
+
 //! 桌面平台的命令行入口（需要 `cli` feature）。移动平台不编译本文件。
 //!
 //! 内置命令之外的子命令由插件提供，例如诊断插件的 `selftest`。
@@ -46,9 +48,19 @@ fn usage_error(host: Option<&Host>, msg: &str) -> ExitCode {
 }
 
 fn main() -> ExitCode {
+    // 自动更新原地替换并拉起新版本后，短暂等待旧进程退出并释放 47801/47802 监听端口。
+    if std::env::var_os("RUSTFLOWS_UPDATE_RESTART").is_some() {
+        std::thread::sleep(std::time::Duration::from_millis(700));
+    }
+
     let args: Vec<String> = std::env::args().skip(1).collect();
     let command = args.first().map(String::as_str);
     let rest = args.get(1..).unwrap_or_default();
+
+    // 仅在显式执行 CLI 子命令时附着父终端；双击启动或默认 GUI 启动绝不弹出黑窗口。
+    if !matches!(command, None | Some("controller")) {
+        rf_platform::attach_parent_console();
+    }
 
     // 启动 GUI / 独立后台服务 / 离屏截图 / 版本查询时不预先构造多余的插件宿主，
     // 避免双重初始化后台线程与重复读写账号缓存。

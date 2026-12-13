@@ -66,12 +66,25 @@ pub const RESERVED_COMMANDS: &[&str] = &[
     "-V",
 ];
 
+#[cfg(target_os = "android")]
+static ANDROID_DATA_DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+/// 由 Android `NativeActivity` 入口注入应用沙盒内部数据目录（`internal_data_path()`）。
+#[cfg(target_os = "android")]
+pub(crate) fn set_android_data_dir(dir: std::path::PathBuf) {
+    let _ = ANDROID_DATA_DIR.set(dir);
+}
+
 /// 程序数据目录（设备身份等）。可用环境变量 `RUSTFLOWS_DATA_DIR` 指定，
 /// 便于在同一台机器上以不同身份运行多个实例做测试。
 pub fn data_dir() -> std::path::PathBuf {
     use std::path::PathBuf;
     if let Some(dir) = std::env::var_os("RUSTFLOWS_DATA_DIR") {
         return PathBuf::from(dir);
+    }
+    #[cfg(target_os = "android")]
+    if let Some(dir) = ANDROID_DATA_DIR.get() {
+        return dir.clone();
     }
     let home = std::env::var_os("HOME").map(PathBuf::from);
     match Os::current() {

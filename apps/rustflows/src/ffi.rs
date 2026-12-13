@@ -12,6 +12,9 @@
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
 pub fn android_main(app: rf_ui::AndroidApp) {
+    if let Some(dir) = app.internal_data_path() {
+        crate::set_android_data_dir(dir);
+    }
     // NativeActivity 没有可显示错误的地方；装配或运行失败时结束 Activity。
     if let Ok(host) = crate::host() {
         // 头显上用手柄射线或捏合点击：控件放大到接近 Meta 建议的 48dp 点击目标。

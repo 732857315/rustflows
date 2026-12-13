@@ -22,7 +22,8 @@ targets:
         GENERATE_INFOPLIST_FILE: YES
         INFOPLIST_KEY_CFBundleDisplayName: RustFlows
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_NSLocalNetworkUsageDescription: "RustFlows 需要访问局域网以发现并连接同网络内的其他设备"
         MARKETING_VERSION: "@VERSION@"
         CURRENT_PROJECT_VERSION: "1"
         # Rust 静态库依赖的系统库与框架（来自 rustc --print native-static-libs）。
-        OTHER_LDFLAGS: "@LDFLAGS@"
+        OTHER_LDFLAGS: "$(inherited) @LDFLAGS@"

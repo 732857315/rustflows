@@ -25,6 +25,23 @@ mod screen;
 #[cfg(target_os = "windows")]
 pub use backend::*;
 
+/// 当 Windows GUI 子系统程序以 CLI 子命令运行时，尝试静默附着到已有的父终端（PowerShell / CMD）。
+/// 双击启动或开机自启时父进程无控制台，本调用直接返回且绝不会弹出黑色控制台窗口。
+#[cfg(target_os = "windows")]
+pub fn attach_parent_console() {
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::System::Console::{
+        ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_OUTPUT_HANDLE,
+    };
+    // SAFETY: GetStdHandle 读取当前进程标准输出句柄，不解引用内存，对所有调用者安全。
+    let out = unsafe { GetStdHandle(STD_OUTPUT_HANDLE) };
+    if !out.is_null() && out != INVALID_HANDLE_VALUE {
+        return;
+    }
+    // SAFETY: AttachConsole(ATTACH_PARENT_PROCESS) 仅附着父进程已有控制台，不分配新窗口。
+    let _ = unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
+}
+
 #[cfg(target_os = "windows")]
 mod backend {
     use rf_platform_api::{

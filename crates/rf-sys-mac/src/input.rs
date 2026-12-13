@@ -2,6 +2,8 @@
 
 use std::ffi::c_void;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -18,6 +20,20 @@ const INJECT_MARK: i64 = 0x5246_4C57; // "RFLW"
 
 const DOUBLE_CLICK: Duration = Duration::from_millis(500);
 const DOUBLE_CLICK_DISTANCE: f64 = 4.0;
+/// 连续注入鼠标相对位移或点击时沿用软件追踪坐标的窗口，规避 `CGEventPost` 异步导致 `cursor_location()` 读旧值回弹。
+const TRACKED_POS_TTL: Duration = Duration::from_millis(250);
+/// `CGWarpMouseCursorPosition` / `CGAssociateMouseAndMouseCursorPosition` 后短暂抑制巨幅合成 delta 尖峰。
+static WARP_SUPPRESS_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
+
+fn mono_ms() -> u64 {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    let start = EPOCH.get_or_init(Instant::now);
+    start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64
+}
+
+fn suppress_warp_window(ms: u64) {
+    WARP_SUPPRESS_UNTIL_MS.store(mono_ms().saturating_add(ms), Ordering::SeqCst);
+}
 
 fn rect_of(display: u32) -> (f64, f64, f64, f64) {
     let r = ffi::active_displays()
@@ -62,9 +78,17 @@ pub(crate) struct MacInjector {
     /// 已按住的修饰键（HID usage）。
     modifiers: Vec<u16>,
     last_click: Option<(u8, Instant, CGPoint, i64)>,
+    /// 虚拟追踪的注入坐标，避免高频移动/点击读到滞后的系统光标而回跳。
+    last_pos: Option<(Instant, CGPoint)>,
 }
 
 impl MacInjector {
+    fn current_pos(&self) -> CGPoint {
+        match self.last_pos {
+            Some((at, pos)) if at.elapsed() <= TRACKED_POS_TTL => pos,
+            _ => ffi::cursor_location(),
+        }
+    }
     fn flags(&self) -> u64 {
         MODIFIERS
             .iter()
@@ -101,16 +125,19 @@ impl InputInjector for MacInjector {
             x: ox + f64::from(x) / 65535.0 * (w - 1.0),
             y: oy + f64::from(y) / 65535.0 * (h - 1.0),
         };
+        self.last_pos = Some((Instant::now(), pos));
         self.move_to(pos);
     }
 
     fn pointer_relative(&mut self, dx: i32, dy: i32) {
-        let cur = ffi::cursor_location();
+        let cur = self.current_pos();
         let to = CGPoint {
             x: cur.x + f64::from(dx),
             y: cur.y + f64::from(dy),
         };
-        self.move_to(clamp_to_displays(cur, to));
+        let clamped = clamp_to_displays(cur, to);
+        self.last_pos = Some((Instant::now(), clamped));
+        self.move_to(clamped);
     }
 
     fn button(&mut self, button: u8, pressed: bool) {
@@ -121,7 +148,8 @@ impl InputInjector for MacInjector {
         if pressed == (self.buttons & bit != 0) {
             return;
         }
-        let pos = ffi::cursor_location();
+        let pos = self.current_pos();
+        self.last_pos = Some((Instant::now(), pos));
         let (kind, cg_button) = match (button, pressed) {
             (1, true) => (ffi::LEFT_DOWN, 0),
             (1, false) => (ffi::LEFT_UP, 0),
@@ -214,12 +242,15 @@ fn translate(kind: u32, event: CGEventRef) -> Option<CapturedInput> {
     match kind {
         ffi::MOUSE_MOVED | ffi::LEFT_DRAGGED | ffi::RIGHT_DRAGGED | ffi::OTHER_DRAGGED => {
             let p = ffi::event_location(event);
-            Some(CapturedInput::PointerMove {
-                x: p.x,
-                y: p.y,
-                dx: ffi::event_field(event, ffi::FIELD_DELTA_X) as i32,
-                dy: ffi::event_field(event, ffi::FIELD_DELTA_Y) as i32,
-            })
+            let mut dx = ffi::event_field(event, ffi::FIELD_DELTA_X) as i32;
+            let mut dy = ffi::event_field(event, ffi::FIELD_DELTA_Y) as i32;
+            if mono_ms() < WARP_SUPPRESS_UNTIL_MS.load(Ordering::Acquire)
+                && (dx.abs() > 200 || dy.abs() > 200)
+            {
+                dx = 0;
+                dy = 0;
+            }
+            Some(CapturedInput::PointerMove { x: p.x, y: p.y, dx, dy })
         }
         ffi::LEFT_DOWN | ffi::LEFT_UP => Some(CapturedInput::Button {
             button: 1,
@@ -374,6 +405,7 @@ pub(crate) fn start_capture(handler: CaptureHandler) -> Result<MacCapture, Platf
 }
 
 pub(crate) fn warp(x: f64, y: f64) -> Result<(), PlatformError> {
+    suppress_warp_window(100);
     if ffi::warp(CGPoint { x, y }) {
         Ok(())
     } else {
@@ -382,6 +414,7 @@ pub(crate) fn warp(x: f64, y: f64) -> Result<(), PlatformError> {
 }
 
 pub(crate) fn freeze(frozen: bool) -> Result<(), PlatformError> {
+    suppress_warp_window(100);
     if ffi::associate_mouse(!frozen) {
         Ok(())
     } else {
