@@ -30,10 +30,9 @@ fn device(name: &str, hub: &FakeHub, git_logged_in: Arc<AtomicBool>) -> (Persona
 }
 
 fn settle(p: &Personal) {
-    std::thread::sleep(Duration::from_millis(30));
     let deadline = Instant::now() + Duration::from_secs(5);
     while p.view().busy && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(10));
+        std::thread::sleep(Duration::from_millis(5));
     }
 }
 

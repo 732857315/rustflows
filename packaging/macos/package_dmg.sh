@@ -1,14 +1,15 @@
 #!/usr/bin/env bash
-# 打包可直接双击安装的 macOS RustFlows.app 与 .dmg 磁盘镜像（含高清 .icns 图标、Info.plist、ad-hoc 签名与 Applications 快捷方式）。
+# 打包可直接双击安装的 macOS RustFlows.app 与 .dmg 磁盘镜像（支持单架构与 arm64+x86_64 通用 Universal 合并）。
 # 用法：
-#   packaging/macos/package_dmg.sh <binary_path> <version_or_tag> <arch_suffix> <out_dir>
+#   packaging/macos/package_dmg.sh <binary_path> <version_or_tag> <arch_suffix> <out_dir> [extra_arch_binary]
 # 例如：
-#   packaging/macos/package_dmg.sh target/release/rustflows v0.3.7 macos-x86_64 dist
+#   packaging/macos/package_dmg.sh target/release/rustflows v0.3.8 macos-x86_64 dist
+#   packaging/macos/package_dmg.sh arm64/rustflows v0.3.8 macos dist x86_64/rustflows
 
 set -euo pipefail
 
 if [[ $# -lt 4 ]]; then
-  echo "用法: $0 <binary_path> <version_or_tag> <arch_suffix> <out_dir>" >&2
+  echo "用法: $0 <binary_path> <version_or_tag> <arch_suffix> <out_dir> [extra_arch_binary]" >&2
   exit 1
 fi
 
@@ -16,6 +17,7 @@ BIN_PATH="$1"
 RAW_TAG="$2"
 SUFFIX="$3"
 OUT_DIR="$4"
+EXTRA_BIN="${5:-}"
 
 VERSION="${RAW_TAG#v}"
 TAG="v${VERSION}"
@@ -37,7 +39,16 @@ trap 'rm -rf "${WORK_DIR}"' EXIT
 APP_BUNDLE="${WORK_DIR}/stage/RustFlows.app"
 mkdir -p "${APP_BUNDLE}/Contents/MacOS" "${APP_BUNDLE}/Contents/Resources" "${OUT_DIR}"
 
-cp "${BIN_PATH}" "${APP_BUNDLE}/Contents/MacOS/rustflows"
+if [[ -n "${EXTRA_BIN}" ]]; then
+  if [[ ! -f "${EXTRA_BIN}" ]]; then
+    echo "找不到附加架构可执行文件: ${EXTRA_BIN}" >&2
+    exit 1
+  fi
+  lipo -create "${BIN_PATH}" "${EXTRA_BIN}" -output "${APP_BUNDLE}/Contents/MacOS/rustflows"
+  lipo -info "${APP_BUNDLE}/Contents/MacOS/rustflows"
+else
+  cp "${BIN_PATH}" "${APP_BUNDLE}/Contents/MacOS/rustflows"
+fi
 chmod 0755 "${APP_BUNDLE}/Contents/MacOS/rustflows"
 
 # 由 assets/icon.png 生成全套 Retina 多分辨率 .icns 图标。
@@ -78,7 +89,7 @@ cat > "${APP_BUNDLE}/Contents/Info.plist" <<EOF
   <key>LSApplicationCategoryType</key>
   <string>public.app-category.utilities</string>
   <key>LSMinimumSystemVersion</key>
-  <string>12.0</string>
+  <string>11.0</string>
   <key>NSHighResolutionCapable</key>
   <true/>
   <key>NSSupportsAutomaticGraphicsSwitching</key>
@@ -93,8 +104,13 @@ cat > "${APP_BUNDLE}/Contents/Info.plist" <<EOF
 </plist>
 EOF
 
-# Apple Silicon 必须至少具备 ad-hoc 签名才能正常启动。
-codesign --force --deep --sign - "${APP_BUNDLE}"
+# 若配置了 Apple Developer ID 证书则使用正式签名，否则使用 ad-hoc 签名（Apple Silicon 必需）。
+if [[ -n "${APPLE_SIGN_IDENTITY:-}" ]]; then
+  codesign --force --deep --options runtime --timestamp --sign "${APPLE_SIGN_IDENTITY}" "${APP_BUNDLE}"
+else
+  codesign --force --deep --sign - "${APP_BUNDLE}"
+fi
+codesign --verify --deep --strict "${APP_BUNDLE}"
 
 # 同时输出可直接拷贝使用的 .app（可选环境变量 COPY_APP_OUT=1 时导出）。
 if [[ "${COPY_APP_OUT:-0}" == "1" ]]; then
@@ -115,4 +131,5 @@ hdiutil create \
   -imagekey zlib-level=9 \
   "${DMG_OUT}" >/dev/null
 
+hdiutil verify "${DMG_OUT}" >/dev/null
 ls -lh "${DMG_OUT}"

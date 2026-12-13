@@ -203,6 +203,90 @@ pub fn set(enabled: bool, mode: LaunchMode) -> Result<AutostartStatus, String> {
     Ok(status())
 }
 
+/// 若本机已启用开机自启，则检查当前运行的可执行文件路径是否比旧记录更新
+/// （例如用户刚通过 `.dmg` 拖入 `/Applications/RustFlows.app` 或通过 Windows 安装向导安装），
+/// 并在路径属于常驻安装位置时自动同步开机自启目标（保持原有启动模式不变）。
+pub fn refresh_path_if_enabled() -> Option<AutostartStatus> {
+    let cur = status();
+    if !cur.supported || !cur.enabled {
+        return None;
+    }
+    let exe = std::env::current_exe().ok()?;
+    if !is_persistent_install_path(&exe) {
+        return None;
+    }
+    if configured_exe_matches(&exe) {
+        return None;
+    }
+    set(true, cur.mode).ok()
+}
+
+fn is_persistent_install_path(exe: &Path) -> bool {
+    let s = exe.to_string_lossy();
+    // 忽略挂载中的只读 DMG、系统临时目录或调试构建目录，避免覆盖已安装的正式路径。
+    if s.starts_with("/Volumes/")
+        || s.starts_with("/private/tmp/")
+        || s.starts_with("/tmp/")
+        || s.contains("/AppTranslocation/")
+        || s.contains("/target/debug/")
+        || s.contains("\\target\\debug\\")
+    {
+        return false;
+    }
+    let tmp = std::env::temp_dir();
+    if exe.starts_with(&tmp) {
+        return false;
+    }
+    true
+}
+
+fn configured_exe_matches(exe: &Path) -> bool {
+    let target = exe.to_string_lossy();
+    #[cfg(target_os = "macos")]
+    {
+        let Some(path) = macos_plist_path() else {
+            return true;
+        };
+        let text = std::fs::read_to_string(path).unwrap_or_default();
+        let needle = format!("<string>{}</string>", xml_escape(&target));
+        text.contains(&needle)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let Some(path) = linux_desktop_path() else {
+            return true;
+        };
+        let text = std::fs::read_to_string(path).unwrap_or_default();
+        let raw = target.replace('"', "\\\"");
+        text.contains(&format!("Exec=\"{raw}\""))
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let Ok(o) = win_reg_cmd()
+            .args([
+                "query",
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+                "/v",
+                "RustFlows",
+            ])
+            .output()
+        else {
+            return true;
+        };
+        if !o.status.success() {
+            return true;
+        }
+        let s = String::from_utf8_lossy(&o.stdout);
+        s.to_ascii_lowercase()
+            .contains(&target.to_ascii_lowercase())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    {
+        let _ = target;
+        true
+    }
+}
+
 #[cfg(target_os = "windows")]
 fn win_reg_cmd() -> std::process::Command {
     use std::os::windows::process::CommandExt;
@@ -329,5 +413,21 @@ mod tests {
         assert!(app.contains("Exec=\"/usr/local/bin/rustflows\"\n"));
         let agent = render_linux_desktop(exe, LaunchMode::Agent);
         assert!(agent.contains("Exec=\"/usr/local/bin/rustflows\" agent\n"));
+    }
+
+    #[test]
+    fn persistent_install_path_filters_dmg_and_temp_paths() {
+        assert!(is_persistent_install_path(Path::new(
+            "/Applications/RustFlows.app/Contents/MacOS/rustflows"
+        )));
+        assert!(!is_persistent_install_path(Path::new(
+            "/Volumes/RustFlows v0.3.8/RustFlows.app/Contents/MacOS/rustflows"
+        )));
+        assert!(!is_persistent_install_path(Path::new(
+            "/tmp/rustflows-test/rustflows"
+        )));
+        assert!(!is_persistent_install_path(Path::new(
+            "/Users/dev/rustflows/target/debug/rustflows"
+        )));
     }
 }

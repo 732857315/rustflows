@@ -22,12 +22,20 @@ use crate::ffi::{self, CGEventRef};
 
 /// 与 `input.rs` 中 `MacInjector` 注入事件一致的标记。
 const INJECT_MARK: i64 = 0x5246_4C57;
-/// macOS 虚拟键码：Escape。
+/// macOS 虚拟键码：Escape 与左右 Control / Option。
 const MAC_KEYCODE_ESCAPE: i64 = 53;
-/// `kCGEventFlagMaskControl | kCGEventFlagMaskAlternate`。
-const CTRL_OPT_MASK: u64 = 0x0004_0000 | 0x0008_0000;
+const MAC_KEYCODE_LCTRL: i64 = 59;
+const MAC_KEYCODE_RCTRL: i64 = 62;
+const MAC_KEYCODE_LOPT: i64 = 58;
+const MAC_KEYCODE_ROPT: i64 = 61;
+/// `kCGEventFlagMaskControl` / `kCGEventFlagMaskAlternate`。
+const CTRL_FLAG: u64 = 0x0004_0000;
+const OPT_FLAG: u64 = 0x0008_0000;
+const CTRL_OPT_MASK: u64 = CTRL_FLAG | OPT_FLAG;
 
 static PRIVACY_ACTIVE: AtomicBool = AtomicBool::new(false);
+static LOCAL_CTRL_DOWN: AtomicBool = AtomicBool::new(false);
+static LOCAL_OPT_DOWN: AtomicBool = AtomicBool::new(false);
 static PRIVACY_RUN_LOOP: AtomicUsize = AtomicUsize::new(0);
 static PRIVACY_PORT: AtomicUsize = AtomicUsize::new(0);
 static STOP_NOTIFY: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
@@ -65,13 +73,30 @@ extern "C" fn privacy_tap_callback(
     if ffi::event_field(event, ffi::FIELD_USER_DATA) == INJECT_MARK {
         return event;
     }
-    // 本机紧急热键 Control+Option+Esc：立即解除隐私黑屏并恢复本机控制。
-    if kind == ffi::KEY_DOWN
-        && ffi::event_field(event, ffi::FIELD_KEYCODE) == MAC_KEYCODE_ESCAPE
-        && (ffi::event_flags(event) & CTRL_OPT_MASK) == CTRL_OPT_MASK
-    {
-        trigger_stop_async();
+    // 在拦截 FLAGS_CHANGED 前先同步底层物理 Control / Option 键态，
+    // 防止会话事件被吞噬后后续 KEY_DOWN 丢失修饰标志导致 Control+Option+Esc 失效。
+    if kind == ffi::FLAGS_CHANGED {
+        let flags = ffi::event_flags(event) | ffi::hid_flags_state();
+        let code = ffi::event_field(event, ffi::FIELD_KEYCODE);
+        if code == MAC_KEYCODE_LCTRL || code == MAC_KEYCODE_RCTRL {
+            LOCAL_CTRL_DOWN.store((flags & CTRL_FLAG) != 0, Ordering::Release);
+        } else if code == MAC_KEYCODE_LOPT || code == MAC_KEYCODE_ROPT {
+            LOCAL_OPT_DOWN.store((flags & OPT_FLAG) != 0, Ordering::Release);
+        } else {
+            LOCAL_CTRL_DOWN.store((flags & CTRL_FLAG) != 0, Ordering::Release);
+            LOCAL_OPT_DOWN.store((flags & OPT_FLAG) != 0, Ordering::Release);
+        }
         return std::ptr::null_mut();
+    }
+    // 本机紧急热键 Control+Option+Esc：立即解除隐私黑屏并恢复本机控制。
+    if kind == ffi::KEY_DOWN && ffi::event_field(event, ffi::FIELD_KEYCODE) == MAC_KEYCODE_ESCAPE {
+        let flags = ffi::event_flags(event) | ffi::hid_flags_state();
+        let held = (flags & CTRL_OPT_MASK) == CTRL_OPT_MASK
+            || (LOCAL_CTRL_DOWN.load(Ordering::Acquire) && LOCAL_OPT_DOWN.load(Ordering::Acquire));
+        if held {
+            trigger_stop_async();
+            return std::ptr::null_mut();
+        }
     }
     // 阻止旁人通过本机键鼠误触或攻击。
     std::ptr::null_mut()
@@ -79,6 +104,8 @@ extern "C" fn privacy_tap_callback(
 
 fn trigger_stop_async() {
     PRIVACY_ACTIVE.store(false, Ordering::Release);
+    LOCAL_CTRL_DOWN.store(false, Ordering::Release);
+    LOCAL_OPT_DOWN.store(false, Ordering::Release);
     let _ = ffi::set_displays_blackout(false);
     let rl = PRIVACY_RUN_LOOP.swap(0, Ordering::AcqRel);
     if rl != 0 {
@@ -125,17 +152,27 @@ pub(crate) fn set_privacy_screen(enabled: bool) -> Result<(), PlatformError> {
         let mut stopped = mu.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         *stopped = false;
     }
+    LOCAL_CTRL_DOWN.store(false, Ordering::Release);
+    LOCAL_OPT_DOWN.store(false, Ordering::Release);
     PRIVACY_ACTIVE.store(true, Ordering::Release);
 
-    // 守护线程：每 1.5 秒维持一次零 LUT（防止夜览、外接屏热插拔或环境光重置色彩表）。
+    // 守护线程：启动后先于 200ms/600ms 快速补写两次零 LUT（抵消紧随其后的唤醒显示器动作重置色彩表），
+    // 随后每 1.5 秒维持一次零 LUT（防止夜览、外接屏热插拔或环境光重置色彩表）。
     let keeper = thread::Builder::new()
         .name("rf-mac-privacy-lut".to_owned())
         .spawn(|| {
             let (mu, cv) = &STOP_NOTIFY;
             let mut stopped = mu.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut pulse = 0u8;
             while !*stopped && PRIVACY_ACTIVE.load(Ordering::Acquire) {
+                let wait = match pulse {
+                    0 => Duration::from_millis(200),
+                    1 => Duration::from_millis(400),
+                    _ => Duration::from_millis(1500),
+                };
+                pulse = pulse.saturating_add(1);
                 let (next, _) = cv
-                    .wait_timeout(stopped, Duration::from_millis(1500))
+                    .wait_timeout(stopped, wait)
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 stopped = next;
                 if !*stopped && PRIVACY_ACTIVE.load(Ordering::Acquire) {
@@ -206,4 +243,13 @@ pub(crate) fn sleep_display() -> Result<(), PlatformError> {
     } else {
         Err(PlatformError::Failed("熄灭 macOS 显示器失败".to_owned()))
     }
+}
+
+/// 唤醒已熄灭的物理显示器（非阻塞调用 `caffeinate -u -t 2` 声明用户活动，使远端画面立即恢复采集）。
+pub(crate) fn wake_display() -> Result<(), PlatformError> {
+    Command::new("/usr/bin/caffeinate")
+        .args(["-u", "-t", "2"])
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| PlatformError::Failed(format!("无法调用 caffeinate 唤醒显示器：{e}")))
 }

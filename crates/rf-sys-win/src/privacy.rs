@@ -19,9 +19,12 @@ use rf_platform_api::PlatformError;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{BLACK_BRUSH, GetStockObject};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Power::{
+    ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, SetThreadExecutionState,
+};
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, VK_CONTROL, VK_ESCAPE, VK_MENU,
+    GetAsyncKeyState, VK_CONTROL, VK_ESCAPE, VK_LCONTROL, VK_LMENU, VK_MENU, VK_RCONTROL, VK_RMENU,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
@@ -41,6 +44,8 @@ const INJECT_MARK: usize = 0x5246_4C57;
 const TIMER_KEEP_ON_TOP: usize = 1;
 
 static PRIVACY_ACTIVE: AtomicBool = AtomicBool::new(false);
+static LOCAL_CTRL_DOWN: AtomicBool = AtomicBool::new(false);
+static LOCAL_ALT_DOWN: AtomicBool = AtomicBool::new(false);
 static PRIVACY_THREAD_ID: AtomicU32 = AtomicU32::new(0);
 static PRIVACY_WORKER: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
 
@@ -105,13 +110,30 @@ unsafe extern "system" fn privacy_kbd_proc(code: i32, wparam: WPARAM, lparam: LP
         let info = unsafe { *(lparam as *const KBDLLHOOKSTRUCT) };
         if info.dwExtraInfo != INJECT_MARK {
             let pressed = info.flags & LLKHF_UP == 0;
+            // 低级钩子拦截物理按键后系统逻辑键态可能不更新，因此在钩子内独立追踪物理 Ctrl / Alt 状态，
+            // 确保本机机主随时可用 Ctrl+Alt+Esc 紧急退出隐私黑屏。
+            if info.vkCode == u32::from(VK_CONTROL)
+                || info.vkCode == u32::from(VK_LCONTROL)
+                || info.vkCode == u32::from(VK_RCONTROL)
+            {
+                LOCAL_CTRL_DOWN.store(pressed, Ordering::Release);
+            } else if info.vkCode == u32::from(VK_MENU)
+                || info.vkCode == u32::from(VK_LMENU)
+                || info.vkCode == u32::from(VK_RMENU)
+            {
+                LOCAL_ALT_DOWN.store(pressed, Ordering::Release);
+            }
             if pressed && info.vkCode == u32::from(VK_ESCAPE) {
                 // SAFETY: 只读查询物理 Ctrl 键状态。
-                let ctrl = unsafe { GetAsyncKeyState(i32::from(VK_CONTROL)) } < 0;
+                let ctrl = LOCAL_CTRL_DOWN.load(Ordering::Acquire)
+                    || unsafe { GetAsyncKeyState(i32::from(VK_CONTROL)) } < 0;
                 // SAFETY: 只读查询物理 Alt 键状态。
-                let alt = unsafe { GetAsyncKeyState(i32::from(VK_MENU)) } < 0;
+                let alt = LOCAL_ALT_DOWN.load(Ordering::Acquire)
+                    || unsafe { GetAsyncKeyState(i32::from(VK_MENU)) } < 0;
                 if ctrl && alt {
                     // 本机紧急热键 Ctrl+Alt+Esc：立即解除隐私黑屏并恢复本机控制。
+                    LOCAL_CTRL_DOWN.store(false, Ordering::Release);
+                    LOCAL_ALT_DOWN.store(false, Ordering::Release);
                     let tid = PRIVACY_THREAD_ID.load(Ordering::Acquire);
                     if tid != 0 {
                         // SAFETY: tid 为当前存活的隐私幕布线程编号。
@@ -201,6 +223,8 @@ fn curtain_thread(ready: mpsc::Sender<Result<(), PlatformError>>) {
     // SAFETY: 回调是本模块中的低级键盘钩子，由本线程消息循环管理并在退出时卸载。
     let kbd_hook = unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(privacy_kbd_proc), module, 0) };
 
+    LOCAL_CTRL_DOWN.store(false, Ordering::Release);
+    LOCAL_ALT_DOWN.store(false, Ordering::Release);
     PRIVACY_THREAD_ID.store(tid, Ordering::Release);
     PRIVACY_ACTIVE.store(true, Ordering::Release);
     let _ = ready.send(Ok(()));
@@ -218,6 +242,8 @@ fn curtain_thread(ready: mpsc::Sender<Result<(), PlatformError>>) {
     }
 
     PRIVACY_ACTIVE.store(false, Ordering::Release);
+    LOCAL_CTRL_DOWN.store(false, Ordering::Release);
+    LOCAL_ALT_DOWN.store(false, Ordering::Release);
     PRIVACY_THREAD_ID.store(0, Ordering::Release);
     if !mouse_hook.is_null() {
         // SAFETY: mouse_hook 是本线程安装的钩子句柄。
@@ -293,5 +319,18 @@ pub(crate) fn sleep_display() -> Result<(), PlatformError> {
         Ok(())
     } else {
         Err(PlatformError::Failed("无法关闭本机显示器".to_owned()))
+    }
+}
+
+/// 唤醒已熄灭的物理显示器（重置系统显示电源计时器并广播唤醒显示器，确保远端采集立刻恢复）。
+pub(crate) fn wake_display() -> Result<(), PlatformError> {
+    // SAFETY: SetThreadExecutionState 只更新系统电源活动计时器，无指针或生命周期风险。
+    unsafe { SetThreadExecutionState(ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED) };
+    // SAFETY: 向顶层广播窗口异步投递 SC_MONITORPOWER=-1（打开显示器），无指针参数，调用安全。
+    let ok = unsafe { PostMessageW(HWND_BROADCAST, WM_SYSCOMMAND, SC_MONITORPOWER as usize, -1) };
+    if ok != 0 {
+        Ok(())
+    } else {
+        Err(PlatformError::Failed("无法唤醒本机显示器".to_owned()))
     }
 }

@@ -647,6 +647,8 @@ impl Plugin for SystemPlugin {
                     let _ = std::fs::create_dir_all(parent);
                 }
                 let _ = std::fs::write(&init_marker, b"1\n");
+            } else if let Some(st) = autostart::refresh_path_if_enabled() {
+                self.autostart = st;
             }
             if self.prefs.auto_check || self.prefs.auto_install {
                 self.start_check(true);

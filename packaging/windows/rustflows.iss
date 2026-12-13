@@ -3,7 +3,7 @@
 ; 既可直接双击使用，又支持后续应用内零权限弹窗原地自动更新。
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.3.7"
+  #define MyAppVersion "0.3.8"
 #endif
 #ifndef MyExePath
   #define MyExePath "..\..\target\x86_64-pc-windows-msvc\release\rustflows.exe"
@@ -12,7 +12,7 @@
   #define MyOutputDir "..\..\release-out"
 #endif
 #ifndef MyOutputBaseFilename
-  #define MyOutputBaseFilename "rustflows-v0.3.7-windows-x86_64-setup"
+  #define MyOutputBaseFilename "rustflows-v0.3.8-windows-x86_64-setup"
 #endif
 
 [Setup]
@@ -56,6 +56,10 @@ Source: "..\..\assets\icon.svg"; DestDir: "{app}"; Flags: ignoreversion
 Name: "{group}\RustFlows"; Filename: "{app}\rustflows.exe"
 Name: "{group}\{cm:UninstallProgram,RustFlows}"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\RustFlows"; Filename: "{app}\rustflows.exe"; Tasks: desktopicon
+
+[Registry]
+; 应用自身会按用户偏好管理开机自启，卸载时确保顺手清理注册表启动项避免残留。
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueName: "RustFlows"; Flags: uninsdeletevalue dontcreatekey
 
 [Run]
 Filename: "{app}\rustflows.exe"; Description: "{cm:LaunchProgram,RustFlows}"; Flags: nowait postinstall skipifsilent

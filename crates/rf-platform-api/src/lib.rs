@@ -405,6 +405,11 @@ pub trait PlatformBackend {
     fn sleep_display(&self) -> Result<(), PlatformError> {
         Err(PlatformError::Unsupported)
     }
+
+    /// 唤醒已熄灭的物理显示器（用于远端重新连接时立刻恢复帧采集）。
+    fn wake_display(&self) -> Result<(), PlatformError> {
+        Err(PlatformError::Unsupported)
+    }
 }
 
 #[derive(Debug, Clone, Copy)]

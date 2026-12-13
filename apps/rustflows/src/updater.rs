@@ -488,27 +488,27 @@ pub(crate) fn pick_platform_asset_for(
                 score += 10;
             }
             if n.contains("universal") {
-                score += 5;
+                score += 2;
             }
             // 桌面端内置自动更新优先选用可直接原子替换的压缩包（.tar.gz / .zip），
             // 安装向导（.dmg / -setup.exe / .msi / .deb）作为无压缩包时的兜底展示项。
             if os == "macos" {
                 if n.ends_with(".tar.gz") || n.ends_with(".zip") {
-                    score += 6;
+                    score += 12;
                 } else if n.ends_with(".dmg") {
                     score += 2;
                 }
             }
             if os == "windows" {
                 if n.ends_with(".zip") {
-                    score += 6;
+                    score += 12;
                 } else if n.ends_with(".msi") || n.ends_with(".exe") {
                     score += 2;
                 }
             }
             if os == "linux" && !n.contains("headless") {
                 if n.ends_with(".tar.gz") {
-                    score += 6;
+                    score += 12;
                 } else if n.ends_with(".deb") || n.ends_with(".appimage") {
                     score += 2;
                 } else {
@@ -1158,6 +1158,16 @@ mod tests {
             ReleaseAsset {
                 name: "rustflows-v0.2.0-ios-unsigned.ipa".into(),
                 download_url: "https://github.com/a/b/releases/download/v0.2.0/7".into(),
+                size: 100,
+            },
+            ReleaseAsset {
+                name: "rustflows-v0.2.0-macos.dmg".into(),
+                download_url: "https://github.com/a/b/releases/download/v0.2.0/8".into(),
+                size: 100,
+            },
+            ReleaseAsset {
+                name: "rustflows-v0.2.0-macos-universal.dmg".into(),
+                download_url: "https://github.com/a/b/releases/download/v0.2.0/9".into(),
                 size: 100,
             },
         ];

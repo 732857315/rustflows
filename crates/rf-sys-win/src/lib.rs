@@ -177,5 +177,9 @@ mod backend {
         fn sleep_display(&self) -> Result<(), PlatformError> {
             privacy::sleep_display()
         }
+
+        fn wake_display(&self) -> Result<(), PlatformError> {
+            privacy::wake_display()
+        }
     }
 }

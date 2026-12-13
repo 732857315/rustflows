@@ -889,13 +889,19 @@ impl Agent {
                         conn.sleep_on_disconnect = prefs.sleep_display_on_disconnect;
                         if let Some(p) = platform {
                             let supported = p.info().capabilities.privacy_screen;
+                            let interactive = conn.granted.contains(Capability::View)
+                                || conn.granted.contains(Capability::Input);
                             if prefs.privacy_screen_on_remote
                                 && supported
-                                && (conn.granted.contains(Capability::View)
-                                    || conn.granted.contains(Capability::Input))
+                                && interactive
                                 && p.set_privacy_screen(true).is_ok()
                             {
                                 conn.privacy_enabled = true;
+                            }
+                            // 若上一次断开曾自动熄屏，在（可选）挂起隐私黑屏之后立即唤醒显示管线，
+                            // 确保远端采集不会卡在息屏黑帧，同时开启隐私防窥时物理屏保持全黑。
+                            if interactive {
+                                let _ = p.wake_display();
                             }
                             let _ = conn.link.send(
                                 ChannelKind::Data,
@@ -1053,6 +1059,8 @@ mod tests {
         privacy_supported: bool,
         privacy_active: Arc<AtomicBool>,
         sleep_calls: Arc<Mutex<u32>>,
+        wake_calls: Arc<Mutex<u32>>,
+        wake_saw_privacy: Arc<AtomicBool>,
     }
 
     impl PlatformBackend for MockPlatform {
@@ -1079,6 +1087,12 @@ mod tests {
         }
         fn sleep_display(&self) -> Result<(), PlatformError> {
             *self.sleep_calls.lock().unwrap() += 1;
+            Ok(())
+        }
+        fn wake_display(&self) -> Result<(), PlatformError> {
+            *self.wake_calls.lock().unwrap() += 1;
+            self.wake_saw_privacy
+                .store(self.privacy_active.load(Ordering::SeqCst), Ordering::SeqCst);
             Ok(())
         }
     }
@@ -1335,6 +1349,11 @@ mod tests {
             thread::sleep(Duration::from_millis(5));
         }
         assert!(p.privacy_screen_active(), "本地偏好开启时激活后应自动进入隐私黑屏");
+        assert_eq!(*p.wake_calls.lock().unwrap(), 1, "激活后应主动唤醒可能已熄灭的显示管线");
+        assert!(
+            p.wake_saw_privacy.load(Ordering::SeqCst),
+            "唤醒显示器前必须已先开启隐私黑屏，防止泄露物理画面"
+        );
 
         // 模拟控制端动态开启「解除控制后自动熄灭屏幕」并关闭黑屏。
         link.send(

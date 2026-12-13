@@ -225,5 +225,21 @@ mod backend {
                 Err(PlatformError::Failed("无法通过 xset 关闭显示器".to_owned()))
             }
         }
+
+        fn wake_display(&self) -> Result<(), PlatformError> {
+            use std::process::Command;
+            if std::env::var_os("DISPLAY").is_none() {
+                return Err(PlatformError::Unsupported);
+            }
+            let ok = Command::new("xset")
+                .args(["dpms", "force", "on"])
+                .status()
+                .is_ok_and(|s| s.success());
+            if ok {
+                Ok(())
+            } else {
+                Err(PlatformError::Failed("无法通过 xset 唤醒显示器".to_owned()))
+            }
+        }
     }
 }

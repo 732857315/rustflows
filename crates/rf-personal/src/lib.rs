@@ -652,6 +652,7 @@ struct State {
     synced_at: Option<Instant>,
     requested_at: Option<Instant>,
     busy: bool,
+    pending_cmds: usize,
     error: Option<String>,
     waker: Option<Waker>,
 }
@@ -813,6 +814,7 @@ impl Personal {
             synced_at: None,
             requested_at: None,
             busy: false,
+            pending_cmds: 0,
             error: None,
             waker: None,
         }));
@@ -852,9 +854,20 @@ impl Personal {
     }
 
     fn send(&self, cmd: Cmd) {
-        self.lock().requested_at = Some(Instant::now());
-        if let Ok(tx) = self.tx.lock() {
-            let _ = tx.send(cmd);
+        {
+            let mut s = self.lock();
+            s.requested_at = Some(Instant::now());
+            s.pending_cmds = s.pending_cmds.saturating_add(1);
+            s.wake();
+        }
+        let sent = self
+            .tx
+            .lock()
+            .map(|tx| tx.send(cmd).is_ok())
+            .unwrap_or(false);
+        if !sent {
+            let mut s = self.lock();
+            s.pending_cmds = s.pending_cmds.saturating_sub(1);
         }
     }
 
@@ -964,7 +977,7 @@ impl Personal {
             shared_repos: s.settings.shared_repos.clone(),
             devices,
             device_replicas,
-            busy: s.busy,
+            busy: s.busy || s.pending_cmds > 0,
             error: s.error.clone(),
             synced: s.synced_at.is_some(),
         }
@@ -995,7 +1008,10 @@ impl Personal {
         let stale = {
             let s = self.lock();
             let last = s.synced_at.max(s.requested_at);
-            s.settings.enabled && !s.busy && last.is_none_or(|t| t.elapsed() >= max_age)
+            s.settings.enabled
+                && !s.busy
+                && s.pending_cmds == 0
+                && last.is_none_or(|t| t.elapsed() >= max_age)
         };
         if stale {
             self.sync();
@@ -1495,9 +1511,9 @@ fn worker(
     // 第一次同步由使用方触发（例如插件的定时驱动），之后定期同步。
     let mut started = false;
     loop {
-        let cmd = match rx.recv_timeout(PERIOD) {
-            Ok(cmd) => cmd,
-            Err(RecvTimeoutError::Timeout) if started => Cmd::Sync,
+        let (cmd, from_queue) = match rx.recv_timeout(PERIOD) {
+            Ok(cmd) => (cmd, true),
+            Err(RecvTimeoutError::Timeout) if started => (Cmd::Sync, false),
             Err(RecvTimeoutError::Timeout) => continue,
             Err(RecvTimeoutError::Disconnected) => return,
         };
@@ -1505,6 +1521,10 @@ fn worker(
         {
             let mut s = lock();
             if !s.settings.enabled && matches!(cmd, Cmd::Sync) {
+                if from_queue {
+                    s.pending_cmds = s.pending_cmds.saturating_sub(1);
+                    s.wake();
+                }
                 continue;
             }
             s.busy = true;
@@ -1572,6 +1592,9 @@ fn worker(
         };
         let mut s = lock();
         s.busy = false;
+        if from_queue {
+            s.pending_cmds = s.pending_cmds.saturating_sub(1);
+        }
         s.error = error;
         s.wake();
         drop(s);

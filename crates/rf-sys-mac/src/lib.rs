@@ -161,4 +161,8 @@ impl rf_platform_api::PlatformBackend for Backend {
     fn sleep_display(&self) -> Result<(), PlatformError> {
         privacy::sleep_display()
     }
+
+    fn wake_display(&self) -> Result<(), PlatformError> {
+        privacy::wake_display()
+    }
 }
