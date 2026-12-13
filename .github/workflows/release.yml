@@ -2,14 +2,20 @@ name: Release
 
 on:
   push:
+    branches:
+      - main
     tags:
       - "v*.*.*"
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to publish (e.g. v0.1.0; leave empty to use Cargo.toml version)"
+        description: "Release tag to publish (e.g. v0.1.1; leave empty to use Cargo.toml version)"
         required: false
         type: string
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: write
@@ -157,15 +163,23 @@ jobs:
           ls -la
           sha256sum rustflows-* > SHA256SUMS
           cat SHA256SUMS
-      - name: Publish GitHub Release
+      - name: Sync Git tag & Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.prepare.outputs.tag }}
         run: |
+          if [[ "${GITHUB_REF_TYPE}" != "tag" ]]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git tag -f "${TAG}" "${GITHUB_SHA}"
+            git push origin "refs/tags/${TAG}" --force
+          fi
           if gh release view "${TAG}" >/dev/null 2>&1; then
             gh release upload "${TAG}" dist-release/* --clobber
+            gh release edit "${TAG}" --title "RustFlows ${TAG}" --latest
           else
             gh release create "${TAG}" dist-release/* \
               --title "RustFlows ${TAG}" \
-              --generate-notes
+              --generate-notes \
+              --latest
           fi
