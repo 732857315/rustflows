@@ -2109,7 +2109,9 @@ name = "rf-plugin-terminal"
 version = "0.0.0"
 dependencies = [
  "portable-pty",
+ "rf-link",
  "rf-plugin",
+ "rf-session",
  "rf-ssh",
  "rf-terminal",
 ]
@@ -2288,6 +2290,8 @@ dependencies = [
  "rf-plugin-kvm",
  "rf-plugin-terminal",
  "rf-plugin-transfer",
+ "rf-proto",
+ "rf-session",
  "rf-ui",
  "rf-ui-core",
  "thiserror 2.0.21",

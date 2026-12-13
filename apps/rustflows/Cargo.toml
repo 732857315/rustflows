@@ -34,7 +34,7 @@ default = [
 # 控制端：远程桌面、宫格、KVM 源端、SSH 终端，使用统一 UI（rf-ui）。
 controller = ["dep:rf-ui-core", "dep:rf-ui"]
 # 被控端。以独立进程运行（`rustflows agent`），只含本角色的构建不链接任何 UI。
-agent = []
+agent = ["dep:rf-link", "dep:rf-session", "dep:rf-personal", "dep:rf-proto"]
 # Rendezvous 与 Relay 服务器。
 server = ["dep:rf-link"]
 # 命令行入口与管理子命令（仅桌面）。
@@ -59,6 +59,8 @@ thiserror.workspace = true
 rf-ui-core = { workspace = true, optional = true }
 rf-ui = { workspace = true, optional = true }
 rf-link = { workspace = true, optional = true }
+rf-session = { workspace = true, optional = true }
+rf-proto = { workspace = true, optional = true }
 rf-plugin-desktop = { workspace = true, optional = true }
 rf-plugin-diagnostics = { workspace = true, optional = true }
 rf-plugin-kvm = { workspace = true, optional = true }

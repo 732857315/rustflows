@@ -29,6 +29,8 @@ compile_error!("移动平台需要 controller：App 的入口就是统一 UI");
 #[cfg(not(any(feature = "controller", feature = "agent", feature = "server")))]
 compile_error!("至少需要启用一个角色：controller、agent 或 server");
 
+#[cfg(all(feature = "agent", not(any(target_os = "android", target_os = "ios"))))]
+mod agent;
 #[cfg(any(target_os = "android", target_os = "ios"))]
 pub mod ffi;
 #[cfg(feature = "server")]
@@ -40,6 +42,8 @@ use std::fmt;
 
 use rf_platform::{AgentInput, Os};
 
+#[cfg(all(feature = "agent", not(any(target_os = "android", target_os = "ios"))))]
+pub use agent::{AgentCliOptions, DEFAULT_AGENT_PORT, run_agent};
 pub use rf_plugin::{CommandOutcome, CommandSpec, Host, HostError, Manifest, Maturity};
 #[cfg(feature = "server")]
 pub use server::{ServerOptions, run_server};
@@ -122,7 +126,7 @@ pub fn host() -> Result<Host, HostError> {
     }
     #[cfg(feature = "plugin-terminal")]
     {
-        builder = builder.plugin(rf_plugin_terminal::plugin());
+        builder = builder.plugin(rf_plugin_terminal::plugin_with_data_dir(Some(data_dir())));
     }
     #[cfg(feature = "plugin-transfer")]
     {
@@ -307,6 +311,9 @@ pub enum RunError {
     /// 界面运行失败。
     #[error("界面运行失败：{0}")]
     Ui(String),
+    /// 独立被控端运行失败。
+    #[error("被控端失败：{0}")]
+    Agent(String),
     /// 中继服务器运行失败。
     #[error("中继服务器失败：{0}")]
     Server(String),
@@ -323,8 +330,11 @@ pub fn run(role: Role) -> Result<(), RunError> {
     match role {
         #[cfg(feature = "controller")]
         Role::Controller => ui::launch(),
+        #[cfg(all(feature = "agent", not(any(target_os = "android", target_os = "ios"))))]
+        Role::Agent => agent::run_agent(agent::AgentCliOptions::default()),
         #[cfg(feature = "server")]
         Role::Server => server::run_server(server::ServerOptions::default()),
+        #[allow(unreachable_patterns)]
         _ => Err(RunError::NotImplemented(role)),
     }
 }
@@ -370,15 +380,13 @@ mod tests {
         }
     }
 
-    /// 控制端会打开窗口、server 会常驻监听，不在单元测试里启动；未实现角色如实报告状态。
+    /// 三个桌面角色（controller/agent/server）现在都已真实实现；只验证未编译角色的错误语义。
     #[test]
-    fn run_reports_honestly() {
-        let r = Role::Agent;
-        let expected = if r.compiled() {
-            RunError::NotImplemented(r)
-        } else {
-            RunError::NotCompiled(r)
-        };
-        assert_eq!(run(r), Err(expected));
+    fn uncompiled_roles_report_not_compiled() {
+        for r in Role::ALL {
+            if !r.compiled() {
+                assert_eq!(run(r), Err(RunError::NotCompiled(r)));
+            }
+        }
     }
 }

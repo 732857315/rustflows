@@ -14,6 +14,8 @@ mod screen;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 mod session;
 
+use std::path::PathBuf;
+
 use rf_plugin::{
     ActionId, Capability, CapabilitySet, FieldId, KeyInput, Manifest, Maturity, PageId, PageSpec,
     Plugin, View, Waker,
@@ -59,6 +61,24 @@ pub const DISCONNECT: ActionId = ActionId("disconnect");
 pub const CLOSE: ActionId = ActionId("close");
 
 const MAX_TARGET_LEN: usize = 256;
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+const DEFAULT_AGENT_PORT: u16 = 47803;
+
+/// 解析经 RustFlows 隧道转发的 SSH 目标：`[user@]rf://<地址[:端口] 或 64 位设备指纹>`。
+pub fn parse_rf_target(input: &str) -> Option<(String, String)> {
+    let trimmed = input.trim();
+    let (user, dest) = if let Some((u, rest)) = trimmed.split_once("@rf://") {
+        (u.trim().to_owned(), rest.trim().to_owned())
+    } else if let Some(rest) = trimmed.strip_prefix("rf://") {
+        let user = std::env::var("USER")
+            .or_else(|_| std::env::var("USERNAME"))
+            .unwrap_or_default();
+        (user, rest.trim().to_owned())
+    } else {
+        return None;
+    };
+    (!user.is_empty() && !dest.is_empty()).then_some((user, dest))
+}
 
 /// 解析 `user@host`、`user@host:port`、`user@[v6]:port`；省略用户时使用当前登录用户。
 pub fn parse_target(input: &str) -> Result<SshEndpoint, String> {
@@ -95,20 +115,34 @@ pub fn parse_target(input: &str) -> Result<SshEndpoint, String> {
     SshEndpoint::new(&user, host, port).map_err(|e| format!("目标不正确：{e}"))
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+struct ActiveTerminal {
+    label: String,
+    session: session::Session,
+    _proxy: Option<rf_session::LocalSshProxy>,
+}
+
 #[derive(Default)]
 struct TerminalPlugin {
+    data_dir: Option<PathBuf>,
     target: String,
     error: Option<String>,
     cols: u16,
     rows: u16,
     waker: Option<Waker>,
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-    session: Option<(String, session::Session)>,
+    active: Option<ActiveTerminal>,
 }
 
-/// 创建插件实例。
+/// 创建插件实例（仅标准直连 SSH）。
 pub fn plugin() -> Box<dyn Plugin> {
+    plugin_with_data_dir(None)
+}
+
+/// 创建支持经 RustFlows 加密隧道（`user@rf://...`）的终端插件。
+pub fn plugin_with_data_dir(data_dir: Option<PathBuf>) -> Box<dyn Plugin> {
     Box::new(TerminalPlugin {
+        data_dir,
         cols: 80,
         rows: 24,
         ..TerminalPlugin::default()
@@ -118,6 +152,10 @@ pub fn plugin() -> Box<dyn Plugin> {
 impl TerminalPlugin {
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     fn connect(&mut self) {
+        if let Some((user, dest)) = parse_rf_target(&self.target) {
+            self.connect_over_rustflows(&user, &dest);
+            return;
+        }
         use rf_ssh::{AuthMethod, OpenSshCommand, SshConfig};
         let result = parse_target(&self.target).and_then(|endpoint| {
             let label = endpoint.destination();
@@ -132,11 +170,90 @@ impl TerminalPlugin {
                 self.rows,
                 self.waker.clone(),
             )?;
-            Ok((label, session))
+            Ok(ActiveTerminal {
+                label,
+                session,
+                _proxy: None,
+            })
         });
         match result {
             Ok(s) => {
-                self.session = Some(s);
+                self.active = Some(s);
+                self.error = None;
+            }
+            Err(e) => self.error = Some(e),
+        }
+    }
+
+    /// 经 RustFlows 加密路径连接远端 `rustflows agent --ssh-forward` 并启动 OpenSSH。
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    fn connect_over_rustflows(&mut self, user: &str, dest: &str) {
+        use rf_link::{Fingerprint, Identity, RelayService};
+        use rf_session::{LocalSshProxy, Prefs, normalize_addr, prefs_path};
+        use rf_ssh::{AuthMethod, OpenSshCommand, SshConfig};
+        use std::sync::Arc;
+
+        let result = (|| -> Result<ActiveTerminal, String> {
+            let dir = self
+                .data_dir
+                .clone()
+                .ok_or_else(|| "缺少本机数据目录，无法加载设备身份".to_owned())?;
+            let id = Identity::load_or_create(&dir.join("identity")).map_err(|e| e.to_string())?;
+            let prefs = Prefs::load(&prefs_path(&dir));
+
+            let link = if let Ok(fp) = Fingerprint::parse(dest) {
+                let relay = prefs
+                    .relay_addr()
+                    .ok_or_else(|| "按指纹连接需要先在设置中配置中继服务器地址".to_owned())?;
+                rf_link::connect_via_relay(
+                    &relay,
+                    fp,
+                    RelayService::Terminal,
+                    prefs.relay_secret().as_deref(),
+                    &id,
+                    None,
+                )
+                .map_err(|e| e.to_string())?
+            } else {
+                let addr = normalize_addr(dest, DEFAULT_AGENT_PORT)
+                    .ok_or_else(|| format!("无效的 RustFlows 目标：{dest}"))?;
+                rf_link::connect(&addr, &id, None, None).map_err(|e| e.to_string())?
+            };
+
+            let fp = link.peer_fingerprint();
+            let path_label = link.path_kind().label();
+            let alias: String = fp
+                .as_bytes()
+                .iter()
+                .take(8)
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            let proxy = LocalSshProxy::open(Arc::new(link))?;
+            let endpoint = SshEndpoint::new(user, "127.0.0.1", proxy.local_addr().port())
+                .map_err(|e| e.to_string())?;
+            let config = SshConfig::new(endpoint, AuthMethod::Auto)
+                .map_err(|e| e.to_string())?
+                .with_unknown_host_key_confirmation(true);
+            let command = OpenSshCommand::direct(&config).map_err(|e| e.to_string())?;
+            // 按远端设备指纹隔离 known_hosts 条目，避免全部回环端口共享 127.0.0.1 的主机密钥。
+            let mut args = vec!["-o".to_owned(), format!("HostKeyAlias=rf-{alias}")];
+            args.extend_from_slice(command.args());
+            let session = session::Session::spawn(
+                command.program(),
+                &args,
+                self.cols,
+                self.rows,
+                self.waker.clone(),
+            )?;
+            Ok(ActiveTerminal {
+                label: format!("{user}@rf://{dest}（{path_label}）"),
+                session,
+                _proxy: Some(proxy),
+            })
+        })();
+        match result {
+            Ok(s) => {
+                self.active = Some(s);
                 self.error = None;
             }
             Err(e) => self.error = Some(e),
@@ -145,22 +262,24 @@ impl TerminalPlugin {
 
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     fn desktop_view(&self) -> View {
-        let Some((label, s)) = &self.session else {
+        let Some(active) = &self.active else {
             let mut view = View::new()
                 .field_button(
                     TARGET,
                     "",
                     self.target.clone(),
-                    "user@host 或 user@host:端口",
+                    "user@host[:端口] 或 user@rf://地址或指纹",
                     "连接",
                     CONNECT,
                 )
-                .text("使用这台电脑的 OpenSSH：沿用 ~/.ssh 中的配置、密钥和 ssh-agent；第一次连接的主机会在终端里显示指纹，确认后输入 yes。");
+                .text("支持标准 SSH 直连与经 RustFlows 加密隧道（user@rf://地址或指纹）；主机密钥始终由 OpenSSH 独立按 known_hosts 校验。");
             if let Some(e) = &self.error {
                 view = view.notice(Tone::Negative, "无法连接", e.clone(), None, vec![]);
             }
             return view;
         };
+        let s = &active.session;
+        let label = &active.label;
         let (title, tone, button) = match &s.state {
             session::State::Running => {
                 (format!("ssh {label}"), Tone::Positive, ("断开", DISCONNECT))
@@ -216,13 +335,13 @@ impl Plugin for TerminalPlugin {
     fn act(&mut self, _page: PageId, action: ActionId) {
         #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
         match action {
-            CONNECT if self.session.is_none() => self.connect(),
+            CONNECT if self.active.is_none() => self.connect(),
             DISCONNECT => {
-                if let Some((_, s)) = &mut self.session {
-                    s.kill();
+                if let Some(a) = &mut self.active {
+                    a.session.kill();
                 }
             }
-            CLOSE => self.session = None,
+            CLOSE => self.active = None,
             _ => {}
         }
         let _ = action;
@@ -237,9 +356,9 @@ impl Plugin for TerminalPlugin {
 
     fn key_input(&mut self, _page: PageId, input: KeyInput) {
         #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-        if let Some((_, s)) = &mut self.session {
-            let bytes = keys::encode(&input, s.term.modes().application_cursor_keys);
-            s.write(&bytes);
+        if let Some(a) = &mut self.active {
+            let bytes = keys::encode(&input, a.session.term.modes().application_cursor_keys);
+            a.session.write(&bytes);
         }
         let _ = input;
     }
@@ -248,15 +367,15 @@ impl Plugin for TerminalPlugin {
         self.cols = cols;
         self.rows = rows;
         #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-        if let Some((_, s)) = &mut self.session {
-            s.resize(cols, rows);
+        if let Some(a) = &mut self.active {
+            a.session.resize(cols, rows);
         }
     }
 
     fn tick(&mut self, _now_ms: u64) {
         #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-        if let Some((_, s)) = &mut self.session {
-            s.pump();
+        if let Some(a) = &mut self.active {
+            a.session.pump();
         }
     }
 
@@ -267,7 +386,7 @@ impl Plugin for TerminalPlugin {
     fn stop(&mut self) {
         #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
         {
-            self.session = None;
+            self.active = None;
         }
     }
 }
@@ -287,6 +406,11 @@ mod tests {
         assert!(parse_target("").is_err());
         assert!(parse_target("a@host:99999").is_err());
         assert!(parse_target("a@-oProxyCommand=evil").is_err());
+        assert_eq!(
+            parse_rf_target("alice@rf://10.0.0.5:47803"),
+            Some(("alice".to_owned(), "10.0.0.5:47803".to_owned()))
+        );
+        assert_eq!(parse_rf_target("alice@example.com"), None);
     }
 
     #[test]

@@ -13,6 +13,7 @@ mod files;
 mod keys;
 mod prefs;
 mod screen;
+mod ssh_tunnel;
 mod trust;
 pub mod wire;
 
@@ -25,6 +26,7 @@ pub use files::{
 pub use keys::PeerKeys;
 pub use prefs::{Prefs, prefs_path};
 pub use screen::{Screen, local_screens};
+pub use ssh_tunnel::{LocalSshProxy, LoopbackAddr};
 pub use trust::{AllowedControllers, KnownPeers, host_of};
 
 use rf_proto::msg::CloseReason;

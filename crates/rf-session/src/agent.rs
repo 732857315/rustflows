@@ -29,6 +29,7 @@ use crate::close_text;
 use crate::files::FileReceiver;
 use crate::prefs::Prefs;
 use crate::screen::{Screen, local_screens};
+use crate::ssh_tunnel::{AgentSshForwarder, LoopbackAddr};
 use crate::wire;
 
 /// 被控期间检查本机显示器变化的间隔。
@@ -98,6 +99,8 @@ pub struct AgentConn {
     clipboard: Option<ClipboardSync>,
     /// 接收文件（授予文件能力时）。
     pub files: Option<FileReceiver>,
+    /// 受限回环 SSH 转发器（授予 `SshForward` 且配置了回环目标时）。
+    ssh: Option<AgentSshForwarder>,
 }
 
 impl std::fmt::Debug for AgentConn {
@@ -146,6 +149,8 @@ pub struct Agent {
     /// 偏好文件与接收文件的目录。
     prefs_path: Option<std::path::PathBuf>,
     files_dir: Option<std::path::PathBuf>,
+    /// 允许转发的本机回环 SSH 目标（默认关闭）。
+    ssh_forward: Option<LoopbackAddr>,
     listener: Option<ListenerHandle>,
     incoming_tx: Option<Sender<Link>>,
     incoming: Option<Receiver<Link>>,
@@ -178,6 +183,7 @@ impl Agent {
             view_starter: None,
             prefs_path: None,
             files_dir: None,
+            ssh_forward: None,
             listener: None,
             incoming_tx: None,
             incoming: None,
@@ -207,6 +213,13 @@ impl Agent {
     ) -> Self {
         self.prefs_path = Some(prefs_path);
         self.files_dir = Some(files_dir);
+        self
+    }
+
+    /// 显式允许经 RustFlows 路径把 `SshForward` 会话转发到本机回环 SSH 端口（README §7.2）。
+    #[must_use]
+    pub fn with_ssh_forward(mut self, target: LoopbackAddr) -> Self {
+        self.ssh_forward = Some(target);
         self
     }
 
@@ -338,6 +351,9 @@ impl Agent {
         if !prefs.as_ref().is_some_and(|p| p.receive_files) || self.files_dir.is_none() {
             granted = granted.without(Capability::FileIn);
         }
+        if self.ssh_forward.is_none() {
+            granted = granted.without(Capability::SshForward);
+        }
         granted = granted.without(Capability::FileOut);
         if granted.contains(Capability::Input) {
             match platform.input_injector() {
@@ -394,6 +410,7 @@ impl Agent {
         if let Some(conn) = &mut self.conn {
             conn.session.close(CloseReason::LocalDisconnect);
             conn.view = None;
+            conn.ssh = None;
         }
         self.drain_outputs();
         if let Some(conn) = self.conn.take() {
@@ -439,6 +456,7 @@ impl Agent {
                     displays_polled: Instant::now(),
                     clipboard: None,
                     files: None,
+                    ssh: None,
                 });
             }
         }
@@ -487,6 +505,16 @@ impl Agent {
                             let _ = conn.link.send(ChannelKind::Data, ack);
                         }
                     }
+                    LinkEvent::Frame {
+                        kind: ChannelKind::Terminal,
+                        payload,
+                    } => {
+                        if conn.granted.contains(Capability::SshForward)
+                            && let Some(fwd) = &mut conn.ssh
+                        {
+                            fwd.on_bytes(&payload);
+                        }
+                    }
                     LinkEvent::Frame { .. } => {}
                     LinkEvent::Closed(reason) => {
                         conn.lost = Some(reason);
@@ -533,6 +561,18 @@ impl Agent {
                 && let Some(dir) = &self.files_dir
             {
                 conn.files = Some(FileReceiver::new(dir.clone()));
+            }
+            if conn.granted.contains(Capability::SshForward)
+                && conn.ssh.is_none()
+                && let Some(target) = self.ssh_forward
+            {
+                match AgentSshForwarder::connect(target, conn.link.clone()) {
+                    Ok(fwd) => conn.ssh = Some(fwd),
+                    Err(e) => {
+                        self.message = Some(format!("无法连接本机回环 SSH {target:?}：{e}"));
+                        conn.session.close(CloseReason::Normal);
+                    }
+                }
             }
         }
     }

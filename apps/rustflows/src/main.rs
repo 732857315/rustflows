@@ -12,7 +12,9 @@ const USAGE: &str = "\
 
 内置命令：
   controller   打开控制端界面
-  agent        启动被控端（独立进程）
+  agent [--port 端口] [--relay 地址] [--relay-token 口令]
+        [--ssh-forward 127.0.0.1:22] [--allow-fingerprint 指纹] [--unattended]
+               启动独立被控端进程（无界面服务器可用）
   server [--listen 地址] [--token 口令] [--max-waiting N] [--max-sessions N]
                启动零信任密文中继与会合服务器（默认 0.0.0.0:47800）
   info         显示本构建的平台、角色和插件
@@ -72,6 +74,7 @@ fn main() -> ExitCode {
             }
             ExitCode::SUCCESS
         }
+        Some("agent") => start_agent(&host, rest),
         Some("server") => start_server(&host, rest),
         Some("snapshot") => snapshot(&host, rest),
         Some("--version" | "-V") => {
@@ -108,6 +111,26 @@ fn main() -> ExitCode {
 
 fn start(role: Role) -> ExitCode {
     match run(role) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("rustflows: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(not(feature = "agent"))]
+fn start_agent(host: &Host, _args: &[String]) -> ExitCode {
+    usage_error(Some(host), "此构建未包含 agent 角色")
+}
+
+#[cfg(feature = "agent")]
+fn start_agent(host: &Host, args: &[String]) -> ExitCode {
+    let opts = match rustflows::AgentCliOptions::parse(args) {
+        Ok(o) => o,
+        Err(e) => return usage_error(Some(host), &e),
+    };
+    match rustflows::run_agent(opts) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("rustflows: {e}");

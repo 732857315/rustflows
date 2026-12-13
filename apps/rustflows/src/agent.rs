@@ -1,0 +1,296 @@
+//! 独立被控端进程（`rustflows agent`，README §1.2、§7.2、§7.3）。
+//!
+//! 不依赖任何图形界面，可在无图形 Linux 服务器（`linux-headless` musl 静态二进制）和桌面系统运行：
+//! - 同时监听局域网直连端口与可选的零信任密文中继；
+//! - 默认仅自动同意同一 Git 账号的设备或本地白名单（`--allow-fingerprint` / `allowed.txt`）；
+//!   无人值守完全放行必须由本地管理员显式指定 `--unattended`；
+//! - 可选通过 `--ssh-forward 127.0.0.1:22` 暴露受限本机回环 SSH 转发（拒绝任何非回环目标）；
+//! - 仅输出会话审计元数据（指纹前缀、路径、授权能力、结束原因），不记录按键、剪贴板或终端正文。
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use rf_link::{Fingerprint, Identity, RelayService};
+use rf_platform::PlatformBackend;
+use rf_proto::{Capability, CapabilitySet};
+use rf_session::{
+    Agent, AgentOptions as SessionAgentOptions, AllowedControllers, LoopbackAddr, Prefs,
+    downloads_dir, normalize_addr, prefs_path,
+};
+
+use crate::{RunError, data_dir};
+
+/// 独立被控端默认监听端口（与桌面插件端口错开，避免同机冲突）。
+pub const DEFAULT_AGENT_PORT: u16 = 47803;
+
+/// 独立被控端命令行选项。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentCliOptions {
+    /// 监听端口。
+    pub port: u16,
+    /// 可选的中继服务器地址（未指定时沿用本机偏好）。
+    pub relay: Option<String>,
+    /// 可选的中继访问口令（也支持 `RUSTFLOWS_RELAY_TOKEN` 环境变量）。
+    pub relay_token: Option<String>,
+    /// 显式开启的本机回环 SSH 转发目标（例如 `127.0.0.1:22`）。
+    pub ssh_forward: Option<LoopbackAddr>,
+    /// 管理员显式批准的控制端公钥指纹列表。
+    pub allowed_fingerprints: Vec<Fingerprint>,
+    /// 管理员显式开启的无人值守模式（允许未经交互确认的新设备按允许能力接入）。
+    pub unattended: bool,
+}
+
+impl Default for AgentCliOptions {
+    fn default() -> Self {
+        Self {
+            port: DEFAULT_AGENT_PORT,
+            relay: None,
+            relay_token: std::env::var("RUSTFLOWS_RELAY_TOKEN")
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty()),
+            ssh_forward: None,
+            allowed_fingerprints: Vec::new(),
+            unattended: false,
+        }
+    }
+}
+
+impl AgentCliOptions {
+    /// 解析 `rustflows agent [...]` 参数。
+    pub fn parse(args: &[String]) -> Result<Self, String> {
+        let mut opts = Self::default();
+        let mut it = args.iter();
+        while let Some(arg) = it.next() {
+            match arg.as_str() {
+                "--port" | "-p" => {
+                    let raw = it.next().ok_or_else(|| "--port 需要端口号".to_owned())?;
+                    opts.port = raw
+                        .parse::<u16>()
+                        .map_err(|_| format!("无效的端口号：{raw}"))?;
+                }
+                "--relay" => {
+                    let raw = it
+                        .next()
+                        .ok_or_else(|| "--relay 需要中继地址，例如 relay.example.com:47800".to_owned())?;
+                    let addr = normalize_addr(raw, rf_link::DEFAULT_RELAY_PORT)
+                        .ok_or_else(|| format!("无效的中继地址：{raw}"))?;
+                    opts.relay = Some(addr);
+                }
+                "--relay-token" => {
+                    let tok = it
+                        .next()
+                        .ok_or_else(|| "--relay-token 需要访问口令".to_owned())?;
+                    let t = tok.trim();
+                    opts.relay_token = (!t.is_empty()).then(|| t.to_owned());
+                }
+                "--ssh-forward" => {
+                    let raw = it
+                        .next()
+                        .ok_or_else(|| "--ssh-forward 需要本机回环地址，例如 127.0.0.1:22".to_owned())?;
+                    opts.ssh_forward = Some(LoopbackAddr::parse(raw)?);
+                }
+                "--allow-fingerprint" => {
+                    let raw = it
+                        .next()
+                        .ok_or_else(|| "--allow-fingerprint 需要 64 位十六进制指纹".to_owned())?;
+                    let fp = Fingerprint::parse(raw).map_err(|e| e.to_string())?;
+                    opts.allowed_fingerprints.push(fp);
+                }
+                "--unattended" => opts.unattended = true,
+                other => return Err(format!("无法识别的 agent 参数：{other}")),
+            }
+        }
+        Ok(opts)
+    }
+}
+
+fn short_fp(fp: Fingerprint) -> String {
+    fp.to_string().chars().take(19).collect()
+}
+
+/// 启动独立被控端并常驻运行。
+pub fn run_agent(opts: AgentCliOptions) -> Result<(), RunError> {
+    let dir = data_dir();
+    let identity = Arc::new(
+        Identity::load_or_create(&dir.join("identity"))
+            .map_err(|e| RunError::Agent(e.to_string()))?,
+    );
+    let prefs = Prefs::load(&prefs_path(&dir));
+    let relay = opts.relay.or_else(|| prefs.relay_addr());
+    let relay_token = opts.relay_token.or_else(|| prefs.relay_secret());
+    let allowed = AllowedControllers::load(dir.join("devices").join("allowed.txt"));
+
+    let profile = rf_platform::device_profile();
+    let personal = rf_personal::Personal::open(&dir, &profile.os_label);
+    let backend = rf_platform::platform_backend();
+    let caps = backend.info().capabilities;
+
+    let mut grantable = CapabilitySet::EMPTY
+        .with(Capability::ClipboardIn)
+        .with(Capability::ClipboardOut)
+        .with(Capability::FileIn);
+    if caps.inject_keyboard && caps.inject_pointer {
+        grantable = grantable.with(Capability::Input);
+    }
+    if opts.ssh_forward.is_some() {
+        grantable = grantable.with(Capability::SshForward);
+    }
+
+    let required = if opts.ssh_forward.is_some() {
+        Capability::SshForward
+    } else if grantable.contains(Capability::Input) {
+        Capability::Input
+    } else {
+        return Err(RunError::Agent(
+            "当前无图形平台不支持键鼠注入，请至少通过 --ssh-forward 127.0.0.1:22 启用受限 SSH 转发"
+                .to_owned(),
+        ));
+    };
+
+    let service = if opts.ssh_forward.is_some() {
+        RelayService::Terminal
+    } else {
+        RelayService::Kvm
+    };
+
+    let mut agent = Agent::new(SessionAgentOptions {
+        grantable,
+        required,
+        thread_name: "rf-standalone-agent",
+    })
+    .with_transfers(prefs_path(&dir), downloads_dir(&dir));
+    if let Some(target) = opts.ssh_forward {
+        agent = agent.with_ssh_forward(target);
+    }
+
+    agent.start(&identity, None, opts.port);
+    let Some(listening) = agent.listening() else {
+        return Err(RunError::Agent(
+            agent
+                .message
+                .unwrap_or_else(|| format!("无法监听端口 {}", opts.port)),
+        ));
+    };
+
+    if let Some(ref r) = relay {
+        agent.sync_relay(identity.clone(), None, service, Some(r.clone()), relay_token);
+        personal.set_relay(Some(r));
+    }
+    personal.set_service(service.as_str(), Some(listening.port()));
+    personal.sync();
+
+    eprintln!("RustFlows 独立被控端已启动");
+    eprintln!("  设备指纹  {}", identity.fingerprint());
+    eprintln!("  直连监听  {listening}");
+    eprintln!(
+        "  密文中继  {}",
+        relay.as_deref().unwrap_or("未启用（仅局域网直连）")
+    );
+    eprintln!(
+        "  SSH 转发  {}",
+        opts.ssh_forward
+            .map_or_else(|| "未启用".to_owned(), |a| a.socket_addr().to_string())
+    );
+    eprintln!(
+        "  接入策略  {}",
+        if opts.unattended {
+            "无人值守（显式开启，允许所有已认证连接）"
+        } else {
+            "同账号自动允许 + 本地白名单（拒绝陌生设备）"
+        }
+    );
+
+    let mut last_sync = Instant::now();
+    let mut logged_active = false;
+    loop {
+        if last_sync.elapsed() >= Duration::from_secs(300) {
+            personal.sync();
+            last_sync = Instant::now();
+        }
+        agent.tick(&backend);
+
+        if let Some(conn) = &agent.conn {
+            if let Some(requested) = conn.prompt {
+                let fp = conn.peer_fingerprint();
+                let path = conn.path_kind().label();
+                let own = personal.auto_accept(fp);
+                let listed =
+                    opts.allowed_fingerprints.contains(&fp) || allowed.contains(fp);
+                let allow = own.is_some() || listed || opts.unattended;
+                let why = if let Some(dev) = own {
+                    format!("同账号设备「{}」", dev.name)
+                } else if listed {
+                    "管理员白名单".to_owned()
+                } else if opts.unattended {
+                    "无人值守策略".to_owned()
+                } else {
+                    "未授权设备（已拒绝）".to_owned()
+                };
+                eprintln!(
+                    "[audit] 收到连接 {} · 路径={path} · 请求={requested:?} · 判定={} ({why})",
+                    short_fp(fp),
+                    if allow { "允许" } else { "拒绝" }
+                );
+                agent.decide(allow, &backend);
+            } else if conn.active && !logged_active {
+                logged_active = true;
+                eprintln!(
+                    "[audit] 会话激活 {} · 路径={} · 授予={:?}",
+                    short_fp(conn.peer_fingerprint()),
+                    conn.path_kind().label(),
+                    conn.granted
+                );
+            }
+        } else if logged_active {
+            logged_active = false;
+            eprintln!("[audit] 会话结束");
+        }
+
+        std::thread::sleep(Duration::from_millis(15));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_agent_cli_options_and_enforces_loopback() {
+        let id = Identity::generate().unwrap();
+        let fp_str = id.fingerprint().to_string();
+        let args: Vec<String> = [
+            "--port",
+            "48888",
+            "--relay",
+            "relay.example.com",
+            "--relay-token",
+            "tok",
+            "--ssh-forward",
+            "127.0.0.1:2222",
+            "--allow-fingerprint",
+            &fp_str,
+            "--unattended",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        let opts = AgentCliOptions::parse(&args).unwrap();
+        assert_eq!(opts.port, 48888);
+        assert_eq!(opts.relay.as_deref(), Some("relay.example.com:47800"));
+        assert_eq!(opts.relay_token.as_deref(), Some("tok"));
+        assert_eq!(
+            opts.ssh_forward.unwrap().socket_addr(),
+            "127.0.0.1:2222".parse().unwrap()
+        );
+        assert_eq!(opts.allowed_fingerprints, vec![id.fingerprint()]);
+        assert!(opts.unattended);
+
+        // 非回环 SSH 转发必须被拒绝。
+        let bad: Vec<String> = ["--ssh-forward", "192.168.1.5:22"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        assert!(AgentCliOptions::parse(&bad).is_err());
+    }
+}
