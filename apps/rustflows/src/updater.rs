@@ -747,16 +747,15 @@ fn find_extracted_binary(dir: &Path, expected_name: &str, depth: usize) -> Optio
     None
 }
 
-/// 将已通过 `SHA256SUMS` 校验的更新包原子替换当前可执行文件，并自动重启到新版本。
+/// 将已通过 `SHA256SUMS` 校验的更新包原子替换当前可执行文件，返回新可执行文件路径（不立即拉起进程）。
 ///
-/// Windows NTFS 允许在程序运行期间重命名正在执行的 `.exe`：先改名为 `.old`，
-/// 再原子放入新版本并拉起新进程；若任一步失败均自动回滚旧版本。
-pub(crate) fn install_and_restart(
+/// 由主循环优雅停机（保存活动会话、释放 47801/47802 监听端口）后再调用 [`spawn_restarted_self`]，
+/// 确保自动更新重启后不丢状态、不抢占端口。
+pub(crate) fn stage_binary_replacement(
     archive: &Path,
     verified_against_checksums: bool,
     tag: &str,
-    restart: bool,
-) -> Result<(), String> {
+) -> Result<PathBuf, String> {
     if !verified_against_checksums {
         return Err("安全拦截：该更新包未通过 SHA256SUMS 校验，拒绝自动安装".to_owned());
     }
@@ -817,22 +816,46 @@ pub(crate) fn install_and_restart(
         let _ = std::fs::remove_file(&staged_bin);
         return Err(format!("替换新版本失败，已恢复旧版本：{e}"));
     }
+    Ok(current_exe)
+}
 
+/// 在旧进程已释放所有监听端口并完成状态落盘后，拉起替换好的新版本进程；失败时自动回滚 `.old`。
+pub(crate) fn spawn_restarted_self(current_exe: &Path) -> Result<(), String> {
+    let mut cmd = std::process::Command::new(current_exe);
+    cmd.args(std::env::args_os().skip(1))
+        .env(rf_session::restore::UPDATE_RESTART_ENV, "1");
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        cmd.creation_flags(CREATE_NEW_PROCESS_GROUP);
+    }
+    if let Err(e) = cmd.spawn() {
+        if let (Some(dir), Some(name)) = (
+            current_exe.parent(),
+            current_exe.file_name().and_then(|n| n.to_str()),
+        ) {
+            let backup_bin = dir.join(format!("{name}.old"));
+            if backup_bin.exists() {
+                let _ = std::fs::remove_file(current_exe);
+                let _ = std::fs::rename(&backup_bin, current_exe);
+            }
+        }
+        return Err(format!("启动新版本失败，已回滚到旧版本：{e}"));
+    }
+    Ok(())
+}
+
+/// 将已通过 `SHA256SUMS` 校验的更新包原子替换当前可执行文件，并可选立即重启到新版本。
+pub(crate) fn install_and_restart(
+    archive: &Path,
+    verified_against_checksums: bool,
+    tag: &str,
+    restart: bool,
+) -> Result<(), String> {
+    let current_exe = stage_binary_replacement(archive, verified_against_checksums, tag)?;
     if restart {
-        let mut cmd = std::process::Command::new(&current_exe);
-        cmd.args(std::env::args_os().skip(1))
-            .env("RUSTFLOWS_UPDATE_RESTART", "1");
-        #[cfg(target_os = "windows")]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-            cmd.creation_flags(CREATE_NEW_PROCESS_GROUP);
-        }
-        if let Err(e) = cmd.spawn() {
-            let _ = std::fs::remove_file(&current_exe);
-            let _ = std::fs::rename(&backup_bin, &current_exe);
-            return Err(format!("启动新版本失败，已回滚到旧版本：{e}"));
-        }
+        spawn_restarted_self(&current_exe)?;
     }
     Ok(())
 }

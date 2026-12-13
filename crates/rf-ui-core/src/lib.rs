@@ -1060,6 +1060,10 @@ pub trait UiHost {
     fn attention(&mut self) -> Option<PageId> {
         None
     }
+    /// 宿主请求优雅退出主循环（例如原地自动更新已就绪，需先完整停机释放端口、落盘状态再拉起新版）。
+    fn should_exit(&self) -> bool {
+        false
+    }
 }
 
 /// 用户操作。

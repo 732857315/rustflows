@@ -4,11 +4,18 @@ pub use rf_ui::{Snapshot, SnapshotOptions, UiError};
 
 use crate::{RunError, host, host_readonly};
 
-/// 打开控制端窗口，直到关闭。
+/// 打开控制端窗口，直到关闭；若因自动更新优雅退出，在全部监听端口与插件完全停机后再拉起新版本。
 pub(crate) fn launch() -> Result<(), RunError> {
     rf_platform::set_app_icon_png(include_bytes!("../../../assets/icon.png"));
     let host = host()?;
-    rf_ui::run(Box::new(host)).map_err(|e| RunError::Ui(e.to_string()))
+    let bus = host.bus();
+    let res = rf_ui::run(Box::new(host)).map_err(|e| RunError::Ui(e.to_string()));
+    if let Some(exe) = bus.take_restart_exe()
+        && let Err(e) = crate::updater::spawn_restarted_self(&exe)
+    {
+        return Err(RunError::Ui(e));
+    }
+    res
 }
 
 /// 不打开窗口，把界面渲染成 PNG（不改写账号中的本机服务端口）。

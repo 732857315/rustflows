@@ -820,7 +820,31 @@ pub fn connect_via_git_issue<F>(
     target_fp: Fingerprint,
     identity: &Identity,
     waker: Option<Waker>,
-    relay_fallback: Option<F>,
+    mut relay_fallback: Option<F>,
+    timing: &TunnelTiming,
+) -> Result<Link, LinkError>
+where
+    F: FnOnce() -> Result<Link, LinkError>,
+{
+    connect_via_git_issue_mut(
+        endpoint,
+        service,
+        target_fp,
+        identity,
+        waker,
+        &mut relay_fallback,
+        timing,
+    )
+}
+
+/// 内部可变中继回调版本：多平台故障切换时，若主平台连建 Issue 都失败，保留 `relay_fallback` 供备用平台使用。
+pub(crate) fn connect_via_git_issue_mut<F>(
+    endpoint: &RepoEndpoint,
+    service: &str,
+    target_fp: Fingerprint,
+    identity: &Identity,
+    waker: Option<Waker>,
+    relay_fallback: &mut Option<F>,
     timing: &TunnelTiming,
 ) -> Result<Link, LinkError>
 where
@@ -913,7 +937,7 @@ where
     }
 
     // 2. 若配置了密文中继，优先于 Git 慢速通道尝试。
-    if let Some(try_relay) = relay_fallback
+    if let Some(try_relay) = relay_fallback.take()
         && let Ok(link) = try_relay()
     {
         let _ = api.create_issue_comment(

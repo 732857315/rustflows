@@ -487,3 +487,182 @@ fn endpoint_for_peer_hydrates_from_cache_before_first_sync() {
     let _ = std::fs::remove_dir_all(dir);
     let _ = std::fs::remove_dir_all(peer_dir);
 }
+
+#[test]
+fn multi_account_same_platform_and_cross_platform_backup_failover() {
+    use rf_link::{ChannelKind, LinkEvent, PathKind};
+
+    let gh_hub = FakeHub::default();
+    let gitee_hub = FakeHub::default();
+    let gitea_hub = FakeHub::default();
+
+    let make = |name: &str| {
+        let dir = std::env::temp_dir().join(format!("rf-personal-ha-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let gh = gh_hub.clone();
+        let gitee = gitee_hub.clone();
+        let gitea = gitea_hub.clone();
+        let p = Personal::with_custom_backend(
+            &dir,
+            "macOS",
+            Box::new(|prov| (prov == Provider::GitHub).then(|| "alice".to_owned())),
+            Box::new(move |prov, base, token| {
+                let hub = match (prov, base) {
+                    (Provider::GitHub, _) => gh.clone(),
+                    (Provider::Gitee, _) => gitee.clone(),
+                    (Provider::Gitea, Some(_)) => gitea.clone(),
+                    _ => gitee.clone(),
+                };
+                Box::new(FakeRepo { hub, token }) as Box<dyn RepoApi>
+            }),
+        );
+        p.set_tunnel_timing(TunnelTiming::fast_for_test(false, Vec::new()));
+        (p, dir)
+    };
+
+    let (a, da) = make("a");
+    let (b, db) = make("b");
+
+    // 同一平台（GitHub 主账号 alice + GitHub 备用账号 alice2）+ 多平台（Gitee 同名 alice + 自建 Gitea backup）并行热备。
+    for dev in [&a, &b] {
+        sync(dev);
+        dev.add_backup_account(Provider::GitHub, None, "alice2", Some("备用GitHub"));
+        settle(dev);
+        dev.add_backup_account(Provider::Gitee, None, "alice", Some("Gitee热备"));
+        settle(dev);
+        dev.add_backup_account(
+            Provider::Gitea,
+            Some("https://git.backup.local"),
+            "backup",
+            Some("自建Gitea"),
+        );
+        settle(dev);
+    }
+    sync(&a);
+    sync(&b);
+    sync(&a);
+
+    let va = a.view();
+    assert_eq!(va.accounts.len(), 4, "应同时保留 4 个独立备份通道");
+    assert_eq!(va.healthy_accounts, 4);
+    let fp_b_hex = fingerprint_hex(fp(&db));
+    assert_eq!(
+        va.device_replicas.get(&fp_b_hex).copied(),
+        Some(4),
+        "对端设备应同步备份在全部 4 个 Git 通道上"
+    );
+
+    // 新鲜度合并验证：在 Gitee 副本写入更新的时间戳与额外地址，view() 与 same_account() 应优先采用最新记录并合并地址。
+    let fresh_rec = DeviceRecord {
+        fingerprint: fp_b_hex.clone(),
+        owner: Some("alice".to_owned()),
+        name: "B-最新名称".to_owned(),
+        os: "Windows".to_owned(),
+        addrs: vec!["10.99.0.2".to_owned()],
+        services: BTreeMap::from([("desktop".to_owned(), 47802)]),
+        relay: None,
+        updated: 9_999_999_999,
+    };
+    gitee_hub.files.lock().unwrap().insert(
+        format!("alice/{REPO}/{DEVICES_DIR}/{fp_b_hex}.json"),
+        (serde_json::to_vec(&fresh_rec).unwrap(), "sha-fresh".to_owned()),
+    );
+    sync(&a);
+    let merged = a.same_account(fp(&db)).expect("应找到设备 B");
+    assert_eq!(merged.name, "B-最新名称");
+    assert!(merged.addrs.contains(&"10.99.0.2".to_owned()));
+
+    // 模拟 GitHub 整体宕机/被封锁（主账号 + 同平台备用账号同时不可达）：
+    // 1. Gitee 与自建 Gitea 仍健康在线（2/4），设备目录不丢失；
+    // 2. 跨网 connect_via_git 自动跳过挂掉的 GitHub，无缝故障切换到备用平台完成端到端加密建连！
+    gh_hub.set_down(true);
+    sync(&a);
+    sync(&b);
+    let degraded = a.view();
+    assert_eq!(degraded.accounts.len(), 4);
+    assert_eq!(degraded.healthy_accounts, 2, "GitHub 宕机后其余 2 个备用平台仍保持健康");
+    assert!(a.same_account(fp(&db)).is_some(), "降级期间缓存设备不可丢失");
+
+    let id_a = Arc::new(Identity::load_or_create(&da.join("identity")).unwrap());
+    let id_b = Arc::new(Identity::load_or_create(&db.join("identity")).unwrap());
+    let rx_b = b.register_issue_listener("desktop", id_b.clone(), None);
+
+    let ctl = a
+        .connect_via_git::<fn() -> Result<Link, LinkError>>(
+            "desktop",
+            id_b.fingerprint(),
+            &id_a,
+            None,
+            None,
+        )
+        .expect("GitHub 挂掉后应自动故障切换到备用 Git 平台并成功建连");
+    let agent = rx_b
+        .recv_timeout(Duration::from_secs(5))
+        .expect("被控端应通过备用 Git 平台收到加密连接");
+    assert_eq!(ctl.path_kind(), PathKind::Git);
+    assert_eq!(ctl.peer_fingerprint(), id_b.fingerprint());
+    assert_eq!(agent.peer_fingerprint(), id_a.fingerprint());
+
+    ctl.send(ChannelKind::Control, b"failover-ok".to_vec())
+        .unwrap();
+    let ev = agent.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(matches!(ev, LinkEvent::Frame { kind: ChannelKind::Control, payload } if payload == b"failover-ok"));
+
+    // 精准移除单个备用槽位不影响其余 3 个通道。
+    let slot_key = degraded
+        .accounts
+        .iter()
+        .find(|acc| acc.label.as_deref() == Some("自建Gitea"))
+        .expect("应存在自建Gitea槽位")
+        .key
+        .clone();
+    a.remove_account(&slot_key);
+    settle(&a);
+    assert_eq!(a.view().accounts.len(), 3);
+
+    ctl.close();
+    agent.close();
+    b.unregister_issue_listener("desktop");
+    let _ = std::fs::remove_dir_all(da);
+    let _ = std::fs::remove_dir_all(db);
+}
+
+#[test]
+fn scales_to_sixty_plus_devices() {
+    let hub = FakeHub::default();
+    let logged_in = Arc::new(AtomicBool::new(true));
+    let (a, da) = device("scale64", &hub, logged_in);
+
+    // 预置 64 台远端设备，验证无 8 台或 32 台截断，全部完整发现。
+    {
+        let mut files = hub.files.lock().unwrap();
+        for i in 0..64u32 {
+            let fp_hex = format!("{i:064x}");
+            let rec = DeviceRecord {
+                fingerprint: fp_hex.clone(),
+                owner: Some("alice".to_owned()),
+                name: format!("Node-{i:02}"),
+                os: if i % 2 == 0 { "Linux" } else { "Windows" }.to_owned(),
+                addrs: vec![format!("10.20.{}.{}", i / 254, (i % 254) + 1)],
+                services: BTreeMap::from([
+                    ("kvm".to_owned(), 47801),
+                    ("desktop".to_owned(), 47802),
+                ]),
+                relay: None,
+                updated: 1_700_000_000 + u64::from(i),
+            };
+            files.insert(
+                format!("alice/{REPO}/{DEVICES_DIR}/{fp_hex}.json"),
+                (serde_json::to_vec(&rec).unwrap(), format!("sha-dev-{i}")),
+            );
+        }
+    }
+
+    sync(&a);
+    let v = a.view();
+    assert_eq!(v.devices.len(), 64, "应完整同步全部 64 台设备");
+    assert_eq!(v.devices[0].name, "Node-00");
+    assert_eq!(v.devices[63].name, "Node-63");
+
+    let _ = std::fs::remove_dir_all(da);
+}

@@ -1080,14 +1080,21 @@ impl ApplicationHandler<Wake> for App {
         }
     }
 
-    fn user_event(&mut self, _event_loop: &ActiveEventLoop, _event: Wake) {
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, _event: Wake) {
         self.tick_host();
+        if self.host.should_exit() {
+            event_loop.exit();
+        }
     }
 
     fn new_events(&mut self, event_loop: &ActiveEventLoop, _cause: StartCause) {
         let now = Instant::now();
         if now >= self.next_tick {
             self.tick_host();
+            if self.host.should_exit() {
+                event_loop.exit();
+                return;
+            }
             self.next_tick = now + TICK_INTERVAL;
         }
         if self.retry_at.is_some_and(|retry| now >= retry) {

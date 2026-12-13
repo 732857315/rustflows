@@ -14,14 +14,16 @@ use rf_plugin::{
 };
 
 use crate::{
-    ADDR, ALLOW, CANCEL_STOP_SHARE, CONFIRM_STOP_SHARE, CONNECT, CONNECT_DEVICE, COPY_LOCAL_FP,
-    COPY_LOCAL_IP, CYCLE_SCALE, DEFAULT_PORT, DENY, DISCONNECT, DROP_PEER, DeviceFilter,
-    FILTER_ALL, FILTER_OWN, FILTER_SHARED, KvmPlugin, LAUNCH_DESKTOP_ADDR, LAUNCH_DESKTOP_DEVICE,
-    LAUNCH_SSH_ADDR, LAUNCH_SSH_DEVICE, OPEN_KVM_PAGE, REVERIFY, RS_CYCLE_DWELL, RS_REFRESH,
+    ADDR, ALLOW, CANCEL_RECONNECT, CANCEL_STOP_SHARE, CLEAR_SEARCH, CONFIRM_STOP_SHARE, CONNECT,
+    CONNECT_DEVICE, COPY_LOCAL_FP, COPY_LOCAL_IP, CYCLE_SCALE, DEFAULT_PORT, DENY, DEVICE_SEARCH,
+    DISCONNECT, DROP_PEER, DeviceFilter, FILTER_ALL, FILTER_ONLINE, FILTER_OWN, FILTER_SHARED,
+    KVM_PAGE_NEXT, KVM_PAGE_PREV, KvmPlugin, LAUNCH_DESKTOP_ADDR, LAUNCH_DESKTOP_DEVICE,
+    LAUNCH_SSH_ADDR, LAUNCH_SSH_DEVICE, OPEN_KVM_PAGE, PAGE_NEXT, PAGE_PREV, PAGE_SIZE,
+    RECONNECT_MAX_ATTEMPTS, RETRY_RECONNECT_NOW, REVERIFY, RS_CYCLE_DWELL, RS_REFRESH,
     RS_RELAY_FIELD, RS_SAVE_RELAY, RS_TOGGLE_AUTO_ACCEPT, RS_TOGGLE_AUTOSTART,
     RS_TOGGLE_AUTOSTART_AGENT, RS_TOGGLE_CLIPBOARD, RS_TOGGLE_FILES, RS_TOGGLE_SWAP,
     RS_TOGGLE_VIEW_ONLY, SNAP_BOTTOM, SNAP_LEFT, SNAP_RIGHT, SNAP_TOP, SYNC_DEVICES,
-    TOGGLE_KVM_LOCK, TOGGLE_REMOTE_SETTINGS, TOGGLE_SHARE_QUICK, platform,
+    TOGGLE_KVM_LOCK, TOGGLE_REMOTE_SETTINGS, TOGGLE_SHARE_QUICK, TOGGLE_VIEW_MODE, platform,
 };
 
 /// 设置：允许其他设备连接本机。
@@ -37,12 +39,35 @@ pub(crate) const TOGGLE_ACCOUNT: ActionId = ActionId("kvm-account");
 
 /// 设置：令牌输入框。
 pub(crate) const TOKEN: FieldId = FieldId("kvm-token");
+/// 设置：备份通道备注名输入框。
+pub(crate) const BACKUP_LABEL: FieldId = FieldId("kvm-backup-label");
 /// 设置：自建 Git 实例地址输入框。
 pub(crate) const CUSTOM_GIT_URL: FieldId = FieldId("kvm-custom-git-url");
+/// 设置：展开/收起「添加备用账号 / 备用平台」表单。
+pub(crate) const TOGGLE_ADD_ACCOUNT: ActionId = ActionId("kvm-toggle-add-account");
+/// 设置：按索引精准移除单个 Git 账号 / 备份通道（最多 16 个）。
+pub(crate) const REMOVE_ACCOUNT: [ActionId; 16] = [
+    ActionId("kvm-rm-account-0"),
+    ActionId("kvm-rm-account-1"),
+    ActionId("kvm-rm-account-2"),
+    ActionId("kvm-rm-account-3"),
+    ActionId("kvm-rm-account-4"),
+    ActionId("kvm-rm-account-5"),
+    ActionId("kvm-rm-account-6"),
+    ActionId("kvm-rm-account-7"),
+    ActionId("kvm-rm-account-8"),
+    ActionId("kvm-rm-account-9"),
+    ActionId("kvm-rm-account-10"),
+    ActionId("kvm-rm-account-11"),
+    ActionId("kvm-rm-account-12"),
+    ActionId("kvm-rm-account-13"),
+    ActionId("kvm-rm-account-14"),
+    ActionId("kvm-rm-account-15"),
+];
 /// 设置：跨账号共享仓库（通过 Git 协作者权限互联）。
 pub(crate) const SHARED_REPO: FieldId = FieldId("kvm-shared-repo");
 pub(crate) const ADD_SHARED_REPO: ActionId = ActionId("kvm-shared-repo-add");
-pub(crate) const REMOVE_SHARED_REPO: [ActionId; 8] = [
+pub(crate) const REMOVE_SHARED_REPO: [ActionId; 16] = [
     ActionId("kvm-shared-repo-rm-0"),
     ActionId("kvm-shared-repo-rm-1"),
     ActionId("kvm-shared-repo-rm-2"),
@@ -51,18 +76,27 @@ pub(crate) const REMOVE_SHARED_REPO: [ActionId; 8] = [
     ActionId("kvm-shared-repo-rm-5"),
     ActionId("kvm-shared-repo-rm-6"),
     ActionId("kvm-shared-repo-rm-7"),
+    ActionId("kvm-shared-repo-rm-8"),
+    ActionId("kvm-shared-repo-rm-9"),
+    ActionId("kvm-shared-repo-rm-10"),
+    ActionId("kvm-shared-repo-rm-11"),
+    ActionId("kvm-shared-repo-rm-12"),
+    ActionId("kvm-shared-repo-rm-13"),
+    ActionId("kvm-shared-repo-rm-14"),
+    ActionId("kvm-shared-repo-rm-15"),
 ];
 /// 设置：中继服务器地址与访问口令。
 pub(crate) const RELAY_ADDR: FieldId = FieldId("kvm-relay-addr");
 pub(crate) const RELAY_TOKEN: FieldId = FieldId("kvm-relay-token");
 pub(crate) const SAVE_RELAY: ActionId = ActionId("kvm-relay-save");
-/// 设置：用令牌登录 GitHub / Gitee / GitLab / 自建实例。
+/// 设置：添加 GitHub / Gitee / GitLab / Codeberg / 自建实例备份通道。
 pub(crate) const USE_GITHUB: ActionId = ActionId("kvm-token-github");
 pub(crate) const USE_GITEE: ActionId = ActionId("kvm-token-gitee");
 pub(crate) const USE_GITLAB: ActionId = ActionId("kvm-token-gitlab");
+pub(crate) const USE_CODEBERG: ActionId = ActionId("kvm-token-codeberg");
 pub(crate) const USE_CUSTOM_GITEA: ActionId = ActionId("kvm-token-custom-gitea");
 pub(crate) const USE_CUSTOM_GITLAB: ActionId = ActionId("kvm-token-custom-gitlab");
-/// 设置：不再使用某个账号。
+/// 设置：兼容旧版退出动作。
 pub(crate) const FORGET_GITHUB: ActionId = ActionId("kvm-forget-github");
 pub(crate) const FORGET_GITEE: ActionId = ActionId("kvm-forget-gitee");
 pub(crate) const FORGET_GITLAB: ActionId = ActionId("kvm-forget-gitlab");
@@ -178,8 +212,21 @@ impl KvmPlugin {
         view
     }
 
-    /// 设备页顶部单行 KVM 活动提示条（避免把屏幕排列塞进设备列表页）。
+    /// 设备页顶部单行 KVM 活动提示条（含断线自动重连状态，避免把屏幕排列塞进设备列表页）。
     fn active_kvm_banner(&self, view: View) -> View {
+        if let Some(r) = &self.reconnect {
+            let step = r.attempt.max(1);
+            return view.notice(
+                Tone::Accent,
+                format!("正在自动重连键鼠共享「{}」（第 {step}/{RECONNECT_MAX_ATTEMPTS} 次）", r.label),
+                "对方可能正在自动更新重启或网络短暂波动，恢复后将自动接续跨屏控制。",
+                None,
+                vec![
+                    ("立即重连".to_owned(), RETRY_RECONNECT_NOW, true),
+                    ("取消".to_owned(), CANCEL_RECONNECT, false),
+                ],
+            );
+        }
         let Some(core) = &self.core else {
             return view;
         };
@@ -272,49 +319,148 @@ impl KvmPlugin {
         })
     }
 
-    /// 键鼠共享页的简洁设备列表（每台设备一键启动 KVM）。
+    /// 键鼠共享页的设备列表（支持 256 台设备搜索、自动紧凑列表与分页，每台一键启动 KVM）。
     fn kvm_devices(&self, mut view: View) -> View {
-        let peers: Vec<_> = self
-            .my_devices()
+        let total_kvm = self
+            .all_devices()
             .into_iter()
-            .enumerate()
-            .filter(|(_, d)| d.services.contains_key("kvm"))
-            .collect();
-        if peers.is_empty() {
+            .filter(|d| d.services.contains_key("kvm"))
+            .count();
+        let (peers, page, total_pages, filtered_total) = self.kvm_paged_devices();
+        if total_kvm == 0 {
             return view.section("可共享键鼠的设备").empty(
                 "暂未发现支持键鼠共享的在线设备",
                 "在另一台电脑运行 RustFlows 并登录同一 Git 账号后自动出现在这里；也可在上方直接输入 IP 连接。",
                 None,
             );
         }
-        let tiles: Vec<Tile> = peers
-            .into_iter()
-            .map(|(i, d)| {
-                let is_shared = self.is_shared_device(&d.fingerprint);
-                let online = self.prober.online(&d.fingerprint);
-                let addr = rf_personal::preferred_peer_addr(&d.addrs).unwrap_or_default();
-                Tile {
-                    kind: DeviceKind::guess(&d.os),
-                    title: d.name,
-                    detail: if addr.is_empty() {
+        view = view.section(format!("选择要跨屏共享的设备（共 {total_kvm} 台）"));
+        if total_kvm >= 5 || !self.device_search.is_empty() {
+            view = view.field(
+                DEVICE_SEARCH,
+                "",
+                self.device_search.clone(),
+                "按名称、IP、系统或设备短码快速筛选…",
+                None,
+            );
+        }
+        if peers.is_empty() {
+            return view.empty(
+                "没有匹配的键鼠设备",
+                "尝试更换搜索关键词，或清空筛选查看全部设备。",
+                Some(("清除筛选".to_owned(), Some(CLEAR_SEARCH))),
+            );
+        }
+
+        let compact = self.use_compact_list(filtered_total);
+        if total_kvm >= 4 || total_pages > 1 {
+            let start = page * PAGE_SIZE + 1;
+            let end = page * PAGE_SIZE + peers.len();
+            let mut actions = vec![ToolbarAction::new(
+                if compact { "卡片视图" } else { "紧凑列表" },
+                TOGGLE_VIEW_MODE,
+            )];
+            if total_pages > 1 {
+                if page > 0 {
+                    actions.push(ToolbarAction::new("上一页", KVM_PAGE_PREV));
+                }
+                if page + 1 < total_pages {
+                    actions.push(ToolbarAction::new("下一页", KVM_PAGE_NEXT));
+                }
+            }
+            view = view.toolbar(
+                vec![Badge::new(
+                    format!("第 {start}-{end} / 共 {filtered_total} 台"),
+                    Tone::Neutral,
+                )],
+                actions,
+            );
+        }
+
+        if compact {
+            let rows: Vec<ListRow> = peers
+                .into_iter()
+                .enumerate()
+                .map(|(i, d)| {
+                    let is_shared = self.is_shared_device(&d.fingerprint);
+                    let online = self.prober.online(&d.fingerprint);
+                    let addr = rf_personal::preferred_peer_addr(&d.addrs).unwrap_or_default();
+                    let mut detail = if addr.is_empty() {
                         format!("{} · {}", d.os, short_fp_display(&d.fingerprint))
                     } else {
                         format!("{} · {addr}", d.os)
-                    },
-                    online,
-                    badge: is_shared.then(|| Badge::new("共享设备", Tone::Warning)),
-                    chips: Vec::new(),
-                    action: can_control().then(|| ("开启键鼠共享".to_owned(), CONNECT_DEVICE[i])),
-                    secondary_actions: Vec::new(),
-                    highlight: false,
-                }
-            })
-            .collect();
-        view = view.section("选择要跨屏共享的设备").tiles(tiles);
+                    };
+                    if is_shared {
+                        detail.push_str(" · 共享");
+                    }
+                    let badge = match online {
+                        Some(true) => Some(Badge::new("在线", Tone::Positive)),
+                        Some(false) => Some(Badge::new("离线", Tone::Neutral)),
+                        None => Some(Badge::new("待连", Tone::Accent)),
+                    };
+                    let actions = if can_control() {
+                        vec![("开启键鼠".to_owned(), CONNECT_DEVICE[i], true)]
+                    } else {
+                        Vec::new()
+                    };
+                    ListRow {
+                        title: d.name,
+                        detail,
+                        badge,
+                        actions,
+                    }
+                })
+                .collect();
+            view = view.list_rows(rows);
+        } else {
+            let tiles: Vec<Tile> = peers
+                .into_iter()
+                .enumerate()
+                .map(|(i, d)| {
+                    let is_shared = self.is_shared_device(&d.fingerprint);
+                    let online = self.prober.online(&d.fingerprint);
+                    let addr = rf_personal::preferred_peer_addr(&d.addrs).unwrap_or_default();
+                    Tile {
+                        kind: DeviceKind::guess(&d.os),
+                        title: d.name,
+                        detail: if addr.is_empty() {
+                            format!("{} · {}", d.os, short_fp_display(&d.fingerprint))
+                        } else {
+                            format!("{} · {addr}", d.os)
+                        },
+                        online,
+                        badge: is_shared.then(|| Badge::new("共享设备", Tone::Warning)),
+                        chips: Vec::new(),
+                        action: can_control()
+                            .then(|| ("开启键鼠共享".to_owned(), CONNECT_DEVICE[i])),
+                        secondary_actions: Vec::new(),
+                        highlight: false,
+                    }
+                })
+                .collect();
+            view = view.tiles(tiles);
+        }
+
+        if total_pages > 1 {
+            let mut pager = Vec::new();
+            if page > 0 {
+                pager.push(ToolbarAction::new("← 上一页", KVM_PAGE_PREV));
+            }
+            if page + 1 < total_pages {
+                pager.push(ToolbarAction::primary("下一页 →", KVM_PAGE_NEXT));
+            }
+            view = view.toolbar(
+                vec![Badge::new(
+                    format!("第 {} / {} 页", page + 1, total_pages),
+                    Tone::Neutral,
+                )],
+                pager,
+            );
+        }
         view
     }
 
-    /// 单行紧凑本机身份与服务状态栏（取代 4 个笨重 KPI 大卡片，信息密度高且不占篇幅）。
+    /// 单行紧凑本机身份与服务状态栏（展示多账号/多平台热备健康状态）。
     fn local_identity_bar(&self, view: View) -> View {
         let ip = lan_addresses()
             .into_iter()
@@ -347,10 +493,28 @@ impl KvmPlugin {
         ];
         if let Some(p) = &self.personal {
             let a = p.view();
-            if let Some(first) = a.accounts.first() {
+            let total = a.accounts.len();
+            if total >= 2 {
+                let (text, tone) = if a.healthy_accounts == total {
+                    (format!("多平台热备 · {total}/{total} 在线"), Tone::Positive)
+                } else if a.healthy_accounts > 0 {
+                    (
+                        format!("热备接管 · {}/{total} 在线", a.healthy_accounts),
+                        Tone::Warning,
+                    )
+                } else {
+                    (format!("Git 通道异常 · 0/{total}"), Tone::Negative)
+                };
+                badges.push(Badge::new(text, tone));
+            } else if let Some(first) = a.accounts.first() {
+                let tone = if first.healthy {
+                    Tone::Accent
+                } else {
+                    Tone::Warning
+                };
                 badges.push(Badge::new(
                     format!("{} · {}", first.provider.label(), first.login),
-                    Tone::Accent,
+                    tone,
                 ));
             }
         }
@@ -690,6 +854,24 @@ impl KvmPlugin {
                     vec![("取消".to_owned(), DISCONNECT, false)],
                 );
             }
+            None if self.reconnect.is_some() => {
+                if let Some(r) = &self.reconnect {
+                    let step = r.attempt.max(1);
+                    view = view.notice(
+                        Tone::Accent,
+                        format!(
+                            "正在自动重连键鼠共享「{}」（第 {step}/{RECONNECT_MAX_ATTEMPTS} 次）",
+                            r.label
+                        ),
+                        "对方可能正在自动更新重启或网络短暂波动，恢复在线后将自动还原屏幕排布与控制。",
+                        None,
+                        vec![
+                            ("立即重连".to_owned(), RETRY_RECONNECT_NOW, true),
+                            ("取消".to_owned(), CANCEL_RECONNECT, false),
+                        ],
+                    );
+                }
+            }
             None if self.connecting.is_some() => {
                 view = view.notice(Tone::Accent, "正在连接…", "", None, vec![]);
             }
@@ -822,7 +1004,7 @@ impl KvmPlugin {
         )
     }
 
-    fn is_shared_device(&self, fingerprint: &str) -> bool {
+    pub(crate) fn is_shared_device(&self, fingerprint: &str) -> bool {
         self.personal.as_ref().is_some_and(|p| {
             rf_link::Fingerprint::parse(fingerprint)
                 .ok()
@@ -831,18 +1013,39 @@ impl KvmPlugin {
         })
     }
 
-    /// 我的设备：本机与同一账号/共享仓库的其他设备。
+    /// 我的设备：支持几十到 256 台设备的在线优先排序、即时搜索、分组筛选、紧凑列表/卡片视图与分页。
     fn devices(&self, mut view: View) -> View {
-        let all_peers = self.my_devices();
+        let all_peers = self.all_devices();
+        let connected_to = self
+            .core
+            .as_ref()
+            .and_then(|c| c.lock().ok().map(|c| c.link().peer_fingerprint()))
+            .map(rf_personal::fingerprint_hex);
+        let online_count = all_peers
+            .iter()
+            .filter(|d| {
+                connected_to.as_deref() == Some(d.fingerprint.as_str())
+                    || self.prober.online(&d.fingerprint) == Some(true)
+            })
+            .count();
         let own_count = all_peers
             .iter()
             .filter(|d| !self.is_shared_device(&d.fingerprint))
             .count();
         let shared_count = all_peers.len().saturating_sub(own_count);
+        let account = self.personal.as_ref().map(|p| p.view());
 
-        view = view.section("我的设备");
-        if shared_count > 0 {
-            view = view.tabs(vec![
+        let title = if all_peers.is_empty() {
+            "我的设备".to_owned()
+        } else if online_count > 0 {
+            format!("我的设备（共 {} 台 · {} 台在线）", all_peers.len(), online_count)
+        } else {
+            format!("我的设备（共 {} 台）", all_peers.len())
+        };
+        view = view.section(title);
+
+        if all_peers.len() >= 2 || shared_count > 0 {
+            let mut tabs = vec![
                 TabItem {
                     label: format!("全部 ({})", all_peers.len()),
                     active: self.device_filter == DeviceFilter::All,
@@ -851,29 +1054,48 @@ impl KvmPlugin {
                     close: None,
                 },
                 TabItem {
-                    label: format!("本人设备 ({own_count})"),
+                    label: format!("在线 ({online_count})"),
+                    active: self.device_filter == DeviceFilter::Online,
+                    action: FILTER_ONLINE,
+                    badge: None,
+                    close: None,
+                },
+            ];
+            if shared_count > 0 {
+                tabs.push(TabItem {
+                    label: format!("本人 ({own_count})"),
                     active: self.device_filter == DeviceFilter::Own,
                     action: FILTER_OWN,
                     badge: None,
                     close: None,
-                },
-                TabItem {
-                    label: format!("共享设备 ({shared_count})"),
+                });
+                tabs.push(TabItem {
+                    label: format!("共享 ({shared_count})"),
                     active: self.device_filter == DeviceFilter::Shared,
                     action: FILTER_SHARED,
                     badge: None,
                     close: None,
-                },
-            ]);
+                });
+            }
+            view = view.tabs(tabs);
+        }
+
+        if all_peers.len() >= 5 || !self.device_search.is_empty() {
+            view = view.field(
+                DEVICE_SEARCH,
+                "",
+                self.device_search.clone(),
+                "按设备名称、IP、系统、拥有者或短码即时搜索…",
+                None,
+            );
         }
 
         let ip = lan_addresses().into_iter().next().unwrap_or_default();
         let sharing = self.agent.listening().is_some();
         let me = self.personal.as_ref().map(|p| p.me());
         let profile = rf_platform::device_profile();
-        let mut tiles = Vec::new();
 
-        // 仅在尚未发现任何远端设备时显示本机状态卡，避免把“本机”伪装成可连接设备卡片干扰视线。
+        // 仅在尚未发现任何远端设备时显示本机状态卡。
         if all_peers.is_empty() && self.device_filter != DeviceFilter::Shared {
             let mut local_chips = Vec::new();
             if can_share() {
@@ -891,23 +1113,20 @@ impl KvmPlugin {
             } else {
                 local_chips.push(Badge::new("P2P + Git", Tone::Neutral));
             }
-            // 本机卡片不放置破坏性的大蓝色“暂停被控”按钮，避免误点把本机锁死在外面；
-            // 仅在暂停状态下提供安全的单键“开启被控”，正常运行中改在顶部卡片二次确认或设置页关闭。
             let local_action = if can_share() && !sharing {
                 Some(("开启被控".to_owned(), TOGGLE_SHARE_QUICK))
             } else {
                 None
             };
-            let local_secondary = if self
-                .personal
+            let local_secondary = if account
                 .as_ref()
-                .is_some_and(|p| !p.view().accounts.is_empty())
+                .is_some_and(|a| !a.accounts.is_empty())
             {
                 vec![("同步设备目录".to_owned(), SYNC_DEVICES)]
             } else {
                 Vec::new()
             };
-            tiles.push(Tile {
+            view = view.tiles(vec![Tile {
                 kind: match profile.form {
                     FormFactor::Headset => DeviceKind::Headset,
                     FormFactor::Phone => DeviceKind::Phone,
@@ -928,105 +1147,219 @@ impl KvmPlugin {
                 action: local_action,
                 secondary_actions: local_secondary,
                 highlight: false,
-            });
-        }
-
-        let connected_to = self
-            .core
-            .as_ref()
-            .and_then(|c| c.lock().ok().map(|c| c.link().peer_fingerprint()))
-            .map(rf_personal::fingerprint_hex);
-
-        for (i, d) in all_peers.iter().enumerate() {
-            let is_shared = self.is_shared_device(&d.fingerprint);
-            match self.device_filter {
-                DeviceFilter::All => {}
-                DeviceFilter::Own if is_shared => continue,
-                DeviceFilter::Shared if !is_shared => continue,
-                _ => {}
-            }
-            let has_desktop = d.services.contains_key("desktop");
-            let has_kvm = d.services.contains_key("kvm");
-            let online = if has_kvm {
-                self.prober.online(&d.fingerprint)
-            } else {
-                None
-            };
-            let addr = rf_personal::preferred_peer_addr(&d.addrs).unwrap_or_default();
-            let this = connected_to.as_deref() == Some(d.fingerprint.as_str());
-
-            // 精简卡片：不再在按钮上方堆叠重复标签墙；在线绿点位于顶部横幅，底部按钮直观清晰。
-            let chips = Vec::new();
-
-            let can_kvm_now =
-                has_kvm && can_control() && self.core.is_none() && self.connecting.is_none();
-            let (action, secondary_actions) = if this {
-                let mut sec = Vec::new();
-                if has_desktop {
-                    sec.push(("远程桌面".to_owned(), LAUNCH_DESKTOP_DEVICE[i]));
-                }
-                sec.push(("屏幕排布".to_owned(), OPEN_KVM_PAGE));
-                (Some(("断开 KVM".to_owned(), DISCONNECT)), sec)
-            } else if has_desktop {
-                let mut sec = Vec::new();
-                if can_kvm_now {
-                    sec.push(("键鼠".to_owned(), CONNECT_DEVICE[i]));
-                }
-                sec.push(("SSH".to_owned(), LAUNCH_SSH_DEVICE[i]));
-                (
-                    Some(("远程桌面".to_owned(), LAUNCH_DESKTOP_DEVICE[i])),
-                    sec,
-                )
-            } else if can_kvm_now {
-                (
-                    Some(("键鼠共享".to_owned(), CONNECT_DEVICE[i])),
-                    vec![("SSH".to_owned(), LAUNCH_SSH_DEVICE[i])],
-                )
-            } else {
-                (Some(("SSH 终端".to_owned(), LAUNCH_SSH_DEVICE[i])), Vec::new())
-            };
-
-            let badge = if this {
-                Some(Badge::new("KVM 中", Tone::Positive))
-            } else if is_shared {
-                Some(Badge::new("共享", Tone::Warning))
-            } else {
-                None
-            };
-            tiles.push(Tile {
-                kind: DeviceKind::guess(&d.os),
-                title: d.name.clone(),
-                detail: if addr.is_empty() {
-                    format!("{} · {}", d.os, short_fp_display(&d.fingerprint))
-                } else {
-                    format!("{} · {addr}", d.os)
-                },
-                online: if this { Some(true) } else { online },
-                badge,
-                chips,
-                action,
-                secondary_actions,
-                highlight: this,
-            });
-        }
-
-        if tiles.is_empty() && self.device_filter == DeviceFilter::Shared {
-            view = view.empty(
-                "暂无跨账号共享设备",
-                "在「设置 → 账号与协作」添加任意私有 Git 共享仓库（如 alice/rustflows-team），协作者设备将自动出现在这里。",
-                None,
-            );
+            }]);
         } else {
-            view = view.tiles(tiles);
+            let (page_items, page, total_pages, filtered_total) = self.paged_devices();
+            let compact = self.use_compact_list(filtered_total);
+
+            if filtered_total >= 4 || total_pages > 1 || !self.device_search.is_empty() {
+                let mut bar_badges = Vec::new();
+                if filtered_total > 0 {
+                    let start = page * PAGE_SIZE + 1;
+                    let end = page * PAGE_SIZE + page_items.len();
+                    bar_badges.push(Badge::new(
+                        format!("显示 {start}-{end} / {filtered_total} 台"),
+                        Tone::Neutral,
+                    ));
+                }
+                let mut bar_actions = Vec::new();
+                if !self.device_search.is_empty() {
+                    bar_actions.push(ToolbarAction::new("清除搜索", CLEAR_SEARCH));
+                }
+                bar_actions.push(ToolbarAction::new(
+                    if compact { "卡片视图" } else { "紧凑列表" },
+                    TOGGLE_VIEW_MODE,
+                ));
+                if total_pages > 1 {
+                    if page > 0 {
+                        bar_actions.push(ToolbarAction::new("上一页", PAGE_PREV));
+                    }
+                    if page + 1 < total_pages {
+                        bar_actions.push(ToolbarAction::new("下一页", PAGE_NEXT));
+                    }
+                }
+                view = view.toolbar(bar_badges, bar_actions);
+            }
+
+            if page_items.is_empty() {
+                if !self.device_search.is_empty() {
+                    view = view.empty(
+                        "没有找到匹配的设备",
+                        format!("没有设备名称、IP 或短码匹配「{}」。", self.device_search.trim()),
+                        Some(("清除搜索".to_owned(), Some(CLEAR_SEARCH))),
+                    );
+                } else if self.device_filter == DeviceFilter::Online {
+                    view = view.empty(
+                        "当前没有局域网直连在线的设备",
+                        "跨公网或离线设备可在「全部」列表中通过 P2P 打洞或 Git 密文通道发起连接。",
+                        Some(("查看全部设备".to_owned(), Some(FILTER_ALL))),
+                    );
+                } else {
+                    view = view.empty(
+                        "暂无跨账号共享设备",
+                        "在「设置 → 账号与协作」添加任意私有 Git 共享仓库（如 alice/rustflows-team），协作者设备将自动出现在这里。",
+                        None,
+                    );
+                }
+            } else if compact {
+                let mut rows = Vec::with_capacity(page_items.len());
+                for (i, d) in page_items.iter().enumerate() {
+                    let is_shared = self.is_shared_device(&d.fingerprint);
+                    let has_desktop = d.services.contains_key("desktop");
+                    let has_kvm = d.services.contains_key("kvm");
+                    let online = self.prober.online(&d.fingerprint);
+                    let addr = rf_personal::preferred_peer_addr(&d.addrs).unwrap_or_default();
+                    let this = connected_to.as_deref() == Some(d.fingerprint.as_str());
+                    let replicas = account
+                        .as_ref()
+                        .and_then(|a| a.device_replicas.get(&d.fingerprint).copied())
+                        .unwrap_or(0);
+                    let mut detail = if addr.is_empty() {
+                        format!("{} · {}", d.os, short_fp_display(&d.fingerprint))
+                    } else {
+                        format!("{} · {addr}", d.os)
+                    };
+                    if replicas >= 2 {
+                        detail.push_str(&format!(" · {replicas} 备份"));
+                    }
+                    if is_shared {
+                        detail.push_str(" · 共享");
+                    }
+                    let badge = if this {
+                        Some(Badge::new("KVM 中", Tone::Positive))
+                    } else if online == Some(true) {
+                        Some(Badge::new("在线", Tone::Positive))
+                    } else if online == Some(false) {
+                        Some(Badge::new("离线", Tone::Neutral))
+                    } else if is_shared {
+                        Some(Badge::new("共享", Tone::Warning))
+                    } else {
+                        Some(Badge::new("跨网", Tone::Accent))
+                    };
+                    let can_kvm_now =
+                        has_kvm && can_control() && self.core.is_none() && self.connecting.is_none();
+                    let mut actions = Vec::new();
+                    if this {
+                        actions.push(("断开 KVM".to_owned(), DISCONNECT, true));
+                        if has_desktop {
+                            actions.push(("桌面".to_owned(), LAUNCH_DESKTOP_DEVICE[i], false));
+                        }
+                        actions.push(("排布".to_owned(), OPEN_KVM_PAGE, false));
+                    } else {
+                        if has_desktop {
+                            actions.push(("桌面".to_owned(), LAUNCH_DESKTOP_DEVICE[i], true));
+                        }
+                        if can_kvm_now {
+                            actions.push(("键鼠".to_owned(), CONNECT_DEVICE[i], !has_desktop));
+                        }
+                        actions.push((
+                            "SSH".to_owned(),
+                            LAUNCH_SSH_DEVICE[i],
+                            !has_desktop && !can_kvm_now,
+                        ));
+                    }
+                    rows.push(ListRow {
+                        title: d.name.clone(),
+                        detail,
+                        badge,
+                        actions,
+                    });
+                }
+                view = view.list_rows(rows);
+            } else {
+                let mut tiles = Vec::with_capacity(page_items.len());
+                for (i, d) in page_items.iter().enumerate() {
+                    let is_shared = self.is_shared_device(&d.fingerprint);
+                    let has_desktop = d.services.contains_key("desktop");
+                    let has_kvm = d.services.contains_key("kvm");
+                    let online = self.prober.online(&d.fingerprint);
+                    let addr = rf_personal::preferred_peer_addr(&d.addrs).unwrap_or_default();
+                    let this = connected_to.as_deref() == Some(d.fingerprint.as_str());
+                    let replicas = account
+                        .as_ref()
+                        .and_then(|a| a.device_replicas.get(&d.fingerprint).copied())
+                        .unwrap_or(0);
+                    let can_kvm_now =
+                        has_kvm && can_control() && self.core.is_none() && self.connecting.is_none();
+                    let (action, secondary_actions) = if this {
+                        let mut sec = Vec::new();
+                        if has_desktop {
+                            sec.push(("远程桌面".to_owned(), LAUNCH_DESKTOP_DEVICE[i]));
+                        }
+                        sec.push(("屏幕排布".to_owned(), OPEN_KVM_PAGE));
+                        (Some(("断开 KVM".to_owned(), DISCONNECT)), sec)
+                    } else if has_desktop {
+                        let mut sec = Vec::new();
+                        if can_kvm_now {
+                            sec.push(("键鼠".to_owned(), CONNECT_DEVICE[i]));
+                        }
+                        sec.push(("SSH".to_owned(), LAUNCH_SSH_DEVICE[i]));
+                        (
+                            Some(("远程桌面".to_owned(), LAUNCH_DESKTOP_DEVICE[i])),
+                            sec,
+                        )
+                    } else if can_kvm_now {
+                        (
+                            Some(("键鼠共享".to_owned(), CONNECT_DEVICE[i])),
+                            vec![("SSH".to_owned(), LAUNCH_SSH_DEVICE[i])],
+                        )
+                    } else {
+                        (Some(("SSH 终端".to_owned(), LAUNCH_SSH_DEVICE[i])), Vec::new())
+                    };
+                    let badge = if this {
+                        Some(Badge::new("KVM 中", Tone::Positive))
+                    } else if is_shared {
+                        Some(Badge::new("共享", Tone::Warning))
+                    } else {
+                        None
+                    };
+                    let mut detail = if addr.is_empty() {
+                        format!("{} · {}", d.os, short_fp_display(&d.fingerprint))
+                    } else {
+                        format!("{} · {addr}", d.os)
+                    };
+                    if replicas >= 2 {
+                        detail.push_str(&format!(" · {replicas} 备份"));
+                    }
+                    tiles.push(Tile {
+                        kind: DeviceKind::guess(&d.os),
+                        title: d.name.clone(),
+                        detail,
+                        online: if this { Some(true) } else { online },
+                        badge,
+                        chips: Vec::new(),
+                        action,
+                        secondary_actions,
+                        highlight: this,
+                    });
+                }
+                view = view.tiles(tiles);
+            }
+
+            if total_pages > 1 {
+                let mut pager = Vec::new();
+                if page > 0 {
+                    pager.push(ToolbarAction::new("← 上一页", PAGE_PREV));
+                }
+                if page + 1 < total_pages {
+                    pager.push(ToolbarAction::primary("下一页 →", PAGE_NEXT));
+                }
+                view = view.toolbar(
+                    vec![Badge::new(
+                        format!("第 {} / {} 页 · 共 {} 台", page + 1, total_pages, filtered_total),
+                        Tone::Neutral,
+                    )],
+                    pager,
+                );
+            }
         }
 
-        let account = self.personal.as_ref().map(|p| p.view());
         match account {
             Some(a) if a.enabled && a.accounts.is_empty() && a.synced => {
                 view = view.notice(
                     Tone::Neutral,
                     "登录 Git 账号即可免服务器跨公网互联",
-                    "在本机用 git / gh 登录 GitHub / Gitee / GitLab，或前往「设置 → 账号与协作」粘贴令牌；同账号设备自动发现，加入共享仓库即可跨账号互联。",
+                    "在本机用 git / gh 登录 GitHub / Gitee / GitLab，或前往「设置 → 账号与协作」添加主/备账号与多平台热备；同账号设备自动发现，加入共享仓库即可跨账号互联。",
                     None,
                     vec![],
                 );
@@ -1035,7 +1368,7 @@ impl KvmPlugin {
                 view = view.notice(
                     Tone::Neutral,
                     "还没有发现其他在线设备",
-                    "在另一台电脑登录同一个 Git 账号（或在「设置 → 账号与协作」加入共享仓库）后自动显示，支持直连 / P2P 打洞 / Git 兜底。",
+                    "在另一台电脑登录同一个 Git 账号（或在「设置 → 账号与协作」加入共享仓库）后自动显示，支持直连 / P2P 打洞 / Git 多平台热备兜底。",
                     None,
                     vec![],
                 );
@@ -1089,16 +1422,48 @@ impl KvmPlugin {
             );
         sections.push(("常规与共享".to_owned(), general));
 
-        // 2. 账号与协作（Git 账号 + 跨账号共享仓库）
+        // 2. 账号与协作（多账号 / 多平台热备故障切换 + 跨账号共享仓库）
         if let Some(personal) = &self.personal {
             let v = personal.view();
             let mut account = View::new().toggle(
-                "用 Git 账号识别我的设备（GitHub / Gitee / GitLab / Gitea）",
-                "设备目录保存在私有仓库 rustflows-account 中，同时支持零服务器 STUN P2P 打洞与 Git 密文兜底",
+                "用 Git 账号识别我的设备（支持多账号与多平台热备防挂）",
+                "设备目录并行备份到全部已绑定的 GitHub / Gitee / GitLab / Codeberg / 自建 Gitea 仓库，支持 P2P 打洞与故障自动切换",
                 v.enabled,
                 TOGGLE_ACCOUNT,
             );
             if v.enabled {
+                let total_acc = v.accounts.len();
+                if total_acc >= 2 && v.healthy_accounts == total_acc {
+                    account = account.summary(
+                        Badge::new(
+                            format!("多活热备正常 · {total_acc}/{total_acc} 通道在线"),
+                            Tone::Positive,
+                        ),
+                        "所有账号与平台并行同步；任一账号限流、被封或平台宕机时，设备发现与跨网连接将自动切换至健康通道",
+                    );
+                } else if total_acc >= 2 && v.healthy_accounts > 0 {
+                    account = account.notice(
+                        Tone::Warning,
+                        format!("部分通道降级 · {}/{total_acc} 备用通道正常接管", v.healthy_accounts),
+                        "异常通道已自动隔离并保留最后设备缓存，其余健康备份通道继续提供跨网打洞与兜底服务。",
+                        None,
+                        vec![("重试全部通道".to_owned(), SYNC_DEVICES, false)],
+                    );
+                } else if total_acc == 1 && v.healthy_accounts == 1 {
+                    account = account.summary(
+                        Badge::new("单通道运行 · 1/1 在线", Tone::Accent),
+                        "建议在下方添加同平台备用账号，或加绑 Gitee / GitLab / Codeberg / 自建 Gitea，防止单平台挂掉导致失联",
+                    );
+                } else if total_acc > 0 && v.healthy_accounts == 0 {
+                    account = account.notice(
+                        Tone::Negative,
+                        format!("全部 {total_acc} 个 Git 通道当前异常"),
+                        v.error.clone().unwrap_or_else(|| "请检查网络或访问令牌，或添加新的备用平台通道。".to_owned()),
+                        None,
+                        vec![("重试同步".to_owned(), SYNC_DEVICES, true)],
+                    );
+                }
+
                 if !v.accounts.is_empty() {
                     account = account.toggle(
                         "我的设备可以直接控制这台电脑",
@@ -1109,46 +1474,152 @@ impl KvmPlugin {
                     let account_rows: Vec<ListRow> = v
                         .accounts
                         .iter()
-                        .map(|a| {
-                            let how = if a.from_git {
-                                "本机 git / CLI 登录"
+                        .take(REMOVE_ACCOUNT.len())
+                        .enumerate()
+                        .map(|(i, a)| {
+                            let platform = if let Some(h) = &a.host {
+                                format!("{} · {h}", a.provider.label())
+                            } else if a.provider == rf_personal::AccountProvider::Gitea {
+                                "Codeberg".to_owned()
                             } else {
-                                "个人访问令牌"
+                                a.provider.label().to_owned()
                             };
-                            let (label, forget_act) = if let Some(h) = &a.host {
-                                (format!("{} ({h})", a.provider.label()), FORGET_CUSTOM)
+                            let who = if a.login.is_empty() {
+                                "待验证".to_owned()
                             } else {
-                                let act = match a.provider {
-                                    rf_personal::AccountProvider::GitHub => FORGET_GITHUB,
-                                    rf_personal::AccountProvider::Gitee => FORGET_GITEE,
-                                    rf_personal::AccountProvider::GitLab => FORGET_GITLAB,
-                                    rf_personal::AccountProvider::Gitea => FORGET_CUSTOM,
-                                };
-                                (a.provider.label().to_owned(), act)
+                                a.login.clone()
                             };
+                            let title = match &a.label {
+                                Some(lbl) => format!("{lbl} · {who} ({platform})"),
+                                None => format!("{who} · {platform}"),
+                            };
+                            let source = if a.from_git {
+                                "本机 git / CLI"
+                            } else {
+                                "令牌备份通道"
+                            };
+                            let detail = if a.healthy {
+                                format!(
+                                    "{source} · 已同步 {} 台设备 · 仓库 {}",
+                                    a.device_count, a.repo
+                                )
+                            } else {
+                                let err = a
+                                    .last_error
+                                    .as_deref()
+                                    .unwrap_or("暂时不可达");
+                                format!(
+                                    "异常：{err}（保留缓存 {} 台设备，已自动隔离）",
+                                    a.device_count
+                                )
+                            };
+                            let badge = if a.healthy {
+                                Badge::new("在线热备", Tone::Positive)
+                            } else {
+                                Badge::new("通道异常", Tone::Negative)
+                            };
+                            let rm_act = REMOVE_ACCOUNT[i];
                             ListRow {
-                                title: format!("{} · {label}", a.login),
-                                detail: how.to_owned(),
-                                badge: Some(Badge::new("已连接", Tone::Positive)),
+                                title,
+                                detail,
+                                badge: Some(badge),
                                 actions: vec![(
-                                    if self.is_armed(forget_act) {
-                                        "确认退出?"
+                                    if self.is_armed(rm_act) {
+                                        "确认移除?"
                                     } else {
-                                        "退出"
+                                        "移除"
                                     }
                                     .to_owned(),
-                                    forget_act,
+                                    rm_act,
                                     false,
                                 )],
                             }
                         })
                         .collect();
-                    account = account.section("已登录账号").list_rows(account_rows);
+                    account = account
+                        .section(format!("已绑定的 Git 备份通道（{total_acc}）"))
+                        .list_rows(account_rows)
+                        .toolbar(
+                            vec![Badge::new(
+                                if v.busy {
+                                    "正在并行同步…"
+                                } else {
+                                    "支持同平台多账号 + 多平台并行热备"
+                                },
+                                Tone::Neutral,
+                            )],
+                            vec![
+                                ToolbarAction::primary(
+                                    if self.add_account_open {
+                                        "收起添加表单"
+                                    } else {
+                                        "+ 添加备用账号 / 平台"
+                                    },
+                                    TOGGLE_ADD_ACCOUNT,
+                                ),
+                                ToolbarAction::new("立即全部同步", SYNC_DEVICES),
+                            ],
+                        );
+                }
 
+                // 始终可展开添加更多同平台备用账号或其他平台，绝不因已有 1 个账号而隐藏入口！
+                let show_add_form = (v.accounts.is_empty() && v.synced) || self.add_account_open;
+                if show_add_form {
+                    account = account
+                        .section(if v.accounts.is_empty() {
+                            "添加 Git 账号"
+                        } else {
+                            "添加备用账号 / 备用平台（不覆盖已有通道）"
+                        })
+                        .text(
+                            "可在同一平台绑定多个备份账号（防封号/限流），也可同时接入 GitHub / Gitee / GitLab / Codeberg / 多个自建 Gitea/Forgejo/GitLab，任一挂掉自动无缝切换。",
+                        )
+                        .secret_field(
+                            TOKEN,
+                            "个人访问令牌 (PAT)",
+                            self.token.clone(),
+                            "粘贴个人访问令牌（仅需仓库读写权限，本机 0600 加密权限保存）",
+                            None,
+                        )
+                        .field(
+                            BACKUP_LABEL,
+                            "通道备注（可选，方便区分主/备账号）",
+                            self.backup_label.clone(),
+                            "例如 备用GitHub / 码云热备 / 公司内网Gitea",
+                            None,
+                        )
+                        .toolbar(
+                            vec![Badge::new("公有平台", Tone::Neutral)],
+                            vec![
+                                ToolbarAction::primary("+ GitHub", USE_GITHUB),
+                                ToolbarAction::new("+ Gitee", USE_GITEE),
+                                ToolbarAction::new("+ GitLab", USE_GITLAB),
+                                ToolbarAction::new("+ Codeberg", USE_CODEBERG),
+                            ],
+                        )
+                        .field(
+                            CUSTOM_GIT_URL,
+                            "自建 Git 实例地址（仅接入自建服务时填写，可添加多个不同域名）",
+                            self.custom_git_url.clone(),
+                            "例如 https://git.example.com",
+                            None,
+                        )
+                        .toolbar(
+                            vec![Badge::new("自建实例", Tone::Neutral)],
+                            vec![
+                                ToolbarAction::new("+ 自建 Gitea / Forgejo", USE_CUSTOM_GITEA),
+                                ToolbarAction::new("+ 自建 GitLab", USE_CUSTOM_GITLAB),
+                            ],
+                        );
+                } else if v.accounts.is_empty() {
+                    account = account.text("正在检测本机 Git 凭据…");
+                }
+
+                if !v.accounts.is_empty() {
                     account = account
                         .section("跨账号共享仓库（通过 Git 协作者权限互联）")
                         .text(
-                            "把协作方加入同一个私有仓库（如 alice/rustflows-team）即可跨账号发现、P2P 打洞与 Git 兜底互联；移出仓库协作者即撤销访问。",
+                            "把协作方加入同一个私有仓库（如 alice/rustflows-team、gitee:alice/team 或 slot-1:alice/team）即可跨账号发现、P2P 打洞与 Git 兜底互联；移出协作者即撤销访问。",
                         )
                         .field_button(
                             SHARED_REPO,
@@ -1189,45 +1660,11 @@ impl KvmPlugin {
                             .collect();
                         account = account.list_rows(repo_rows);
                     }
-                } else if v.synced {
-                    account = account
-                        .section("粘贴令牌登录")
-                        .text(
-                            "未检测到本机的 GitHub / Gitee / GitLab CLI 登录。可粘贴个人访问令牌（仅需仓库权限），或接入自建 Gitea / Forgejo / GitLab。",
-                        )
-                        .secret_field(
-                            TOKEN,
-                            "访问令牌",
-                            self.token.clone(),
-                            "粘贴个人访问令牌（仅保存在本机）",
-                            None,
-                        )
-                        .toolbar(
-                            vec![Badge::new("公有平台", Tone::Neutral)],
-                            vec![
-                                ToolbarAction::primary("登录 GitHub", USE_GITHUB),
-                                ToolbarAction::new("登录 Gitee", USE_GITEE),
-                                ToolbarAction::new("登录 GitLab", USE_GITLAB),
-                            ],
-                        )
-                        .field(
-                            CUSTOM_GIT_URL,
-                            "自建 Git 实例地址（可选）",
-                            self.custom_git_url.clone(),
-                            "例如 https://git.example.com",
-                            None,
-                        )
-                        .toolbar(
-                            vec![Badge::new("自建实例", Tone::Neutral)],
-                            vec![
-                                ToolbarAction::new("接入 Gitea / Forgejo", USE_CUSTOM_GITEA),
-                                ToolbarAction::new("接入自建 GitLab", USE_CUSTOM_GITLAB),
-                            ],
-                        );
-                } else {
-                    account = account.text("正在检测本机 Git 凭据…");
                 }
-                if let Some(e) = &v.error {
+                if let Some(e) = &v.error
+                    && v.healthy_accounts == 0
+                    && total_acc == 0
+                {
                     account = account.notice(
                         Tone::Negative,
                         "同步设备列表失败",

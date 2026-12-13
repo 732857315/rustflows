@@ -9,6 +9,7 @@
 mod stream;
 mod viewer;
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc;
@@ -135,7 +136,8 @@ const FILE_ENTRY: [ActionId; 24] = [
     ActionId("desktop-file-22"),
     ActionId("desktop-file-23"),
 ];
-const VIEW_DEVICE: [ActionId; 8] = [
+const DEVICE_PAGE_SIZE: usize = 24;
+const VIEW_DEVICE: [ActionId; DEVICE_PAGE_SIZE] = [
     ActionId("desktop-device-0"),
     ActionId("desktop-device-1"),
     ActionId("desktop-device-2"),
@@ -144,7 +146,40 @@ const VIEW_DEVICE: [ActionId; 8] = [
     ActionId("desktop-device-5"),
     ActionId("desktop-device-6"),
     ActionId("desktop-device-7"),
+    ActionId("desktop-device-8"),
+    ActionId("desktop-device-9"),
+    ActionId("desktop-device-10"),
+    ActionId("desktop-device-11"),
+    ActionId("desktop-device-12"),
+    ActionId("desktop-device-13"),
+    ActionId("desktop-device-14"),
+    ActionId("desktop-device-15"),
+    ActionId("desktop-device-16"),
+    ActionId("desktop-device-17"),
+    ActionId("desktop-device-18"),
+    ActionId("desktop-device-19"),
+    ActionId("desktop-device-20"),
+    ActionId("desktop-device-21"),
+    ActionId("desktop-device-22"),
+    ActionId("desktop-device-23"),
 ];
+const DEVICE_SEARCH: FieldId = FieldId("desktop-device-search");
+const CLEAR_DEVICE_SEARCH: ActionId = ActionId("desktop-clear-search");
+const TOGGLE_DEVICE_VIEW: ActionId = ActionId("desktop-toggle-device-view");
+const DEVICE_PAGE_PREV: ActionId = ActionId("desktop-device-page-prev");
+const DEVICE_PAGE_NEXT: ActionId = ActionId("desktop-device-page-next");
+const RETRY_RECONNECT_NOW: ActionId = ActionId("desktop-reconnect-now");
+const CANCEL_RECONNECT: ActionId = ActionId("desktop-reconnect-cancel");
+const RECONNECT_MAX_ATTEMPTS: u32 = 8;
+
+#[derive(Debug, Clone)]
+struct ReconnectTarget {
+    fp: Option<Fingerprint>,
+    addr: Option<String>,
+    label: String,
+    attempt: u32,
+    next_at: Instant,
+}
 const DISPLAY: [ActionId; 8] = [
     ActionId("desktop-display-0"),
     ActionId("desktop-display-1"),
@@ -210,6 +245,16 @@ struct DesktopPlugin {
     confirm: Option<(ActionId, Instant)>,
     /// 暂停本机桌面共享的内联二次确认提示。
     confirm_stop_share: bool,
+    /// 设备列表即时搜索、分页与紧凑列表开关（支持几十到 256 台设备）。
+    device_search: String,
+    device_page: usize,
+    compact_devices: Option<bool>,
+    /// 自动更新重启后的待恢复连接队列与宫格偏好。
+    pending_restore: VecDeque<(Option<Fingerprint>, Option<String>)>,
+    restore_checked: bool,
+    restore_grid: bool,
+    /// 对端意外断开（如对方自动更新重启）时的自动重连状态。
+    reconnect: Option<ReconnectTarget>,
 }
 
 struct PersonalSettingsHost(Option<Personal>);
@@ -360,6 +405,13 @@ impl DesktopPlugin {
             received: Vec::new(),
             confirm: None,
             confirm_stop_share: false,
+            device_search: String::new(),
+            device_page: 0,
+            compact_devices: None,
+            pending_restore: VecDeque::new(),
+            restore_checked: false,
+            restore_grid: false,
+            reconnect: None,
         }
     }
 
@@ -380,25 +432,20 @@ impl DesktopPlugin {
         let Some(id) = self.identity() else {
             return;
         };
-        self.agent.start(&id, self.waker.clone(), DEFAULT_PORT);
-        let fell_back_ephemeral = if self.agent.listening().is_none() {
-            self.agent.message = None;
-            self.agent.start(&id, self.waker.clone(), 0);
-            true
-        } else {
-            false
-        };
+        let publish_port = rf_session::restore::start_agent_resilient(
+            &mut self.agent,
+            &id,
+            self.waker.clone(),
+            DEFAULT_PORT,
+        );
         if let Some(addr) = self.agent.listening() {
             self.sync_relay(&id);
-            if let Some(p) = &self.personal {
-                // 默认端口已被同机主实例占用（非独立测试目录）时，不覆盖主实例在账号目录中的默认端口。
-                let publish_port =
-                    !fell_back_ephemeral || std::env::var_os("RUSTFLOWS_DATA_DIR").is_some();
-                if publish_port {
-                    let rx = p.register_issue_listener("desktop", id.clone(), self.waker.clone());
-                    self.agent.set_external_incoming(Some(rx));
-                    p.set_service("desktop", Some(addr.port()));
-                }
+            if let Some(p) = &self.personal
+                && publish_port
+            {
+                let rx = p.register_issue_listener("desktop", id.clone(), self.waker.clone());
+                self.agent.set_external_incoming(Some(rx));
+                p.set_service("desktop", Some(addr.port()));
             }
             if self.share_off {
                 self.share_off = false;
@@ -439,18 +486,50 @@ impl DesktopPlugin {
         let _ = std::fs::write(path, b"");
     }
 
-    /// 同一账号及共享仓库中提供远程桌面的设备（支持直连、P2P 打洞、中继与 Git 兜底通道）。
+    /// 同一账号及共享仓库中提供远程桌面的全部设备（最多 256 台，不截断）。
     fn my_devices(&self) -> Vec<DeviceRecord> {
-        let mut d: Vec<DeviceRecord> = self
-            .personal
+        self.personal
             .as_ref()
             .map(|p| p.view().devices)
             .unwrap_or_default()
             .into_iter()
             .filter(|d| d.services.contains_key("desktop"))
+            .collect()
+    }
+
+    fn paged_devices(&self) -> (Vec<DeviceRecord>, usize, usize, usize) {
+        let q = self.device_search.trim().to_ascii_lowercase();
+        let q_hex: String = q.chars().filter(|c| !matches!(c, '-' | ' ' | '·')).collect();
+        let filtered: Vec<DeviceRecord> = self
+            .my_devices()
+            .into_iter()
+            .filter(|d| {
+                if q.is_empty() {
+                    return true;
+                }
+                d.name.to_ascii_lowercase().contains(&q)
+                    || d.os.to_ascii_lowercase().contains(&q)
+                    || d.fingerprint.to_ascii_lowercase().contains(&q)
+                    || d.addrs
+                        .iter()
+                        .any(|a| a.to_ascii_lowercase().contains(&q))
+                    || (!q_hex.is_empty() && d.fingerprint.to_ascii_lowercase().starts_with(&q_hex))
+            })
             .collect();
-        d.truncate(VIEW_DEVICE.len());
-        d
+        let total = filtered.len();
+        let total_pages = total.div_ceil(DEVICE_PAGE_SIZE).max(1);
+        let page = self.device_page.min(total_pages - 1);
+        let start = page * DEVICE_PAGE_SIZE;
+        let slice = filtered
+            .into_iter()
+            .skip(start)
+            .take(DEVICE_PAGE_SIZE)
+            .collect();
+        (slice, page, total_pages, total)
+    }
+
+    fn use_compact_devices(&self, filtered_total: usize) -> bool {
+        self.compact_devices.unwrap_or(filtered_total >= 9)
     }
 
     fn can_add_viewer(&self) -> bool {
@@ -506,15 +585,13 @@ impl DesktopPlugin {
             .collect();
         if code_hex.len() >= 8 && code_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
             let lower = code_hex.to_ascii_lowercase();
-            let matches: Vec<usize> = self
+            let mut matches: Vec<DeviceRecord> = self
                 .my_devices()
-                .iter()
-                .enumerate()
-                .filter(|(_, d)| d.fingerprint.to_ascii_lowercase().starts_with(&lower))
-                .map(|(i, _)| i)
+                .into_iter()
+                .filter(|d| d.fingerprint.to_ascii_lowercase().starts_with(&lower))
                 .collect();
             if matches.len() == 1 {
-                self.connect_device(matches[0]);
+                self.connect_device_record(matches.remove(0));
                 return;
             }
         }
@@ -558,12 +635,12 @@ impl DesktopPlugin {
             self.adding_peer = false;
             return;
         }
-        if let Some(idx) = self
+        if let Some(dev) = self
             .my_devices()
-            .iter()
-            .position(|d| Fingerprint::parse(&d.fingerprint).ok() == Some(fp))
+            .into_iter()
+            .find(|d| Fingerprint::parse(&d.fingerprint).ok() == Some(fp))
         {
-            self.connect_device(idx);
+            self.connect_device_record(dev);
             return;
         }
         let Some(identity) = self.identity() else {
@@ -622,13 +699,10 @@ impl DesktopPlugin {
         }
     }
 
-    fn connect_device(&mut self, index: usize) {
+    fn connect_device_record(&mut self, device: DeviceRecord) {
         if !self.can_add_viewer() {
             return;
         }
-        let Some(device) = self.my_devices().into_iter().nth(index) else {
-            return;
-        };
         let (Some(identity), Ok(fp)) = (self.identity(), Fingerprint::parse(&device.fingerprint))
         else {
             return;
@@ -722,8 +796,112 @@ impl DesktopPlugin {
         }
     }
 
+    fn reconnect_delay(attempt: u32) -> Duration {
+        match attempt {
+            0 => Duration::from_secs(2),
+            1 => Duration::from_secs(3),
+            2 => Duration::from_secs(4),
+            _ => Duration::from_secs(5),
+        }
+    }
+
+    /// 发起一次自动恢复/重连（优先同账号/共享仓库按指纹智能寻路，其次回退到上次直连地址）。
+    fn dial_reconnect_target(&mut self, fp: Option<Fingerprint>, addr: Option<String>) {
+        if !self.can_add_viewer() {
+            return;
+        }
+        if let Some(target_fp) = fp {
+            let known_in_personal = self
+                .personal
+                .as_ref()
+                .is_some_and(|p| p.same_account(target_fp).is_some() || p.shared_peer(target_fp).is_some());
+            if known_in_personal || addr.as_deref().is_none_or(str::is_empty) {
+                self.connect_by_fingerprint(target_fp);
+                return;
+            }
+        }
+        if let Some(raw) = addr.filter(|a| !a.is_empty())
+            && let Some(identity) = self.identity()
+            && let Some(norm) = normalize_addr(&raw, DEFAULT_PORT)
+        {
+            match connect_in_background(
+                vec![norm.clone()],
+                identity,
+                fp,
+                self.waker.clone(),
+                norm,
+            ) {
+                Ok(c) => {
+                    self.connecting = Some(c);
+                    self.adding_peer = false;
+                    self.message = None;
+                }
+                Err(e) => self.message = Some(e.to_string()),
+            }
+        }
+    }
+
+    fn save_update_restore_state(&self) {
+        let mut lines = Vec::new();
+        if self.grid_mode {
+            lines.push("grid=1".to_owned());
+        }
+        let mut seen = std::collections::HashSet::new();
+        for v in &self.viewers {
+            let fp_hex = rf_personal::fingerprint_hex(v.link().peer_fingerprint());
+            if !seen.insert(fp_hex.clone()) {
+                continue;
+            }
+            let remote = v.link().remote_addr();
+            let addr = if v.link().path_kind() == PathKind::Direct
+                && !remote.ip().is_unspecified()
+                && remote.port() != 0
+            {
+                format_host_port(&remote.ip().to_string(), remote.port()).unwrap_or_default()
+            } else {
+                String::new()
+            };
+            lines.push(format!("peer={fp_hex}|{addr}"));
+        }
+        if let Some(r) = &self.reconnect {
+            let fp_hex = r
+                .fp
+                .map(rf_personal::fingerprint_hex)
+                .unwrap_or_default();
+            let addr = r.addr.clone().unwrap_or_default();
+            if (!fp_hex.is_empty() && seen.insert(fp_hex.clone())) || !addr.is_empty() {
+                lines.push(format!("peer={fp_hex}|{addr}"));
+            }
+        }
+        if lines.iter().any(|l| l.starts_with("peer=")) {
+            rf_session::restore::save_lines(&self.data_dir, "desktop", &lines);
+        }
+    }
+
+    fn load_update_restore_state(&mut self) {
+        let Some(lines) = rf_session::restore::take_lines(&self.data_dir, "desktop") else {
+            return;
+        };
+        for line in lines {
+            if line == "grid=1" {
+                self.restore_grid = true;
+            } else if let Some(rest) = line.strip_prefix("peer=") {
+                let (fp_s, addr_s) = rest.split_once('|').unwrap_or((rest, ""));
+                let fp = (!fp_s.is_empty())
+                    .then(|| Fingerprint::parse(fp_s).ok())
+                    .flatten();
+                let addr = (!addr_s.is_empty()).then(|| addr_s.to_owned());
+                if fp.is_some() || addr.is_some() {
+                    self.pending_restore.push_back((fp, addr));
+                }
+            }
+        }
+    }
+
     /// 断开当前活动会话（若正在发起连接则取消）。
     fn disconnect(&mut self) {
+        self.reconnect = None;
+        self.pending_restore.clear();
         if self.connecting.take().is_some() {
             return;
         }
@@ -733,6 +911,8 @@ impl DesktopPlugin {
 
     /// 断开全部远端会话。
     fn disconnect_all(&mut self) {
+        self.reconnect = None;
+        self.pending_restore.clear();
         self.connecting = None;
         self.adding_peer = false;
         self.grid_mode = false;
@@ -797,6 +977,10 @@ impl DesktopPlugin {
                 Ok(Ok(link)) => {
                     self.session_addr = Some(pending.addr.clone()).filter(|a| !a.is_empty());
                     self.connecting = None;
+                    let was_reconnect = self.reconnect.take().is_some();
+                    let peer_fp = link.peer_fingerprint();
+                    let peer_ip = link.remote_addr().ip().to_string();
+                    let peer_name = self.peer_name(peer_fp, peer_ip);
                     let prefs = Prefs::load(&prefs_path(&self.data_dir));
                     if let Some(prev) = self.current_viewer_mut() {
                         prev.input(VideoInput::FocusLost);
@@ -812,19 +996,36 @@ impl DesktopPlugin {
                     self.active_viewer = self.viewers.len() - 1;
                     if self.viewers.len() > 1 {
                         self.grid_mode = true;
+                    } else if self.restore_grid && self.pending_restore.is_empty() {
+                        self.restore_grid = false;
+                    }
+                    if was_reconnect {
+                        self.bus.toast(format!("已自动恢复远程桌面「{peer_name}」"));
                     }
                 }
                 Ok(Err(LinkError::FingerprintMismatch)) if pending.addr.is_empty() => {
                     self.connecting = None;
+                    self.reconnect = None;
                     self.message = Some("该地址上现在是另一台设备，请稍后再试".to_owned());
                 }
                 Ok(Err(LinkError::FingerprintMismatch)) => {
                     self.mismatch = Some(pending.addr.clone());
                     self.connecting = None;
+                    self.reconnect = None;
                 }
                 Ok(Err(e)) => {
                     self.connecting = None;
-                    self.message = Some(e.to_string());
+                    if let Some(r) = &mut self.reconnect {
+                        if r.attempt < RECONNECT_MAX_ATTEMPTS {
+                            r.next_at = Instant::now() + Self::reconnect_delay(r.attempt);
+                            self.message = None;
+                        } else {
+                            self.reconnect = None;
+                            self.message = Some(format!("自动重连失败：{e}"));
+                        }
+                    } else {
+                        self.message = Some(e.to_string());
+                    }
                 }
                 Err(mpsc::TryRecvError::Empty) => {}
                 Err(mpsc::TryRecvError::Disconnected) => self.connecting = None,
@@ -852,8 +1053,36 @@ impl DesktopPlugin {
             }
         }
         for (idx, reason) in closed_indices.into_iter().rev() {
-            self.viewers.remove(idx);
-            self.message = Some(reason);
+            let v = self.viewers.remove(idx);
+            let fp = v.link().peer_fingerprint();
+            let remote = v.link().remote_addr();
+            let direct_addr = if v.link().path_kind() == PathKind::Direct
+                && !remote.ip().is_unspecified()
+                && remote.port() != 0
+            {
+                format_host_port(&remote.ip().to_string(), remote.port())
+            } else {
+                None
+            };
+            let label = self.peer_name(fp, remote.ip().to_string());
+            if v.active
+                && rf_session::restore::should_auto_reconnect(&reason)
+                && self.reconnect.is_none()
+            {
+                self.reconnect = Some(ReconnectTarget {
+                    fp: Some(fp),
+                    addr: direct_addr,
+                    label: label.clone(),
+                    attempt: 0,
+                    next_at: Instant::now() + Self::reconnect_delay(0),
+                });
+                self.message = None;
+                self.bus.toast(format!(
+                    "「{label}」连接中断（可能正在更新重启），2 秒后自动重连…"
+                ));
+            } else {
+                self.message = Some(reason);
+            }
             if self.active_viewer > idx {
                 self.active_viewer -= 1;
             }
@@ -1012,7 +1241,9 @@ impl DesktopPlugin {
     }
 
     fn connect_panel(&self, mut view: View) -> View {
-        let devices = self.my_devices();
+        let all_devices = self.my_devices();
+        let personal_view = self.personal.as_ref().map(|p| p.view());
+        let (devices, page, total_pages, filtered_total) = self.paged_devices();
         let local_ip = lan_addresses()
             .into_iter()
             .next()
@@ -1074,62 +1305,173 @@ impl DesktopPlugin {
             );
         }
 
-        view = view.section("我的设备与协作设备");
-        if devices.is_empty() {
+        let title = if all_devices.is_empty() {
+            "我的设备与协作设备".to_owned()
+        } else {
+            format!("我的设备与协作设备（共 {} 台）", all_devices.len())
+        };
+        view = view.section(title);
+        if all_devices.len() >= 5 || !self.device_search.is_empty() {
+            view = view.field(
+                DEVICE_SEARCH,
+                "",
+                self.device_search.clone(),
+                "按名称、IP、系统或短码搜索远端桌面设备…",
+                None,
+            );
+        }
+        if all_devices.is_empty() {
             view = view.empty(
                 "暂无其他可查看设备",
-                if self
-                    .personal
+                if personal_view
                     .as_ref()
-                    .is_some_and(|p| !p.view().accounts.is_empty())
+                    .is_some_and(|v| !v.accounts.is_empty())
                 {
-                    "在另一台电脑登录同一个 Git 账号（或添加共享仓库）后，设备会自动出现在这里并支持直连 / P2P 打洞 / Git 兜底。"
+                    "在另一台电脑登录同一个 Git 账号（或添加共享仓库）后，设备会自动出现在这里并支持直连 / P2P 打洞 / Git 多平台热备兜底。"
                 } else {
-                    "本机登录 GitHub / Gitee / GitLab 或自建 Gitea 后即可免配对跨网互联；也可在上方直接输入 IP 或指纹连接。"
+                    "本机登录 GitHub / Gitee / GitLab / Codeberg 或自建 Gitea 后即可免配对跨网互联；也可在上方直接输入 IP 或指纹连接。"
                 },
                 None,
             );
+        } else if devices.is_empty() {
+            view = view.empty(
+                "没有匹配的远程桌面设备",
+                format!("没有设备名称、IP 或短码匹配「{}」。", self.device_search.trim()),
+                Some(("清除搜索".to_owned(), Some(CLEAR_DEVICE_SEARCH))),
+            );
         } else {
-            let tiles = devices
-                .iter()
-                .enumerate()
-                .map(|(i, d)| {
-                    let is_shared = self.personal.as_ref().is_some_and(|p| {
-                        Fingerprint::parse(&d.fingerprint)
-                            .ok()
-                            .and_then(|fp| p.shared_peer(fp))
-                            .is_some()
-                    });
-                    let mut chips = Vec::new();
-                    if d.relay.is_some() {
-                        chips.push(Badge::new("中继加速", Tone::Positive));
-                    } else if rf_personal::preferred_peer_addr(&d.addrs).is_some() {
-                        chips.push(Badge::new("局域网直连", Tone::Positive));
-                    } else {
-                        chips.push(Badge::new("P2P / Git 跨网", Tone::Accent));
+            let compact = self.use_compact_devices(filtered_total);
+            if filtered_total >= 4 || total_pages > 1 || !self.device_search.is_empty() {
+                let start = page * DEVICE_PAGE_SIZE + 1;
+                let end = page * DEVICE_PAGE_SIZE + devices.len();
+                let mut bar_actions = Vec::new();
+                if !self.device_search.is_empty() {
+                    bar_actions.push(ToolbarAction::new("清除搜索", CLEAR_DEVICE_SEARCH));
+                }
+                bar_actions.push(ToolbarAction::new(
+                    if compact { "卡片视图" } else { "紧凑列表" },
+                    TOGGLE_DEVICE_VIEW,
+                ));
+                if total_pages > 1 {
+                    if page > 0 {
+                        bar_actions.push(ToolbarAction::new("上一页", DEVICE_PAGE_PREV));
                     }
-                    Tile {
-                        kind: DeviceKind::guess(&d.os),
-                        title: d.name.clone(),
-                        detail: if let Some(ip) = rf_personal::preferred_peer_addr(&d.addrs) {
+                    if page + 1 < total_pages {
+                        bar_actions.push(ToolbarAction::new("下一页", DEVICE_PAGE_NEXT));
+                    }
+                }
+                view = view.toolbar(
+                    vec![Badge::new(
+                        format!("显示 {start}-{end} / {filtered_total} 台"),
+                        Tone::Neutral,
+                    )],
+                    bar_actions,
+                );
+            }
+
+            if compact {
+                let rows: Vec<ListRow> = devices
+                    .iter()
+                    .enumerate()
+                    .map(|(i, d)| {
+                        let is_shared = self.personal.as_ref().is_some_and(|p| {
+                            Fingerprint::parse(&d.fingerprint)
+                                .ok()
+                                .and_then(|fp| p.shared_peer(fp))
+                                .is_some()
+                        });
+                        let replicas = personal_view
+                            .as_ref()
+                            .and_then(|v| v.device_replicas.get(&d.fingerprint).copied())
+                            .unwrap_or(0);
+                        let mut detail = if let Some(ip) = rf_personal::preferred_peer_addr(&d.addrs) {
                             format!("{} · {ip}", d.os)
                         } else {
-                            format!("{} · 跨网可达", d.os)
-                        },
-                        online: Some(true),
-                        badge: if is_shared {
-                            Some(Badge::new("共享设备", Tone::Warning))
+                            format!("{} · P2P / Git 跨网", d.os)
+                        };
+                        if replicas >= 2 {
+                            detail.push_str(&format!(" · {replicas} 备份"));
+                        }
+                        if is_shared {
+                            detail.push_str(" · 共享");
+                        }
+                        let badge = if is_shared {
+                            Some(Badge::new("共享", Tone::Warning))
+                        } else if d.relay.is_some() {
+                            Some(Badge::new("中继", Tone::Positive))
+                        } else if rf_personal::preferred_peer_addr(&d.addrs).is_some() {
+                            Some(Badge::new("局域网", Tone::Positive))
                         } else {
-                            None
-                        },
-                        chips,
-                        action: Some(("连接桌面".to_owned(), VIEW_DEVICE[i])),
-                        secondary_actions: Vec::new(),
-                        highlight: false,
-                    }
-                })
-                .collect();
-            view = view.tiles(tiles);
+                            Some(Badge::new("跨网", Tone::Accent))
+                        };
+                        ListRow {
+                            title: d.name.clone(),
+                            detail,
+                            badge,
+                            actions: vec![("连接桌面".to_owned(), VIEW_DEVICE[i], true)],
+                        }
+                    })
+                    .collect();
+                view = view.list_rows(rows);
+            } else {
+                let tiles = devices
+                    .iter()
+                    .enumerate()
+                    .map(|(i, d)| {
+                        let is_shared = self.personal.as_ref().is_some_and(|p| {
+                            Fingerprint::parse(&d.fingerprint)
+                                .ok()
+                                .and_then(|fp| p.shared_peer(fp))
+                                .is_some()
+                        });
+                        let replicas = personal_view
+                            .as_ref()
+                            .and_then(|v| v.device_replicas.get(&d.fingerprint).copied())
+                            .unwrap_or(0);
+                        let mut detail = if let Some(ip) = rf_personal::preferred_peer_addr(&d.addrs) {
+                            format!("{} · {ip}", d.os)
+                        } else {
+                            format!("{} · P2P / Git 跨网", d.os)
+                        };
+                        if replicas >= 2 {
+                            detail.push_str(&format!(" · {replicas} 备份"));
+                        }
+                        Tile {
+                            kind: DeviceKind::guess(&d.os),
+                            title: d.name.clone(),
+                            detail,
+                            online: Some(true),
+                            badge: if is_shared {
+                                Some(Badge::new("共享设备", Tone::Warning))
+                            } else {
+                                None
+                            },
+                            chips: Vec::new(),
+                            action: Some(("连接桌面".to_owned(), VIEW_DEVICE[i])),
+                            secondary_actions: Vec::new(),
+                            highlight: false,
+                        }
+                    })
+                    .collect();
+                view = view.tiles(tiles);
+            }
+
+            if total_pages > 1 {
+                let mut pager = Vec::new();
+                if page > 0 {
+                    pager.push(ToolbarAction::new("← 上一页", DEVICE_PAGE_PREV));
+                }
+                if page + 1 < total_pages {
+                    pager.push(ToolbarAction::primary("下一页 →", DEVICE_PAGE_NEXT));
+                }
+                view = view.toolbar(
+                    vec![Badge::new(
+                        format!("第 {} / {} 页 · 共 {} 台", page + 1, total_pages, filtered_total),
+                        Tone::Neutral,
+                    )],
+                    pager,
+                );
+            }
         }
 
         if !self.recent.is_empty() && self.viewers.is_empty() {
@@ -1345,7 +1687,19 @@ impl DesktopPlugin {
             return view.notice(Tone::Negative, "无法读取本机身份", e.clone(), None, vec![]);
         }
         view = self.incoming(view);
-        if self.connecting.is_some() {
+        if let Some(r) = &self.reconnect {
+            let step = r.attempt.max(1);
+            view = view.notice(
+                Tone::Accent,
+                format!("正在自动重连「{}」（第 {step}/{RECONNECT_MAX_ATTEMPTS} 次）", r.label),
+                "对方可能正在自动更新重启或网络短暂波动，恢复在线后将自动接续画面，无需重新操作。",
+                None,
+                vec![
+                    ("立即重连".to_owned(), RETRY_RECONNECT_NOW, true),
+                    ("取消".to_owned(), CANCEL_RECONNECT, false),
+                ],
+            );
+        } else if self.connecting.is_some() {
             view = view.notice(
                 Tone::Accent,
                 "正在建立加密连接…",
@@ -1632,8 +1986,14 @@ impl Plugin for DesktopPlugin {
     fn act(&mut self, _page: PageId, action: ActionId) {
         let p = platform();
         match action {
-            CONNECT => self.connect(false),
-            REVERIFY => self.connect(true),
+            CONNECT => {
+                self.reconnect = None;
+                self.connect(false);
+            }
+            REVERIFY => {
+                self.reconnect = None;
+                self.connect(true);
+            }
             DISCONNECT => {
                 let waiting_only = self.connecting.is_some()
                     || self.current_viewer().is_some_and(|v| !v.active);
@@ -1903,9 +2263,41 @@ impl Plugin for DesktopPlugin {
                     self.agent.disconnect();
                 }
             }
+            CLEAR_DEVICE_SEARCH => {
+                self.device_search.clear();
+                self.device_page = 0;
+            }
+            TOGGLE_DEVICE_VIEW => {
+                let (_, _, _, total) = self.paged_devices();
+                let next = !self.use_compact_devices(total);
+                self.compact_devices = Some(next);
+            }
+            DEVICE_PAGE_PREV => {
+                self.device_page = self.device_page.saturating_sub(1);
+            }
+            DEVICE_PAGE_NEXT => {
+                let (_, cur, total_pages, _) = self.paged_devices();
+                if cur + 1 < total_pages {
+                    self.device_page = cur + 1;
+                }
+            }
+            RETRY_RECONNECT_NOW => {
+                if let Some(r) = &mut self.reconnect {
+                    r.next_at = Instant::now();
+                }
+            }
+            CANCEL_RECONNECT => {
+                self.reconnect = None;
+                self.pending_restore.clear();
+                self.connecting = None;
+                self.bus.toast("已取消自动重连");
+            }
             other => {
                 if let Some(i) = VIEW_DEVICE.iter().position(|a| *a == other) {
-                    self.connect_device(i);
+                    if let Some(dev) = self.paged_devices().0.into_iter().nth(i) {
+                        self.reconnect = None;
+                        self.connect_device_record(dev);
+                    }
                 } else if let Some(i) = SELECT_VIEWER.iter().position(|a| *a == other) {
                     self.grid_mode = false;
                     self.select_viewer(i);
@@ -1913,6 +2305,7 @@ impl Plugin for DesktopPlugin {
                     self.close_viewer_at(i);
                 } else if let Some(i) = CONNECT_RECENT.iter().position(|a| *a == other) {
                     if let Some(target) = self.recent.get(i).cloned() {
+                        self.reconnect = None;
                         self.addr = target;
                         self.connect(false);
                     }
@@ -1949,6 +2342,9 @@ impl Plugin for DesktopPlugin {
         if field == ADDR {
             self.addr = value.chars().take(MAX_FIELD).collect();
             self.mismatch = None;
+        } else if field == DEVICE_SEARCH {
+            self.device_search = value.chars().take(MAX_FIELD).collect();
+            self.device_page = 0;
         } else if field == RS_RELAY_FIELD
             && let Some(v) = self.current_viewer_mut()
         {
@@ -1960,11 +2356,46 @@ impl Plugin for DesktopPlugin {
         if std::mem::take(&mut self.auto_share) {
             self.start_sharing();
         }
+        if !self.restore_checked && self.waker.is_some() {
+            self.restore_checked = true;
+            self.load_update_restore_state();
+        }
         if let Some(id) = self.identity.clone() {
             self.sync_relay(&id);
         }
         if let Some(p) = &self.personal {
             p.sync_if_stale(ACCOUNT_SYNC);
+        }
+        if self.reconnect.is_none()
+            && self.connecting.is_none()
+            && self.can_add_viewer()
+            && let Some((fp, addr)) = self.pending_restore.pop_front()
+        {
+            let label = fp
+                .map(|f| self.peer_name(f, addr.clone().unwrap_or_else(|| "远程设备".to_owned())))
+                .or_else(|| addr.clone())
+                .unwrap_or_else(|| "远程设备".to_owned());
+            self.reconnect = Some(ReconnectTarget {
+                fp,
+                addr,
+                label,
+                attempt: 0,
+                next_at: Instant::now() + Duration::from_millis(400),
+            });
+        }
+        if self.connecting.is_none()
+            && self.can_add_viewer()
+            && let Some((fp, addr)) = self.reconnect.as_mut().and_then(|r| {
+                if Instant::now() >= r.next_at {
+                    r.attempt = r.attempt.saturating_add(1);
+                    r.next_at = Instant::now() + Duration::from_secs(60);
+                    Some((r.fp, r.addr.clone()))
+                } else {
+                    None
+                }
+            })
+        {
+            self.dial_reconnect_target(fp, addr);
         }
         if let Some((fp_opt, addr_opt)) = self.bus.take_desktop_launch() {
             self.attention = true;
@@ -2093,6 +2524,11 @@ impl Plugin for DesktopPlugin {
     }
 
     fn stop(&mut self) {
+        if self.bus.is_update_restarting() {
+            self.save_update_restore_state();
+        }
+        self.reconnect = None;
+        self.pending_restore.clear();
         self.disconnect_all();
         self.agent.stop();
     }

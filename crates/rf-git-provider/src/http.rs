@@ -404,30 +404,39 @@ impl RepoApi for HttpRepo {
         if self.provider == Provider::GitLab {
             let project = self.gitlab_project(owner, repo)?;
             let dir = safe_path(dir)?;
-            let v = match self.call(
-                Method::Get,
-                &format!("/projects/{project}/repository/tree"),
-                &[("path", dir), ("per_page", "100")],
-                None,
-            ) {
-                Err(ProviderError::NotFound) => return Ok(Vec::new()),
-                other => other?,
-            };
-            return Ok(v
-                .as_array()
-                .map(|items| {
-                    items
-                        .iter()
-                        .filter(|i| i.get("type").and_then(Value::as_str) == Some("blob"))
-                        .filter_map(|i| {
-                            Some(RepoFile {
-                                name: i.get("name")?.as_str()?.to_owned(),
-                                sha: i.get("id")?.as_str()?.to_owned(),
-                            })
-                        })
-                        .collect()
-                })
-                .unwrap_or_default());
+            let mut out = Vec::new();
+            for page in 1..=3u32 {
+                let page_str = page.to_string();
+                let v = match self.call(
+                    Method::Get,
+                    &format!("/projects/{project}/repository/tree"),
+                    &[("path", dir), ("per_page", "100"), ("page", &page_str)],
+                    None,
+                ) {
+                    Err(ProviderError::NotFound) => return Ok(out),
+                    other => other?,
+                };
+                let Some(items) = v.as_array() else {
+                    break;
+                };
+                for i in items {
+                    if i.get("type").and_then(Value::as_str) == Some("blob")
+                        && let (Some(name), Some(sha)) = (
+                            i.get("name").and_then(Value::as_str),
+                            i.get("id").and_then(Value::as_str),
+                        )
+                    {
+                        out.push(RepoFile {
+                            name: name.to_owned(),
+                            sha: sha.to_owned(),
+                        });
+                    }
+                }
+                if items.len() < 100 {
+                    break;
+                }
+            }
+            return Ok(out);
         }
 
         let path = format!(

@@ -19,7 +19,7 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use rf_link::{Fingerprint, Identity, LinkError, RelayService};
+use rf_link::{Fingerprint, Identity, LinkError, PathKind, RelayService};
 use rf_personal::{DeviceRecord, Personal};
 use rf_platform::{CaptureVerdict, InputCapture, Os, PlatformBackend};
 use rf_plugin::{
@@ -79,8 +79,10 @@ pub const CONNECT: ActionId = ActionId("connect");
 pub const DISCONNECT: ActionId = ActionId("disconnect");
 /// 对方身份变化后，重新核对验证码连接。
 pub const REVERIFY: ActionId = ActionId("reverify");
-/// 连接“我的设备”中的第 i 台（键鼠共享）。
-pub const CONNECT_DEVICE: [ActionId; 8] = [
+/// 单页最多展示的设备数（配合搜索、筛选、紧凑列表与分页支持 256 台以上设备）。
+pub(crate) const PAGE_SIZE: usize = 24;
+/// 连接当前页中的第 i 台设备（键鼠共享）。
+pub const CONNECT_DEVICE: [ActionId; PAGE_SIZE] = [
     ActionId("device-0"),
     ActionId("device-1"),
     ActionId("device-2"),
@@ -89,9 +91,25 @@ pub const CONNECT_DEVICE: [ActionId; 8] = [
     ActionId("device-5"),
     ActionId("device-6"),
     ActionId("device-7"),
+    ActionId("device-8"),
+    ActionId("device-9"),
+    ActionId("device-10"),
+    ActionId("device-11"),
+    ActionId("device-12"),
+    ActionId("device-13"),
+    ActionId("device-14"),
+    ActionId("device-15"),
+    ActionId("device-16"),
+    ActionId("device-17"),
+    ActionId("device-18"),
+    ActionId("device-19"),
+    ActionId("device-20"),
+    ActionId("device-21"),
+    ActionId("device-22"),
+    ActionId("device-23"),
 ];
-/// 一键启动第 i 台设备的远程桌面。
-pub(crate) const LAUNCH_DESKTOP_DEVICE: [ActionId; 8] = [
+/// 一键启动当前页第 i 台设备的远程桌面。
+pub(crate) const LAUNCH_DESKTOP_DEVICE: [ActionId; PAGE_SIZE] = [
     ActionId("kvm-desktop-0"),
     ActionId("kvm-desktop-1"),
     ActionId("kvm-desktop-2"),
@@ -100,9 +118,25 @@ pub(crate) const LAUNCH_DESKTOP_DEVICE: [ActionId; 8] = [
     ActionId("kvm-desktop-5"),
     ActionId("kvm-desktop-6"),
     ActionId("kvm-desktop-7"),
+    ActionId("kvm-desktop-8"),
+    ActionId("kvm-desktop-9"),
+    ActionId("kvm-desktop-10"),
+    ActionId("kvm-desktop-11"),
+    ActionId("kvm-desktop-12"),
+    ActionId("kvm-desktop-13"),
+    ActionId("kvm-desktop-14"),
+    ActionId("kvm-desktop-15"),
+    ActionId("kvm-desktop-16"),
+    ActionId("kvm-desktop-17"),
+    ActionId("kvm-desktop-18"),
+    ActionId("kvm-desktop-19"),
+    ActionId("kvm-desktop-20"),
+    ActionId("kvm-desktop-21"),
+    ActionId("kvm-desktop-22"),
+    ActionId("kvm-desktop-23"),
 ];
-/// 一键启动第 i 台设备的 SSH 终端。
-pub(crate) const LAUNCH_SSH_DEVICE: [ActionId; 8] = [
+/// 一键启动当前页第 i 台设备的 SSH 终端。
+pub(crate) const LAUNCH_SSH_DEVICE: [ActionId; PAGE_SIZE] = [
     ActionId("kvm-ssh-0"),
     ActionId("kvm-ssh-1"),
     ActionId("kvm-ssh-2"),
@@ -111,7 +145,43 @@ pub(crate) const LAUNCH_SSH_DEVICE: [ActionId; 8] = [
     ActionId("kvm-ssh-5"),
     ActionId("kvm-ssh-6"),
     ActionId("kvm-ssh-7"),
+    ActionId("kvm-ssh-8"),
+    ActionId("kvm-ssh-9"),
+    ActionId("kvm-ssh-10"),
+    ActionId("kvm-ssh-11"),
+    ActionId("kvm-ssh-12"),
+    ActionId("kvm-ssh-13"),
+    ActionId("kvm-ssh-14"),
+    ActionId("kvm-ssh-15"),
+    ActionId("kvm-ssh-16"),
+    ActionId("kvm-ssh-17"),
+    ActionId("kvm-ssh-18"),
+    ActionId("kvm-ssh-19"),
+    ActionId("kvm-ssh-20"),
+    ActionId("kvm-ssh-21"),
+    ActionId("kvm-ssh-22"),
+    ActionId("kvm-ssh-23"),
 ];
+pub(crate) const DEVICE_SEARCH: FieldId = FieldId("kvm-device-search");
+pub(crate) const CLEAR_SEARCH: ActionId = ActionId("kvm-clear-search");
+pub(crate) const TOGGLE_VIEW_MODE: ActionId = ActionId("kvm-toggle-view-mode");
+pub(crate) const PAGE_PREV: ActionId = ActionId("kvm-page-prev");
+pub(crate) const PAGE_NEXT: ActionId = ActionId("kvm-page-next");
+pub(crate) const KVM_PAGE_PREV: ActionId = ActionId("kvm-studio-page-prev");
+pub(crate) const KVM_PAGE_NEXT: ActionId = ActionId("kvm-studio-page-next");
+pub(crate) const RETRY_RECONNECT_NOW: ActionId = ActionId("kvm-reconnect-now");
+pub(crate) const CANCEL_RECONNECT: ActionId = ActionId("kvm-reconnect-cancel");
+pub(crate) const RECONNECT_MAX_ATTEMPTS: u32 = 8;
+
+#[derive(Debug, Clone)]
+pub(crate) struct ReconnectTarget {
+    pub(crate) fp: Option<Fingerprint>,
+    pub(crate) addr: Option<String>,
+    pub(crate) label: String,
+    pub(crate) locked: bool,
+    pub(crate) attempt: u32,
+    pub(crate) next_at: Instant,
+}
 pub(crate) const COPY_LOCAL_IP: ActionId = ActionId("kvm-copy-ip");
 pub(crate) const COPY_LOCAL_FP: ActionId = ActionId("kvm-copy-fp");
 pub(crate) const TOGGLE_SHARE_QUICK: ActionId = ActionId("kvm-share-quick");
@@ -141,6 +211,7 @@ const CONFIRM_WINDOW: Duration = Duration::from_secs(5);
 pub(crate) const LAUNCH_DESKTOP_ADDR: ActionId = ActionId("kvm-launch-desktop-addr");
 pub(crate) const LAUNCH_SSH_ADDR: ActionId = ActionId("kvm-launch-ssh-addr");
 pub(crate) const FILTER_ALL: ActionId = ActionId("kvm-filter-all");
+pub(crate) const FILTER_ONLINE: ActionId = ActionId("kvm-filter-online");
 pub(crate) const FILTER_OWN: ActionId = ActionId("kvm-filter-own");
 pub(crate) const FILTER_SHARED: ActionId = ActionId("kvm-filter-shared");
 
@@ -148,6 +219,7 @@ pub(crate) const FILTER_SHARED: ActionId = ActionId("kvm-filter-shared");
 pub(crate) enum DeviceFilter {
     #[default]
     All,
+    Online,
     Own,
     Shared,
 }
@@ -191,15 +263,24 @@ struct KvmPlugin {
     probe_updated: Option<u64>,
     /// 设置页中输入的令牌（只在内存中，登录后清空）。
     token: String,
+    /// 设置页中输入的备份账号备注（如 `"备用GitHub"` / `"公司Gitea"`）。
+    backup_label: String,
     /// 设置页中输入的自建 Git 实例地址。
     custom_git_url: String,
+    /// 设置页中是否展开「添加备用账号 / 备用平台」表单。
+    add_account_open: bool,
     /// 设置页中输入的跨账号共享仓库（如 `alice/rustflows-team`）。
     shared_repo: String,
     /// 设置页中编辑中的中继服务器地址与访问口令。
     relay_addr: String,
     relay_token: String,
-    /// 设备列表筛选。
+    /// 设备列表筛选与搜索。
     device_filter: DeviceFilter,
+    device_search: String,
+    device_page: usize,
+    kvm_page_idx: usize,
+    /// 设备列表布局：None 时 9 台及以上自动切换为紧凑列表，Some(bool) 为用户手动锁定。
+    compact_list: Option<bool>,
     /// 跨插件总线（跨页发起远程桌面 / SSH 连接与 Toast 提示）。
     bus: AppBus,
     /// 二次确认防误触状态（5 秒内再次点击确认）。
@@ -208,6 +289,10 @@ struct KvmPlugin {
     confirm_stop_share: bool,
     /// 控制远端时是否展开远程设备设置面板。
     remote_settings_open: bool,
+    /// 自动更新重启后的恢复检查标记与断线自动重连状态。
+    restore_checked: bool,
+    pending_locked_restore: bool,
+    reconnect: Option<ReconnectTarget>,
 }
 
 struct KvmSettingsHost(Option<Personal>);
@@ -280,15 +365,24 @@ pub fn plugin_with_bus(
         prober: probe::Prober::default(),
         probe_updated: None,
         token: String::new(),
+        backup_label: String::new(),
         custom_git_url: String::new(),
+        add_account_open: false,
         shared_repo: String::new(),
         relay_addr: prefs.relay,
         relay_token: prefs.relay_token,
         device_filter: DeviceFilter::All,
+        device_search: String::new(),
+        device_page: 0,
+        kvm_page_idx: 0,
+        compact_list: None,
         bus,
         confirm: None,
         confirm_stop_share: false,
         remote_settings_open: false,
+        restore_checked: false,
+        pending_locked_restore: false,
+        reconnect: None,
         data_dir: data_dir.clone(),
         identity: None,
         identity_error: None,
@@ -398,8 +492,8 @@ impl KvmPlugin {
             .unwrap_or_else(|_| "root".to_owned())
     }
 
-    /// 按完整 64 位指纹或 8 位以上短码前缀（忽略连字符与大小写）匹配设备目录中的目标。
-    fn resolve_device_by_code(&self, raw: &str) -> Option<(usize, String)> {
+    /// 按完整 64 位指纹或 8 位以上短码前缀（忽略连字符与大小写）匹配设备目录中的目标（全量 256 台范围，不受分页限制）。
+    fn resolve_device_by_code(&self, raw: &str) -> Option<DeviceRecord> {
         let hex: String = raw
             .chars()
             .filter(|c| !matches!(c, '-' | ' ' | '·'))
@@ -408,13 +502,13 @@ impl KvmPlugin {
             return None;
         }
         let lower = hex.to_ascii_lowercase();
-        let mut matched: Option<(usize, String)> = None;
-        for (i, d) in self.my_devices().into_iter().enumerate() {
+        let mut matched: Option<DeviceRecord> = None;
+        for d in self.all_devices() {
             if d.fingerprint.to_ascii_lowercase().starts_with(&lower) {
                 if matched.is_some() {
                     return None;
                 }
-                matched = Some((i, d.fingerprint));
+                matched = Some(d);
             }
         }
         matched
@@ -428,8 +522,8 @@ impl KvmPlugin {
         }
         if Fingerprint::parse(trimmed).is_ok() {
             self.bus.launch_desktop(Some(trimmed.to_owned()), None);
-        } else if let Some((_, full_fp)) = self.resolve_device_by_code(trimmed) {
-            self.bus.launch_desktop(Some(full_fp), None);
+        } else if let Some(dev) = self.resolve_device_by_code(trimmed) {
+            self.bus.launch_desktop(Some(dev.fingerprint), None);
         } else {
             self.bus.launch_desktop(None, Some(trimmed.to_owned()));
         }
@@ -446,8 +540,8 @@ impl KvmPlugin {
             trimmed.to_owned()
         } else if Fingerprint::parse(trimmed).is_ok() {
             format!("{}@rf://{trimmed}", Self::default_ssh_user())
-        } else if let Some((_, full_fp)) = self.resolve_device_by_code(trimmed) {
-            format!("{}@rf://{full_fp}", Self::default_ssh_user())
+        } else if let Some(dev) = self.resolve_device_by_code(trimmed) {
+            format!("{}@rf://{}", Self::default_ssh_user(), dev.fingerprint)
         } else {
             format!("{}@{trimmed}", Self::default_ssh_user())
         };
@@ -455,29 +549,25 @@ impl KvmPlugin {
         self.wake();
     }
 
-    fn launch_desktop_device(&mut self, index: usize) {
-        if let Some(device) = self.my_devices().into_iter().nth(index) {
-            self.bus.launch_desktop(Some(device.fingerprint), None);
-            self.wake();
-        }
+    fn launch_desktop_device_record(&mut self, device: DeviceRecord) {
+        self.bus.launch_desktop(Some(device.fingerprint), None);
+        self.wake();
     }
 
-    fn launch_ssh_device(&mut self, index: usize) {
-        if let Some(device) = self.my_devices().into_iter().nth(index) {
-            let user = Self::default_ssh_user();
-            let target = if device.services.contains_key("terminal")
-                || device.services.contains_key("ssh")
-                || device.addrs.is_empty()
-            {
-                format!("{user}@rf://{}", device.fingerprint)
-            } else if let Some(ip) = rf_personal::preferred_peer_addr(&device.addrs) {
-                format!("{user}@{ip}")
-            } else {
-                format!("{user}@rf://{}", device.fingerprint)
-            };
-            self.bus.launch_terminal(target);
-            self.wake();
-        }
+    fn launch_ssh_device_record(&mut self, device: DeviceRecord) {
+        let user = Self::default_ssh_user();
+        let target = if device.services.contains_key("terminal")
+            || device.services.contains_key("ssh")
+            || device.addrs.is_empty()
+        {
+            format!("{user}@rf://{}", device.fingerprint)
+        } else if let Some(ip) = rf_personal::preferred_peer_addr(&device.addrs) {
+            format!("{user}@{ip}")
+        } else {
+            format!("{user}@rf://{}", device.fingerprint)
+        };
+        self.bus.launch_terminal(target);
+        self.wake();
     }
 
     /// 连接对方。已知设备自动核对指纹；首次连接（或用户选择重新验证）时双方核对验证码。
@@ -487,9 +577,9 @@ impl KvmPlugin {
         }
         let trimmed = self.addr.trim().to_owned();
         if !reverify
-            && let Some((idx, _)) = self.resolve_device_by_code(&trimmed)
+            && let Some(dev) = self.resolve_device_by_code(&trimmed)
         {
-            self.connect_device(idx);
+            self.connect_device_record(dev);
             return;
         }
         let Some(identity) = self.identity() else {
@@ -530,25 +620,20 @@ impl KvmPlugin {
         let Some(id) = self.identity() else {
             return;
         };
-        self.agent.start(&id, self.waker.clone(), DEFAULT_PORT);
-        let fell_back_ephemeral = if self.agent.listening().is_none() {
-            self.agent.message = None;
-            self.agent.start(&id, self.waker.clone(), 0);
-            true
-        } else {
-            false
-        };
+        let publish_port = rf_session::restore::start_agent_resilient(
+            &mut self.agent,
+            &id,
+            self.waker.clone(),
+            DEFAULT_PORT,
+        );
         if let Some(addr) = self.agent.listening() {
             self.sync_relay(&id);
-            if let Some(p) = &self.personal {
-                // 默认端口已被同机主实例占用（非独立测试目录）时，不覆盖主实例在账号目录中的默认端口。
-                let publish_port =
-                    !fell_back_ephemeral || std::env::var_os("RUSTFLOWS_DATA_DIR").is_some();
-                if publish_port {
-                    let rx = p.register_issue_listener("kvm", id.clone(), self.waker.clone());
-                    self.agent.set_external_incoming(Some(rx));
-                    p.set_service("kvm", Some(addr.port()));
-                }
+            if let Some(p) = &self.personal
+                && publish_port
+            {
+                let rx = p.register_issue_listener("kvm", id.clone(), self.waker.clone());
+                self.agent.set_external_incoming(Some(rx));
+                p.set_service("kvm", Some(addr.port()));
             }
             if self.share_off {
                 self.share_off = false;
@@ -589,18 +674,115 @@ impl KvmPlugin {
         let _ = std::fs::write(path, b"");
     }
 
-    /// 同一账号中的其他设备（最多 [`CONNECT_DEVICE`] 台）。
-    fn my_devices(&self) -> Vec<DeviceRecord> {
+    /// 全量设备目录（最多 256 台，不截断）：按 正在 KVM 控制 → 在线 → 探测中 → 离线 → 本人设备优先 → 名称 排序。
+    pub(crate) fn all_devices(&self) -> Vec<DeviceRecord> {
         let mut devices = self
             .personal
             .as_ref()
             .map(|p| p.view().devices)
             .unwrap_or_default();
-        devices.truncate(CONNECT_DEVICE.len());
+        let connected_to = self
+            .core
+            .as_ref()
+            .and_then(|c| c.lock().ok().map(|c| c.link().peer_fingerprint()))
+            .map(rf_personal::fingerprint_hex);
+        devices.sort_by(|a, b| {
+            let rank = |d: &DeviceRecord| -> (u8, u8, u8) {
+                let active = u8::from(connected_to.as_deref() != Some(d.fingerprint.as_str()));
+                let online = match self.prober.online(&d.fingerprint) {
+                    Some(true) => 0,
+                    None => 1,
+                    Some(false) => 2,
+                };
+                let shared = u8::from(self.is_shared_device(&d.fingerprint));
+                (active, online, shared)
+            };
+            rank(a)
+                .cmp(&rank(b))
+                .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+                .then_with(|| a.fingerprint.cmp(&b.fingerprint))
+        });
         devices
     }
 
-    /// 更新在线探测的目标：本人其他设备的键鼠共享地址。
+    pub(crate) fn device_matches_search(d: &DeviceRecord, query: &str) -> bool {
+        let q = query.trim().to_ascii_lowercase();
+        if q.is_empty() {
+            return true;
+        }
+        if d.name.to_ascii_lowercase().contains(&q)
+            || d.os.to_ascii_lowercase().contains(&q)
+            || d.fingerprint.to_ascii_lowercase().contains(&q)
+            || d.owner
+                .as_deref()
+                .is_some_and(|o| o.to_ascii_lowercase().contains(&q))
+            || d.addrs
+                .iter()
+                .any(|a| a.to_ascii_lowercase().contains(&q))
+        {
+            return true;
+        }
+        let q_hex: String = q.chars().filter(|c| !matches!(c, '-' | ' ' | '·')).collect();
+        !q_hex.is_empty() && d.fingerprint.to_ascii_lowercase().starts_with(&q_hex)
+    }
+
+    /// 经标签筛选与搜索词过滤后的全量设备列表。
+    pub(crate) fn filtered_devices(&self) -> Vec<DeviceRecord> {
+        let connected_to = self
+            .core
+            .as_ref()
+            .and_then(|c| c.lock().ok().map(|c| c.link().peer_fingerprint()))
+            .map(rf_personal::fingerprint_hex);
+        self.all_devices()
+            .into_iter()
+            .filter(|d| {
+                let is_shared = self.is_shared_device(&d.fingerprint);
+                let is_online = connected_to.as_deref() == Some(d.fingerprint.as_str())
+                    || self.prober.online(&d.fingerprint) == Some(true);
+                match self.device_filter {
+                    DeviceFilter::All => true,
+                    DeviceFilter::Online => is_online,
+                    DeviceFilter::Own => !is_shared,
+                    DeviceFilter::Shared => is_shared,
+                }
+            })
+            .filter(|d| Self::device_matches_search(d, &self.device_search))
+            .collect()
+    }
+
+    pub(crate) fn paginate(
+        items: Vec<DeviceRecord>,
+        requested_page: usize,
+    ) -> (Vec<DeviceRecord>, usize, usize, usize) {
+        let total = items.len();
+        let total_pages = total.div_ceil(PAGE_SIZE).max(1);
+        let page = requested_page.min(total_pages - 1);
+        let start = page * PAGE_SIZE;
+        let slice = items.into_iter().skip(start).take(PAGE_SIZE).collect();
+        (slice, page, total_pages, total)
+    }
+
+    /// 当前「设备」页展示的分页切片：`(当前页设备, 当前页码0-based, 总页数, 筛选后总数)`。
+    pub(crate) fn paged_devices(&self) -> (Vec<DeviceRecord>, usize, usize, usize) {
+        Self::paginate(self.filtered_devices(), self.device_page)
+    }
+
+    /// 当前「键鼠共享」页展示的分页切片（仅含开放 kvm 服务的设备）。
+    pub(crate) fn kvm_paged_devices(&self) -> (Vec<DeviceRecord>, usize, usize, usize) {
+        let list: Vec<DeviceRecord> = self
+            .all_devices()
+            .into_iter()
+            .filter(|d| d.services.contains_key("kvm"))
+            .filter(|d| Self::device_matches_search(d, &self.device_search))
+            .collect();
+        Self::paginate(list, self.kvm_page_idx)
+    }
+
+    pub(crate) fn use_compact_list(&self, filtered_len: usize) -> bool {
+        self.compact_list.unwrap_or(filtered_len >= 9)
+    }
+
+    /// 更新在线探测的目标：覆盖全量设备（不截断），优先探测 KVM / 桌面 / 终端监听端口。
     fn update_probe(&mut self, now_ms: u64) {
         if self
             .probe_updated
@@ -610,10 +792,15 @@ impl KvmPlugin {
         }
         self.probe_updated = Some(now_ms);
         let targets = self
-            .my_devices()
+            .all_devices()
             .into_iter()
             .filter_map(|d| {
-                let port = *d.services.get("kvm")?;
+                let port = d
+                    .services
+                    .get("kvm")
+                    .or_else(|| d.services.get("desktop"))
+                    .or_else(|| d.services.get("terminal"))
+                    .copied()?;
                 let addrs: Vec<std::net::SocketAddr> = rf_personal::sort_peer_addrs(&d.addrs)
                     .into_iter()
                     .filter_map(|a| a.parse::<std::net::IpAddr>().ok())
@@ -627,20 +814,15 @@ impl KvmPlugin {
 
     /// 连接账号或共享仓库中的某台设备：
     /// 按公钥指纹核对身份；优先局域网/公网 IPv6 直连 → Git Issue STUN+UDP P2P 打洞 → 可选中继 → Git 密文通道兜底。
-    fn connect_device(&mut self, index: usize) {
+    fn connect_device_record(&mut self, device: DeviceRecord) {
         if self.core.is_some() || self.connecting.is_some() {
+            return;
+        }
+        if !device.services.contains_key("kvm") {
             return;
         }
         let prefs = Prefs::load(&prefs_path(&self.data_dir));
         let local_relay = prefs.relay_addr();
-        let Some(device) = self
-            .my_devices()
-            .into_iter()
-            .nth(index)
-            .filter(|d| d.services.contains_key("kvm"))
-        else {
-            return;
-        };
         let (Some(identity), Ok(fp)) = (self.identity(), Fingerprint::parse(&device.fingerprint))
         else {
             return;
@@ -717,8 +899,172 @@ impl KvmPlugin {
         }
     }
 
+    fn reconnect_delay(attempt: u32) -> Duration {
+        match attempt {
+            0 => Duration::from_secs(2),
+            1 => Duration::from_secs(3),
+            2 => Duration::from_secs(4),
+            _ => Duration::from_secs(5),
+        }
+    }
+
+    fn peer_label(&self, fp: Fingerprint, fallback_ip: String) -> String {
+        self.personal
+            .as_ref()
+            .and_then(|p| p.same_account(fp).or_else(|| p.shared_peer(fp)))
+            .map_or(fallback_ip, |d| d.name)
+    }
+
+    fn dial_reconnect_target(&mut self, fp: Option<Fingerprint>, addr: Option<String>) {
+        if self.core.is_some() || self.connecting.is_some() {
+            return;
+        }
+        if let Some(target_fp) = fp {
+            if let Some(dev) = self
+                .all_devices()
+                .into_iter()
+                .find(|d| Fingerprint::parse(&d.fingerprint).ok() == Some(target_fp))
+                && dev.services.contains_key("kvm")
+            {
+                self.connect_device_record(dev);
+                return;
+            }
+            if addr.as_deref().is_none_or(str::is_empty)
+                && let Some(identity) = self.identity()
+                && let Some(personal) = self.personal.clone()
+            {
+                let prefs = Prefs::load(&prefs_path(&self.data_dir));
+                let relay = prefs.relay_addr().map(|r| RelayTarget {
+                    addr: r,
+                    service: RelayService::Kvm,
+                    token: prefs.relay_secret(),
+                });
+                let git_connector: Option<GitConnector> = Some(Box::new(
+                    move |id: Arc<Identity>,
+                          target: Fingerprint,
+                          waker: Option<Waker>,
+                          relay_opt: Option<RelayTarget>| {
+                        let relay_cb = relay_opt.map(|r| {
+                            let id2 = id.clone();
+                            let w2 = waker.clone();
+                            move || {
+                                rf_link::connect_via_relay(
+                                    &r.addr,
+                                    target,
+                                    r.service,
+                                    r.token.as_deref(),
+                                    &id2,
+                                    w2,
+                                )
+                            }
+                        });
+                        personal.connect_via_git("kvm", target, &id, waker, relay_cb)
+                    },
+                ) as GitConnector);
+                if let Ok(c) = connect_smart(
+                    Vec::new(),
+                    relay,
+                    git_connector,
+                    identity,
+                    Some(target_fp),
+                    self.waker.clone(),
+                    String::new(),
+                ) {
+                    self.connecting = Some(c);
+                    self.ctl_message = None;
+                }
+                return;
+            }
+        }
+        if let Some(raw) = addr.filter(|a| !a.is_empty())
+            && let Some(identity) = self.identity()
+            && let Some(norm) = normalize_addr(&raw, DEFAULT_PORT)
+            && let Ok(c) = connect_in_background(
+                vec![norm.clone()],
+                identity,
+                fp,
+                self.waker.clone(),
+                norm,
+            )
+        {
+            self.connecting = Some(c);
+            self.ctl_message = None;
+        }
+    }
+
+    fn save_update_restore_state(&self) {
+        let mut lines = Vec::new();
+        if let Some(core) = &self.core
+            && let Ok(c) = core.lock()
+        {
+            let fp_hex = rf_personal::fingerprint_hex(c.link().peer_fingerprint());
+            let remote = c.link().remote_addr();
+            let addr = if c.link().path_kind() == PathKind::Direct
+                && !remote.ip().is_unspecified()
+                && remote.port() != 0
+            {
+                format_host_port(&remote.ip().to_string(), remote.port()).unwrap_or_default()
+            } else {
+                String::new()
+            };
+            lines.push(format!("locked={}", u8::from(c.is_locked())));
+            lines.push(format!("peer={fp_hex}|{addr}"));
+        } else if let Some(r) = &self.reconnect {
+            let fp_hex = r
+                .fp
+                .map(rf_personal::fingerprint_hex)
+                .unwrap_or_default();
+            let addr = r.addr.clone().unwrap_or_default();
+            if !fp_hex.is_empty() || !addr.is_empty() {
+                lines.push(format!("locked={}", u8::from(r.locked)));
+                lines.push(format!("peer={fp_hex}|{addr}"));
+            }
+        }
+        if lines.iter().any(|l| l.starts_with("peer=")) {
+            rf_session::restore::save_lines(&self.data_dir, "kvm", &lines);
+        }
+    }
+
+    fn load_update_restore_state(&mut self) {
+        let Some(lines) = rf_session::restore::take_lines(&self.data_dir, "kvm") else {
+            return;
+        };
+        let mut locked = false;
+        let mut peer: Option<(Option<Fingerprint>, Option<String>)> = None;
+        for line in lines {
+            if line == "locked=1" {
+                locked = true;
+            } else if let Some(rest) = line.strip_prefix("peer=") {
+                let (fp_s, addr_s) = rest.split_once('|').unwrap_or((rest, ""));
+                let fp = (!fp_s.is_empty())
+                    .then(|| Fingerprint::parse(fp_s).ok())
+                    .flatten();
+                let addr = (!addr_s.is_empty()).then(|| addr_s.to_owned());
+                if fp.is_some() || addr.is_some() {
+                    peer = Some((fp, addr));
+                }
+            }
+        }
+        if let Some((fp, addr)) = peer {
+            let label = fp
+                .map(|f| self.peer_label(f, addr.clone().unwrap_or_else(|| "远程设备".to_owned())))
+                .or_else(|| addr.clone())
+                .unwrap_or_else(|| "远程设备".to_owned());
+            self.reconnect = Some(ReconnectTarget {
+                fp,
+                addr,
+                label,
+                locked,
+                attempt: 0,
+                next_at: Instant::now() + Duration::from_millis(400),
+            });
+        }
+    }
+
     /// 先停止全局捕获（不能持有控制端锁），再断开。
     fn disconnect(&mut self) {
+        self.reconnect = None;
+        self.pending_locked_restore = false;
         self.remote_settings_open = false;
         self.capture = None;
         if let Some(core) = self.core.take()
@@ -735,8 +1081,14 @@ impl KvmPlugin {
                 Ok(Ok(link)) => {
                     self.session_addr = Some(pending.addr.clone()).filter(|a| !a.is_empty());
                     self.connecting = None;
+                    let reconnected = self.reconnect.take();
+                    if let Some(r) = &reconnected {
+                        self.pending_locked_restore = r.locked;
+                    }
+                    let peer_fp = link.peer_fingerprint();
+                    let peer_label = self.peer_label(peer_fp, link.remote_addr().ip().to_string());
                     let local = local_screens(&platform());
-                    let saved = load_layout(&layout_path(&self.data_dir, link.peer_fingerprint()));
+                    let saved = load_layout(&layout_path(&self.data_dir, peer_fp));
                     match (local.is_empty(), self.identity.clone()) {
                         (false, Some(id)) => {
                             match ControllerCore::new(
@@ -751,7 +1103,13 @@ impl KvmPlugin {
                                     core.swap_keys = prefs.swap_shortcut_keys;
                                     core.set_dwell_ms(u64::from(prefs.kvm_edge_dwell_ms));
                                     core.set_pointer_scale_pct(prefs.kvm_pointer_scale);
+                                    if std::mem::take(&mut self.pending_locked_restore) {
+                                        core.set_locked(true, &platform());
+                                    }
                                     self.core = Some(Arc::new(Mutex::new(core)));
+                                    if reconnected.is_some() {
+                                        self.bus.toast(format!("已自动恢复键鼠共享「{peer_label}」"));
+                                    }
                                 }
                                 None => self.ctl_message = Some("无法建立屏幕拓扑".to_owned()),
                             }
@@ -761,17 +1119,29 @@ impl KvmPlugin {
                 }
                 Ok(Err(LinkError::FingerprintMismatch)) if pending.addr.is_empty() => {
                     self.connecting = None;
+                    self.reconnect = None;
                     self.ctl_message =
                         Some("该地址上现在是另一台设备，请等它的网络信息更新后再试".to_owned());
                 }
                 Ok(Err(LinkError::FingerprintMismatch)) => {
                     self.mismatch = Some(pending.addr.clone());
                     self.connecting = None;
+                    self.reconnect = None;
                     self.ctl_message = None;
                 }
                 Ok(Err(e)) => {
                     self.connecting = None;
-                    self.ctl_message = Some(e.to_string());
+                    if let Some(r) = &mut self.reconnect {
+                        if r.attempt < RECONNECT_MAX_ATTEMPTS {
+                            r.next_at = Instant::now() + Self::reconnect_delay(r.attempt);
+                            self.ctl_message = None;
+                        } else {
+                            self.reconnect = None;
+                            self.ctl_message = Some(format!("自动重连键鼠共享失败：{e}"));
+                        }
+                    } else {
+                        self.ctl_message = Some(e.to_string());
+                    }
                 }
                 Err(mpsc::TryRecvError::Empty) => {}
                 Err(mpsc::TryRecvError::Disconnected) => self.connecting = None,
@@ -780,7 +1150,7 @@ impl KvmPlugin {
         let Some(core) = self.core.clone() else {
             return;
         };
-        let (active, closed, peer) = {
+        let (active, locked, closed, peer, remote_addr, path_kind) = {
             let Ok(mut c) = core.lock() else {
                 return;
             };
@@ -796,7 +1166,14 @@ impl KvmPlugin {
             if let Some((_, msg)) = c.remote_settings_feedback.take() {
                 self.bus.toast(msg);
             }
-            (c.active, c.closed.clone(), c.link().peer_fingerprint())
+            (
+                c.active,
+                c.is_locked(),
+                c.closed.clone(),
+                c.link().peer_fingerprint(),
+                c.link().remote_addr(),
+                c.link().path_kind(),
+            )
         };
         // 对方同意后记住这个地址上的设备，以后连接自动核对。
         if active
@@ -809,7 +1186,33 @@ impl KvmPlugin {
             self.capture = None;
             self.core = None;
             self.ctl_message = None;
-            self.bus.toast(reason);
+            if active
+                && rf_session::restore::should_auto_reconnect(&reason)
+                && self.reconnect.is_none()
+            {
+                let direct_addr = if path_kind == PathKind::Direct
+                    && !remote_addr.ip().is_unspecified()
+                    && remote_addr.port() != 0
+                {
+                    format_host_port(&remote_addr.ip().to_string(), remote_addr.port())
+                } else {
+                    None
+                };
+                let label = self.peer_label(peer, remote_addr.ip().to_string());
+                self.reconnect = Some(ReconnectTarget {
+                    fp: Some(peer),
+                    addr: direct_addr,
+                    label: label.clone(),
+                    locked,
+                    attempt: 0,
+                    next_at: Instant::now() + Self::reconnect_delay(0),
+                });
+                self.bus.toast(format!(
+                    "键鼠共享「{label}」中断（可能正在更新重启），2 秒后自动重连…"
+                ));
+            } else {
+                self.bus.toast(reason);
+            }
             return;
         }
         if active && self.capture.is_none() {
@@ -909,7 +1312,7 @@ impl Plugin for KvmPlugin {
         }
     }
 
-    fn act(&mut self, _page: PageId, action: ActionId) {
+    fn act(&mut self, page: PageId, action: ActionId) {
         let p = platform();
         match action {
             START_SHARE => self.start_sharing(),
@@ -930,12 +1333,16 @@ impl Plugin for KvmPlugin {
                 }
             }
             CONNECT => {
+                self.reconnect = None;
                 self.connect(false);
                 if self.connecting.is_some() || self.core.is_some() {
                     self.bus.select_page(KVM_PAGE);
                 }
             }
-            REVERIFY => self.connect(true),
+            REVERIFY => {
+                self.reconnect = None;
+                self.connect(true);
+            }
             OPEN_KVM_PAGE => self.bus.select_page(KVM_PAGE),
             CYCLE_SCALE => self.cycle_pointer_scale(),
             crate::page::CYCLE_DWELL => self.cycle_edge_dwell(),
@@ -1140,19 +1547,82 @@ impl Plugin for KvmPlugin {
                     self.bus.toast("请前往「设置 → 账号与协作」登录 Git 账号");
                 }
             }
-            FILTER_ALL => self.device_filter = DeviceFilter::All,
-            FILTER_OWN => self.device_filter = DeviceFilter::Own,
-            FILTER_SHARED => self.device_filter = DeviceFilter::Shared,
+            FILTER_ALL => {
+                self.device_filter = DeviceFilter::All;
+                self.device_page = 0;
+            }
+            FILTER_ONLINE => {
+                self.device_filter = DeviceFilter::Online;
+                self.device_page = 0;
+            }
+            FILTER_OWN => {
+                self.device_filter = DeviceFilter::Own;
+                self.device_page = 0;
+            }
+            FILTER_SHARED => {
+                self.device_filter = DeviceFilter::Shared;
+                self.device_page = 0;
+            }
+            CLEAR_SEARCH => {
+                self.device_search.clear();
+                self.device_page = 0;
+                self.kvm_page_idx = 0;
+            }
+            TOGGLE_VIEW_MODE => {
+                let len = self.filtered_devices().len();
+                let next = !self.use_compact_list(len);
+                self.compact_list = Some(next);
+            }
+            PAGE_PREV => {
+                self.device_page = self.device_page.saturating_sub(1);
+            }
+            PAGE_NEXT => {
+                let (_, cur, total_pages, _) = self.paged_devices();
+                if cur + 1 < total_pages {
+                    self.device_page = cur + 1;
+                }
+            }
+            KVM_PAGE_PREV => {
+                self.kvm_page_idx = self.kvm_page_idx.saturating_sub(1);
+            }
+            KVM_PAGE_NEXT => {
+                let (_, cur, total_pages, _) = self.kvm_paged_devices();
+                if cur + 1 < total_pages {
+                    self.kvm_page_idx = cur + 1;
+                }
+            }
+            RETRY_RECONNECT_NOW => {
+                if let Some(r) = &mut self.reconnect {
+                    r.next_at = Instant::now();
+                }
+            }
+            CANCEL_RECONNECT => {
+                self.reconnect = None;
+                self.connecting = None;
+                self.bus.toast("已取消自动重连");
+            }
             other => {
                 if let Some(i) = CONNECT_DEVICE.iter().position(|a| *a == other) {
-                    self.connect_device(i);
-                    if self.connecting.is_some() || self.core.is_some() {
-                        self.bus.select_page(KVM_PAGE);
+                    let dev = if page == KVM_PAGE {
+                        self.kvm_paged_devices().0.into_iter().nth(i)
+                    } else {
+                        self.paged_devices().0.into_iter().nth(i)
+                    };
+                    if let Some(dev) = dev {
+                        self.reconnect = None;
+                        self.connect_device_record(dev);
+                        if self.connecting.is_some() || self.core.is_some() {
+                            self.bus.select_page(KVM_PAGE);
+                        }
                     }
                 } else if let Some(i) = LAUNCH_DESKTOP_DEVICE.iter().position(|a| *a == other) {
-                    self.launch_desktop_device(i);
-                } else if let Some(i) = LAUNCH_SSH_DEVICE.iter().position(|a| *a == other) {
-                    self.launch_ssh_device(i);
+                    if let Some(dev) = self.paged_devices().0.into_iter().nth(i) {
+                        self.launch_desktop_device_record(dev);
+                    }
+                } else if let Some(i) = LAUNCH_SSH_DEVICE.iter().position(|a| *a == other)
+                    && let Some(dev) = self.paged_devices().0.into_iter().nth(i)
+                {
+                    self.launch_ssh_device_record(dev);
                 }
             }
         }
@@ -1163,6 +1633,10 @@ impl Plugin for KvmPlugin {
         if field == ADDR {
             self.addr = value;
             self.mismatch = None;
+        } else if field == DEVICE_SEARCH {
+            self.device_search = value;
+            self.device_page = 0;
+            self.kvm_page_idx = 0;
         } else if field == RS_RELAY_FIELD
             && let Some(core) = &self.core
             && let Ok(mut c) = core.lock()
@@ -1175,11 +1649,29 @@ impl Plugin for KvmPlugin {
         if std::mem::take(&mut self.auto_share) {
             self.start_sharing();
         }
+        if !self.restore_checked && self.waker.is_some() {
+            self.restore_checked = true;
+            self.load_update_restore_state();
+        }
         if let Some(id) = self.identity.clone() {
             self.sync_relay(&id);
         }
         if let Some(p) = &self.personal {
             p.sync_if_stale(ACCOUNT_SYNC);
+        }
+        if self.core.is_none()
+            && self.connecting.is_none()
+            && let Some((fp, addr)) = self.reconnect.as_mut().and_then(|r| {
+                if Instant::now() >= r.next_at {
+                    r.attempt = r.attempt.saturating_add(1);
+                    r.next_at = Instant::now() + Duration::from_secs(60);
+                    Some((r.fp, r.addr.clone()))
+                } else {
+                    None
+                }
+            })
+        {
+            self.dial_reconnect_target(fp, addr);
         }
         self.agent.tick(&platform());
         if let Some(rx) = self.agent.conn.as_mut().and_then(|c| c.files.as_mut()) {
@@ -1259,11 +1751,35 @@ impl Plugin for KvmPlugin {
     fn settings_act(&mut self, action: ActionId) {
         use crate::page::{
             ADD_SHARED_REPO, CYCLE_DWELL, FORGET_CUSTOM, FORGET_GITEE, FORGET_GITHUB,
-            FORGET_GITLAB, REMOVE_SHARED_REPO, SAVE_RELAY, TOGGLE_ACCOUNT, TOGGLE_AUTO,
-            TOGGLE_SHARE, TOGGLE_SWAP, USE_CUSTOM_GITEA, USE_CUSTOM_GITLAB, USE_GITEE, USE_GITHUB,
-            USE_GITLAB,
+            FORGET_GITLAB, REMOVE_ACCOUNT, REMOVE_SHARED_REPO, SAVE_RELAY, TOGGLE_ACCOUNT,
+            TOGGLE_ADD_ACCOUNT, TOGGLE_AUTO, TOGGLE_SHARE, TOGGLE_SWAP, USE_CODEBERG,
+            USE_CUSTOM_GITEA, USE_CUSTOM_GITLAB, USE_GITEE, USE_GITHUB, USE_GITLAB,
         };
         use rf_personal::AccountProvider;
+        if let Some(idx) = REMOVE_ACCOUNT.iter().position(|a| *a == action) {
+            let acc = self
+                .personal
+                .as_ref()
+                .and_then(|p| p.view().accounts.get(idx).cloned());
+            if let Some(acc) = acc {
+                let who = if !acc.login.is_empty() {
+                    format!("{} ({})", acc.login, acc.provider.label())
+                } else {
+                    acc.label
+                        .clone()
+                        .unwrap_or_else(|| acc.provider.label().to_owned())
+                };
+                if self.arm_or_confirm(
+                    action,
+                    &format!("防误触：再次点击「确认移除?」解除绑定 {who}"),
+                ) && let Some(p) = &self.personal
+                {
+                    p.remove_account(&acc.key);
+                    self.bus.toast(format!("已移除 Git 通道 {who}"));
+                }
+            }
+            return;
+        }
         if let Some(idx) = REMOVE_SHARED_REPO.iter().position(|a| *a == action) {
             let sr = self
                 .personal
@@ -1286,6 +1802,15 @@ impl Plugin for KvmPlugin {
             return;
         }
         match action {
+            TOGGLE_ADD_ACCOUNT => {
+                self.add_account_open = !self.add_account_open;
+            }
+            SYNC_DEVICES => {
+                if let Some(p) = &self.personal {
+                    p.sync();
+                    self.bus.toast("正在并行同步全部 Git 备份通道…");
+                }
+            }
             ADD_SHARED_REPO => {
                 if let Some(p) = &self.personal {
                     match p.add_shared_repo(&self.shared_repo) {
@@ -1348,30 +1873,65 @@ impl Plugin for KvmPlugin {
                     p.set_enabled(!p.view().enabled);
                 }
             }
-            USE_GITHUB | USE_GITEE | USE_GITLAB => {
+            USE_GITHUB | USE_GITEE | USE_GITLAB | USE_CODEBERG => {
+                let token = self.token.trim().to_owned();
+                if token.is_empty() {
+                    self.bus.toast("请先粘贴个人访问令牌 (PAT)");
+                    return;
+                }
                 let provider = if action == USE_GITHUB {
                     AccountProvider::GitHub
                 } else if action == USE_GITEE {
                     AccountProvider::Gitee
-                } else {
+                } else if action == USE_GITLAB {
                     AccountProvider::GitLab
+                } else {
+                    AccountProvider::Gitea
                 };
+                let label = std::mem::take(&mut self.backup_label);
+                self.token.clear();
+                self.add_account_open = false;
                 if let Some(p) = &self.personal {
-                    p.use_token(provider, &std::mem::take(&mut self.token));
+                    p.add_backup_account(
+                        provider,
+                        None,
+                        &token,
+                        (!label.is_empty()).then_some(label.as_str()),
+                    );
+                    self.bus.toast(format!(
+                        "正在添加 {} 备份通道并并行同步…",
+                        if action == USE_CODEBERG {
+                            "Codeberg"
+                        } else {
+                            provider.label()
+                        }
+                    ));
                 }
             }
             USE_CUSTOM_GITEA | USE_CUSTOM_GITLAB => {
+                let url = self.custom_git_url.trim().to_owned();
+                let token = self.token.trim().to_owned();
+                if url.is_empty() || token.is_empty() {
+                    self.bus.toast("请填写自建 Git 实例地址与个人访问令牌");
+                    return;
+                }
                 let provider = if action == USE_CUSTOM_GITEA {
                     AccountProvider::Gitea
                 } else {
                     AccountProvider::GitLab
                 };
+                let label = std::mem::take(&mut self.backup_label);
+                self.token.clear();
+                self.custom_git_url.clear();
+                self.add_account_open = false;
                 if let Some(p) = &self.personal {
-                    p.use_custom_token(
+                    p.add_backup_account(
                         provider,
-                        &self.custom_git_url,
-                        &std::mem::take(&mut self.token),
+                        Some(&url),
+                        &token,
+                        (!label.is_empty()).then_some(label.as_str()),
                     );
+                    self.bus.toast(format!("正在接入自建实例 {url} 并行同步…"));
                 }
             }
             FORGET_GITHUB | FORGET_GITEE | FORGET_GITLAB => {
@@ -1407,6 +1967,7 @@ impl Plugin for KvmPlugin {
         let trimmed: String = value.trim().chars().take(MAX_FIELD).collect();
         match field {
             f if f == crate::page::TOKEN => self.token = trimmed,
+            f if f == crate::page::BACKUP_LABEL => self.backup_label = trimmed,
             f if f == crate::page::CUSTOM_GIT_URL => self.custom_git_url = trimmed,
             f if f == crate::page::SHARED_REPO => self.shared_repo = trimmed,
             f if f == crate::page::RELAY_ADDR => self.relay_addr = trimmed,
@@ -1441,6 +2002,9 @@ impl Plugin for KvmPlugin {
     }
 
     fn stop(&mut self) {
+        if self.bus.is_update_restarting() {
+            self.save_update_restore_state();
+        }
         self.disconnect();
         self.agent.stop();
     }
@@ -1893,5 +2457,106 @@ mod tests {
             }
         }
         agent.stop();
+    }
+
+    #[test]
+    fn device_hub_paginates_searches_and_auto_compacts_fifty_devices() {
+        let base = std::env::temp_dir().join(format!("rf-kvm-scale50-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let hub = rf_personal::memory::MemoryHub::default();
+        {
+            let mut files = hub.files.lock().unwrap();
+            for i in 0..50u32 {
+                let fp_hex = format!("{i:064x}");
+                let os = if i % 2 == 0 { "Linux" } else { "Windows" };
+                let json = format!(
+                    r#"{{"fingerprint":"{fp_hex}","owner":"alice","name":"Cluster-Node-{i:02}","os":"{os}","addrs":["10.88.0.{ip}"],"services":{{"kvm":47801,"desktop":47802}},"updated":{ts}}}"#,
+                    ip = i + 1,
+                    ts = 1_700_000_000 + u64::from(i),
+                );
+                files.insert(
+                    format!(
+                        "alice/{}/{}/{fp_hex}.json",
+                        rf_personal::REPO,
+                        rf_personal::DEVICES_DIR
+                    ),
+                    (json.into_bytes(), format!("sha-{i}")),
+                );
+            }
+        }
+        let p = personal(&base, &hub, true);
+        synced(&p);
+
+        let mut plug = KvmPlugin {
+            personal: Some(p),
+            share_off: true,
+            auto_share: false,
+            prober: probe::Prober::default(),
+            probe_updated: None,
+            token: String::new(),
+            backup_label: String::new(),
+            custom_git_url: String::new(),
+            add_account_open: false,
+            shared_repo: String::new(),
+            relay_addr: String::new(),
+            relay_token: String::new(),
+            device_filter: DeviceFilter::All,
+            device_search: String::new(),
+            device_page: 0,
+            kvm_page_idx: 0,
+            compact_list: None,
+            bus: AppBus::new(),
+            confirm: None,
+            confirm_stop_share: false,
+            remote_settings_open: false,
+            restore_checked: false,
+            pending_locked_restore: false,
+            reconnect: None,
+            data_dir: base.clone(),
+            identity: None,
+            identity_error: None,
+            waker: None,
+            agent: Agent::new(AGENT),
+            addr: String::new(),
+            displays_polled: 0,
+            connecting: None,
+            known: KnownPeers::load(base.join("known.txt")),
+            allowed: AllowedControllers::load(base.join("allowed.txt")),
+            session_addr: None,
+            mismatch: None,
+            core: None,
+            capture: None,
+            received: Vec::new(),
+            ctl_message: None,
+        };
+
+        assert_eq!(plug.all_devices().len(), 50);
+        assert!(plug.use_compact_list(50), "50 台设备应自动启用紧凑列表");
+
+        let (p0, idx0, pages, total) = plug.paged_devices();
+        assert_eq!((p0.len(), idx0, pages, total), (24, 0, 3, 50));
+
+        plug.act(PAGE, PAGE_NEXT);
+        let (p1, idx1, _, _) = plug.paged_devices();
+        assert_eq!((p1.len(), idx1), (24, 1));
+
+        plug.act(PAGE, PAGE_NEXT);
+        let (p2, idx2, _, _) = plug.paged_devices();
+        assert_eq!((p2.len(), idx2), (2, 2));
+
+        // 跨分页搜索第 49 台设备，自动回到第 1 页并精确定位。
+        plug.field_changed(PAGE, DEVICE_SEARCH, "Node-48".to_owned());
+        let (found, idx_f, pages_f, total_f) = plug.paged_devices();
+        assert_eq!((found.len(), idx_f, pages_f, total_f), (1, 0, 1, 1));
+        assert_eq!(found[0].name, "Cluster-Node-48");
+
+        // 短码快速解析同样穿透全量 50 台。
+        let code49 = format!("{:064x}", 49u32);
+        let resolved = plug
+            .resolve_device_by_code(&code49)
+            .expect("应跨分页按指纹匹配到第 50 台设备");
+        assert_eq!(resolved.name, "Cluster-Node-49");
+
+        let _ = std::fs::remove_dir_all(base);
     }
 }

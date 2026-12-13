@@ -11,7 +11,7 @@
 //!
 //! 本 crate 不保存从 git 取得的令牌；手动粘贴的令牌保存在 `data_dir/personal/`（Unix 上 0600）。
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
@@ -34,8 +34,8 @@ pub const DEVICES_DIR: &str = "devices";
 const REPO_DESCRIPTION: &str = "RustFlows 设备目录（由 RustFlows 自动维护）";
 /// 定期同步间隔。
 const PERIOD: Duration = Duration::from_secs(5 * 60);
-/// 一个账号最多读取的设备数。
-const MAX_DEVICES: usize = 128;
+/// 单个账号 / 仓库最多读取的设备数（支持几十到数百台设备同时在线）。
+const MAX_DEVICES: usize = 256;
 
 /// 有新状态时调用（例如让界面重绘）。
 pub type Waker = Arc<dyn Fn() + Send + Sync>;
@@ -72,6 +72,40 @@ impl DeviceRecord {
             updated: other.updated,
             ..self.clone()
         } == *other
+    }
+}
+
+/// 合并来自多个 Git 账号 / 平台副本的同一设备记录：
+/// 保留 `updated` 更新的元数据，同时合并去重后的全部候选地址（上限 8 个）。
+fn merge_device_record(existing: &mut DeviceRecord, incoming: &DeviceRecord) {
+    if incoming.updated > existing.updated {
+        let mut merged_addrs = incoming.addrs.clone();
+        for addr in &existing.addrs {
+            if !merged_addrs.contains(addr) && merged_addrs.len() < 8 {
+                merged_addrs.push(addr.clone());
+            }
+        }
+        let mut next = incoming.clone();
+        next.addrs = merged_addrs;
+        if next.services.is_empty() && !existing.services.is_empty() {
+            next.services = existing.services.clone();
+        }
+        if next.relay.is_none() && existing.relay.is_some() {
+            next.relay = existing.relay.clone();
+        }
+        *existing = next;
+    } else {
+        for addr in &incoming.addrs {
+            if !existing.addrs.contains(addr) && existing.addrs.len() < 8 {
+                existing.addrs.push(addr.clone());
+            }
+        }
+        if existing.services.is_empty() && !incoming.services.is_empty() {
+            existing.services = incoming.services.clone();
+        }
+        if existing.relay.is_none() && incoming.relay.is_some() {
+            existing.relay = incoming.relay.clone();
+        }
     }
 }
 
@@ -346,6 +380,21 @@ struct CustomGit {
     base_url: String,
 }
 
+/// 额外的 Git 备份账号槽位：支持同一平台绑定多个备份账号，或多个平台/自建实例并行热备。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountSlot {
+    /// 槽位唯一标识（如 `"slot-1"`），对应本地令牌文件 `token-slot-1` 与缓存键。
+    pub id: String,
+    /// 平台类型键（`"github"` / `"gitee"` / `"gitlab"` / `"gitea"`）。
+    pub provider: String,
+    /// 可选的自建实例地址（为空表示该平台默认公共站点，如 github.com / codeberg.org）。
+    #[serde(default)]
+    pub base_url: Option<String>,
+    /// 可选备注（如 `"备用GitHub"`、`"公司内网Gitea"`）。
+    #[serde(default)]
+    pub label: Option<String>,
+}
+
 /// 跨账号共享仓库（通过 Git 协作者权限管理不同账号间的互联）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SharedRepo {
@@ -373,7 +422,13 @@ impl SharedRepo {
             let p = prefix.trim().to_ascii_lowercase();
             let key = match p.as_str() {
                 "github" | "gitee" | "gitlab" | "custom" => p,
-                "gitea" | "forgejo" => CUSTOM_KEY.to_owned(),
+                "gitea" | "forgejo" | "codeberg" => "gitea".to_owned(),
+                s if s.starts_with("slot-")
+                    && s.len() > 5
+                    && s[5..].bytes().all(|b| b.is_ascii_digit()) =>
+                {
+                    p
+                }
                 _ => return None,
             };
             (key, after.trim())
@@ -415,9 +470,15 @@ struct Settings {
     /// 用户选择不使用的平台（即使本机 git 已登录）。
     #[serde(default)]
     ignored: Vec<String>,
-    /// 可选的自建 Git 实例配置。
+    /// 可选的自建 Git 实例配置（兼容旧版本配置）。
     #[serde(default)]
     custom: Option<CustomGit>,
+    /// 额外绑定的多账号 / 多平台备份槽位。
+    #[serde(default)]
+    slots: Vec<AccountSlot>,
+    /// 下一个备份槽位自增编号。
+    #[serde(default)]
+    next_slot_id: u32,
     /// 跨账号共享仓库列表（通过 Git 协作者权限互联）。
     #[serde(default)]
     shared_repos: Vec<SharedRepo>,
@@ -430,6 +491,8 @@ impl Default for Settings {
             auto_accept: true,
             ignored: Vec::new(),
             custom: None,
+            slots: Vec::new(),
+            next_slot_id: 0,
             shared_repos: Vec::new(),
         }
     }
@@ -440,7 +503,7 @@ fn yes() -> bool {
 }
 
 /// 一个账号（或共享仓库）的缓存。
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct CachedAccount {
     login: String,
     /// 仓库名（默认 `rustflows-account`）。
@@ -455,6 +518,31 @@ struct CachedAccount {
     devices: BTreeMap<String, (String, DeviceRecord)>,
     /// 上次写入的本机记录与其 sha。
     own: Option<(String, DeviceRecord)>,
+    /// 最近一次同步是否健康。
+    #[serde(default = "yes")]
+    healthy: bool,
+    /// 最近一次成功同步时间（Unix 秒）。
+    #[serde(default)]
+    last_ok_unix: u64,
+    /// 最近一次同步失败的错误原因。
+    #[serde(default)]
+    last_error: Option<String>,
+}
+
+impl Default for CachedAccount {
+    fn default() -> Self {
+        Self {
+            login: String::new(),
+            repo: default_repo_name(),
+            source: String::new(),
+            shared: false,
+            devices: BTreeMap::new(),
+            own: None,
+            healthy: true,
+            last_ok_unix: 0,
+            last_error: None,
+        }
+    }
 }
 
 fn default_repo_name() -> String {
@@ -469,14 +557,28 @@ struct Cache {
 /// 账号信息。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccountInfo {
+    /// 唯一账号键（`"github"` / `"gitee"` / `"gitlab"` / `"custom"` / `"slot-1"` 等）。
+    pub key: String,
     /// 平台。
     pub provider: Provider,
     /// 自建实例地址（公共平台为 None）。
     pub host: Option<String>,
     /// 登录名。
     pub login: String,
+    /// 可选备注（用于区分同一平台上的主/备账号或不同自建实例）。
+    pub label: Option<String>,
+    /// 仓库名（默认 `rustflows-account`）。
+    pub repo: String,
     /// 使用的是本机已有的 git 登录。
     pub from_git: bool,
+    /// 最近一次同步是否健康。
+    pub healthy: bool,
+    /// 该通道同步到的设备总数（含本机）。
+    pub device_count: usize,
+    /// 最近一次成功同步时间（Unix 秒）。
+    pub last_ok_unix: u64,
+    /// 若当前通道异常，记录最近一次错误。
+    pub last_error: Option<String>,
 }
 
 /// 界面展示用的状态。
@@ -486,12 +588,16 @@ pub struct PersonalView {
     pub enabled: bool,
     /// 是否允许本账号的设备直接控制本机。
     pub auto_accept: bool,
-    /// 已识别的账号。
+    /// 已识别的账号（含多账号与多平台热备通道）。
     pub accounts: Vec<AccountInfo>,
+    /// 当前健康在线的本人账号/平台通道数。
+    pub healthy_accounts: usize,
     /// 已配置的跨账号共享仓库。
     pub shared_repos: Vec<SharedRepo>,
-    /// 本账号及共享仓库中的其他设备（按名称排序，去重）。
+    /// 本账号及共享仓库中的其他设备（按名称排序，按最新时间戳合并去重）。
     pub devices: Vec<DeviceRecord>,
+    /// 每台设备（按 fingerprint 索引）在多少个独立 Git 通道上有热备副本。
+    pub device_replicas: BTreeMap<String, usize>,
     /// 后台正在进行的操作。
     pub busy: bool,
     /// 最近一次错误。
@@ -578,6 +684,13 @@ enum Cmd {
     Sync,
     UseToken(Provider, String),
     UseCustomToken(Provider, String, String),
+    AddBackupAccount {
+        provider: Provider,
+        base_url: Option<String>,
+        token: String,
+        label: Option<String>,
+    },
+    RemoveAccount(String),
     Forget(Provider),
     ForgetCustom,
 }
@@ -743,33 +856,77 @@ impl Personal {
     pub fn view(&self) -> PersonalView {
         let s = self.lock();
         let mut accounts = Vec::new();
-        let mut devices: BTreeMap<String, DeviceRecord> = BTreeMap::new();
-        for (key, acc) in &s.cache.accounts {
-            if !acc.shared {
-                let (provider, host) = if key == CUSTOM_KEY {
-                    let Some(c) = &s.settings.custom else {
-                        continue;
-                    };
-                    let Some(p) = Provider::from_key(&c.provider) else {
-                        continue;
-                    };
-                    (p, Some(c.base_url.clone()))
-                } else {
-                    let Some(p) = Provider::from_key(key) else {
-                        continue;
-                    };
-                    (p, None)
-                };
-                accounts.push(AccountInfo {
-                    provider,
-                    host,
-                    login: acc.login.clone(),
-                    from_git: acc.source == "git",
-                });
+        let push_account = |accounts: &mut Vec<AccountInfo>,
+                            key: &str,
+                            provider: Provider,
+                            host: Option<String>,
+                            label: Option<String>,
+                            acc: &CachedAccount| {
+            accounts.push(AccountInfo {
+                key: key.to_owned(),
+                provider,
+                host,
+                login: acc.login.clone(),
+                label,
+                repo: acc.repo.clone(),
+                from_git: acc.source == "git",
+                healthy: acc.healthy,
+                device_count: acc.devices.len(),
+                last_ok_unix: acc.last_ok_unix,
+                last_error: acc.last_error.clone(),
+            });
+        };
+
+        for p in Provider::ALL {
+            if let Some(acc) = s.cache.accounts.get(p.key())
+                && !acc.shared
+            {
+                push_account(&mut accounts, p.key(), p, None, None, acc);
             }
+        }
+        if let Some(c) = &s.settings.custom
+            && let Some(p) = Provider::from_key(&c.provider)
+            && let Some(acc) = s.cache.accounts.get(CUSTOM_KEY)
+            && !acc.shared
+        {
+            push_account(
+                &mut accounts,
+                CUSTOM_KEY,
+                p,
+                Some(c.base_url.clone()),
+                None,
+                acc,
+            );
+        }
+        for slot in &s.settings.slots {
+            if let Some(p) = Provider::from_key(&slot.provider)
+                && let Some(acc) = s.cache.accounts.get(&slot.id)
+                && !acc.shared
+            {
+                push_account(
+                    &mut accounts,
+                    &slot.id,
+                    p,
+                    slot.base_url.clone(),
+                    slot.label.clone(),
+                    acc,
+                );
+            }
+        }
+
+        let healthy_accounts = accounts.iter().filter(|a| a.healthy).count();
+        let mut devices: BTreeMap<String, DeviceRecord> = BTreeMap::new();
+        let mut device_replicas: BTreeMap<String, usize> = BTreeMap::new();
+        for acc in s.cache.accounts.values() {
             for (fp, (_, rec)) in &acc.devices {
                 if *fp != s.me.fingerprint {
-                    devices.entry(fp.clone()).or_insert_with(|| rec.clone());
+                    *device_replicas.entry(fp.clone()).or_insert(0) += 1;
+                    match devices.get_mut(fp) {
+                        Some(existing) => merge_device_record(existing, rec),
+                        None => {
+                            devices.insert(fp.clone(), rec.clone());
+                        }
+                    }
                 }
             }
         }
@@ -779,8 +936,10 @@ impl Personal {
             enabled: s.settings.enabled,
             auto_accept: s.settings.auto_accept,
             accounts,
+            healthy_accounts,
             shared_repos: s.settings.shared_repos.clone(),
             devices,
+            device_replicas,
             busy: s.busy,
             error: s.error.clone(),
             synced: s.synced_at.is_some(),
@@ -840,6 +999,44 @@ impl Personal {
         let token = token.trim().to_owned();
         if !base.is_empty() && !token.is_empty() {
             self.send(Cmd::UseCustomToken(provider, base, token));
+        }
+    }
+
+    /// 新增一个备份 Git 账号（支持同一平台绑定多个备份账号、跨多平台热备、或多个自建 Gitea/Forgejo/GitLab 实例）。
+    ///
+    /// 绝不覆盖已有账号；所有活跃账号并行同步设备列表并在故障时自动切换。
+    pub fn add_backup_account(
+        &self,
+        provider: Provider,
+        base_url: Option<&str>,
+        token: &str,
+        label: Option<&str>,
+    ) {
+        let token = token.trim().to_owned();
+        if token.is_empty() {
+            return;
+        }
+        let base_url = base_url
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let label = label
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(32).collect());
+        self.send(Cmd::AddBackupAccount {
+            provider,
+            base_url,
+            token,
+            label,
+        });
+    }
+
+    /// 按唯一账号键（`AccountInfo::key`）移除指定账号（内置平台、自建实例或任意备份槽位）。
+    pub fn remove_account(&self, key: &str) {
+        let key = key.trim();
+        if !key.is_empty() {
+            self.send(Cmd::RemoveAccount(key.to_owned()));
         }
     }
 
@@ -932,55 +1129,99 @@ impl Personal {
         self.hub_cv.notify_all();
     }
 
-    /// 查找某个目标设备所属的 Git 仓库访问句柄（优先匹配该设备所在的本人或共享仓库）。
+    /// 查找某个目标设备所属的首选 Git 仓库访问句柄（健康通道优先，多账号/多平台自动排序）。
     /// 若后台首轮同步尚未完成导致内存句柄尚未就绪，按需即时结合本地缓存与本机凭据构造句柄，
     /// 避免启动刚点连接就误报“没有可用的 Git 账号”。
     pub fn endpoint_for_peer(&self, peer: Fingerprint) -> Option<RepoEndpoint> {
+        self.endpoints_for_peer(peer).into_iter().next()
+    }
+
+    /// 返回可用于联系目标设备的全部候选 Git 通道（按优先级排序：健康本人含目标 > 健康共享含目标 >
+    /// 健康本人备用 > 降级通道兜底），供跨网建连自动故障切换。
+    pub fn endpoints_for_peer(&self, peer: Fingerprint) -> Vec<RepoEndpoint> {
+        self.labeled_endpoints_for_peer(peer)
+            .into_iter()
+            .map(|(_, ep)| ep)
+            .collect()
+    }
+
+    fn labeled_endpoints_for_peer(&self, peer: Fingerprint) -> Vec<(String, RepoEndpoint)> {
         let hex = fingerprint_hex(peer);
-        let cached_candidates: Vec<(String, String, String, bool)> = {
+        struct Candidate {
+            tier: u8,
+            key: String,
+            owner: String,
+            repo: String,
+            shared: bool,
+            endpoint: Option<RepoEndpoint>,
+        }
+        let mut candidates: Vec<Candidate> = {
             let s = self.lock();
             if !s.settings.enabled {
-                return None;
+                return Vec::new();
             }
+            let mut list = Vec::new();
+            let mut seen_keys = HashSet::new();
             for (key, acc) in &s.cache.accounts {
-                if acc.devices.contains_key(&hex)
-                    && let Some(ep) = s.endpoints.get(key)
-                {
-                    return Some(ep.clone());
-                }
+                seen_keys.insert(key.clone());
+                let has_peer = acc.devices.contains_key(&hex);
+                let tier = match (acc.healthy, acc.shared, has_peer) {
+                    (true, false, true) => 0,
+                    (true, true, true) => 1,
+                    (true, false, false) => 2,
+                    (false, false, true) => 3,
+                    (false, true, true) => 4,
+                    _ => 5,
+                };
+                list.push(Candidate {
+                    tier,
+                    key: key.clone(),
+                    owner: acc.login.clone(),
+                    repo: acc.repo.clone(),
+                    shared: acc.shared,
+                    endpoint: s.endpoints.get(key).cloned(),
+                });
             }
-            if let Some(ep) = s
-                .endpoints
-                .iter()
-                .find(|(k, _)| !k.starts_with("shared:"))
-                .or_else(|| s.endpoints.iter().next())
-                .map(|(_, ep)| ep.clone())
-            {
-                return Some(ep);
-            }
-            // 内存 endpoints 尚未填充（例如刚启动首轮同步还在路上）：先按缓存中的账号顺序尝试即时补齐。
-            let mut list: Vec<(String, String, String, bool)> = Vec::new();
-            for (key, acc) in &s.cache.accounts {
-                if acc.devices.contains_key(&hex) {
-                    list.push((key.clone(), acc.login.clone(), acc.repo.clone(), acc.shared));
-                }
-            }
-            for (key, acc) in &s.cache.accounts {
-                if !acc.devices.contains_key(&hex) {
-                    list.push((key.clone(), acc.login.clone(), acc.repo.clone(), acc.shared));
+            for (key, ep) in &s.endpoints {
+                if seen_keys.insert(key.clone()) {
+                    let is_shared = key.starts_with("shared:");
+                    list.push(Candidate {
+                        tier: if is_shared { 5 } else { 2 },
+                        key: key.clone(),
+                        owner: ep.owner.clone(),
+                        repo: ep.repo.clone(),
+                        shared: is_shared,
+                        endpoint: Some(ep.clone()),
+                    });
                 }
             }
             list
         };
+        candidates.sort_by(|a, b| a.tier.cmp(&b.tier).then_with(|| a.key.cmp(&b.key)));
 
-        for (key, owner, repo, is_shared) in cached_candidates {
-            if let Some(ep) = self.hydrate_cached_endpoint(&key, &owner, &repo, is_shared) {
-                self.lock().endpoints.insert(key, ep.clone());
-                self.hub_cv.notify_all();
-                return Some(ep);
+        let mut out = Vec::new();
+        let mut hydrated_any = false;
+        for c in candidates {
+            let ep = match c.endpoint {
+                Some(ep) => Some(ep),
+                None => {
+                    let h = self.hydrate_cached_endpoint(&c.key, &c.owner, &c.repo, c.shared);
+                    if let Some(ep) = &h {
+                        self.lock().endpoints.insert(c.key.clone(), ep.clone());
+                        hydrated_any = true;
+                    }
+                    h
+                }
+            };
+            if let Some(ep) = ep {
+                let label = format!("{}({}/{})", c.key, ep.owner, ep.repo);
+                out.push((label, ep));
             }
         }
-        None
+        if hydrated_any {
+            self.hub_cv.notify_all();
+        }
+        out
     }
 
     fn hydrate_cached_endpoint(
@@ -993,7 +1234,7 @@ impl Personal {
         if owner.is_empty() || repo.is_empty() {
             return None;
         }
-        let (dir, custom, shared_account_key) = {
+        let (dir, custom, slots, shared_account_key) = {
             let s = self.lock();
             let sr_key = if is_shared {
                 s.settings
@@ -1005,28 +1246,54 @@ impl Personal {
             } else {
                 key.to_owned()
             };
-            (s.dir.clone(), s.settings.custom.clone(), sr_key)
+            (
+                s.dir.clone(),
+                s.settings.custom.clone(),
+                s.settings.slots.clone(),
+                sr_key,
+            )
+        };
+        let read_tok = |k: &str| {
+            std::fs::read_to_string(token_path(&dir, k))
+                .ok()
+                .map(|t| t.trim().to_owned())
+                .filter(|t| !t.is_empty())
+        };
+        let resolve_slot = |slot: &AccountSlot| -> Option<(Provider, Option<String>, String)> {
+            let p = Provider::from_key(&slot.provider)?;
+            let token = read_tok(&slot.id)?;
+            Some((p, slot.base_url.clone(), token))
         };
         let resolve_provider = |account_key: &str| -> Option<(Provider, Option<String>, String)> {
             if account_key == CUSTOM_KEY {
                 let c = custom.as_ref()?;
                 let p = Provider::from_key(&c.provider)?;
-                let token = std::fs::read_to_string(token_path(&dir, CUSTOM_KEY))
-                    .ok()
-                    .map(|t| t.trim().to_owned())
-                    .filter(|t| !t.is_empty())?;
+                let token = read_tok(CUSTOM_KEY)?;
                 return Some((p, Some(c.base_url.clone()), token));
             }
-            let p = Provider::from_key(account_key)?;
-            let (token, _) = token_for(&self.state, &self.discover, p)?;
-            Some((p, None, token))
+            if let Some(slot) = slots.iter().find(|s| s.id == account_key) {
+                return resolve_slot(slot);
+            }
+            if let Some(p) = Provider::from_key(account_key) {
+                if let Some((token, _)) = token_for(&self.state, &self.discover, p) {
+                    return Some((p, None, token));
+                }
+                if is_shared {
+                    return slots
+                        .iter()
+                        .filter(|s| s.provider == account_key)
+                        .find_map(resolve_slot);
+                }
+            }
+            None
         };
 
         let (provider, base_url, token) = if shared_account_key.is_empty() {
             Provider::ALL
                 .into_iter()
                 .find_map(|p| resolve_provider(p.key()))
-                .or_else(|| resolve_provider(CUSTOM_KEY))?
+                .or_else(|| resolve_provider(CUSTOM_KEY))
+                .or_else(|| slots.iter().find_map(resolve_slot))?
         } else {
             resolve_provider(&shared_account_key)?
         };
@@ -1040,34 +1307,50 @@ impl Personal {
         ))
     }
 
-    /// 经目标设备所在的 Git 仓库发起跨网连接：优先 STUN + UDP P2P 打洞，其次可选中继，最终无缝兜底到 Git Issue 密文通道。
+    /// 经目标设备所在的全部 Git 仓库自动故障切换发起跨网连接：
+    /// 优先健康通道（STUN + UDP P2P 打洞 → 可选中继 → Git Issue 密文兜底）；若某平台宕机、限流或超时，
+    /// 自动无缝切换到下一个备用 Git 账号 / 备用平台。
     pub fn connect_via_git<F>(
         &self,
         service: &str,
         target_fp: Fingerprint,
         identity: &Identity,
         waker: Option<Waker>,
-        relay_fallback: Option<F>,
+        mut relay_fallback: Option<F>,
     ) -> Result<Link, LinkError>
     where
         F: FnOnce() -> Result<Link, LinkError>,
     {
-        let (endpoint, timing) = {
-            let ep = self.endpoint_for_peer(target_fp).ok_or_else(|| {
-                LinkError::Relay("当前没有可用的 Git 账号用于跨网打洞或通道连接".to_owned())
-            })?;
-            let timing = self.lock().timing.clone();
-            (ep, timing)
-        };
-        tunnel::connect_via_git_issue(
-            &endpoint,
-            service,
-            target_fp,
-            identity,
-            waker,
-            relay_fallback,
-            &timing,
-        )
+        let endpoints = self.labeled_endpoints_for_peer(target_fp);
+        if endpoints.is_empty() {
+            return Err(LinkError::Relay(
+                "当前没有可用的 Git 账号用于跨网打洞或通道连接".to_owned(),
+            ));
+        }
+        let timing = self.lock().timing.clone();
+        let mut failures = Vec::new();
+        for (label, endpoint) in endpoints {
+            match tunnel::connect_via_git_issue_mut(
+                &endpoint,
+                service,
+                target_fp,
+                identity,
+                waker.clone(),
+                &mut relay_fallback,
+                &timing,
+            ) {
+                Ok(link) => return Ok(link),
+                Err(LinkError::FingerprintMismatch) => {
+                    return Err(LinkError::FingerprintMismatch);
+                }
+                Err(e) => failures.push(format!("{label}：{e}")),
+            }
+        }
+        Err(LinkError::Relay(format!(
+            "全部 {} 个 Git 通道均连接失败（{}）",
+            failures.len(),
+            failures.join("；")
+        )))
     }
 
     /// 设置本机登记的中继服务器地址（不含口令）；变化时同步到账号设备目录。
@@ -1107,7 +1390,7 @@ impl Personal {
         }
     }
 
-    /// 对方是否是本人同一账号中的其他设备（不含跨账号共享仓库设备）。
+    /// 对方是否是本人同一账号中的其他设备（不含跨账号共享仓库设备；多通道按最新时间戳合并）。
     pub fn same_account(&self, peer: Fingerprint) -> Option<DeviceRecord> {
         let s = self.lock();
         if !s.settings.enabled {
@@ -1117,16 +1400,20 @@ impl Personal {
         if hex == s.me.fingerprint {
             return None;
         }
-        s.cache
-            .accounts
-            .values()
-            .filter(|a| !a.shared)
-            .find_map(|a| {
-                a.devices
-                    .get(&hex)
-                    .filter(|(_, r)| r.owner.as_deref().is_none_or(|o| o == a.login))
-                    .map(|(_, r)| r.clone())
-            })
+        let mut best: Option<DeviceRecord> = None;
+        for a in s.cache.accounts.values().filter(|a| !a.shared) {
+            if let Some((_, rec)) = a
+                .devices
+                .get(&hex)
+                .filter(|(_, r)| r.owner.as_deref().is_none_or(|o| o == a.login))
+            {
+                match &mut best {
+                    Some(cur) => merge_device_record(cur, rec),
+                    None => best = Some(rec.clone()),
+                }
+            }
+        }
+        best
     }
 
     /// 对方是否是跨账号共享仓库中的协作设备（已固定公钥指纹，但仍需本机显式同意）。
@@ -1139,11 +1426,16 @@ impl Personal {
         if hex == s.me.fingerprint {
             return None;
         }
-        s.cache
-            .accounts
-            .values()
-            .filter(|a| a.shared)
-            .find_map(|a| a.devices.get(&hex).map(|(_, r)| r.clone()))
+        let mut best: Option<DeviceRecord> = None;
+        for a in s.cache.accounts.values().filter(|a| a.shared) {
+            if let Some((_, rec)) = a.devices.get(&hex) {
+                match &mut best {
+                    Some(cur) => merge_device_record(cur, rec),
+                    None => best = Some(rec.clone()),
+                }
+            }
+        }
+        best
     }
 
     /// 对方是本人账号的设备，且本机允许它直接控制（跨账号共享仓库设备绝不静默自动同意）。
@@ -1210,6 +1502,34 @@ fn worker(
                     Err(e) => Some(format!("无法保存令牌：{e}")),
                 }
             }
+            Cmd::AddBackupAccount {
+                provider,
+                base_url,
+                token,
+                label,
+            } => {
+                let (dir, slot_id) = {
+                    let mut s = lock();
+                    let mut id = String::new();
+                    while id.is_empty() || s.settings.slots.iter().any(|x| x.id == id) {
+                        s.settings.next_slot_id = s.settings.next_slot_id.saturating_add(1);
+                        id = format!("slot-{}", s.settings.next_slot_id);
+                    }
+                    s.settings.slots.push(AccountSlot {
+                        id: id.clone(),
+                        provider: provider.key().to_owned(),
+                        base_url,
+                        label,
+                    });
+                    s.save_settings();
+                    (s.dir.clone(), id)
+                };
+                match write_private(&token_path(&dir, &slot_id), &token) {
+                    Ok(()) => sync_all(&state, &discover, &make),
+                    Err(e) => Some(format!("无法保存令牌：{e}")),
+                }
+            }
+            Cmd::RemoveAccount(key) => remove_account_cmd(&state, &discover, &*make, &key),
             Cmd::Forget(p) => forget(&state, &discover, &*make, p),
             Cmd::ForgetCustom => forget_custom(&state, &*make),
         };
@@ -1266,16 +1586,24 @@ fn make_endpoint(
     }
 }
 
-/// 同步全部平台（含自建 Git 实例与跨账号共享仓库）。返回需要提示的错误。
+struct SyncJob {
+    key: String,
+    provider: Provider,
+    base_url: Option<String>,
+    token: String,
+    source: &'static str,
+    display: String,
+    create_on_fail: bool,
+}
+
+/// 并行同步全部平台、多备份账号、多个自建 Git 实例与跨账号共享仓库。
+/// 任意单个平台宕机或限流都不会阻塞其他备用通道，且保留失效通道的最后一份设备缓存。
 fn sync_all(
     state: &Arc<Mutex<State>>,
     discover: &Arc<Mutex<Box<Discover>>>,
     make: &Arc<MakeApi>,
 ) -> Option<String> {
-    let mut errors = Vec::new();
-    // 记录本轮活跃的 (account_key -> (provider, base_url, token))，供共享仓库复用。
-    let mut active_creds: BTreeMap<String, (Provider, Option<String>, String)> = BTreeMap::new();
-
+    let mut own_jobs: Vec<SyncJob> = Vec::new();
     for p in Provider::ALL {
         let Some((token, source)) = token_for(state, discover, p) else {
             // 本机已不再登录该平台：不再信任其中的设备。
@@ -1286,104 +1614,207 @@ fn sync_all(
             }
             continue;
         };
-        let api = make(p, None, token.clone());
-        match sync_one(state, &*api, p.key(), source, None) {
-            Ok(owner) => {
-                let ep = make_endpoint(make, p, None, token.clone(), owner, REPO.to_owned());
-                state
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .endpoints
-                    .insert(p.key().to_owned(), ep);
-                active_creds.insert(p.key().to_owned(), (p, None, token));
-            }
-            Err(ProviderError::Unauthorized) if source == "git" => {
-                // 本机的 git 登录不能用于接口（例如 Gitee 保存的是账号密码）：忽略该平台。
-                let mut s = state.lock().unwrap_or_else(PoisonError::into_inner);
-                s.endpoints.remove(p.key());
-                if s.cache.accounts.remove(p.key()).is_some() {
-                    s.save_cache();
-                }
-            }
-            Err(e) => errors.push(format!("{}：{e}", p.label())),
-        }
+        own_jobs.push(SyncJob {
+            key: p.key().to_owned(),
+            provider: p,
+            base_url: None,
+            token,
+            source,
+            display: p.label().to_owned(),
+            create_on_fail: false,
+        });
     }
 
-    // 同步自建 Git 实例（Gitea / Forgejo / 自建 GitLab）。
-    let (dir, custom, shared_repos) = {
+    let (dir, custom, slots, shared_repos) = {
         let s = state.lock().unwrap_or_else(PoisonError::into_inner);
         (
             s.dir.clone(),
             s.settings.custom.clone(),
+            s.settings.slots.clone(),
             s.settings.shared_repos.clone(),
         )
     };
-    if let Some(c) = custom
-        && let Some(p) = Provider::from_key(&c.provider)
-    {
-        let token = std::fs::read_to_string(token_path(&dir, CUSTOM_KEY))
+    let read_tok = |k: &str| {
+        std::fs::read_to_string(token_path(&dir, k))
             .ok()
             .map(|t| t.trim().to_owned())
-            .filter(|t| !t.is_empty());
-        if let Some(token) = token {
-            let api = make(p, Some(&c.base_url), token.clone());
-            match sync_one(state, &*api, CUSTOM_KEY, "token", None) {
-                Ok(owner) => {
-                    let ep = make_endpoint(
-                        make,
-                        p,
-                        Some(c.base_url.clone()),
-                        token.clone(),
-                        owner,
-                        REPO.to_owned(),
-                    );
-                    state
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .endpoints
-                        .insert(CUSTOM_KEY.to_owned(), ep);
-                    active_creds.insert(CUSTOM_KEY.to_owned(), (p, Some(c.base_url), token));
+            .filter(|t| !t.is_empty())
+    };
+    if let Some(c) = custom
+        && let Some(p) = Provider::from_key(&c.provider)
+        && let Some(token) = read_tok(CUSTOM_KEY)
+    {
+        own_jobs.push(SyncJob {
+            key: CUSTOM_KEY.to_owned(),
+            provider: p,
+            base_url: Some(c.base_url.clone()),
+            token,
+            source: "token",
+            display: format!("{}（{}）", p.label(), c.base_url),
+            create_on_fail: true,
+        });
+    }
+    for slot in &slots {
+        let Some(p) = Provider::from_key(&slot.provider) else {
+            continue;
+        };
+        let Some(token) = read_tok(&slot.id) else {
+            continue;
+        };
+        let display = match (&slot.label, &slot.base_url) {
+            (Some(lbl), Some(url)) => format!("{lbl}（{url}）"),
+            (Some(lbl), None) => format!("{lbl}（{}）", p.label()),
+            (None, Some(url)) => format!("{}（{url}）", p.label()),
+            (None, None) => format!("{} 备用", p.label()),
+        };
+        own_jobs.push(SyncJob {
+            key: slot.id.clone(),
+            provider: p,
+            base_url: slot.base_url.clone(),
+            token,
+            source: "token",
+            display,
+            create_on_fail: true,
+        });
+    }
+
+    // 所有本人账号与备份平台并行同步：一个平台挂掉或超时绝不拖慢其他热备通道。
+    let own_results: Vec<(SyncJob, Result<String, ProviderError>)> = thread::scope(|scope| {
+        let handles: Vec<_> = own_jobs
+            .into_iter()
+            .map(|job| {
+                scope.spawn(move || {
+                    let api = make(job.provider, job.base_url.as_deref(), job.token.clone());
+                    let res = sync_one(state, &*api, &job.key, job.source, None);
+                    (job, res)
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .filter_map(|h| h.join().ok())
+            .collect()
+    });
+
+    let mut errors = Vec::new();
+    // 本轮健康账号凭据（account_key -> (provider, base_url, token)），供共享仓库复用。
+    let mut active_creds: BTreeMap<String, (Provider, Option<String>, String)> = BTreeMap::new();
+    for (job, res) in own_results {
+        match res {
+            Ok(owner) => {
+                let ep = make_endpoint(
+                    make,
+                    job.provider,
+                    job.base_url.clone(),
+                    job.token.clone(),
+                    owner,
+                    REPO.to_owned(),
+                );
+                state
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .endpoints
+                    .insert(job.key.clone(), ep);
+                active_creds.insert(job.key, (job.provider, job.base_url, job.token));
+            }
+            Err(ProviderError::Unauthorized) if job.source == "git" => {
+                // 本机的 git 登录不能用于接口（例如 Gitee 保存的是账号密码）：忽略该平台。
+                let mut s = state.lock().unwrap_or_else(PoisonError::into_inner);
+                s.endpoints.remove(&job.key);
+                if s.cache.accounts.remove(&job.key).is_some() {
+                    s.save_cache();
                 }
-                Err(e) => errors.push(format!("{}（{}）：{e}", p.label(), c.base_url)),
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                let mut s = state.lock().unwrap_or_else(PoisonError::into_inner);
+                if let Some(acc) = s.cache.accounts.get_mut(&job.key) {
+                    acc.healthy = false;
+                    acc.last_error = Some(msg.clone());
+                    s.save_cache();
+                } else if job.create_on_fail {
+                    s.cache.accounts.insert(
+                        job.key.clone(),
+                        CachedAccount {
+                            login: String::new(),
+                            repo: REPO.to_owned(),
+                            source: job.source.to_owned(),
+                            shared: false,
+                            devices: BTreeMap::new(),
+                            own: None,
+                            healthy: false,
+                            last_ok_unix: 0,
+                            last_error: Some(msg.clone()),
+                        },
+                    );
+                    s.save_cache();
+                }
+                errors.push(format!("{}：{msg}", job.display));
             }
         }
     }
 
-    // 同步跨账号共享仓库（复用已登录的平台凭据）。
-    for sr in &shared_repos {
-        let cred = if sr.account_key.is_empty() {
-            active_creds.values().next()
-        } else {
-            active_creds.get(&sr.account_key)
-        };
-        let Some((p, base_url, token)) = cred else {
-            continue;
-        };
-        let cache_key = sr.cache_key();
-        let api = make(*p, base_url.as_deref(), token.clone());
-        match sync_one(
-            state,
-            &*api,
-            &cache_key,
-            "shared",
-            Some((&sr.owner, &sr.repo)),
-        ) {
+    // 并行同步跨账号共享仓库（精确匹配 account_key，未命中时按平台类型回退到健康备份槽位）。
+    let shared_jobs: Vec<(SharedRepo, Provider, Option<String>, String)> = shared_repos
+        .into_iter()
+        .filter_map(|sr| {
+            let cred = if sr.account_key.is_empty() {
+                active_creds.values().next()
+            } else {
+                active_creds.get(&sr.account_key).or_else(|| {
+                    active_creds
+                        .values()
+                        .find(|(p, _, _)| p.key() == sr.account_key)
+                })
+            }?;
+            Some((sr, cred.0, cred.1.clone(), cred.2.clone()))
+        })
+        .collect();
+
+    let shared_results: Vec<_> = thread::scope(|scope| {
+        let handles: Vec<_> = shared_jobs
+            .into_iter()
+            .map(|(sr, p, base_url, token)| {
+                scope.spawn(move || {
+                    let cache_key = sr.cache_key();
+                    let api = make(p, base_url.as_deref(), token.clone());
+                    let res = sync_one(
+                        state,
+                        &*api,
+                        &cache_key,
+                        "shared",
+                        Some((&sr.owner, &sr.repo)),
+                    );
+                    (sr, cache_key, p, base_url, token, res)
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .filter_map(|h| h.join().ok())
+            .collect()
+    });
+
+    for (sr, cache_key, p, base_url, token, res) in shared_results {
+        match res {
             Ok(_) => {
-                let ep = make_endpoint(
-                    make,
-                    *p,
-                    base_url.clone(),
-                    token.clone(),
-                    sr.owner.clone(),
-                    sr.repo.clone(),
-                );
+                let ep = make_endpoint(make, p, base_url, token, sr.owner, sr.repo);
                 state
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .endpoints
                     .insert(cache_key, ep);
             }
-            Err(e) => errors.push(format!("共享仓库 {}/{}：{e}", sr.owner, sr.repo)),
+            Err(e) => {
+                let msg = e.to_string();
+                let mut s = state.lock().unwrap_or_else(PoisonError::into_inner);
+                if let Some(acc) = s.cache.accounts.get_mut(&cache_key) {
+                    acc.healthy = false;
+                    acc.last_error = Some(msg.clone());
+                    s.save_cache();
+                }
+                errors.push(format!("共享仓库 {}/{}：{msg}", sr.owner, sr.repo));
+            }
         }
     }
 
@@ -1510,15 +1941,22 @@ fn sync_one(
             shared: is_shared,
             devices,
             own,
+            healthy: true,
+            last_ok_unix: unix_now(),
+            last_error: None,
         },
     );
     s.save_cache();
     Ok(owner)
 }
 
-/// 单线程共享 Git Issue 轮询中心：发现发往本机的连接邀约后派发给对应服务（P2P 优先，Git 通道兜底）。
+/// 多平台并发 Git Issue 轮询中心：
+/// - 按 `(account_key, owner, repo)` 去重（同一用户名横跨 GitHub/Gitee/自建 Gitea 时全部独立监听）；
+/// - 并行轮询所有健康通道，发现发往本机的邀约后立即派发接管，绝不被单个宕机/超时的平台拖慢；
+/// - 单个通道连续失败时自动指数退避（最多 60s），恢复后立即清零退避。
 fn issue_hub_loop(state: Arc<Mutex<State>>, cv: Arc<Condvar>) {
-    let mut handled: HashSet<(String, String, String)> = HashSet::new();
+    let handled: Mutex<HashSet<(String, String, String, String)>> = Mutex::new(HashSet::new());
+    let backoff: Mutex<HashMap<String, (u32, Instant)>> = Mutex::new(HashMap::new());
     loop {
         let (my_fp16, endpoints, timing, services) = {
             let mut s = state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1536,70 +1974,171 @@ fn issue_hub_loop(state: Arc<Mutex<State>>, cv: Arc<Condvar>) {
                 };
             }
             let fp16: String = s.me.fingerprint.chars().take(16).collect();
-            let eps: Vec<RepoEndpoint> = s.endpoints.values().cloned().collect();
+            let eps: Vec<(String, RepoEndpoint)> = s
+                .endpoints
+                .iter()
+                .map(|(k, ep)| (k.clone(), ep.clone()))
+                .collect();
             let timing = s.timing.clone();
             let services: Vec<String> = s.issue_listeners.keys().cloned().collect();
             (fp16, eps, timing, services)
         };
 
-        // 按 (owner, repo) 去重，避免同一仓库被轮询多次。
-        let mut polled: HashSet<(String, String)> = HashSet::new();
-        for ep in endpoints {
-            if !polled.insert((ep.owner.clone(), ep.repo.clone())) {
-                continue;
-            }
-            let api = (ep.make)();
-            let Ok(issues) = api.list_open_issues(&ep.owner, &ep.repo) else {
-                continue;
-            };
-            for issue in issues {
-                let Some(offer) = tunnel::parse_offer_title(&issue.title) else {
-                    continue;
-                };
-                if offer.target_fp16 != my_fp16 || !services.contains(&offer.service) {
-                    continue;
-                }
-                let dedup = (ep.owner.clone(), ep.repo.clone(), issue.number.clone());
-                if !handled.insert(dedup) {
-                    continue;
-                }
-                if handled.len() > 2048 {
-                    handled.clear();
-                }
-                let listener = {
-                    let s = state.lock().unwrap_or_else(PoisonError::into_inner);
-                    s.issue_listeners
-                        .get(&offer.service)
-                        .map(|l| (l.identity.clone(), l.tx.clone(), l.waker.clone()))
-                };
-                let Some((identity, tx, waker)) = listener else {
-                    continue;
-                };
-                let ep_clone = ep.clone();
-                let timing_clone = timing.clone();
-                let _ = thread::Builder::new()
-                    .name(format!("rf-issue-acc-{}", offer.service))
-                    .spawn(move || {
-                        if let Some(link) = tunnel::accept_incoming_issue(
-                            ep_clone,
-                            issue,
-                            offer,
-                            identity,
-                            waker.clone(),
-                            timing_clone,
-                        ) {
-                            let _ = tx.send(link);
-                            if let Some(w) = waker {
-                                w();
+        // 按 (account_key, owner, repo) 去重，同时跳过处于退避窗口内的异常通道。
+        let now = Instant::now();
+        let mut polled: HashSet<(String, String, String)> = HashSet::new();
+        let ready_eps: Vec<(String, RepoEndpoint)> = {
+            let bo = backoff.lock().unwrap_or_else(PoisonError::into_inner);
+            endpoints
+                .into_iter()
+                .filter(|(key, ep)| {
+                    if !polled.insert((key.clone(), ep.owner.clone(), ep.repo.clone())) {
+                        return false;
+                    }
+                    bo.get(key).is_none_or(|(_, until)| now >= *until)
+                })
+                .collect()
+        };
+
+        thread::scope(|scope| {
+            for (key, ep) in ready_eps {
+                let state = &state;
+                let handled = &handled;
+                let backoff = &backoff;
+                let my_fp16 = &my_fp16;
+                let services = &services;
+                let timing = &timing;
+                scope.spawn(move || {
+                    let api = (ep.make)();
+                    let issues = match api.list_open_issues(&ep.owner, &ep.repo) {
+                        Ok(list) => {
+                            backoff
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .remove(&key);
+                            list
+                        }
+                        Err(_) => {
+                            let mut bo = backoff.lock().unwrap_or_else(PoisonError::into_inner);
+                            let fails = bo.get(&key).map_or(1, |(n, _)| n.saturating_add(1));
+                            let mult = 1u32 << fails.min(4);
+                            let delay = timing
+                                .issue_poll
+                                .saturating_mul(mult)
+                                .min(Duration::from_secs(60));
+                            bo.insert(key, (fails, Instant::now() + delay));
+                            return;
+                        }
+                    };
+                    for issue in issues {
+                        let Some(offer) = tunnel::parse_offer_title(&issue.title) else {
+                            continue;
+                        };
+                        if offer.target_fp16 != *my_fp16 || !services.contains(&offer.service) {
+                            continue;
+                        }
+                        {
+                            let mut h = handled.lock().unwrap_or_else(PoisonError::into_inner);
+                            let dedup = (
+                                key.clone(),
+                                ep.owner.clone(),
+                                ep.repo.clone(),
+                                issue.number.clone(),
+                            );
+                            if !h.insert(dedup) {
+                                continue;
+                            }
+                            if h.len() > 2048 {
+                                h.clear();
                             }
                         }
-                    });
+                        let listener = {
+                            let s = state.lock().unwrap_or_else(PoisonError::into_inner);
+                            s.issue_listeners
+                                .get(&offer.service)
+                                .map(|l| (l.identity.clone(), l.tx.clone(), l.waker.clone()))
+                        };
+                        let Some((identity, tx, waker)) = listener else {
+                            continue;
+                        };
+                        let ep_clone = ep.clone();
+                        let timing_clone = timing.clone();
+                        let _ = thread::Builder::new()
+                            .name(format!("rf-issue-acc-{}", offer.service))
+                            .spawn(move || {
+                                if let Some(link) = tunnel::accept_incoming_issue(
+                                    ep_clone,
+                                    issue,
+                                    offer,
+                                    identity,
+                                    waker.clone(),
+                                    timing_clone,
+                                ) {
+                                    let _ = tx.send(link);
+                                    if let Some(w) = waker {
+                                        w();
+                                    }
+                                }
+                            });
+                    }
+                });
             }
-        }
+        });
 
         let s = state.lock().unwrap_or_else(PoisonError::into_inner);
         let _ = cv.wait_timeout(s, timing.issue_poll);
     }
+}
+
+fn remove_account_cmd(
+    state: &Arc<Mutex<State>>,
+    discover: &Arc<Mutex<Box<Discover>>>,
+    make: &MakeApi,
+    key: &str,
+) -> Option<String> {
+    if key == CUSTOM_KEY {
+        return forget_custom(state, make);
+    }
+    if let Some(p) = Provider::from_key(key) {
+        return forget(state, discover, make, p);
+    }
+    let lock = || state.lock().unwrap_or_else(PoisonError::into_inner);
+    let (dir, slot, fp) = {
+        let s = lock();
+        let slot = s.settings.slots.iter().find(|x| x.id == key).cloned();
+        (s.dir.clone(), slot, s.me.fingerprint.clone())
+    };
+    let mut error = None;
+    if let Some(slot) = &slot
+        && let Some(p) = Provider::from_key(&slot.provider)
+        && let Ok(token) = std::fs::read_to_string(token_path(&dir, &slot.id))
+        && !token.trim().is_empty()
+    {
+        let api = make(p, slot.base_url.as_deref(), token.trim().to_owned());
+        let result = api.login().and_then(|login| {
+            let files = api.list(&login, REPO, DEVICES_DIR)?;
+            if let Some(f) = files.iter().find(|f| f.name == format!("{fp}.json")) {
+                api.delete(&login, REPO, &own_path(&fp), &f.sha, "移除设备")?;
+            }
+            Ok(())
+        });
+        if let Err(e) = result {
+            let name = slot
+                .label
+                .as_deref()
+                .or(slot.base_url.as_deref())
+                .unwrap_or(p.label());
+            error = Some(format!("没能从 {name} 移除本机：{e}"));
+        }
+    }
+    let mut s = lock();
+    let _ = std::fs::remove_file(token_path(&s.dir, key));
+    s.settings.slots.retain(|x| x.id != key);
+    s.cache.accounts.remove(key);
+    s.endpoints.remove(key);
+    s.save_cache();
+    s.save_settings();
+    error
 }
 
 fn forget(

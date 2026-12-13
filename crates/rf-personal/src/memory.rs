@@ -2,7 +2,7 @@
 //! 令牌 `"alice"` 属于账号 alice，`"bob"` 属于账号 bob（可用于测试跨账号共享仓库互联），其他令牌无效。
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use rf_git_provider::{ProviderError, RepoApi, RepoComment, RepoFile, RepoIssue};
@@ -30,10 +30,17 @@ pub struct MemoryHub {
     issues: Arc<Mutex<BTreeMap<String, Vec<StoredIssue>>>>,
     /// 写入次数。
     pub writes: Arc<AtomicU32>,
+    /// 模拟平台整体宕机或被阻断（为 true 时所有接口返回网络错误）。
+    pub down: Arc<AtomicBool>,
     counter: Arc<AtomicU32>,
 }
 
 impl MemoryHub {
+    /// 切换平台宕机状态（测试多账号/多平台故障自动切换用）。
+    pub fn set_down(&self, down: bool) {
+        self.down.store(down, Ordering::SeqCst);
+    }
+
     /// 用令牌访问这个平台。
     pub fn repo(&self, token: String) -> Box<dyn RepoApi> {
         Box::new(MemoryRepo {
@@ -75,9 +82,11 @@ impl MemoryRepo {
 
 impl RepoApi for MemoryRepo {
     fn login(&self) -> Result<String, ProviderError> {
+        if self.hub.down.load(Ordering::SeqCst) {
+            return Err(ProviderError::Network("模拟平台不可达".to_owned()));
+        }
         match self.token.as_str() {
-            "alice" => Ok("alice".to_owned()),
-            "bob" => Ok("bob".to_owned()),
+            "alice" | "bob" | "alice2" | "backup" | "charlie" => Ok(self.token.clone()),
             _ => Err(ProviderError::Unauthorized),
         }
     }

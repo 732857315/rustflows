@@ -14,6 +14,8 @@
 
 use std::collections::{BTreeSet, VecDeque};
 use std::io::{self, Write};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 pub use rf_platform::Os;
@@ -34,6 +36,9 @@ pub struct AppBus {
     terminal_launches: Arc<Mutex<VecDeque<String>>>,
     toasts: Arc<Mutex<VecDeque<String>>>,
     page_focus: Arc<Mutex<Option<PageId>>>,
+    active_page: Arc<Mutex<Option<&'static str>>>,
+    restart_requested: Arc<AtomicBool>,
+    restart_exe: Arc<Mutex<Option<PathBuf>>>,
 }
 
 impl AppBus {
@@ -102,6 +107,44 @@ impl AppBus {
     /// 取出待切换的目标页面。
     pub fn take_page_focus(&self) -> Option<PageId> {
         self.page_focus
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+    }
+
+    /// 记录当前正停留在哪个页面（供自动更新重启前保存现场）。
+    pub fn set_active_page(&self, page: PageId) {
+        *self
+            .active_page
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(page.0);
+    }
+
+    /// 获取最近一次展示的页面标识。
+    pub fn active_page(&self) -> Option<&'static str> {
+        *self
+            .active_page
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// 通知宿主与所有插件：即将执行自动更新重启，请优雅保存会话并释放端口，然后由启动层拉起 `exe`。
+    pub fn request_update_restart(&self, exe: PathBuf) {
+        *self
+            .restart_exe
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(exe);
+        self.restart_requested.store(true, Ordering::SeqCst);
+    }
+
+    /// 当前是否正处于自动更新重启流程中（供各插件在 `stop()` 中决定是否落盘会话恢复快照）。
+    pub fn is_update_restarting(&self) -> bool {
+        self.restart_requested.load(Ordering::SeqCst)
+    }
+
+    /// 取出待拉起的新版本可执行文件路径（在 UI 事件循环退出且全部端口释放后调用）。
+    pub fn take_restart_exe(&self) -> Option<PathBuf> {
+        self.restart_exe
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take()
@@ -531,6 +574,11 @@ impl Host {
         }
     }
 
+    /// 获取宿主共享的跨插件总线（用于主循环退出后检查自动更新重启请求）。
+    pub fn bus(&self) -> AppBus {
+        self.bus.clone()
+    }
+
     /// 已加载插件的清单。
     pub fn manifests(&self) -> impl Iterator<Item = &Manifest> {
         self.plugins.iter().map(|p| p.manifest())
@@ -714,6 +762,7 @@ impl UiHost for Host {
     }
 
     fn view(&mut self, page: PageId) -> View {
+        self.bus.set_active_page(page);
         match page {
             SETTINGS => self.settings(),
             DEVICES => self.devices(),
@@ -841,6 +890,10 @@ impl UiHost for Host {
                 None
             }
         })
+    }
+
+    fn should_exit(&self) -> bool {
+        self.bus.is_update_restarting()
     }
 }
 

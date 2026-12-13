@@ -15,6 +15,7 @@ mod files;
 mod keys;
 mod prefs;
 mod remote_settings;
+pub mod restore;
 mod screen;
 mod ssh_tunnel;
 mod trust;

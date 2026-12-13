@@ -12,7 +12,9 @@ use std::time::Duration;
 use rf_plugin::Waker;
 
 const INTERVAL: Duration = Duration::from_secs(10);
-const TIMEOUT: Duration = Duration::from_millis(600);
+const TIMEOUT: Duration = Duration::from_millis(350);
+/// 并发探测批大小：几十到上百台设备时仍可在 1~3 秒内完成整轮在线状态刷新。
+const CONCURRENCY: usize = 12;
 
 #[derive(Default)]
 struct State {
@@ -87,17 +89,41 @@ fn run(state: &Arc<Mutex<State>>, stop: &AtomicBool) {
             .unwrap_or_else(PoisonError::into_inner)
             .targets
             .clone();
-        for (fp, addrs) in targets {
+        for chunk in targets.chunks(CONCURRENCY) {
             if stop.load(Ordering::SeqCst) {
                 return;
             }
-            let up = addrs
-                .iter()
-                .any(|a| TcpStream::connect_timeout(a, TIMEOUT).is_ok());
+            let results: Vec<(String, bool)> = thread::scope(|scope| {
+                let handles: Vec<_> = chunk
+                    .iter()
+                    .map(|(fp, addrs)| {
+                        let fp = fp.clone();
+                        let addrs = addrs.clone();
+                        scope.spawn(move || {
+                            let up = addrs.iter().take(4).any(|a| {
+                                !stop.load(Ordering::SeqCst)
+                                    && TcpStream::connect_timeout(a, TIMEOUT).is_ok()
+                            });
+                            (fp, up)
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .filter_map(|h| h.join().ok())
+                    .collect()
+            });
+            if stop.load(Ordering::SeqCst) {
+                return;
+            }
             let mut s = state.lock().unwrap_or_else(PoisonError::into_inner);
-            if s.online.insert(fp, up) != Some(up)
-                && let Some(w) = &s.waker
-            {
+            let mut changed = false;
+            for (fp, up) in results {
+                if s.online.insert(fp, up) != Some(up) {
+                    changed = true;
+                }
+            }
+            if changed && let Some(w) = &s.waker {
                 w();
             }
         }
@@ -133,5 +159,31 @@ mod tests {
         assert_eq!(p.online("a"), Some(true));
         assert_eq!(p.online("b"), Some(false));
         assert_eq!(p.online("c"), None);
+    }
+
+    #[test]
+    fn probes_twenty_four_devices_in_parallel() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let up = listener.local_addr().unwrap();
+        let down = {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap()
+        };
+        let mut targets = Vec::new();
+        for i in 0..24 {
+            let addr = if i % 2 == 0 { up } else { down };
+            targets.push((format!("dev-{i:02}"), vec![addr]));
+        }
+        let mut p = Prober::default();
+        p.set_targets(targets);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while (0..24).any(|i| p.online(&format!("dev-{i:02}")).is_none())
+            && Instant::now() < deadline
+        {
+            thread::sleep(Duration::from_millis(20));
+        }
+        for i in 0..24 {
+            assert_eq!(p.online(&format!("dev-{i:02}")), Some(i % 2 == 0));
+        }
     }
 }

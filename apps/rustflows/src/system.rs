@@ -11,7 +11,7 @@ use std::sync::mpsc;
 
 use rf_plugin::{
     ActionId, AppBus, Badge, CapabilitySet, CommandOutcome, CommandSpec, Item, Manifest, Maturity,
-    Plugin, Tone, ToolbarAction, View, Waker,
+    PageId, Plugin, Tone, ToolbarAction, View, Waker,
 };
 
 use rf_session::autostart::{self, AutostartStatus, LaunchMode};
@@ -66,6 +66,7 @@ enum UpdateState {
 
 struct DownloadOutcome {
     result: Result<DownloadResult, String>,
+    staged_exe: Option<PathBuf>,
     install_error: Option<String>,
 }
 
@@ -159,25 +160,27 @@ impl SystemPlugin {
             .spawn(move || {
                 let outcome = match updater::download_release(&info, &dest) {
                     Ok(res) => {
+                        let mut staged_exe = None;
                         let mut install_error = None;
                         if apply {
-                            match updater::install_and_restart(
+                            match updater::stage_binary_replacement(
                                 &res.path,
                                 res.verified_against_checksums,
                                 &info.tag,
-                                true,
                             ) {
-                                Ok(()) => std::process::exit(0),
+                                Ok(exe) => staged_exe = Some(exe),
                                 Err(e) => install_error = Some(e),
                             }
                         }
                         DownloadOutcome {
                             result: Ok(res),
+                            staged_exe,
                             install_error,
                         }
                     }
                     Err(e) => DownloadOutcome {
                         result: Err(e),
+                        staged_exe: None,
                         install_error: None,
                     },
                 };
@@ -189,6 +192,19 @@ impl SystemPlugin {
             .ok();
     }
 
+    fn trigger_graceful_restart(&self, exe: PathBuf, tag: &str) {
+        let mut lines = vec![format!("tag={tag}")];
+        if let Some(page) = self.bus.active_page() {
+            lines.push(format!("page={page}"));
+        }
+        rf_session::restore::save_lines(&self.data_dir, "ui", &lines);
+        // 触发主循环优雅退出：先让全部插件保存连接现场并释放 47801/47802 端口，再由启动层拉起新版。
+        self.bus.request_update_restart(exe);
+        if let Some(w) = &self.waker {
+            w();
+        }
+    }
+
     fn apply_downloaded(&mut self) {
         let UpdateState::Downloaded {
             info,
@@ -198,13 +214,13 @@ impl SystemPlugin {
         else {
             return;
         };
-        match updater::install_and_restart(
+        let tag = info.tag.clone();
+        match updater::stage_binary_replacement(
             &result.path,
             result.verified_against_checksums,
-            &info.tag,
-            true,
+            &tag,
         ) {
-            Ok(()) => std::process::exit(0),
+            Ok(exe) => self.trigger_graceful_restart(exe, &tag),
             Err(e) => {
                 *install_error = Some(e.clone());
                 self.bus.toast(format!("自动替换失败：{e}"));
@@ -266,6 +282,7 @@ impl SystemPlugin {
             match rx.try_recv() {
                 Ok(DownloadOutcome {
                     result: Ok(res),
+                    staged_exe,
                     install_error,
                 }) => {
                     self.download_rx = None;
@@ -276,6 +293,16 @@ impl SystemPlugin {
                             return;
                         }
                     };
+                    if let Some(exe) = staged_exe {
+                        let tag = info.tag.clone();
+                        self.update_state = UpdateState::Downloaded {
+                            info,
+                            result: res,
+                            install_error: None,
+                        };
+                        self.trigger_graceful_restart(exe, &tag);
+                        return;
+                    }
                     if let Some(err) = &install_error {
                         if auto_apply {
                             self.auto_failed_tag = Some(info.tag.clone());
@@ -508,6 +535,30 @@ impl Plugin for SystemPlugin {
             self.auto_checked = true;
             self.last_check_ms = now_ms;
             updater::cleanup_previous_update();
+            // 自动更新重启后还原上次停留的界面标签并提示用户。
+            if let Some(lines) = rf_session::restore::take_lines(&self.data_dir, "ui") {
+                let mut restored_tag = None;
+                for line in lines {
+                    if let Some(page) = line.strip_prefix("page=") {
+                        let target = match page {
+                            "kvm" => Some(PageId("kvm")),
+                            "kvm-share" => Some(PageId("kvm-share")),
+                            "desktop" => Some(PageId("desktop")),
+                            "terminal" => Some(PageId("terminal")),
+                            "settings" => Some(PageId("settings")),
+                            _ => None,
+                        };
+                        if let Some(p) = target {
+                            self.bus.select_page(p);
+                        }
+                    } else if let Some(tag) = line.strip_prefix("tag=") {
+                        restored_tag = Some(tag.to_owned());
+                    }
+                }
+                let ver = restored_tag.unwrap_or_else(|| format!("v{CURRENT_VERSION}"));
+                self.bus
+                    .toast(format!("已自动更新至 {ver}，正在恢复原有页面与连接…"));
+            }
             let init_marker = self.data_dir.join("system").join("autostart-init");
             if self.autostart.supported && !init_marker.exists() {
                 if !self.autostart.enabled

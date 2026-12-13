@@ -48,9 +48,9 @@ fn usage_error(host: Option<&Host>, msg: &str) -> ExitCode {
 }
 
 fn main() -> ExitCode {
-    // 自动更新原地替换并拉起新版本后，短暂等待旧进程退出并释放 47801/47802 监听端口。
+    // 自动更新原地替换并拉起新版本后，短暂等待内核回收套接字；被控端启动亦内置 3 秒端口重绑重试。
     if std::env::var_os("RUSTFLOWS_UPDATE_RESTART").is_some() {
-        std::thread::sleep(std::time::Duration::from_millis(700));
+        std::thread::sleep(std::time::Duration::from_millis(250));
     }
 
     let args: Vec<String> = std::env::args().skip(1).collect();

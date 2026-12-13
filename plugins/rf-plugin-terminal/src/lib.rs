@@ -160,7 +160,9 @@ const CONNECT_SSH_CFG: [ActionId; 12] = [
     ActionId("terminal-cfg-11"),
 ];
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-const CONNECT_RF_DEV: [ActionId; 8] = [
+const DEV_PAGE_SIZE: usize = 24;
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+const CONNECT_RF_DEV: [ActionId; DEV_PAGE_SIZE] = [
     ActionId("terminal-rf-dev-0"),
     ActionId("terminal-rf-dev-1"),
     ActionId("terminal-rf-dev-2"),
@@ -169,7 +171,29 @@ const CONNECT_RF_DEV: [ActionId; 8] = [
     ActionId("terminal-rf-dev-5"),
     ActionId("terminal-rf-dev-6"),
     ActionId("terminal-rf-dev-7"),
+    ActionId("terminal-rf-dev-8"),
+    ActionId("terminal-rf-dev-9"),
+    ActionId("terminal-rf-dev-10"),
+    ActionId("terminal-rf-dev-11"),
+    ActionId("terminal-rf-dev-12"),
+    ActionId("terminal-rf-dev-13"),
+    ActionId("terminal-rf-dev-14"),
+    ActionId("terminal-rf-dev-15"),
+    ActionId("terminal-rf-dev-16"),
+    ActionId("terminal-rf-dev-17"),
+    ActionId("terminal-rf-dev-18"),
+    ActionId("terminal-rf-dev-19"),
+    ActionId("terminal-rf-dev-20"),
+    ActionId("terminal-rf-dev-21"),
+    ActionId("terminal-rf-dev-22"),
+    ActionId("terminal-rf-dev-23"),
 ];
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+const TERM_DEV_SEARCH: rf_plugin::FieldId = rf_plugin::FieldId("terminal-rf-dev-search");
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+const TERM_DEV_PREV: ActionId = ActionId("terminal-rf-dev-prev");
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+const TERM_DEV_NEXT: ActionId = ActionId("terminal-rf-dev-next");
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 const CONNECT_RECENT: [ActionId; 8] = [
     ActionId("terminal-recent-0"),
@@ -251,6 +275,7 @@ pub fn parse_target(input: &str) -> Result<SshEndpoint, String> {
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 struct ActiveTerminal {
     label: String,
+    target: String,
     path_tag: Option<String>,
     session: session::Session,
     _proxy: Option<rf_session::LocalSshProxy>,
@@ -290,6 +315,12 @@ struct TerminalPlugin {
     recent: Vec<String>,
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     snippets_open: bool,
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    rf_dev_search: String,
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    rf_dev_page: usize,
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    restore_checked: bool,
 }
 
 /// 创建插件实例（仅标准直连 SSH）。
@@ -459,6 +490,7 @@ impl TerminalPlugin {
                 self.record_recent(alias);
                 self.push_session(ActiveTerminal {
                     label: alias.to_owned(),
+                    target: alias.to_owned(),
                     path_tag: Some("SSH Config".to_owned()),
                     session: s,
                     _proxy: None,
@@ -500,6 +532,7 @@ impl TerminalPlugin {
             )?;
             Ok(ActiveTerminal {
                 label,
+                target: raw.to_owned(),
                 path_tag: Some("直连".to_owned()),
                 session,
                 _proxy: None,
@@ -636,6 +669,7 @@ impl TerminalPlugin {
             )?;
             Ok(ActiveTerminal {
                 label: format!("{user}@{short_dest}"),
+                target: format!("{user}@rf://{dest}"),
                 path_tag: Some(path_label),
                 session,
                 _proxy: Some(proxy),
@@ -652,16 +686,41 @@ impl TerminalPlugin {
 
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     fn rf_terminal_devices(&self) -> Vec<rf_personal::DeviceRecord> {
-        let mut devs: Vec<_> = self
-            .personal
+        self.personal
             .as_ref()
             .map(|p| p.view().devices)
             .unwrap_or_default()
             .into_iter()
             .filter(|d| d.services.contains_key("terminal"))
+            .collect()
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    fn rf_terminal_paged(&self) -> (Vec<rf_personal::DeviceRecord>, usize, usize, usize) {
+        let q = self.rf_dev_search.trim().to_ascii_lowercase();
+        let filtered: Vec<_> = self
+            .rf_terminal_devices()
+            .into_iter()
+            .filter(|d| {
+                q.is_empty()
+                    || d.name.to_ascii_lowercase().contains(&q)
+                    || d.os.to_ascii_lowercase().contains(&q)
+                    || d.fingerprint.to_ascii_lowercase().contains(&q)
+                    || d.addrs
+                        .iter()
+                        .any(|a| a.to_ascii_lowercase().contains(&q))
+            })
             .collect();
-        devs.truncate(CONNECT_RF_DEV.len());
-        devs
+        let total = filtered.len();
+        let total_pages = total.div_ceil(DEV_PAGE_SIZE).max(1);
+        let page = self.rf_dev_page.min(total_pages - 1);
+        let start = page * DEV_PAGE_SIZE;
+        let slice = filtered
+            .into_iter()
+            .skip(start)
+            .take(DEV_PAGE_SIZE)
+            .collect();
+        (slice, page, total_pages, total)
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
@@ -868,21 +927,52 @@ impl TerminalPlugin {
         }
 
         if !rf_devs.is_empty() {
-            let rows: Vec<ListRow> = rf_devs
-                .iter()
-                .enumerate()
-                .map(|(i, d)| ListRow {
-                    badge: Some(Badge::new("RustFlows 隧道", Tone::Positive)),
-                    title: d.name.clone(),
-                    detail: format!(
-                        "{} · rf://{}…",
-                        d.os,
-                        d.fingerprint.chars().take(12).collect::<String>()
-                    ),
-                    actions: vec![("加密 SSH".to_owned(), CONNECT_RF_DEV[i], true)],
-                })
-                .collect();
-            view = view.section("账号内的无图形 SSH 被控端").list_rows(rows);
+            let (page_devs, page, total_pages, filtered_total) = self.rf_terminal_paged();
+            view = view.section(format!("账号内的无图形 SSH 被控端（共 {} 台）", rf_devs.len()));
+            if rf_devs.len() >= 5 || !self.rf_dev_search.is_empty() {
+                view = view.field(
+                    TERM_DEV_SEARCH,
+                    "",
+                    self.rf_dev_search.clone(),
+                    "按设备名称、系统或指纹搜索加密 SSH 节点…",
+                    None,
+                );
+            }
+            if !page_devs.is_empty() {
+                let rows: Vec<ListRow> = page_devs
+                    .iter()
+                    .enumerate()
+                    .map(|(i, d)| ListRow {
+                        badge: Some(Badge::new("RustFlows 隧道", Tone::Positive)),
+                        title: d.name.clone(),
+                        detail: format!(
+                            "{} · rf://{}…",
+                            d.os,
+                            d.fingerprint.chars().take(12).collect::<String>()
+                        ),
+                        actions: vec![("加密 SSH".to_owned(), CONNECT_RF_DEV[i], true)],
+                    })
+                    .collect();
+                view = view.list_rows(rows);
+            } else {
+                view = view.text("没有匹配的加密 SSH 节点。");
+            }
+            if total_pages > 1 {
+                let mut pager = Vec::new();
+                if page > 0 {
+                    pager.push(ToolbarAction::new("← 上一页", TERM_DEV_PREV));
+                }
+                if page + 1 < total_pages {
+                    pager.push(ToolbarAction::primary("下一页 →", TERM_DEV_NEXT));
+                }
+                view = view.toolbar(
+                    vec![Badge::new(
+                        format!("第 {} / {} 页 · 共 {} 台", page + 1, total_pages, filtered_total),
+                        Tone::Neutral,
+                    )],
+                    pager,
+                );
+            }
         }
 
         if !self.recent.is_empty() {
@@ -995,6 +1085,15 @@ impl Plugin for TerminalPlugin {
                 }
             }
             TOGGLE_SNIPPETS => self.snippets_open = !self.snippets_open,
+            TERM_DEV_PREV => {
+                self.rf_dev_page = self.rf_dev_page.saturating_sub(1);
+            }
+            TERM_DEV_NEXT => {
+                let (_, cur, total_pages, _) = self.rf_terminal_paged();
+                if cur + 1 < total_pages {
+                    self.rf_dev_page = cur + 1;
+                }
+            }
             other => {
                 if let Some(i) = SELECT_TAB.iter().position(|a| *a == other) {
                     if i < self.sessions.len() {
@@ -1019,7 +1118,7 @@ impl Plugin for TerminalPlugin {
                         self.connect_ssh_alias(&alias);
                     }
                 } else if let Some(i) = CONNECT_RF_DEV.iter().position(|a| *a == other) {
-                    if let Some(dev) = self.rf_terminal_devices().get(i).cloned() {
+                    if let Some(dev) = self.rf_terminal_paged().0.into_iter().nth(i) {
                         let user = std::env::var("USER")
                             .or_else(|_| std::env::var("USERNAME"))
                             .unwrap_or_else(|_| "root".to_owned());
@@ -1047,6 +1146,12 @@ impl Plugin for TerminalPlugin {
             self.error = None;
         } else if field == HOST_ALIAS {
             self.host_alias = value.chars().take(64).collect();
+        } else {
+            #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+            if field == TERM_DEV_SEARCH {
+                self.rf_dev_search = value.chars().take(MAX_TARGET_LEN).collect();
+                self.rf_dev_page = 0;
+            }
         }
     }
 
@@ -1096,6 +1201,22 @@ impl Plugin for TerminalPlugin {
     fn tick(&mut self, _now_ms: u64) {
         #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
         {
+            if !self.restore_checked && self.waker.is_some() {
+                self.restore_checked = true;
+                if let Some(dir) = self.data_dir.clone()
+                    && let Some(lines) = rf_session::restore::take_lines(&dir, "terminal")
+                {
+                    for line in lines {
+                        if let Some(target) = line.strip_prefix("target=") {
+                            if self.ssh_config_hosts.iter().any(|h| h.alias == target) {
+                                self.connect_ssh_alias(target);
+                            } else {
+                                self.connect_target(target);
+                            }
+                        }
+                    }
+                }
+            }
             if let Some(target) = self.bus.take_terminal_launch() {
                 self.attention = true;
                 self.target = target.clone();
@@ -1118,6 +1239,17 @@ impl Plugin for TerminalPlugin {
     fn stop(&mut self) {
         #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
         {
+            if self.bus.is_update_restarting()
+                && let Some(dir) = &self.data_dir
+            {
+                let lines: Vec<String> = self
+                    .sessions
+                    .iter()
+                    .filter(|s| s.session.state == session::State::Running && !s.target.is_empty())
+                    .map(|s| format!("target={}", s.target))
+                    .collect();
+                rf_session::restore::save_lines(dir, "terminal", &lines);
+            }
             self.sessions.clear();
             self.active_tab = None;
         }
