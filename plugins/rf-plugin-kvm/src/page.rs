@@ -23,7 +23,8 @@ use crate::{
     RS_RELAY_FIELD, RS_SAVE_RELAY, RS_TOGGLE_AUTO_ACCEPT, RS_TOGGLE_AUTOSTART,
     RS_TOGGLE_AUTOSTART_AGENT, RS_TOGGLE_CLIPBOARD, RS_TOGGLE_FILES, RS_TOGGLE_SWAP,
     RS_TOGGLE_VIEW_ONLY, SNAP_BOTTOM, SNAP_LEFT, SNAP_RIGHT, SNAP_TOP, SYNC_DEVICES,
-    TOGGLE_KVM_LOCK, TOGGLE_REMOTE_SETTINGS, TOGGLE_SHARE_QUICK, TOGGLE_VIEW_MODE, platform,
+    TOGGLE_KVM_LOCK, TOGGLE_REMOTE_SCREEN, TOGGLE_REMOTE_SETTINGS, TOGGLE_SHARE_QUICK,
+    TOGGLE_VIEW_MODE, platform,
 };
 
 /// 设置：允许其他设备连接本机。
@@ -96,6 +97,21 @@ pub(crate) const USE_GITLAB: ActionId = ActionId("kvm-token-gitlab");
 pub(crate) const USE_CODEBERG: ActionId = ActionId("kvm-token-codeberg");
 pub(crate) const USE_CUSTOM_GITEA: ActionId = ActionId("kvm-token-custom-gitea");
 pub(crate) const USE_CUSTOM_GITLAB: ActionId = ActionId("kvm-token-custom-gitlab");
+/// 一键浏览器登录各 Git 平台（自动打开预填权限页面或 GitHub 设备授权）。
+pub(crate) const LOGIN_GITHUB: ActionId = ActionId("kvm-login-github");
+pub(crate) const LOGIN_GITEE: ActionId = ActionId("kvm-login-gitee");
+pub(crate) const LOGIN_GITLAB: ActionId = ActionId("kvm-login-gitlab");
+pub(crate) const LOGIN_CODEBERG: ActionId = ActionId("kvm-login-codeberg");
+pub(crate) const LOGIN_CUSTOM_GITEA: ActionId = ActionId("kvm-login-custom-gitea");
+pub(crate) const LOGIN_CUSTOM_GITLAB: ActionId = ActionId("kvm-login-custom-gitlab");
+pub(crate) const LOGIN_DETECT_LOCAL: ActionId = ActionId("kvm-login-detect-local");
+pub(crate) const LOGIN_PASTE_CLIPBOARD: ActionId = ActionId("kvm-login-paste-clip");
+pub(crate) const LOGIN_OPEN_BROWSER: ActionId = ActionId("kvm-login-open-browser");
+pub(crate) const LOGIN_COPY_URL: ActionId = ActionId("kvm-login-copy-url");
+pub(crate) const LOGIN_SWITCH_PAT: ActionId = ActionId("kvm-login-switch-pat");
+pub(crate) const LOGIN_SUBMIT_TOKEN: ActionId = ActionId("kvm-login-submit-token");
+pub(crate) const LOGIN_CANCEL: ActionId = ActionId("kvm-login-cancel");
+pub(crate) const QUICK_LOGIN_TOKEN: FieldId = FieldId("kvm-quick-login-token");
 /// 设置：兼容旧版退出动作。
 pub(crate) const FORGET_GITHUB: ActionId = ActionId("kvm-forget-github");
 pub(crate) const FORGET_GITEE: ActionId = ActionId("kvm-forget-gitee");
@@ -140,10 +156,67 @@ impl KvmPlugin {
         }
         view = self.incoming_notice(view);
         view = self.active_kvm_banner(view);
+        view = self.git_login_wizard(view);
         view = self.permission_notice(view);
         view = self.local_identity_bar(view);
         view = self.quick_connect(view);
         view = self.devices(view);
+        view
+    }
+
+    /// 正在进行的 Git 平台登录向导卡片（同时在首页与设置页展示，支持浏览器引导、剪贴板一键登录与 GitHub 设备授权）。
+    pub(crate) fn git_login_wizard(&self, mut view: View) -> View {
+        match &self.git_login {
+            Some(crate::GitLoginFlow::BrowserGuided {
+                platform_name,
+                url,
+                guide,
+                ..
+            }) => {
+                view = view
+                    .notice(
+                        Tone::Accent,
+                        format!("正在登录 {platform_name}"),
+                        format!("{guide}\n授权页：{url}"),
+                        None,
+                        vec![
+                            ("从剪贴板一键登录".to_owned(), LOGIN_PASTE_CLIPBOARD, true),
+                            ("重新打开浏览器".to_owned(), LOGIN_OPEN_BROWSER, false),
+                            ("复制网址".to_owned(), LOGIN_COPY_URL, false),
+                            ("取消".to_owned(), LOGIN_CANCEL, false),
+                        ],
+                    )
+                    .secret_field(
+                        QUICK_LOGIN_TOKEN,
+                        format!("或直接粘贴 {platform_name} 令牌后按回车登录"),
+                        self.quick_login_token.clone(),
+                        "粘贴刚生成的个人访问令牌（仅保存在本机 0600 权限目录）",
+                        Some(LOGIN_SUBMIT_TOKEN),
+                    )
+                    .button("验证并完成登录", LOGIN_SUBMIT_TOKEN, true);
+            }
+            Some(crate::GitLoginFlow::GithubDevice {
+                user_code,
+                verification_uri,
+                ..
+            }) => {
+                view = view.notice(
+                    Tone::Accent,
+                    "正在进行 GitHub 浏览器设备授权",
+                    format!(
+                        "授权码已复制到剪贴板，请在浏览器打开 {verification_uri} 输入下方授权码并点击授权，完成后自动登录。"
+                    ),
+                    Some(user_code.clone()),
+                    vec![
+                        ("打开授权网页".to_owned(), LOGIN_OPEN_BROWSER, true),
+                        ("复制授权码".to_owned(), LOGIN_COPY_URL, false),
+                        ("改用令牌页登录".to_owned(), LOGIN_SWITCH_PAT, false),
+                        ("取消".to_owned(), LOGIN_CANCEL, false),
+                    ],
+                );
+            }
+            None => {}
+        }
         view
     }
 
@@ -165,6 +238,11 @@ impl KvmPlugin {
                 _ => "250ms 防误触",
             };
             let scale_label = format_scale_label(prefs.kvm_pointer_scale);
+            let mode_label = if prefs.kvm_remote_screen {
+                "模式：无缝切屏"
+            } else {
+                "模式：本地直控"
+            };
             let badges = vec![
                 Badge::new(
                     if sharing {
@@ -174,10 +252,27 @@ impl KvmPlugin {
                     },
                     if sharing { Tone::Positive } else { Tone::Warning },
                 ),
+                Badge::new(
+                    mode_label,
+                    if prefs.kvm_remote_screen {
+                        Tone::Accent
+                    } else {
+                        Tone::Neutral
+                    },
+                ),
                 Badge::new(format!("越边：{dwell_short}"), Tone::Neutral),
-                Badge::new(format!("灵敏度：{scale_label}"), Tone::Accent),
+                Badge::new(format!("灵敏度：{scale_label}"), Tone::Neutral),
             ];
             let mut actions = vec![
+                ToolbarAction::new(
+                    if prefs.kvm_remote_screen {
+                        "切回本地直控"
+                    } else {
+                        "开启无缝切屏"
+                    },
+                    TOGGLE_REMOTE_SCREEN,
+                )
+                .with_active(prefs.kvm_remote_screen),
                 ToolbarAction::new(format!("灵敏度 {scale_label}"), CYCLE_SCALE),
                 ToolbarAction::new("越边延时", CYCLE_DWELL),
             ];
@@ -187,7 +282,11 @@ impl KvmPlugin {
                     TOGGLE_SHARE_QUICK,
                 ));
             }
-            view = view.toolbar(badges, actions);
+            view = view.toolbar(badges, actions).text(if prefs.kvm_remote_screen {
+                "当前为「远程无缝切屏模式」：适合对方电脑不在身边，鼠标穿过排列边缘（如顶部）时自动全屏弹出对方画面并正常键鼠控制，穿回边缘或按退出热键瞬间回到本机。"
+            } else {
+                "当前为「本地多屏直控模式」：适合两台电脑放在一起，鼠标越边直接控制对方；若对方电脑不在身边，可点上方「开启无缝切屏」。"
+            });
 
             if let Some(preview) = self.local_preview_arrange() {
                 view = view
@@ -723,6 +822,8 @@ impl KvmPlugin {
                     c.awaiting_consent,
                     c.remote_active(),
                     c.is_locked(),
+                    c.remote_screen_mode,
+                    c.supports_remote_screen(),
                     c.arrange_view(),
                     c.layout_error.clone(),
                     c.link().verification_code(),
@@ -741,6 +842,8 @@ impl KvmPlugin {
                 _,
                 remote,
                 locked,
+                remote_screen_mode,
+                peer_supports_view,
                 arrangement,
                 layout_error,
                 _,
@@ -759,7 +862,11 @@ impl KvmPlugin {
                 let now = if locked {
                     "已锁定在本机（暂停越边）"
                 } else if remote {
-                    "正在控制对方"
+                    if remote_screen_mode && peer_supports_view {
+                        "无缝切屏控制对方中"
+                    } else {
+                        "正在控制对方"
+                    }
                 } else {
                     "鼠标在这台电脑上"
                 };
@@ -777,8 +884,29 @@ impl KvmPlugin {
                             if locked { Tone::Warning } else { Tone::Positive },
                         ),
                         Badge::new(now, if remote { Tone::Accent } else { Tone::Neutral }),
+                        Badge::new(
+                            if remote_screen_mode {
+                                "无缝切屏"
+                            } else {
+                                "本地直控"
+                            },
+                            if remote_screen_mode {
+                                Tone::Accent
+                            } else {
+                                Tone::Neutral
+                            },
+                        ),
                     ],
                     vec![
+                        ToolbarAction::new(
+                            if remote_screen_mode {
+                                "切回本地直控"
+                            } else {
+                                "开启无缝切屏"
+                            },
+                            TOGGLE_REMOTE_SCREEN,
+                        )
+                        .with_active(remote_screen_mode),
                         ToolbarAction::new("放左侧", SNAP_LEFT),
                         ToolbarAction::new("放右侧", SNAP_RIGHT),
                         ToolbarAction::new("放上方", SNAP_TOP),
@@ -801,6 +929,22 @@ impl KvmPlugin {
                         ),
                     ],
                 );
+                if remote_screen_mode && !peer_supports_view {
+                    view = view.notice(
+                        Tone::Warning,
+                        "对方暂不支持无缝切屏画面流",
+                        "请将对方升级到 v0.3.3 及以上并开启录屏权限；当前键鼠越边控制仍可正常使用。",
+                        None,
+                        vec![],
+                    );
+                } else if remote_screen_mode {
+                    view = view.summary(
+                        Badge::new("无缝切屏就绪", Tone::Accent),
+                        format!(
+                            "鼠标越过对应边缘进入「{name}」时将自动全屏弹出对方画面，移回边缘或按 {escape_hint} 瞬间回到本机"
+                        ),
+                    );
+                }
                 if self.remote_settings_open {
                     view = self.remote_settings_panel(
                         view,
@@ -1355,13 +1499,18 @@ impl KvmPlugin {
         }
 
         match account {
-            Some(a) if a.enabled && a.accounts.is_empty() && a.synced => {
+            Some(a) if a.enabled && a.accounts.is_empty() && a.synced && self.git_login.is_none() => {
                 view = view.notice(
-                    Tone::Neutral,
-                    "登录 Git 账号即可免服务器跨公网互联",
-                    "在本机用 git / gh 登录 GitHub / Gitee / GitLab，或前往「设置 → 账号与协作」添加主/备账号与多平台热备；同账号设备自动发现，加入共享仓库即可跨账号互联。",
+                    Tone::Accent,
+                    "登录 Git 平台，即可免服务器跨公网自动互联",
+                    "选择常用 Git 平台一键打开浏览器完成授权，同账号设备自动发现，支持局域网直连、P2P 打洞与多平台热备兜底；更多平台（Codeberg / 自建 Gitea / 备用账号）可在「设置 → 账号与协作」添加。",
                     None,
-                    vec![],
+                    vec![
+                        ("登录 GitHub".to_owned(), LOGIN_GITHUB, true),
+                        ("登录 Gitee".to_owned(), LOGIN_GITEE, false),
+                        ("登录 GitLab".to_owned(), LOGIN_GITLAB, false),
+                        ("检测本机登录".to_owned(), LOGIN_DETECT_LOCAL, false),
+                    ],
                 );
             }
             Some(a) if a.enabled && !a.accounts.is_empty() && all_peers.is_empty() => {
@@ -1404,6 +1553,12 @@ impl KvmPlugin {
         };
         let scale_label = format_scale_label(prefs.kvm_pointer_scale);
         general = general
+            .toggle(
+                "键鼠共享远程无缝切屏模式（电脑不在身边时使用）",
+                "开启后，鼠标穿过设定的屏幕边缘进入对方电脑时，自动在本机全屏显示对方实时画面并正常键鼠操作；穿回边缘或按退出热键无缝返回本机",
+                prefs.kvm_remote_screen,
+                TOGGLE_REMOTE_SCREEN,
+            )
             .toggle(
                 "在 Mac 与 Windows、Linux 之间互换 ⌘ 和 Ctrl",
                 "控制另一种系统时，按 ⌘C 就是对方的 Ctrl+C，反之亦然",
@@ -1562,24 +1717,37 @@ impl KvmPlugin {
                         );
                 }
 
+                account = self.git_login_wizard(account);
+
                 // 始终可展开添加更多同平台备用账号或其他平台，绝不因已有 1 个账号而隐藏入口！
                 let show_add_form = (v.accounts.is_empty() && v.synced) || self.add_account_open;
                 if show_add_form {
                     account = account
                         .section(if v.accounts.is_empty() {
-                            "添加 Git 账号"
+                            "登录 Git 平台（一键浏览器授权，推荐）"
                         } else {
-                            "添加备用账号 / 备用平台（不覆盖已有通道）"
+                            "登录更多账号 / 备用平台（不覆盖已有通道）"
                         })
                         .text(
-                            "可在同一平台绑定多个备份账号（防封号/限流），也可同时接入 GitHub / Gitee / GitLab / Codeberg / 多个自建 Gitea/Forgejo/GitLab，任一挂掉自动无缝切换。",
+                            "点击下方平台直接打开浏览器授权页（GitHub / GitLab 自动预填所需权限），生成复制令牌后点「从剪贴板一键登录」即可完成；也可多平台同时登录防挂。",
                         )
+                        .toolbar(
+                            vec![Badge::new("一键浏览器登录", Tone::Accent)],
+                            vec![
+                                ToolbarAction::primary("登录 GitHub", LOGIN_GITHUB),
+                                ToolbarAction::new("登录 Gitee", LOGIN_GITEE),
+                                ToolbarAction::new("登录 GitLab", LOGIN_GITLAB),
+                                ToolbarAction::new("登录 Codeberg", LOGIN_CODEBERG),
+                                ToolbarAction::new("检测本机 git / gh", LOGIN_DETECT_LOCAL),
+                            ],
+                        )
+                        .section("或手动粘贴个人访问令牌 (PAT) / 接入自建 Git 实例")
                         .secret_field(
                             TOKEN,
                             "个人访问令牌 (PAT)",
                             self.token.clone(),
-                            "粘贴个人访问令牌（仅需仓库读写权限，本机 0600 加密权限保存）",
-                            None,
+                            "粘贴令牌按回车智能识别（ghp_/github_pat_/glpat-），或点下方平台按钮",
+                            Some(LOGIN_SUBMIT_TOKEN),
                         )
                         .field(
                             BACKUP_LABEL,
@@ -1589,9 +1757,10 @@ impl KvmPlugin {
                             None,
                         )
                         .toolbar(
-                            vec![Badge::new("公有平台", Tone::Neutral)],
+                            vec![Badge::new("手动绑定", Tone::Neutral)],
                             vec![
-                                ToolbarAction::primary("+ GitHub", USE_GITHUB),
+                                ToolbarAction::primary("智能识别并登录", LOGIN_SUBMIT_TOKEN),
+                                ToolbarAction::new("+ GitHub", USE_GITHUB),
                                 ToolbarAction::new("+ Gitee", USE_GITEE),
                                 ToolbarAction::new("+ GitLab", USE_GITLAB),
                                 ToolbarAction::new("+ Codeberg", USE_CODEBERG),
@@ -1599,7 +1768,7 @@ impl KvmPlugin {
                         )
                         .field(
                             CUSTOM_GIT_URL,
-                            "自建 Git 实例地址（仅接入自建服务时填写，可添加多个不同域名）",
+                            "自建 Git 实例地址（支持多个不同域名）",
                             self.custom_git_url.clone(),
                             "例如 https://git.example.com",
                             None,
@@ -1607,8 +1776,10 @@ impl KvmPlugin {
                         .toolbar(
                             vec![Badge::new("自建实例", Tone::Neutral)],
                             vec![
-                                ToolbarAction::new("+ 自建 Gitea / Forgejo", USE_CUSTOM_GITEA),
-                                ToolbarAction::new("+ 自建 GitLab", USE_CUSTOM_GITLAB),
+                                ToolbarAction::primary("浏览器登录自建 Gitea", LOGIN_CUSTOM_GITEA),
+                                ToolbarAction::new("浏览器登录自建 GitLab", LOGIN_CUSTOM_GITLAB),
+                                ToolbarAction::new("+ 令牌接入 Gitea", USE_CUSTOM_GITEA),
+                                ToolbarAction::new("+ 令牌接入 GitLab", USE_CUSTOM_GITLAB),
                             ],
                         );
                 } else if v.accounts.is_empty() {

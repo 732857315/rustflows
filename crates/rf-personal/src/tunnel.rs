@@ -85,7 +85,7 @@ pub struct TunnelTiming {
 impl Default for TunnelTiming {
     fn default() -> Self {
         Self {
-            issue_poll: Duration::from_secs(4),
+            issue_poll: Duration::from_secs(6),
             signal_poll: Duration::from_millis(600),
             signal_timeout: Duration::from_secs(20),
             stun_timeout: Duration::from_millis(1500),

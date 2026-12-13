@@ -13,7 +13,8 @@ mod http;
 
 pub use credential::{discover_token, discover_token_for_host, parse_credential_output};
 pub use device_flow::{
-    DeviceCode, DevicePoll, GITHUB_CLIENT_ID, github_device_poll, github_device_start,
+    DeviceCode, DevicePoll, GITHUB_CLIENT_ID, github_client_id, github_device_poll,
+    github_device_start, open_browser,
 };
 pub use http::HttpRepo;
 
@@ -87,6 +88,74 @@ impl Provider {
             Provider::GitLab => "GitLab → Preferences → Access Tokens，勾选 api 权限",
             Provider::Gitea => "Gitea/Forgejo → 设置 → 应用 → 生成新令牌，勾选 repository 读写权限",
         }
+    }
+
+    /// 打开浏览器一键直达该平台的令牌生成页面（支持预填名称与权限的平台会自动预填）。
+    pub fn token_create_url(self, custom_base: Option<&str>) -> String {
+        let origin = custom_base
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|raw| {
+                let t = raw.trim_end_matches('/');
+                if t.starts_with("https://") || t.starts_with("http://") {
+                    t.to_owned()
+                } else {
+                    format!("https://{t}")
+                }
+            });
+        match self {
+            Provider::GitHub => {
+                let base = origin.unwrap_or_else(|| "https://github.com".to_owned());
+                format!("{base}/settings/tokens/new?description=RustFlows&scopes=repo")
+            }
+            Provider::Gitee => {
+                let base = origin.unwrap_or_else(|| "https://gitee.com".to_owned());
+                format!("{base}/profile/personal_access_tokens/new")
+            }
+            Provider::GitLab => {
+                let base = origin.unwrap_or_else(|| "https://gitlab.com".to_owned());
+                format!("{base}/-/user_settings/personal_access_tokens?name=RustFlows&scopes=api")
+            }
+            Provider::Gitea => {
+                let base = origin.unwrap_or_else(|| "https://codeberg.org".to_owned());
+                format!("{base}/user/settings/applications")
+            }
+        }
+    }
+
+    /// 浏览器引导登录时的简洁一步操作指引。
+    pub fn token_scope_guide(self) -> &'static str {
+        match self {
+            Provider::GitHub => {
+                "网页已自动预填名称和 repo 权限：拉到底部点「Generate token」并复制，然后点下方「从剪贴板一键登录」"
+            }
+            Provider::Gitee => {
+                "在网页勾选 projects 与 issues 权限、输入密码提交并复制私人令牌，然后点下方「从剪贴板一键登录」"
+            }
+            Provider::GitLab => {
+                "网页已自动预填名称和 api 权限：点击「Create personal access token」并复制，然后点下方「从剪贴板一键登录」"
+            }
+            Provider::Gitea => {
+                "在网页输入令牌名称、勾选 repository 读写权限并生成复制，然后点下方「从剪贴板一键登录」"
+            }
+        }
+    }
+}
+
+/// 根据个人访问令牌前缀自动识别所属 Git 平台（无法唯一识别时返回 `None`）。
+pub fn detect_provider_from_token(token: &str) -> Option<Provider> {
+    let t = token.trim();
+    if t.starts_with("ghp_")
+        || t.starts_with("github_pat_")
+        || t.starts_with("gho_")
+        || t.starts_with("ghu_")
+        || t.starts_with("ghs_")
+    {
+        Some(Provider::GitHub)
+    } else if t.starts_with("glpat-") {
+        Some(Provider::GitLab)
+    } else {
+        None
     }
 }
 
@@ -208,4 +277,50 @@ pub trait RepoApi: Send {
         number: &str,
         body: &str,
     ) -> Result<RepoComment, ProviderError>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn login_urls_and_token_prefix_detection() {
+        assert_eq!(
+            Provider::GitHub.token_create_url(None),
+            "https://github.com/settings/tokens/new?description=RustFlows&scopes=repo"
+        );
+        assert_eq!(
+            Provider::Gitee.token_create_url(None),
+            "https://gitee.com/profile/personal_access_tokens/new"
+        );
+        assert_eq!(
+            Provider::GitLab.token_create_url(None),
+            "https://gitlab.com/-/user_settings/personal_access_tokens?name=RustFlows&scopes=api"
+        );
+        assert_eq!(
+            Provider::Gitea.token_create_url(None),
+            "https://codeberg.org/user/settings/applications"
+        );
+        assert_eq!(
+            Provider::Gitea.token_create_url(Some("git.corp.local/")),
+            "https://git.corp.local/user/settings/applications"
+        );
+        assert_eq!(
+            Provider::GitLab.token_create_url(Some("https://gl.corp.local/")),
+            "https://gl.corp.local/-/user_settings/personal_access_tokens?name=RustFlows&scopes=api"
+        );
+        assert_eq!(
+            detect_provider_from_token("ghp_1234567890"),
+            Some(Provider::GitHub)
+        );
+        assert_eq!(
+            detect_provider_from_token("github_pat_abcdef"),
+            Some(Provider::GitHub)
+        );
+        assert_eq!(
+            detect_provider_from_token("glpat-xyz123"),
+            Some(Provider::GitLab)
+        );
+        assert_eq!(detect_provider_from_token("generic_token"), None);
+    }
 }

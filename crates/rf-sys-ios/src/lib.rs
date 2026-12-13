@@ -63,5 +63,9 @@ mod backend {
         fn set_clipboard_text(&self, text: &str) -> Result<(), PlatformError> {
             clipboard::set_text(text)
         }
+
+        fn open_url(&self, url: &str) -> Result<(), PlatformError> {
+            clipboard::open_url(url)
+        }
     }
 }

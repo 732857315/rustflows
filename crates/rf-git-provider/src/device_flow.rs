@@ -5,8 +5,51 @@ use serde_json::Value;
 use crate::ProviderError;
 use crate::http::{agent, net, status_error};
 
-/// 构建时配置的 GitHub OAuth 应用（设备授权流程）。未配置时只能粘贴令牌登录。
+/// 构建时配置的 GitHub OAuth 应用（设备授权流程）。未配置时可使用浏览器预填令牌页一键登录。
 pub const GITHUB_CLIENT_ID: Option<&str> = option_env!("RUSTFLOWS_GITHUB_CLIENT_ID");
+
+/// 获取当前生效的 GitHub OAuth Device Flow Client ID（优先运行时环境变量，其次编译期常量）。
+pub fn github_client_id() -> Option<String> {
+    if let Ok(v) = std::env::var("RUSTFLOWS_GITHUB_CLIENT_ID") {
+        let trimmed = v.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_owned());
+        }
+    }
+    GITHUB_CLIENT_ID
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+/// 在系统默认浏览器中非阻塞打开合法的 HTTP/HTTPS 登录网址（不经 shell、Windows 不弹黑窗）。
+pub fn open_browser(url: &str) -> Result<(), String> {
+    let trimmed = url.trim();
+    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://"))
+        || trimmed.chars().any(char::is_control)
+    {
+        return Err("无效的登录网址".to_owned());
+    }
+    #[cfg(target_os = "macos")]
+    let res = std::process::Command::new("open").arg(trimmed).spawn();
+    #[cfg(target_os = "linux")]
+    let res = std::process::Command::new("xdg-open").arg(trimmed).spawn();
+    #[cfg(target_os = "windows")]
+    let res = {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        std::process::Command::new("rundll32")
+            .args(["url.dll,FileProtocolHandler", trimmed])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+    };
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    let res: std::io::Result<std::process::Child> = Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "请在系统浏览器中打开该网址",
+    ));
+    res.map(|_| ()).map_err(|e| format!("无法自动打开浏览器：{e}"))
+}
 
 /// GitHub 设备授权：用户在浏览器中输入的代码。
 #[derive(Debug, Clone, PartialEq, Eq)]

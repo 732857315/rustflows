@@ -1,10 +1,16 @@
 //! 文字排版。所有尺寸为物理像素。
 
+use std::collections::HashMap;
+use std::sync::Arc;
+
 use glyphon::cosmic_text::{Align, Wrap};
 use glyphon::{Attrs, Buffer, Family, FontSystem, Metrics, Shaping, Weight};
 
+/// 排版缓存最大条目数：控制常驻内存上限，同时覆盖一整页所有文本与重绘热点。
+const MAX_LAYOUT_CACHE: usize = 512;
+
 /// 文字样式（逻辑像素字号）。
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Style {
     /// 顶栏产品名。
     Brand,
@@ -68,12 +74,21 @@ impl Style {
     }
 }
 
-/// 排好版的一段文字。
-#[derive(Debug)]
+/// 排好版的一段文字（内部共享 `Arc<Buffer>`，供跨帧排版缓存零拷贝复用）。
+#[derive(Debug, Clone)]
 pub(crate) struct Laid {
-    pub(crate) buffer: Buffer,
+    pub(crate) buffer: Arc<Buffer>,
     pub(crate) width: f32,
     pub(crate) height: f32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct LayoutKey {
+    text: String,
+    style: Style,
+    scale_milli: u32,
+    max_w_tenth: Option<u32>,
+    center: bool,
 }
 
 /// 字体与排版引擎。创建时加载系统字体，开销较大，整个程序只创建一次。
@@ -84,6 +99,9 @@ pub(crate) struct TextEngine {
     mono_family: Option<String>,
     /// 缓存的等宽单元格宽度：(缩放 × 1000, 宽度)。
     mono_cell: Option<(u32, f32)>,
+    /// 有界文本排版缓存：消除同帧「测量+绘制」重复排版与跨帧重绘时的 CPU 开销。
+    cache: HashMap<LayoutKey, Laid>,
+    cache_scale: u32,
 }
 
 /// 各平台优先使用的等宽字体。中文等字符由排版引擎回退到系统中文字体。
@@ -148,6 +166,8 @@ impl TextEngine {
             family,
             mono_family,
             mono_cell: None,
+            cache: HashMap::new(),
+            cache_scale: 0,
         }
     }
 
@@ -174,8 +194,44 @@ impl TextEngine {
         (width, (Style::Mono.size() * scale * 1.3).ceil())
     }
 
-    /// 排版。`max_width` 为 None 时不换行。
+    /// 排版。`max_width` 为 None 时不换行。短文本自动命中排版缓存。
     pub(crate) fn layout(
+        &mut self,
+        text: &str,
+        style: Style,
+        scale: f32,
+        max_width: Option<f32>,
+        center: bool,
+    ) -> Laid {
+        let scale_milli = (scale * 1000.0).round().max(1.0) as u32;
+        let max_w_tenth = max_width.map(|w| (w * 10.0).round().max(0.0) as u32);
+        let cacheable = text.len() <= 512;
+        if cacheable {
+            if self.cache_scale != scale_milli {
+                self.cache.clear();
+                self.cache_scale = scale_milli;
+            }
+            let key = LayoutKey {
+                text: text.to_owned(),
+                style,
+                scale_milli,
+                max_w_tenth,
+                center,
+            };
+            if let Some(hit) = self.cache.get(&key) {
+                return hit.clone();
+            }
+            let laid = self.layout_uncached(text, style, scale, max_width, center);
+            if self.cache.len() >= MAX_LAYOUT_CACHE {
+                self.cache.clear();
+            }
+            self.cache.insert(key, laid.clone());
+            return laid;
+        }
+        self.layout_uncached(text, style, scale, max_width, center)
+    }
+
+    fn layout_uncached(
         &mut self,
         text: &str,
         style: Style,
@@ -205,7 +261,7 @@ impl TextEngine {
             height = height.max(run.line_top + run.line_height);
         }
         Laid {
-            buffer,
+            buffer: Arc::new(buffer),
             width,
             height,
         }

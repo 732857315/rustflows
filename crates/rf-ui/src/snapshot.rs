@@ -6,7 +6,7 @@ use crate::UiError;
 use crate::render::{RenderTarget, Renderer};
 use crate::scene::{self, Frame};
 use crate::text::TextEngine;
-use crate::theme::Theme;
+use crate::theme::{Theme, ThemeMode};
 
 /// 截图参数。
 #[derive(Debug, Clone)]
@@ -146,7 +146,11 @@ pub fn snapshot_png(host: &mut dyn UiHost, opts: &SnapshotOptions) -> Result<Sna
             current: state.current(),
             view: &page_view,
             theme,
-            dark: opts.dark,
+            theme_mode: if opts.dark {
+                ThemeMode::Dark
+            } else {
+                ThemeMode::Light
+            },
             toast: None,
             width: width as f32,
             height: height as f32,

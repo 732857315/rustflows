@@ -12,12 +12,14 @@
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
 pub fn android_main(app: rf_ui::AndroidApp) {
+    rf_platform::init_android_app(app.vm_as_ptr(), app.activity_as_ptr());
     if let Some(dir) = app.internal_data_path() {
         crate::set_android_data_dir(dir);
     }
     // NativeActivity 没有可显示错误的地方；装配或运行失败时结束 Activity。
     if let Ok(host) = crate::host() {
-        // 头显上用手柄射线或捏合点击：控件放大到接近 Meta 建议的 48dp 点击目标。
+        // 头显（Meta Quest 3 / PICO 4 / Android XR）用手柄射线或捏合点击，放大至接近 48dp 目标；
+        // 手机与平板保持 1.0 原始 DPI 缩放以容纳更多内容。
         let zoom = match rf_platform::device_profile().form {
             rf_platform::FormFactor::Headset => 1.25,
             _ => 1.0,

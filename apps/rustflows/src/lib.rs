@@ -11,9 +11,6 @@
 //!
 //! 操作系统不允许的组合在编译期直接报错，而不是运行时才发现。
 
-#[cfg(all(feature = "plugin-kvm", target_os = "ios"))]
-compile_error!("软件 KVM 插件不能用于 iOS：系统不允许全局捕获与注入输入");
-
 #[cfg(all(feature = "server", any(target_os = "android", target_os = "ios")))]
 compile_error!("server 角色不能用于移动平台：移动系统不允许常驻后台服务");
 

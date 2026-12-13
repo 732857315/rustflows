@@ -821,7 +821,9 @@ impl Agent {
                                 Ok(v) => conn.view = Some(v),
                                 Err(e) => {
                                     self.message = Some(format!("无法提供画面：{e}"));
-                                    conn.session.close(CloseReason::Normal);
+                                    if self.options.required == Capability::View {
+                                        conn.session.close(CloseReason::Normal);
+                                    }
                                 }
                             }
                         }

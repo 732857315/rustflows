@@ -218,23 +218,74 @@ pub struct DeviceProfile {
 
 impl DeviceProfile {
     /// 由 Android 系统属性（厂商、型号、`ro.build.characteristics`）判断设备：
-    /// Meta Quest 等运行 Horizon OS 的头显、平板或手机。
+    /// Meta Quest（Horizon OS）、PICO OS、HTC VIVE XR、Android XR 头显、平板或手机。
     pub fn from_android(manufacturer: &str, model: &str, characteristics: &str) -> Self {
         let m = manufacturer.to_ascii_lowercase();
-        let headset = m.contains("oculus")
-            || (m.contains("meta") && model.to_ascii_lowercase().contains("quest"));
-        if headset {
-            let model = if model.is_empty() { "Quest" } else { model };
+        let mdl = model.to_ascii_lowercase();
+        let ch = characteristics.to_ascii_lowercase();
+
+        // 1. Meta Quest 2 / Pro / 3 / 3S（Horizon OS）
+        if m.contains("oculus") || (m.contains("meta") && mdl.contains("quest")) {
+            let clean = if model.is_empty() { "Quest" } else { model };
+            let name = if clean.to_ascii_lowercase().starts_with("meta ") {
+                clean.to_owned()
+            } else {
+                format!("Meta {clean}")
+            };
             return Self {
                 os_label: "Meta Horizon OS".to_owned(),
-                model: Some(format!("Meta {model}")),
+                model: Some(name),
+                form: FormFactor::Headset,
+            };
+        }
+        // 2. PICO 4 / 4 Pro / 4 Ultra / Neo 3（PICO OS）
+        if m.contains("pico")
+            || mdl.contains("pico")
+            || (m.contains("bytedance") && (mdl.starts_with("a8110") || mdl.starts_with("a9210")))
+        {
+            let name = if model.is_empty() {
+                "PICO XR".to_owned()
+            } else if mdl.starts_with("pico") {
+                model.to_owned()
+            } else {
+                format!("PICO {model}")
+            };
+            return Self {
+                os_label: "PICO OS".to_owned(),
+                model: Some(name),
+                form: FormFactor::Headset,
+            };
+        }
+        // 3. HTC VIVE XR Elite / Focus 3 / Focus Vision
+        if m.contains("htc") && (mdl.contains("vive") || mdl.contains("focus")) {
+            return Self {
+                os_label: "VIVE XR".to_owned(),
+                model: Some(model.to_owned()),
+                form: FormFactor::Headset,
+            };
+        }
+        // 4. Android XR / Rokid / XREAL / Play For Dream 等通用 VR/XR 一体机头显
+        let generic_xr = ch.contains("vr")
+            || ch.contains("xr")
+            || ch.contains("headset")
+            || ch.contains("hmd")
+            || mdl.contains("xr")
+            || mdl.contains("headset")
+            || m.contains("rokid")
+            || m.contains("xreal")
+            || m.contains("nreal")
+            || m.contains("play for dream");
+        if generic_xr {
+            return Self {
+                os_label: "Android XR".to_owned(),
+                model: (!model.is_empty()).then(|| model.to_owned()),
                 form: FormFactor::Headset,
             };
         }
         Self {
             os_label: "Android".to_owned(),
             model: (!model.is_empty()).then(|| model.to_owned()),
-            form: if characteristics.contains("tablet") {
+            form: if ch.contains("tablet") {
                 FormFactor::Tablet
             } else {
                 FormFactor::Phone
@@ -328,6 +379,14 @@ pub trait PlatformBackend {
     fn freeze_pointer(&self, _frozen: bool) -> Result<(), PlatformError> {
         Err(PlatformError::Unsupported)
     }
+
+    /// 在系统默认浏览器中打开 HTTP/HTTPS 网址（移动端/头显通过原生 JNI / UIApplication 打开）。
+    fn open_url(&self, _url: &str) -> Result<(), PlatformError> {
+        Err(PlatformError::Unsupported)
+    }
+
+    /// 请求显示或隐藏系统虚拟软键盘（手机、平板与 VR/XR 头显输入文字时使用）。
+    fn set_soft_keyboard(&self, _visible: bool) {}
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -367,6 +426,16 @@ mod tests {
             DeviceProfile::from_android("Meta", "Quest 3S", "").form,
             FormFactor::Headset
         );
+        let pico = DeviceProfile::from_android("Pico", "PICO 4 Ultra", "default");
+        assert_eq!(pico.form, FormFactor::Headset);
+        assert_eq!(pico.os_label, "PICO OS");
+        assert_eq!(pico.model.as_deref(), Some("PICO 4 Ultra"));
+        let vive = DeviceProfile::from_android("HTC", "VIVE XR Elite", "default");
+        assert_eq!(vive.form, FormFactor::Headset);
+        assert_eq!(vive.os_label, "VIVE XR");
+        let axr = DeviceProfile::from_android("Samsung", "Project XR", "xr");
+        assert_eq!(axr.form, FormFactor::Headset);
+        assert_eq!(axr.os_label, "Android XR");
         let phone = DeviceProfile::from_android("Google", "Pixel 8", "default");
         assert_eq!(
             (phone.form, phone.model.as_deref()),

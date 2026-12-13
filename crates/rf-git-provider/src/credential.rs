@@ -156,6 +156,18 @@ mod desktop {
                 return Some(token);
             }
         }
+        if provider == Provider::GitLab
+            && let Some(glab) = find("glab")
+        {
+            let mut cmd = Command::new(glab);
+            cmd.args(["config", "get", "token", "--host", "gitlab.com"]);
+            if let Some(token) = run(cmd, "")
+                .map(|t| t.trim().to_owned())
+                .filter(|t| !t.is_empty() && !t.contains(char::is_whitespace))
+            {
+                return Some(token);
+            }
+        }
         discover_host(provider.host())
     }
 

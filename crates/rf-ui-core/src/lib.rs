@@ -98,6 +98,19 @@ impl VideoSurface {
     pub fn id(&self) -> usize {
         std::sync::Arc::as_ptr(&self.0) as usize
     }
+
+    /// 释放画面像素缓冲区内存（断开或暂停远端画面时归还操作系统内存）。
+    pub fn clear(&self) {
+        let mut b = self.lock();
+        if b.width == 0 && b.height == 0 && b.pixels.capacity() == 0 {
+            return;
+        }
+        b.width = 0;
+        b.height = 0;
+        b.pixels = Vec::new();
+        b.dirty = None;
+        b.seq = b.seq.wrapping_add(1);
+    }
 }
 
 /// 页面中的视频画面（例如远程桌面）。`seq`、宽高随内容变化，使页面在新画面到达时重绘。
@@ -113,6 +126,22 @@ pub struct VideoView {
     pub height: u32,
     /// `true` 表示按窗口等比自适应缩放；`false` 表示 1:1 原始像素比例。
     pub fit: bool,
+}
+
+/// 远程无缝切屏全屏叠加层（软件 KVM 模式二）：鼠标越边进入不在身边的远端电脑时，
+/// 统一 UI 自动以无边框顶置全屏窗口展示该远端画面，穿回边缘或按退出热键时瞬间隐藏返回本机。
+#[derive(Debug, Clone, PartialEq)]
+pub struct RemoteOverlay {
+    /// 远端实时桌面画面。
+    pub surface: VideoSurface,
+    /// 内容序号：画面更新时递增。
+    pub seq: u64,
+    /// 画面宽（像素）；首帧尚未到达时为 0。
+    pub width: u32,
+    /// 画面高（像素）；首帧尚未到达时为 0。
+    pub height: u32,
+    /// 顶部半透明提示条文字（含远端设备名与返回本机的边缘方向提示）。
+    pub banner: String,
 }
 
 /// 视频画面上的输入。坐标归一化到画面 0..=1。
@@ -1064,6 +1093,12 @@ pub trait UiHost {
     fn should_exit(&self) -> bool {
         false
     }
+    /// 远程无缝切屏全屏叠加层：返回 `Some` 时置顶全屏展示远端桌面，返回 `None` 时瞬间隐藏回到本机。
+    fn remote_overlay(&mut self) -> Option<RemoteOverlay> {
+        None
+    }
+    /// 请求系统显示或隐藏虚拟软键盘（手机、平板与 Meta Quest / PICO 等头显）。
+    fn set_soft_keyboard(&mut self, _visible: bool) {}
 }
 
 /// 用户操作。

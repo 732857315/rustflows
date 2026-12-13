@@ -61,11 +61,13 @@ impl Arrangement {
         let (rx0, ry0, rx1, ry1) = bbox(&self.remote);
         let top = self.local.iter().find(|s| s.primary).map_or(ly0, |s| s.y);
         let left = self.local.iter().find(|s| s.primary).map_or(lx0, |s| s.x);
+        let r_top = self.remote.iter().find(|s| s.primary).map_or(ry0, |s| s.y);
+        let r_left = self.remote.iter().find(|s| s.primary).map_or(rx0, |s| s.x);
         self.offset = match side {
-            SnapSide::Right => ((lx1 - rx0).round(), (top - ry0).round()),
-            SnapSide::Left => ((lx0 - rx1).round(), (top - ry0).round()),
-            SnapSide::Top => ((left - rx0).round(), (ly0 - ry1).round()),
-            SnapSide::Bottom => ((left - rx0).round(), (ly1 - ry0).round()),
+            SnapSide::Right => ((lx1 - rx0).round(), (top - r_top).round()),
+            SnapSide::Left => ((lx0 - rx1).round(), (top - r_top).round()),
+            SnapSide::Top => ((left - r_left).round(), (ly0 - ry1).round()),
+            SnapSide::Bottom => ((left - r_left).round(), (ly1 - ry0).round()),
         };
         self.snap();
     }

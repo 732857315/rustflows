@@ -22,8 +22,8 @@ pub use rf_platform::Os;
 pub use rf_proto::{Capability, CapabilitySet};
 pub use rf_ui_core::{
     ActionId, ArrangeScreen, ArrangeView, Badge, Block, DeviceKind, FieldId, Item, Key, KeyInput,
-    ListRow, MetricCard, Modifiers, PageIcon, PageId, PageSpec, TOGGLE_FULLSCREEN, TabItem,
-    TermRun, TerminalView, Tile, Tone, ToolbarAction, ToolbarTone, UiHost, VideoGridTile,
+    ListRow, MetricCard, Modifiers, PageIcon, PageId, PageSpec, RemoteOverlay, TOGGLE_FULLSCREEN,
+    TabItem, TermRun, TerminalView, Tile, Tone, ToolbarAction, ToolbarTone, UiHost, VideoGridTile,
     VideoInput, VideoSurface, View, Waker,
 };
 
@@ -317,6 +317,11 @@ pub trait Plugin {
 
     /// 设置页中本插件那一节的输入框被编辑。
     fn settings_field(&mut self, _field: FieldId, _value: String) {}
+
+    /// 远程无缝切屏模式当前需要全屏置顶展示的远端画面叠加层。
+    fn remote_overlay(&mut self) -> Option<RemoteOverlay> {
+        None
+    }
 }
 
 /// 构建宿主失败。
@@ -894,6 +899,14 @@ impl UiHost for Host {
 
     fn should_exit(&self) -> bool {
         self.bus.is_update_restarting()
+    }
+
+    fn remote_overlay(&mut self) -> Option<RemoteOverlay> {
+        self.plugins.iter_mut().find_map(|p| p.remote_overlay())
+    }
+
+    fn set_soft_keyboard(&mut self, visible: bool) {
+        rf_platform::PlatformBackend::set_soft_keyboard(&rf_platform::platform_backend(), visible);
     }
 }
 

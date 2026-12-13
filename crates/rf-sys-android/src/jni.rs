@@ -1,0 +1,640 @@
+//! Android / Meta Quest / PICO 最小纯 C JNI 桥接（零外部依赖、零 Java 代码）：
+//!
+//! - 打开系统浏览器（Chrome / Quest Browser / PICO Browser）完成 Git 平台一键登录；
+//! - 读写系统剪贴板（ClipboardManager），实现手机/头显与电脑之间同步复制粘贴与剪贴板一键登录；
+//! - 唤起/收起系统虚拟软键盘（InputMethodManager）。
+
+#![cfg(target_os = "android")]
+
+use std::ffi::{CStr, CString, c_char, c_void};
+use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError};
+
+use rf_platform_api::PlatformError;
+
+type JObject = *mut c_void;
+type JClass = *mut c_void;
+type JString = *mut c_void;
+type JMethodID = *mut c_void;
+type JBoolean = u8;
+type JInt = i32;
+
+const JNI_OK: JInt = 0;
+const JNI_VERSION_1_6: JInt = 0x0001_0006;
+const FLAG_ACTIVITY_NEW_TASK: JInt = 0x1000_0000;
+
+/// JNIInvokeInterface 函数表（按 Android NDK `jni.h` 标准槽位布局）。
+#[repr(C)]
+struct JniInvokeInterface {
+    _reserved0: *mut c_void,
+    _reserved1: *mut c_void,
+    _reserved2: *mut c_void,
+    _destroy_java_vm: *mut c_void,
+    attach_current_thread:
+        unsafe extern "C" fn(*mut JavaVM, *mut *mut JniEnv, *mut c_void) -> JInt,
+    detach_current_thread: unsafe extern "C" fn(*mut JavaVM) -> JInt,
+    get_env: unsafe extern "C" fn(*mut JavaVM, *mut *mut c_void, JInt) -> JInt,
+}
+
+#[repr(C)]
+struct JavaVM {
+    functions: *const JniInvokeInterface,
+}
+
+/// JNINativeInterface 槽位偏移（按标准 JNI 1.6 规范，每槽位 1 指针）。
+#[repr(C)]
+struct JniEnv {
+    functions: *const *const c_void,
+}
+
+const IDX_FIND_CLASS: usize = 6;
+const IDX_EXCEPTION_CHECK: usize = 228;
+const IDX_EXCEPTION_CLEAR: usize = 17;
+const IDX_DELETE_LOCAL_REF: usize = 23;
+const IDX_NEW_OBJECT_A: usize = 30;
+const IDX_GET_OBJECT_CLASS: usize = 31;
+const IDX_GET_METHOD_ID: usize = 33;
+const IDX_CALL_OBJECT_METHOD_A: usize = 36;
+const IDX_CALL_INT_METHOD_A: usize = 51;
+const IDX_CALL_VOID_METHOD_A: usize = 63;
+const IDX_GET_STATIC_METHOD_ID: usize = 113;
+const IDX_CALL_STATIC_OBJECT_METHOD_A: usize = 116;
+const IDX_CALL_STATIC_VOID_METHOD_A: usize = 143;
+const IDX_NEW_STRING_UTF: usize = 167;
+const IDX_GET_STRING_UTF_CHARS: usize = 169;
+const IDX_RELEASE_STRING_UTF_CHARS: usize = 170;
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+union JValue {
+    l: JObject,
+    i: JInt,
+    _pad: u64,
+}
+
+impl JValue {
+    fn obj(l: JObject) -> Self {
+        Self { l }
+    }
+    fn int(i: JInt) -> Self {
+        Self { i }
+    }
+}
+
+static JAVA_VM: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+static ACTIVITY: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+static CLIPBOARD_CACHE: Mutex<Option<String>> = Mutex::new(None);
+static CLIPBOARD_GEN: AtomicU64 = AtomicU64::new(0);
+
+/// 由 `android_main` 在应用启动时注册 `JavaVM *` 与 NativeActivity `jobject`。
+pub fn init_android_app(vm: *mut c_void, activity: *mut c_void) {
+    JAVA_VM.store(vm, Ordering::SeqCst);
+    ACTIVITY.store(activity, Ordering::SeqCst);
+}
+
+struct EnvGuard {
+    vm: *mut JavaVM,
+    env: *mut JniEnv,
+    detach: bool,
+}
+
+impl EnvGuard {
+    fn attach() -> Option<(Self, JObject)> {
+        let vm = JAVA_VM.load(Ordering::SeqCst).cast::<JavaVM>();
+        let act = ACTIVITY.load(Ordering::SeqCst);
+        if vm.is_null() || act.is_null() {
+            return None;
+        }
+        // SAFETY: vm 由 NativeActivity 传入并在整个进程生命周期内有效。
+        let funcs = unsafe { (*vm).functions };
+        if funcs.is_null() {
+            return None;
+        }
+        let mut env_void: *mut c_void = std::ptr::null_mut();
+        // SAFETY: 按 JNI 规范调用 GetEnv 查询当前线程是否已附加。
+        let rc = unsafe { ((*funcs).get_env)(vm, &mut env_void, JNI_VERSION_1_6) };
+        if rc == JNI_OK && !env_void.is_null() {
+            return Some((
+                Self {
+                    vm,
+                    env: env_void.cast(),
+                    detach: false,
+                },
+                act,
+            ));
+        }
+        let mut env: *mut JniEnv = std::ptr::null_mut();
+        // SAFETY: 当前线程尚未附加到 JVM，通过 AttachCurrentThread 临时附加并在 Drop 时分离。
+        let rc = unsafe { ((*funcs).attach_current_thread)(vm, &mut env, std::ptr::null_mut()) };
+        if rc == JNI_OK && !env.is_null() {
+            Some((
+                Self {
+                    vm,
+                    env,
+                    detach: true,
+                },
+                act,
+            ))
+        } else {
+            None
+        }
+    }
+
+    unsafe fn fn_ptr<T: Copy>(&self, idx: usize) -> T {
+        // SAFETY: 调用方保证 self.env 有效且 idx 对应标准 JNI 1.6 函数表槽位及正确签名。
+        let table = unsafe { (*self.env).functions };
+        // SAFETY: 偏移 idx 在 JNI 函数表范围内。
+        let slot = unsafe { *table.add(idx) };
+        // SAFETY: 将标准 JNI 函数指针转换为对应 extern "C" 函数类型。
+        unsafe { std::mem::transmute_copy(&slot) }
+    }
+
+    fn clear_exception(&self) -> bool {
+        // SAFETY: ExceptionCheck 槽位签名固定为 fn(*mut JniEnv) -> JBoolean。
+        let check: unsafe extern "C" fn(*mut JniEnv) -> JBoolean =
+            unsafe { self.fn_ptr(IDX_EXCEPTION_CHECK) };
+        // SAFETY: self.env 有效。
+        if unsafe { check(self.env) } != 0 {
+            // SAFETY: ExceptionClear 槽位签名固定为 fn(*mut JniEnv)。
+            let clear: unsafe extern "C" fn(*mut JniEnv) =
+                unsafe { self.fn_ptr(IDX_EXCEPTION_CLEAR) };
+            // SAFETY: 清理挂起异常避免后续 JNI 调用中止。
+            unsafe { clear(self.env) };
+            return true;
+        }
+        false
+    }
+
+    fn delete_local(&self, obj: JObject) {
+        if obj.is_null() {
+            return;
+        }
+        // SAFETY: DeleteLocalRef 槽位签名固定。
+        let f: unsafe extern "C" fn(*mut JniEnv, JObject) =
+            unsafe { self.fn_ptr(IDX_DELETE_LOCAL_REF) };
+        // SAFETY: obj 为本线程创建的非空局部引用。
+        unsafe { f(self.env, obj) };
+    }
+
+    fn find_class(&self, name: &CStr) -> Option<JClass> {
+        // SAFETY: FindClass 槽位签名固定。
+        let f: unsafe extern "C" fn(*mut JniEnv, *const c_char) -> JClass =
+            unsafe { self.fn_ptr(IDX_FIND_CLASS) };
+        // SAFETY: name 为合法 NUL 结尾类名。
+        let cls = unsafe { f(self.env, name.as_ptr()) };
+        if self.clear_exception() || cls.is_null() {
+            None
+        } else {
+            Some(cls)
+        }
+    }
+
+    fn object_class(&self, obj: JObject) -> Option<JClass> {
+        // SAFETY: GetObjectClass 槽位签名固定。
+        let f: unsafe extern "C" fn(*mut JniEnv, JObject) -> JClass =
+            unsafe { self.fn_ptr(IDX_GET_OBJECT_CLASS) };
+        // SAFETY: obj 非空。
+        let cls = unsafe { f(self.env, obj) };
+        if self.clear_exception() || cls.is_null() {
+            None
+        } else {
+            Some(cls)
+        }
+    }
+
+    fn method_id(&self, cls: JClass, name: &CStr, sig: &CStr) -> Option<JMethodID> {
+        // SAFETY: GetMethodID 槽位签名固定。
+        let f: unsafe extern "C" fn(*mut JniEnv, JClass, *const c_char, *const c_char) -> JMethodID =
+            unsafe { self.fn_ptr(IDX_GET_METHOD_ID) };
+        // SAFETY: cls 有效，name/sig 为合法 NUL 结尾字符串。
+        let mid = unsafe { f(self.env, cls, name.as_ptr(), sig.as_ptr()) };
+        if self.clear_exception() || mid.is_null() {
+            None
+        } else {
+            Some(mid)
+        }
+    }
+
+    fn static_method_id(&self, cls: JClass, name: &CStr, sig: &CStr) -> Option<JMethodID> {
+        // SAFETY: GetStaticMethodID 槽位签名固定。
+        let f: unsafe extern "C" fn(*mut JniEnv, JClass, *const c_char, *const c_char) -> JMethodID =
+            unsafe { self.fn_ptr(IDX_GET_STATIC_METHOD_ID) };
+        // SAFETY: cls 有效，name/sig 为合法 NUL 结尾字符串。
+        let mid = unsafe { f(self.env, cls, name.as_ptr(), sig.as_ptr()) };
+        if self.clear_exception() || mid.is_null() {
+            None
+        } else {
+            Some(mid)
+        }
+    }
+
+    fn new_string(&self, s: &str) -> Option<JString> {
+        let c = CString::new(s).ok()?;
+        // SAFETY: NewStringUTF 槽位签名固定。
+        let f: unsafe extern "C" fn(*mut JniEnv, *const c_char) -> JString =
+            unsafe { self.fn_ptr(IDX_NEW_STRING_UTF) };
+        // SAFETY: c 为以 NUL 结尾的 UTF-8 字符串。
+        let js = unsafe { f(self.env, c.as_ptr()) };
+        if self.clear_exception() || js.is_null() {
+            None
+        } else {
+            Some(js)
+        }
+    }
+
+    fn read_string(&self, js: JString) -> Option<String> {
+        if js.is_null() {
+            return None;
+        }
+        // SAFETY: GetStringUTFChars 槽位签名固定。
+        let get: unsafe extern "C" fn(*mut JniEnv, JString, *mut JBoolean) -> *const c_char =
+            unsafe { self.fn_ptr(IDX_GET_STRING_UTF_CHARS) };
+        // SAFETY: ReleaseStringUTFChars 槽位签名固定。
+        let rel: unsafe extern "C" fn(*mut JniEnv, JString, *const c_char) =
+            unsafe { self.fn_ptr(IDX_RELEASE_STRING_UTF_CHARS) };
+        // SAFETY: js 为有效 Java String 引用。
+        let ptr = unsafe { get(self.env, js, std::ptr::null_mut()) };
+        if ptr.is_null() {
+            self.clear_exception();
+            return None;
+        }
+        // SAFETY: ptr 由 GetStringUTFChars 返回且在 Release 前有效。
+        let out = unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned();
+        // SAFETY: 与上方 GetStringUTFChars 成对释放。
+        unsafe { rel(self.env, js, ptr) };
+        Some(out)
+    }
+
+    fn new_object(&self, cls: JClass, mid: JMethodID, args: &[JValue]) -> Option<JObject> {
+        // SAFETY: NewObjectA 槽位签名固定。
+        let f: unsafe extern "C" fn(*mut JniEnv, JClass, JMethodID, *const JValue) -> JObject =
+            unsafe { self.fn_ptr(IDX_NEW_OBJECT_A) };
+        // SAFETY: cls/mid/args 匹配构造方法签名。
+        let obj = unsafe { f(self.env, cls, mid, args.as_ptr()) };
+        if self.clear_exception() || obj.is_null() {
+            None
+        } else {
+            Some(obj)
+        }
+    }
+
+    fn call_obj(&self, obj: JObject, mid: JMethodID, args: &[JValue]) -> Option<JObject> {
+        // SAFETY: CallObjectMethodA 槽位签名固定。
+        let f: unsafe extern "C" fn(*mut JniEnv, JObject, JMethodID, *const JValue) -> JObject =
+            unsafe { self.fn_ptr(IDX_CALL_OBJECT_METHOD_A) };
+        // SAFETY: obj/mid/args 匹配目标实例方法签名。
+        let ret = unsafe { f(self.env, obj, mid, args.as_ptr()) };
+        if self.clear_exception() || ret.is_null() {
+            None
+        } else {
+            Some(ret)
+        }
+    }
+
+    fn call_int(&self, obj: JObject, mid: JMethodID, args: &[JValue]) -> Option<JInt> {
+        // SAFETY: CallIntMethodA 槽位签名固定。
+        let f: unsafe extern "C" fn(*mut JniEnv, JObject, JMethodID, *const JValue) -> JInt =
+            unsafe { self.fn_ptr(IDX_CALL_INT_METHOD_A) };
+        // SAFETY: obj/mid/args 匹配目标实例方法签名。
+        let ret = unsafe { f(self.env, obj, mid, args.as_ptr()) };
+        if self.clear_exception() {
+            None
+        } else {
+            Some(ret)
+        }
+    }
+
+    fn call_void(&self, obj: JObject, mid: JMethodID, args: &[JValue]) -> bool {
+        // SAFETY: CallVoidMethodA 槽位签名固定。
+        let f: unsafe extern "C" fn(*mut JniEnv, JObject, JMethodID, *const JValue) =
+            unsafe { self.fn_ptr(IDX_CALL_VOID_METHOD_A) };
+        // SAFETY: obj/mid/args 匹配目标实例方法签名。
+        unsafe { f(self.env, obj, mid, args.as_ptr()) };
+        !self.clear_exception()
+    }
+
+    fn call_static_obj(&self, cls: JClass, mid: JMethodID, args: &[JValue]) -> Option<JObject> {
+        // SAFETY: CallStaticObjectMethodA 槽位签名固定。
+        let f: unsafe extern "C" fn(*mut JniEnv, JClass, JMethodID, *const JValue) -> JObject =
+            unsafe { self.fn_ptr(IDX_CALL_STATIC_OBJECT_METHOD_A) };
+        // SAFETY: cls/mid/args 匹配目标静态方法签名。
+        let ret = unsafe { f(self.env, cls, mid, args.as_ptr()) };
+        if self.clear_exception() || ret.is_null() {
+            None
+        } else {
+            Some(ret)
+        }
+    }
+
+    fn call_static_void(&self, cls: JClass, mid: JMethodID, args: &[JValue]) -> bool {
+        // SAFETY: CallStaticVoidMethodA 槽位签名固定。
+        let f: unsafe extern "C" fn(*mut JniEnv, JClass, JMethodID, *const JValue) =
+            unsafe { self.fn_ptr(IDX_CALL_STATIC_VOID_METHOD_A) };
+        // SAFETY: cls/mid/args 匹配目标静态方法签名。
+        unsafe { f(self.env, cls, mid, args.as_ptr()) };
+        !self.clear_exception()
+    }
+
+    /// 确保当前线程具备 Android Looper（`ClipboardManager` 需要）。
+    fn ensure_looper(&self) {
+        let Some(cls) = self.find_class(c"android/os/Looper") else {
+            return;
+        };
+        if let Some(my_mid) = self.static_method_id(cls, c"myLooper", c"()Landroid/os/Looper;") {
+            if let Some(existing) = self.call_static_obj(cls, my_mid, &[]) {
+                self.delete_local(existing);
+            } else if let Some(prep_mid) = self.static_method_id(cls, c"prepare", c"()V") {
+                let _ = self.call_static_void(cls, prep_mid, &[]);
+            }
+        }
+        self.delete_local(cls);
+    }
+
+    fn system_service(&self, act: JObject, service_name: &str) -> Option<JObject> {
+        let act_cls = self.object_class(act)?;
+        let mid = self.method_id(
+            act_cls,
+            c"getSystemService",
+            c"(Ljava/lang/String;)Ljava/lang/Object;",
+        );
+        self.delete_local(act_cls);
+        let mid = mid?;
+        let name = self.new_string(service_name)?;
+        let svc = self.call_obj(act, mid, &[JValue::obj(name)]);
+        self.delete_local(name);
+        svc
+    }
+}
+
+impl Drop for EnvGuard {
+    fn drop(&mut self) {
+        if self.detach {
+            // SAFETY: 与构造时的 AttachCurrentThread 成对调用。
+            let funcs = unsafe { (*self.vm).functions };
+            if !funcs.is_null() {
+                // SAFETY: 释放本线程的 JVM 附加状态。
+                unsafe { ((*funcs).detach_current_thread)(self.vm) };
+            }
+        }
+    }
+}
+
+/// 在 Android 手机或 Meta Quest / PICO 系统浏览器中打开网址。
+pub(crate) fn open_url(url: &str) -> Result<(), PlatformError> {
+    let trimmed = url.trim();
+    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
+        return Err(PlatformError::Failed("无效的网址".to_owned()));
+    }
+    let (env, act) = EnvGuard::attach()
+        .ok_or_else(|| PlatformError::Failed("Android 运行环境尚未初始化".to_owned()))?;
+    let uri_cls = env
+        .find_class(c"android/net/Uri")
+        .ok_or_else(|| PlatformError::Failed("无法找到 android.net.Uri".to_owned()))?;
+    let parse_mid = env
+        .static_method_id(uri_cls, c"parse", c"(Ljava/lang/String;)Landroid/net/Uri;")
+        .ok_or_else(|| PlatformError::Failed("无法找到 Uri.parse".to_owned()))?;
+    let url_js = env
+        .new_string(trimmed)
+        .ok_or_else(|| PlatformError::Failed("无法构造网址字符串".to_owned()))?;
+    let uri = env.call_static_obj(uri_cls, parse_mid, &[JValue::obj(url_js)]);
+    env.delete_local(url_js);
+    env.delete_local(uri_cls);
+    let uri = uri.ok_or_else(|| PlatformError::Failed("无法解析网址".to_owned()))?;
+
+    let intent_cls = env
+        .find_class(c"android/content/Intent")
+        .ok_or_else(|| PlatformError::Failed("无法找到 Intent".to_owned()))?;
+    let ctor = env
+        .method_id(
+            intent_cls,
+            c"<init>",
+            c"(Ljava/lang/String;Landroid/net/Uri;)V",
+        )
+        .ok_or_else(|| PlatformError::Failed("无法找到 Intent 构造函数".to_owned()))?;
+    let action_js = env
+        .new_string("android.intent.action.VIEW")
+        .ok_or_else(|| PlatformError::Failed("无法构造 ACTION_VIEW".to_owned()))?;
+    let intent = env.new_object(intent_cls, ctor, &[JValue::obj(action_js), JValue::obj(uri)]);
+    env.delete_local(action_js);
+    env.delete_local(uri);
+    let intent = intent.ok_or_else(|| PlatformError::Failed("无法创建浏览器 Intent".to_owned()))?;
+
+    if let Some(add_flags) = env.method_id(
+        intent_cls,
+        c"addFlags",
+        c"(I)Landroid/content/Intent;",
+    ) && let Some(ret) = env.call_obj(intent, add_flags, &[JValue::int(FLAG_ACTIVITY_NEW_TASK)])
+    {
+        env.delete_local(ret);
+    }
+    env.delete_local(intent_cls);
+
+    let act_cls = env
+        .object_class(act)
+        .ok_or_else(|| PlatformError::Failed("无法获取 Activity 类".to_owned()))?;
+    let start_mid = env.method_id(act_cls, c"startActivity", c"(Landroid/content/Intent;)V");
+    env.delete_local(act_cls);
+    let ok = start_mid
+        .is_some_and(|m| env.call_void(act, m, &[JValue::obj(intent)]));
+    env.delete_local(intent);
+    if ok {
+        Ok(())
+    } else {
+        Err(PlatformError::Failed("无法打开系统浏览器".to_owned()))
+    }
+}
+
+/// 读取 Android / Quest 系统剪贴板纯文本。
+pub(crate) fn clipboard_text() -> Option<String> {
+    let (env, act) = EnvGuard::attach()?;
+    env.ensure_looper();
+    let cm = env.system_service(act, "clipboard")?;
+    let cm_cls = env.object_class(cm)?;
+    let get_clip = env.method_id(cm_cls, c"getPrimaryClip", c"()Landroid/content/ClipData;");
+    env.delete_local(cm_cls);
+    let clip = get_clip.and_then(|m| env.call_obj(cm, m, &[]));
+    env.delete_local(cm);
+    let clip = match clip {
+        Some(c) => c,
+        None => {
+            return CLIPBOARD_CACHE
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+        }
+    };
+    let clip_cls = env.object_class(clip)?;
+    let count_mid = env.method_id(clip_cls, c"getItemCount", c"()I");
+    let item_mid = env.method_id(
+        clip_cls,
+        c"getItemAt",
+        c"(I)Landroid/content/ClipData$Item;",
+    );
+    env.delete_local(clip_cls);
+    let count = count_mid.and_then(|m| env.call_int(clip, m, &[])).unwrap_or(0);
+    if count <= 0 {
+        env.delete_local(clip);
+        return None;
+    }
+    let item = item_mid.and_then(|m| env.call_obj(clip, m, &[JValue::int(0)]));
+    env.delete_local(clip);
+    let item = item?;
+    let item_cls = env.object_class(item)?;
+    let coerce_mid = env.method_id(
+        item_cls,
+        c"coerceToText",
+        c"(Landroid/content/Context;)Ljava/lang/CharSequence;",
+    );
+    env.delete_local(item_cls);
+    let seq = coerce_mid.and_then(|m| env.call_obj(item, m, &[JValue::obj(act)]));
+    env.delete_local(item);
+    let seq = seq?;
+    let seq_cls = env.object_class(seq)?;
+    let to_str = env.method_id(seq_cls, c"toString", c"()Ljava/lang/String;");
+    env.delete_local(seq_cls);
+    let js = to_str.and_then(|m| env.call_obj(seq, m, &[]));
+    env.delete_local(seq);
+    let js = js?;
+    let text = env.read_string(js);
+    env.delete_local(js);
+    if let Some(ref t) = text {
+        let mut cache = CLIPBOARD_CACHE
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if cache.as_deref() != Some(t.as_str()) {
+            *cache = Some(t.clone());
+            CLIPBOARD_GEN.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    text
+}
+
+/// 写入 Android / Quest 系统剪贴板纯文本。
+pub(crate) fn set_clipboard_text(value: &str) -> Result<(), PlatformError> {
+    {
+        let mut cache = CLIPBOARD_CACHE
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *cache = Some(value.to_owned());
+        CLIPBOARD_GEN.fetch_add(1, Ordering::Relaxed);
+    }
+    let (env, act) = EnvGuard::attach()
+        .ok_or_else(|| PlatformError::Failed("Android 运行环境尚未初始化".to_owned()))?;
+    env.ensure_looper();
+    let cm = env
+        .system_service(act, "clipboard")
+        .ok_or_else(|| PlatformError::Failed("无法取得 ClipboardManager".to_owned()))?;
+    let clip_cls = env
+        .find_class(c"android/content/ClipData")
+        .ok_or_else(|| PlatformError::Failed("无法找到 ClipData".to_owned()))?;
+    let new_plain = env.static_method_id(
+        clip_cls,
+        c"newPlainText",
+        c"(Ljava/lang/CharSequence;Ljava/lang/CharSequence;)Landroid/content/ClipData;",
+    );
+    let label_js = env.new_string("RustFlows");
+    let text_js = env.new_string(value);
+    let clip = match (new_plain, label_js, text_js) {
+        (Some(m), Some(l), Some(t)) => {
+            let c = env.call_static_obj(clip_cls, m, &[JValue::obj(l), JValue::obj(t)]);
+            env.delete_local(l);
+            env.delete_local(t);
+            c
+        }
+        (_, l, t) => {
+            if let Some(l) = l {
+                env.delete_local(l);
+            }
+            if let Some(t) = t {
+                env.delete_local(t);
+            }
+            None
+        }
+    };
+    env.delete_local(clip_cls);
+    let Some(clip) = clip else {
+        env.delete_local(cm);
+        return Err(PlatformError::Failed("无法创建 ClipData".to_owned()));
+    };
+    let cm_cls = env.object_class(cm);
+    let set_mid = cm_cls.and_then(|c| {
+        let m = env.method_id(c, c"setPrimaryClip", c"(Landroid/content/ClipData;)V");
+        env.delete_local(c);
+        m
+    });
+    let ok = set_mid.is_some_and(|m| env.call_void(cm, m, &[JValue::obj(clip)]));
+    env.delete_local(clip);
+    env.delete_local(cm);
+    if ok {
+        Ok(())
+    } else {
+        Err(PlatformError::Failed("写入 Android 剪贴板失败".to_owned()))
+    }
+}
+
+pub(crate) fn clipboard_change_count() -> Option<u64> {
+    if JAVA_VM.load(Ordering::SeqCst).is_null() {
+        return None;
+    }
+    let _ = clipboard_text();
+    Some(CLIPBOARD_GEN.load(Ordering::Relaxed))
+}
+
+/// 唤起或隐藏 Android / Meta Quest 虚拟软键盘。
+pub(crate) fn set_soft_keyboard(visible: bool) {
+    let Some((env, act)) = EnvGuard::attach() else {
+        return;
+    };
+    let Some(imm) = env.system_service(act, "input_method") else {
+        return;
+    };
+    let Some(act_cls) = env.object_class(act) else {
+        env.delete_local(imm);
+        return;
+    };
+    let get_win = env.method_id(act_cls, c"getWindow", c"()Landroid/view/Window;");
+    env.delete_local(act_cls);
+    let Some(win) = get_win.and_then(|m| env.call_obj(act, m, &[])) else {
+        env.delete_local(imm);
+        return;
+    };
+    let Some(win_cls) = env.object_class(win) else {
+        env.delete_local(win);
+        env.delete_local(imm);
+        return;
+    };
+    let get_decor = env.method_id(win_cls, c"getDecorView", c"()Landroid/view/View;");
+    env.delete_local(win_cls);
+    let Some(view) = get_decor.and_then(|m| env.call_obj(win, m, &[])) else {
+        env.delete_local(win);
+        env.delete_local(imm);
+        return;
+    };
+    env.delete_local(win);
+    let Some(imm_cls) = env.object_class(imm) else {
+        env.delete_local(view);
+        env.delete_local(imm);
+        return;
+    };
+    if visible {
+        if let Some(m) = env.method_id(imm_cls, c"showSoftInput", c"(Landroid/view/View;I)Z") {
+            let _ = env.call_int(imm, m, &[JValue::obj(view), JValue::int(0)]);
+        }
+    } else if let Some(v_cls) = env.object_class(view) {
+        let tok_mid = env.method_id(v_cls, c"getWindowToken", c"()Landroid/os/IBinder;");
+        env.delete_local(v_cls);
+        if let Some(tok) = tok_mid.and_then(|m| env.call_obj(view, m, &[])) {
+            if let Some(m) = env.method_id(
+                imm_cls,
+                c"hideSoftInputFromWindow",
+                c"(Landroid/os/IBinder;I)Z",
+            ) {
+                let _ = env.call_int(imm, m, &[JValue::obj(tok), JValue::int(0)]);
+            }
+            env.delete_local(tok);
+        }
+    }
+    env.delete_local(imm_cls);
+    env.delete_local(view);
+    env.delete_local(imm);
+}

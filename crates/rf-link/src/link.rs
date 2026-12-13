@@ -33,6 +33,10 @@ const GIT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(60);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_HIGH_FRAMES: usize = 4096;
 const MAX_BULK_FRAMES: usize = 16;
+/// 单次 TLS 记录写合批目标上限（不引入等待延迟，仅把队列中已就绪的连续小帧合入单次 TLS 加密与单次系统调用）。
+const MAX_TLS_COALESCE_BYTES: usize = 16 * 1024;
+/// 读写复用缓冲区收缩阈值，避免偶发大帧后长期占用多余堆内存。
+const REUSABLE_BUF_SHRINK_CAP: usize = 256 * 1024;
 
 /// 底层传输控制句柄（用于并发关闭与写出 TLS `close_notify`）。
 pub trait StreamControl: Send + Sync {
@@ -581,31 +585,50 @@ fn recv_plain<const N: usize>(
     Ok(out)
 }
 
-/// 增量帧解析。
+/// 增量帧解析：使用读游标避免每解一帧就 `drain` 搬移尾部内存，空时及时回收过大缓冲。
 #[derive(Default)]
 struct FrameParser {
     buf: Vec<u8>,
+    pos: usize,
 }
 
 impl FrameParser {
     fn push(&mut self, data: &[u8]) {
+        if data.is_empty() {
+            return;
+        }
+        if self.pos == self.buf.len() {
+            self.buf.clear();
+            self.pos = 0;
+        }
         self.buf.extend_from_slice(data);
     }
 
     fn next(&mut self) -> Result<Option<(ChannelKind, Vec<u8>)>, String> {
-        if self.buf.len() < HEADER {
+        let avail = &self.buf[self.pos..];
+        if avail.len() < HEADER {
             return Ok(None);
         }
-        let kind = kind_from(self.buf[0]).ok_or("未知通道")?;
-        let len = u32::from_be_bytes([self.buf[1], self.buf[2], self.buf[3], self.buf[4]]) as usize;
+        let kind = kind_from(avail[0]).ok_or("未知通道")?;
+        let len = u32::from_be_bytes([avail[1], avail[2], avail[3], avail[4]]) as usize;
         if len > kind.max_frame_len() as usize {
             return Err(format!("{kind:?} 帧长度 {len} 超过上限"));
         }
-        if self.buf.len() < HEADER + len {
+        if avail.len() < HEADER + len {
             return Ok(None);
         }
-        let payload = self.buf[HEADER..HEADER + len].to_vec();
-        self.buf.drain(..HEADER + len);
+        let payload = avail[HEADER..HEADER + len].to_vec();
+        self.pos += HEADER + len;
+        if self.pos == self.buf.len() {
+            self.buf.clear();
+            self.pos = 0;
+            if self.buf.capacity() > REUSABLE_BUF_SHRINK_CAP * 2 {
+                self.buf.shrink_to(64 * 1024);
+            }
+        } else if self.pos >= 64 * 1024 {
+            self.buf.drain(..self.pos);
+            self.pos = 0;
+        }
         Ok(Some((kind, payload)))
     }
 }
@@ -644,16 +667,17 @@ fn reader_loop(
         }
     };
     let mut buf = vec![0u8; 64 * 1024];
+    let mut plain = Vec::with_capacity(16 * 1024);
     let mut parser = FrameParser::default();
     // 握手和验证码交换期间可能已有明文缓存在 TLS 状态中，先取出。
-    let mut early = Vec::new();
     if let Ok(mut conn) = shared.conn() {
         let mut scratch = [0u8; 16 * 1024];
         while let Ok(n @ 1..) = conn.reader().read(&mut scratch) {
-            early.extend_from_slice(&scratch[..n]);
+            plain.extend_from_slice(&scratch[..n]);
         }
     }
-    parser.push(&early);
+    parser.push(&plain);
+    plain.clear();
     let reason = 'outer: loop {
         let mut delivered = false;
         loop {
@@ -682,7 +706,7 @@ fn reader_loop(
                 break format!("读取失败：{e}");
             }
         };
-        let mut plain = Vec::new();
+        plain.clear();
         let (peer_closed, wants_write) = match ingest(&shared, &buf[..n], &mut plain) {
             Ok(r) => r,
             Err(e) => break e,
@@ -695,6 +719,10 @@ fn reader_loop(
             shared.ready.notify_all();
         }
         parser.push(&plain);
+        if plain.capacity() > REUSABLE_BUF_SHRINK_CAP {
+            plain.clear();
+            plain.shrink_to(32 * 1024);
+        }
         if peer_closed {
             // 先把已收到的完整帧交出去，再报告关闭。
             while let Ok(Some((kind, payload))) = parser.next() {
@@ -714,8 +742,11 @@ fn writer_loop(
     mut writer: Box<dyn Write + Send>,
     control: Arc<dyn StreamControl>,
 ) {
+    let mut batch: Vec<(ChannelKind, Vec<u8>)> = Vec::with_capacity(16);
+    let mut wire: Vec<u8> = Vec::with_capacity(32 * 1024);
     loop {
-        let item = {
+        batch.clear();
+        {
             let Ok(mut outbox) = shared.outbox.lock() else {
                 return;
             };
@@ -723,25 +754,57 @@ fn writer_loop(
                 if shared.closed.load(Ordering::SeqCst) {
                     return;
                 }
-                if let Some(f) = outbox.high.pop_front().or_else(|| outbox.bulk.pop_front()) {
-                    break Some(f);
+                if let Some(first) = outbox.high.pop_front() {
+                    let mut bytes = HEADER + first.1.len();
+                    batch.push(first);
+                    // 零额外等待：把高优先级队列中已就绪的小帧合并写入同一条 TLS 记录，
+                    // 显著减少键鼠突发期间的 TLS 记录头与 TCP 小包系统调用。
+                    while bytes < MAX_TLS_COALESCE_BYTES
+                        && let Some(next) = outbox.high.front()
+                    {
+                        if bytes + HEADER + next.1.len() > MAX_TLS_COALESCE_BYTES {
+                            break;
+                        }
+                        if let Some(f) = outbox.high.pop_front() {
+                            bytes += HEADER + f.1.len();
+                            batch.push(f);
+                        }
+                    }
+                    break;
+                }
+                if let Some(first) = outbox.bulk.pop_front() {
+                    let mut bytes = HEADER + first.1.len();
+                    batch.push(first);
+                    while bytes < MAX_TLS_COALESCE_BYTES
+                        && outbox.high.is_empty()
+                        && let Some(next) = outbox.bulk.front()
+                    {
+                        if bytes + HEADER + next.1.len() > MAX_TLS_COALESCE_BYTES {
+                            break;
+                        }
+                        if let Some(f) = outbox.bulk.pop_front() {
+                            bytes += HEADER + f.1.len();
+                            batch.push(f);
+                        }
+                    }
+                    break;
                 }
                 if shared.tls_pending.swap(false, Ordering::SeqCst) {
-                    break None;
+                    break;
                 }
                 outbox = match shared.ready.wait(outbox) {
                     Ok(g) => g,
                     Err(_) => return,
                 };
             }
-        };
+        }
         // 在锁内只做加密，网络写出放在锁外，避免大帧发送期间阻塞读线程处理对方的输入。
-        let mut wire = Vec::new();
+        wire.clear();
         {
             let Ok(mut conn) = shared.conn() else {
                 return;
             };
-            if let Some((kind, payload)) = item {
+            for (kind, payload) in batch.drain(..) {
                 let mut header = [0u8; HEADER];
                 header[0] = kind_code(kind);
                 header[1..].copy_from_slice(&(payload.len() as u32).to_be_bytes());
@@ -761,9 +824,13 @@ fn writer_loop(
                 }
             }
         }
-        if writer.write_all(&wire).is_err() {
+        if !wire.is_empty() && writer.write_all(&wire).is_err() {
             fail_writer(&shared, &*control);
             return;
+        }
+        if wire.capacity() > REUSABLE_BUF_SHRINK_CAP {
+            wire.clear();
+            wire.shrink_to(32 * 1024);
         }
     }
 }

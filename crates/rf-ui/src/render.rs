@@ -39,6 +39,7 @@ pub(crate) struct Renderer {
     uniform: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
     instances: wgpu::Buffer,
+    instance_scratch: Vec<u8>,
     capacity: u64,
     srgb_target: bool,
     swash: SwashCache,
@@ -174,6 +175,7 @@ impl Renderer {
             uniform,
             bind_group,
             instances,
+            instance_scratch: Vec::new(),
             capacity,
             srgb_target,
             swash: SwashCache::new(),
@@ -254,6 +256,11 @@ impl Renderer {
             cache: None,
         });
         (pipeline, layout)
+    }
+
+    /// 释放所有缓存的视频 GPU 纹理（用于叠加窗口长时间隐藏后归还显存）。
+    pub(crate) fn clear_images(&mut self) {
+        self.images.clear();
     }
 
     /// 准备视频画面：尺寸变化时重建纹理，内容变化时只上传变化的区域。
@@ -366,8 +373,8 @@ impl Renderer {
                 gpu.seq = Some(buf.seq);
                 buf.dirty = None;
             }
-            let mut params = Vec::with_capacity(32);
-            for v in [
+            let mut params = [0u8; 32];
+            for (i, v) in [
                 img.rect.x,
                 img.rect.y,
                 img.rect.w,
@@ -376,8 +383,11 @@ impl Renderer {
                 target.1 as f32,
                 if img.opaque { 1.0 } else { 0.0 },
                 0.0,
-            ] {
-                params.extend_from_slice(&v.to_le_bytes());
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                params[i * 4..(i + 1) * 4].copy_from_slice(&v.to_le_bytes());
             }
             queue.write_buffer(&gpu.params, 0, &params);
         }
@@ -410,9 +420,9 @@ impl Renderer {
             width,
             height,
         } = target;
-        let mut uniform = Vec::with_capacity(16);
-        for v in [width as f32, height as f32, 0.0, 0.0] {
-            uniform.extend_from_slice(&v.to_le_bytes());
+        let mut uniform = [0u8; 16];
+        for (i, v) in [width as f32, height as f32, 0.0, 0.0].into_iter().enumerate() {
+            uniform[i * 4..(i + 1) * 4].copy_from_slice(&v.to_le_bytes());
         }
         queue.write_buffer(&self.uniform, 0, &uniform);
 
@@ -421,7 +431,12 @@ impl Renderer {
             self.capacity = count.next_power_of_two();
             self.instances = Self::instance_buffer(device, self.capacity);
         }
-        let mut data = Vec::with_capacity(scene.quads.len() * INSTANCE_FLOATS * 4);
+        self.instance_scratch.clear();
+        let need = scene.quads.len() * INSTANCE_FLOATS * 4;
+        if self.instance_scratch.capacity() < need {
+            self.instance_scratch
+                .reserve(need - self.instance_scratch.capacity());
+        }
         for q in &scene.quads {
             let c = self.color(q.color);
             let floats: [f32; INSTANCE_FLOATS] = [
@@ -440,11 +455,11 @@ impl Renderer {
                 q.radius,
             ];
             for v in floats {
-                data.extend_from_slice(&v.to_le_bytes());
+                self.instance_scratch.extend_from_slice(&v.to_le_bytes());
             }
         }
-        if !data.is_empty() {
-            queue.write_buffer(&self.instances, 0, &data);
+        if !self.instance_scratch.is_empty() {
+            queue.write_buffer(&self.instances, 0, &self.instance_scratch);
         }
 
         self.prepare_images(device, queue, scene, (width, height));

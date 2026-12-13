@@ -46,8 +46,9 @@ pub(crate) const HID_EVENT_TAP: u32 = 0;
 pub(crate) const SESSION_EVENT_TAP: u32 = 1;
 pub(crate) const HEAD_INSERT: u32 = 0;
 pub(crate) const TAP_OPTION_DEFAULT: u32 = 0;
-/// 独立隔离的 CGEventSource（`kCGEventSourceStatePrivate = -1`），避免远端注入受到本机残留修饰键状态干扰。
-pub(crate) const EVENT_SOURCE_STATE_PRIVATE: i32 = -1;
+/// 系统 HID 事件源（`kCGEventSourceStateHIDSystemState = 1`）：保留真实键盘布局与 `NX_NONCOALESCEDMASK`，
+/// 同时由注入器显式覆写修饰键位，避免 `Private(-1)` 在部分应用/输入法中丢失非合并标志或状态不同步。
+pub(crate) const EVENT_SOURCE_STATE_HID_SYSTEM: i32 = 1;
 
 // 事件类型。
 pub(crate) const LEFT_DOWN: u32 = 1;
@@ -84,6 +85,7 @@ unsafe extern "C" {
     fn CGDisplayBounds(display: u32) -> CGRect;
     fn CGGetActiveDisplayList(max: u32, displays: *mut u32, count: *mut u32) -> i32;
     fn CGEventSourceCreate(state_id: i32) -> *mut c_void;
+    fn CGEventSourceFlagsState(state_id: i32) -> u64;
     fn CGEventCreate(source: *mut c_void) -> CGEventRef;
     fn CGEventGetLocation(event: CGEventRef) -> CGPoint;
     fn CGEventCreateMouseEvent(
@@ -215,9 +217,14 @@ pub(crate) fn cursor_location() -> CGPoint {
     }
 }
 
-pub(crate) fn private_event_source() -> Option<Owned> {
-    // SAFETY: kCGEventSourceStatePrivate (-1) 是 CoreGraphics 文档常量，返回需 CFRelease 的事件源。
-    Owned::new(unsafe { CGEventSourceCreate(EVENT_SOURCE_STATE_PRIVATE) })
+pub(crate) fn hid_event_source() -> Option<Owned> {
+    // SAFETY: kCGEventSourceStateHIDSystemState (1) 是 CoreGraphics 文档常量，返回需 CFRelease 的事件源。
+    Owned::new(unsafe { CGEventSourceCreate(EVENT_SOURCE_STATE_HID_SYSTEM) })
+}
+
+pub(crate) fn hid_flags_state() -> u64 {
+    // SAFETY: kCGEventSourceStateHIDSystemState (1) 是 CoreGraphics 只读状态查询。
+    unsafe { CGEventSourceFlagsState(EVENT_SOURCE_STATE_HID_SYSTEM) }
 }
 
 pub(crate) fn mouse_event(

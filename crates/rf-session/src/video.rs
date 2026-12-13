@@ -1,0 +1,604 @@
+//! 共享屏幕推流引擎：供远程桌面插件与软件 KVM「远程无缝切屏模式」共用。
+//!
+//! - 观看端在会话开始时告知能解码的格式（[`encode_caps`]）。双方都支持 H.264 时用硬件 H.264（60 FPS）；
+//! - 图块编码支持 `RFT2` 智能混合模式（文字/少量变动无损 LZ4 + 大面积运动快速 JPEG + 静止自动无损锐化），
+//!   并完全向后兼容仅支持 `RFT1` 的旧版客户端；
+//! - 支持按需暂停与恢复（[`encode_pause`]）：
+//!   - 初始处于暂停状态（`start_paused = true`）时不打开屏幕采集，零 CPU / 零带宽，且不触发系统录屏权限弹窗；
+//!   - 切回本机暂停后立刻停止编码与发包，但对已打开的采集流保留 15 秒热保活，再次越边时首帧毫秒级恢复，
+//!     静置超过 15 秒自动关闭采集省电。
+
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use rf_codec::tiles::{BgraRef, TileEncoder, TileMode};
+use rf_link::{ChannelKind, Link, PathKind};
+use rf_platform::{
+    PlatformBackend, PlatformError, ScreenFrame, ScreenStream, VideoDecoder, VideoEncoder,
+};
+
+use crate::{Screen, ViewStream};
+
+/// 采集一块显示器：显示器编号与最大宽度。
+pub type Capture =
+    Arc<dyn Fn(u32, u32) -> Result<Box<dyn ScreenStream>, PlatformError> + Send + Sync>;
+/// 创建 H.264 编码器：宽、高、帧率、码率。
+pub type EncoderFactory =
+    Arc<dyn Fn(u32, u32, u32, u32) -> Result<Box<dyn VideoEncoder>, PlatformError> + Send + Sync>;
+/// 创建 H.264 解码器。
+pub type DecoderFactory =
+    Arc<dyn Fn() -> Result<Box<dyn VideoDecoder>, PlatformError> + Send + Sync>;
+
+/// 本机的采集与编解码能力。
+#[derive(Clone)]
+pub struct Media {
+    /// 显示器采集回调。
+    pub capture: Capture,
+    /// 可选硬件 H.264 编码器工厂。
+    pub encoder: Option<EncoderFactory>,
+    /// 可选硬件 H.264 解码器工厂。
+    pub decoder: Option<DecoderFactory>,
+}
+
+impl std::fmt::Debug for Media {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Media")
+            .field("has_encoder", &self.encoder.is_some())
+            .field("has_decoder", &self.decoder.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+/// 根据当前平台后端构造默认屏幕采集与硬件编解码能力。
+pub fn local_media() -> Media {
+    let caps = rf_platform::platform_backend().info().capabilities;
+    let capture: Capture = Arc::new(|display, max_width| {
+        rf_platform::platform_backend().screen_stream(display, max_width)
+    });
+    let encoder: Option<EncoderFactory> = caps.hardware_encode.then(|| {
+        Arc::new(|w, h, fps, br| rf_platform::platform_backend().h264_encoder(w, h, fps, br))
+            as EncoderFactory
+    });
+    let decoder: Option<DecoderFactory> = caps.hardware_decode.then(|| {
+        Arc::new(|| rf_platform::platform_backend().h264_decoder()) as DecoderFactory
+    });
+    Media {
+        capture,
+        encoder,
+        decoder,
+    }
+}
+
+/// 画面最大宽度（逻辑/物理像素上限）。
+const MAX_WIDTH: u32 = 1920;
+/// Git 密文兜底通道下的画面最大宽度（减小单帧体积，提升可用性）。
+const GIT_MAX_WIDTH: u32 = 960;
+/// Git 密文兜底通道下两帧之间的最小发送间隔。
+const GIT_FRAME_INTERVAL: Duration = Duration::from_millis(1000);
+/// 局域网 / P2P 单包目标大小（512 KB，使整幅混合帧尽量一包送达、杜绝横条撕裂）。
+const PACKET_LAN: usize = 512 * 1024;
+/// 中继单包目标大小。
+const PACKET_RELAY: usize = 256 * 1024;
+/// 正常检查新画面的短间隔（4ms，低延迟跟进 60Hz 采集）。
+const POLL_IDLE: Duration = Duration::from_millis(4);
+/// 冷暂停时定期复核连接存活的极低频间隔（实际恢复通过 Condvar 亚毫秒级即时唤醒）。
+const POLL_COLD_PAUSED: Duration = Duration::from_secs(2);
+/// 暂停后保留采集流热备的时长：越边来回切换时首帧零重建延迟，超时自动释放省电。
+const PAUSE_WARM_TTL: Duration = Duration::from_secs(15);
+/// 发送队列短暂积压时的让出间隔。
+const POLL_BACKLOG: Duration = Duration::from_millis(2);
+/// 画面静止超过此时间后渐进补发无损图块恢复像素级清晰度。
+const REFINE_AFTER: Duration = Duration::from_millis(220);
+/// 每次静止锐化最多补发的图块数。
+const REFINE_BATCH: usize = 28;
+/// 发送队列中等待的视频包达到这个数量时，H.264 暂不编码新画面。
+const MAX_BACKLOG: usize = 3;
+const FPS: u32 = 60;
+
+/// 观看端能解码 `RFT1` 无损图块编码（所有版本都支持）。
+pub const CAP_TILES: u32 = 1;
+/// 观看端能解码 H.264。
+pub const CAP_H264: u32 = 1 << 1;
+/// 观看端能解码 `RFT2` 智能混合（LZ4 + JPEG）图块编码。
+pub const CAP_TILES_V2: u32 = 1 << 2;
+
+/// 画面质量档位。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum QualityMode {
+    /// 智能混合：文字无损、运动快速 JPEG、静止无损锐化（默认推荐）。
+    #[default]
+    Smart = 0,
+    /// 纯无损原画（适合审图与阅读小字）。
+    Lossless = 1,
+    /// 极速省流（弱网/跨公网优先流畅度）。
+    Fast = 2,
+}
+
+impl QualityMode {
+    /// 从线上协议编码解析画质档位。
+    pub fn from_wire(v: u32) -> Self {
+        match v {
+            1 => Self::Lossless,
+            2 => Self::Fast,
+            _ => Self::Smart,
+        }
+    }
+
+    /// 轮换下一档画质。
+    pub fn next(self) -> Self {
+        match self {
+            Self::Smart => Self::Lossless,
+            Self::Lossless => Self::Fast,
+            Self::Fast => Self::Smart,
+        }
+    }
+
+    /// 界面显示标签。
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Smart => "智能",
+            Self::Lossless => "无损",
+            Self::Fast => "流畅",
+        }
+    }
+}
+
+const SELECT_MAGIC: &[u8; 6] = b"RFDSEL";
+const CAPS_MAGIC: &[u8; 6] = b"RFDCAP";
+const KEY_MAGIC: &[u8; 6] = b"RFDKEY";
+const QUALITY_MAGIC: &[u8; 6] = b"RFDQLT";
+const PING_MAGIC: &[u8; 6] = b"RFDPNG";
+const PONG_MAGIC: &[u8; 6] = b"RFDPON";
+const PAUSE_MAGIC: &[u8; 6] = b"RFDPSE";
+/// H.264 视频包：`"RFH1"`、宽 u32、高 u32、标志 u8（位 0 为关键帧），然后是 Annex B 字节流。
+pub const H264_MAGIC: &[u8; 4] = b"RFH1";
+
+/// 控制端请求切换到某块显示器。
+pub fn encode_select(display: u32) -> Vec<u8> {
+    let mut out = SELECT_MAGIC.to_vec();
+    out.extend_from_slice(&display.to_be_bytes());
+    out
+}
+
+fn decode_u32(bytes: &[u8], magic: &[u8; 6]) -> Option<u32> {
+    let rest = bytes.strip_prefix(magic.as_slice())?;
+    let b: [u8; 4] = rest.try_into().ok()?;
+    Some(u32::from_be_bytes(b))
+}
+
+fn decode_u64(bytes: &[u8], magic: &[u8; 6]) -> Option<u64> {
+    let rest = bytes.strip_prefix(magic.as_slice())?;
+    let b: [u8; 8] = rest.try_into().ok()?;
+    Some(u64::from_be_bytes(b))
+}
+
+/// 解析显示器切换请求。
+pub fn decode_select(bytes: &[u8]) -> Option<u32> {
+    decode_u32(bytes, SELECT_MAGIC)
+}
+
+/// 观看端能解码的格式（位标志）。
+pub fn encode_caps(caps: u32) -> Vec<u8> {
+    let mut out = CAPS_MAGIC.to_vec();
+    out.extend_from_slice(&caps.to_be_bytes());
+    out
+}
+
+/// 观看端切换画质模式。
+pub fn encode_quality(mode: QualityMode) -> Vec<u8> {
+    let mut out = QUALITY_MAGIC.to_vec();
+    out.extend_from_slice(&(mode as u32).to_be_bytes());
+    out
+}
+
+/// 观看端按需暂停或恢复画面推流（用于 KVM 远程无缝切屏：本机时暂停省流，越边时瞬间恢复）。
+pub fn encode_pause(paused: bool) -> Vec<u8> {
+    let mut out = PAUSE_MAGIC.to_vec();
+    out.push(u8::from(paused));
+    out
+}
+
+/// 解析暂停/恢复推流请求。
+pub fn decode_pause(bytes: &[u8]) -> Option<bool> {
+    let [flag] = bytes.strip_prefix(PAUSE_MAGIC.as_slice())? else {
+        return None;
+    };
+    Some(*flag != 0)
+}
+
+/// 轻量延迟探测请求。
+pub fn encode_ping(ts_ms: u64) -> Vec<u8> {
+    let mut out = PING_MAGIC.to_vec();
+    out.extend_from_slice(&ts_ms.to_be_bytes());
+    out
+}
+
+/// 轻量延迟探测回复。
+pub fn encode_pong(ts_ms: u64) -> Vec<u8> {
+    let mut out = PONG_MAGIC.to_vec();
+    out.extend_from_slice(&ts_ms.to_be_bytes());
+    out
+}
+
+/// 解析延迟探测回复。
+pub fn decode_pong(bytes: &[u8]) -> Option<u64> {
+    decode_u64(bytes, PONG_MAGIC)
+}
+
+/// 观看端请求关键帧（例如解码出错或切入远程画面时）。
+pub fn encode_keyframe_request() -> Vec<u8> {
+    KEY_MAGIC.to_vec()
+}
+
+/// H.264 视频包。
+pub fn encode_h264(width: u32, height: u32, keyframe: bool, data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(13 + data.len());
+    out.extend_from_slice(H264_MAGIC);
+    out.extend_from_slice(&width.to_be_bytes());
+    out.extend_from_slice(&height.to_be_bytes());
+    out.push(u8::from(keyframe));
+    out.extend_from_slice(data);
+    out
+}
+
+/// 解析 H.264 视频包：(宽, 高, 是否关键帧, Annex B)。
+pub fn decode_h264(packet: &[u8]) -> Option<(u32, u32, bool, &[u8])> {
+    let rest = packet.strip_prefix(H264_MAGIC.as_slice())?;
+    if rest.len() < 9 {
+        return None;
+    }
+    let w = u32::from_be_bytes([rest[0], rest[1], rest[2], rest[3]]);
+    let h = u32::from_be_bytes([rest[4], rest[5], rest[6], rest[7]]);
+    Some((w, h, rest[8] & 1 == 1, &rest[9..]))
+}
+
+#[derive(Default)]
+struct Controls {
+    stop: AtomicBool,
+    paused: AtomicBool,
+    selected: AtomicU32,
+    caps: AtomicU32,
+    quality: AtomicU32,
+    keyframe: AtomicBool,
+    wake_mu: Mutex<()>,
+    wake_cv: Condvar,
+}
+
+impl Controls {
+    fn notify(&self) {
+        let _guard = self.wake_mu.lock().unwrap_or_else(PoisonError::into_inner);
+        self.wake_cv.notify_all();
+    }
+
+    fn wait_timeout(&self, dur: Duration) {
+        let guard = self.wake_mu.lock().unwrap_or_else(PoisonError::into_inner);
+        let _ = self.wake_cv.wait_timeout(guard, dur);
+    }
+}
+
+/// 正在推送的画面流。丢弃即停止采集与编码线程。
+pub struct ScreenVideoStream {
+    link: Arc<Link>,
+    controls: Arc<Controls>,
+    displays: Vec<u32>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl std::fmt::Debug for ScreenVideoStream {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ScreenVideoStream")
+            .field("displays", &self.displays)
+            .field("paused", &self.controls.paused.load(Ordering::Relaxed))
+            .finish_non_exhaustive()
+    }
+}
+
+impl ViewStream for ScreenVideoStream {
+    fn on_data(&mut self, payload: &[u8]) {
+        if let Some(d) = decode_select(payload) {
+            if self.displays.contains(&d) {
+                self.controls.selected.store(d, Ordering::SeqCst);
+                self.controls.notify();
+            }
+        } else if let Some(paused) = decode_pause(payload) {
+            let was = self.controls.paused.swap(paused, Ordering::SeqCst);
+            if was && !paused {
+                self.controls.keyframe.store(true, Ordering::SeqCst);
+                self.controls.notify();
+            }
+        } else if let Some(caps) = decode_u32(payload, CAPS_MAGIC) {
+            self.controls.caps.store(caps, Ordering::SeqCst);
+        } else if let Some(q) = decode_u32(payload, QUALITY_MAGIC) {
+            self.controls.quality.store(q, Ordering::SeqCst);
+        } else if let Some(ts) = decode_u64(payload, PING_MAGIC) {
+            let _ = self.link.send(ChannelKind::Data, encode_pong(ts));
+        } else if payload == KEY_MAGIC.as_slice() {
+            self.controls.keyframe.store(true, Ordering::SeqCst);
+            self.controls.notify();
+        }
+    }
+}
+
+impl Drop for ScreenVideoStream {
+    fn drop(&mut self) {
+        self.controls.stop.store(true, Ordering::SeqCst);
+        self.controls.notify();
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+/// 启动屏幕推流；`start_paused = true` 用于软件 KVM 按需推流，在收到 `encode_pause(false)` 前零资源占用。
+pub fn start_stream(
+    link: Arc<Link>,
+    displays: &[Screen],
+    media: Media,
+    start_paused: bool,
+) -> Result<Box<dyn ViewStream>, String> {
+    let first = displays
+        .iter()
+        .find(|s| s.primary)
+        .or_else(|| displays.first())
+        .map(|s| s.id)
+        .ok_or("没有可共享的显示器")?;
+    let controls = Arc::new(Controls {
+        paused: AtomicBool::new(start_paused),
+        selected: AtomicU32::new(first),
+        caps: AtomicU32::new(CAP_TILES),
+        quality: AtomicU32::new(QualityMode::Smart as u32),
+        ..Controls::default()
+    });
+    let c = controls.clone();
+    let link_for_thread = link.clone();
+    let thread = thread::Builder::new()
+        .name(if start_paused {
+            "rf-kvm-video".to_owned()
+        } else {
+            "rf-desktop-stream".to_owned()
+        })
+        .spawn(move || run(&link_for_thread, &c, &media))
+        .map_err(|e| e.to_string())?;
+    Ok(Box::new(ScreenVideoStream {
+        link,
+        controls,
+        displays: displays.iter().map(|s| s.id).collect(),
+        thread: Some(thread),
+    }))
+}
+
+/// 桌面场景自适应 H.264 目标码率：1080p60 约 5.2 Mbps（较原 10.4 Mbps 节省约 50% 带宽且文字依然清晰）。
+fn bitrate(width: u32, height: u32) -> u32 {
+    (u64::from(width) * u64::from(height) * u64::from(FPS) / 24).clamp(1_200_000, 12_000_000) as u32
+}
+
+struct H264State {
+    encoder: Box<dyn VideoEncoder>,
+    size: (u32, u32),
+}
+
+fn run(link: &Link, controls: &Controls, media: &Media) {
+    let git_mode = link.path_kind() == PathKind::Git;
+    let max_width = if git_mode { GIT_MAX_WIDTH } else { MAX_WIDTH };
+    let packet_limit = match link.path_kind() {
+        PathKind::Git => 36 * 1024,
+        PathKind::Relay => PACKET_RELAY,
+        PathKind::Direct | PathKind::P2p => PACKET_LAN,
+    };
+    let mut tiles = TileEncoder::new();
+    let mut h264: Option<H264State> = None;
+    let mut h264_failed = false;
+    let mut current: Option<(u32, Box<dyn ScreenStream>)> = None;
+    let mut last_frame: Option<ScreenFrame> = None;
+    let mut paused_since: Option<Instant> = None;
+    let mut last_git_send = Instant::now()
+        .checked_sub(GIT_FRAME_INTERVAL)
+        .unwrap_or_else(Instant::now);
+    let mut last_motion = Instant::now();
+    let mut retry_at = Instant::now();
+    let mut pending = false;
+    let mut need_key = true;
+    while !controls.stop.load(Ordering::SeqCst) && !link.is_closed() {
+        if controls.paused.load(Ordering::SeqCst) {
+            let since = *paused_since.get_or_insert_with(Instant::now);
+            // 暂停期间立刻停止发包；若此前已开启采集，保留 15 秒热备后彻底释放采集流与 8MB+ 参考帧内存。
+            if current.is_some() {
+                if since.elapsed() >= PAUSE_WARM_TTL {
+                    current = None;
+                    last_frame = None;
+                    h264 = None;
+                    tiles.release_memory();
+                } else {
+                    let remain = PAUSE_WARM_TTL.saturating_sub(since.elapsed());
+                    controls.wait_timeout(remain.min(POLL_COLD_PAUSED));
+                }
+            } else {
+                // 冷暂停（例如 KVM 本地直控模式）：依赖 Condvar 亚毫秒级即时唤醒，平时近零 CPU 唤醒。
+                controls.wait_timeout(POLL_COLD_PAUSED);
+            }
+            continue;
+        }
+        if paused_since.take().is_some() {
+            // 从暂停恢复：强制发送完整关键帧/首帧，保证切屏瞬间立即可见。
+            need_key = true;
+            tiles.reset();
+            pending = last_frame.is_some();
+        }
+        let want = controls.selected.load(Ordering::SeqCst);
+        if current.as_ref().is_none_or(|(d, _)| *d != want) && Instant::now() >= retry_at {
+            current = None;
+            last_frame = None;
+            match (media.capture)(want, max_width) {
+                Ok(s) => {
+                    current = Some((want, s));
+                    tiles.reset();
+                    need_key = true;
+                }
+                Err(_) => retry_at = Instant::now() + Duration::from_secs(1),
+            }
+        }
+        if let Some((_, s)) = &mut current
+            && let Some(f) = s.latest()
+        {
+            last_frame = Some(f);
+            pending = true;
+            last_motion = Instant::now();
+        }
+        if controls.keyframe.swap(false, Ordering::SeqCst) {
+            need_key = true;
+            pending = last_frame.is_some();
+            tiles.reset();
+        }
+        let caps = controls.caps.load(Ordering::SeqCst);
+        let quality = QualityMode::from_wire(controls.quality.load(Ordering::SeqCst));
+        let want_h264 = !git_mode
+            && quality != QualityMode::Lossless
+            && (caps & CAP_H264 != 0)
+            && media.encoder.is_some()
+            && !h264_failed;
+        let supports_v2 = caps & CAP_TILES_V2 != 0;
+
+        if pending && let Some(f) = &last_frame {
+            if git_mode && (link.bulk_backlog() > 0 || last_git_send.elapsed() < GIT_FRAME_INTERVAL)
+            {
+                thread::sleep(Duration::from_millis(40));
+                continue;
+            }
+            if want_h264 {
+                if link.bulk_backlog() >= MAX_BACKLOG {
+                    thread::sleep(POLL_BACKLOG);
+                    continue;
+                }
+                if h264.as_ref().is_none_or(|s| s.size != (f.width, f.height)) {
+                    h264 = None;
+                    // 走硬件 H.264 时不再需要 8MB+ 的软件图块参考帧，立即归还内存。
+                    tiles.release_memory();
+                    if let Some(make) = &media.encoder {
+                        let base_rate = match link.path_kind() {
+                            PathKind::Relay => (bitrate(f.width, f.height) / 2).max(1_000_000),
+                            _ => bitrate(f.width, f.height),
+                        };
+                        let rate = match quality {
+                            QualityMode::Fast => (base_rate / 2).max(800_000),
+                            QualityMode::Smart | QualityMode::Lossless => base_rate,
+                        };
+                        match make(f.width, f.height, FPS, rate) {
+                            Ok(encoder) => {
+                                h264 = Some(H264State {
+                                    encoder,
+                                    size: (f.width, f.height),
+                                });
+                                need_key = true;
+                            }
+                            Err(_) => h264_failed = true,
+                        }
+                    }
+                }
+                if let Some(state) = &mut h264 {
+                    match state.encoder.encode(f, need_key) {
+                        Ok(Some(e)) => {
+                            let packet = encode_h264(f.width, f.height, e.keyframe, &e.data);
+                            if link.send(ChannelKind::Video, packet).is_ok() {
+                                if e.keyframe {
+                                    need_key = false;
+                                }
+                            } else {
+                                need_key = true;
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(_) => {
+                            h264 = None;
+                            h264_failed = true;
+                            tiles.reset();
+                        }
+                    }
+                    pending = false;
+                }
+            } else {
+                h264 = None;
+                let tile_mode = if !supports_v2 {
+                    TileMode::Lossless
+                } else if git_mode {
+                    TileMode::Fast { quality: 62 }
+                } else {
+                    match quality {
+                        QualityMode::Smart => TileMode::Smart { quality: 82 },
+                        QualityMode::Lossless => TileMode::Lossless,
+                        QualityMode::Fast => TileMode::Fast { quality: 68 },
+                    }
+                };
+                let stats = tiles.encode_with_mode(
+                    BgraRef {
+                        width: f.width,
+                        height: f.height,
+                        stride: f.stride,
+                        data: &f.data,
+                    },
+                    packet_limit,
+                    tile_mode,
+                    |p| link.send(ChannelKind::Video, p).is_ok(),
+                );
+                if git_mode {
+                    last_git_send = Instant::now();
+                }
+                pending = stats.backlogged;
+            }
+        } else if !want_h264
+            && !git_mode
+            && supports_v2
+            && quality == QualityMode::Smart
+            && tiles.has_lossy_tiles()
+            && last_motion.elapsed() >= REFINE_AFTER
+            && link.bulk_backlog() == 0
+            && let Some(f) = &last_frame
+        {
+            let _ = tiles.refine_lossless(
+                BgraRef {
+                    width: f.width,
+                    height: f.height,
+                    stride: f.stride,
+                    data: &f.data,
+                },
+                packet_limit,
+                REFINE_BATCH,
+                |p| link.send(ChannelKind::Video, p).is_ok(),
+            );
+        }
+        thread::sleep(if pending { POLL_BACKLOG } else { POLL_IDLE });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn control_messages_roundtrip() {
+        assert_eq!(decode_select(&encode_select(69_734_406)), Some(69_734_406));
+        assert_eq!(decode_select(b"RFDSEL\x00"), None);
+        assert_eq!(decode_select(b"nope"), None);
+        assert_eq!(decode_pause(&encode_pause(true)), Some(true));
+        assert_eq!(decode_pause(&encode_pause(false)), Some(false));
+        assert_eq!(decode_pause(b"RFDPSE"), None);
+        assert_eq!(
+            decode_u32(&encode_caps(CAP_TILES | CAP_H264 | CAP_TILES_V2), CAPS_MAGIC),
+            Some(7)
+        );
+        assert_eq!(
+            decode_u32(&encode_quality(QualityMode::Fast), QUALITY_MAGIC),
+            Some(2)
+        );
+        assert_eq!(decode_pong(&encode_pong(123_456)), Some(123_456));
+        let p = encode_h264(1280, 800, true, &[0, 0, 0, 1, 0x65]);
+        assert_eq!(
+            decode_h264(&p),
+            Some((1280, 800, true, &[0, 0, 0, 1, 0x65][..]))
+        );
+        assert_eq!(decode_h264(b"RFH1\x00"), None);
+        assert_eq!(bitrate(1920, 1080), 5_184_000);
+        assert_eq!(bitrate(100, 100), 1_200_000);
+    }
+}

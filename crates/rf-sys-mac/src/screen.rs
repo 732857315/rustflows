@@ -82,6 +82,8 @@ unsafe extern "C" {
 #[derive(Default)]
 struct Shared {
     frame: Mutex<Option<ScreenFrame>>,
+    /// 复用上一帧未被消费而被覆盖的像素缓冲，避免 60Hz 采集时反复分配 8MB+ 内存块。
+    spare: Mutex<Vec<u8>>,
     stopped: Mutex<bool>,
     stopped_cv: Condvar,
 }
@@ -145,15 +147,28 @@ unsafe extern "C" fn on_frame(
     // SAFETY: 同上。
     let height = unsafe { IOSurfaceGetHeight(surface) };
     if !base.is_null() && width > 0 && height > 0 && stride >= width * 4 {
+        let len = stride * height;
         // SAFETY: 锁定期间 base 指向 stride × height 字节的像素。
-        let bytes = unsafe { std::slice::from_raw_parts(base, stride * height) };
+        let bytes = unsafe { std::slice::from_raw_parts(base, len) };
+        let mut data = std::mem::take(
+            &mut *shared.spare.lock().unwrap_or_else(PoisonError::into_inner),
+        );
+        data.resize(len, 0);
+        data.copy_from_slice(bytes);
         let frame = ScreenFrame {
             width: width as u32,
             height: height as u32,
             stride,
-            data: bytes.to_vec(),
+            data,
         };
-        *shared.frame.lock().unwrap_or_else(PoisonError::into_inner) = Some(frame);
+        let replaced = shared
+            .frame
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .replace(frame);
+        if let Some(old) = replaced {
+            *shared.spare.lock().unwrap_or_else(PoisonError::into_inner) = old.data;
+        }
     }
     // SAFETY: 与上面的 IOSurfaceLock 配对。
     unsafe { IOSurfaceUnlock(surface, LOCK_READ_ONLY, std::ptr::null_mut()) };

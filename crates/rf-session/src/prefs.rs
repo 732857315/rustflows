@@ -20,6 +20,8 @@ pub struct Prefs {
     pub kvm_edge_dwell_ms: u32,
     /// 软件 KVM 远端鼠标移动灵敏度百分比（50..=200，默认 100 表示 1.0×）。
     pub kvm_pointer_scale: u16,
+    /// 软件 KVM 远程无缝切屏模式：电脑不在身边时，鼠标越边即在本机全屏显示对方实时画面，穿回边缘无缝恢复本机。
+    pub kvm_remote_screen: bool,
     /// 可选的密文中继服务器地址（例如 `relay.example.com:47800`）。
     pub relay: String,
     /// 可选的中继访问口令（仅保存在本机，权限 0600，不上传到 Git）。
@@ -36,6 +38,7 @@ impl Default for Prefs {
             default_view_only: false,
             kvm_edge_dwell_ms: 0,
             kvm_pointer_scale: 100,
+            kvm_remote_screen: false,
             relay: String::new(),
             relay_token: String::new(),
         }
@@ -72,6 +75,7 @@ impl Prefs {
                         p.kvm_pointer_scale = pct.clamp(50, 200);
                     }
                 }
+                "kvm_remote_screen" => p.kvm_remote_screen = val == "1",
                 "relay" => p.relay = val.to_owned(),
                 "relay_token" => p.relay_token = val.to_owned(),
                 _ => {}
@@ -103,7 +107,7 @@ impl Prefs {
         let b = |v: bool| if v { 1 } else { 0 };
         let clean = |s: &str| s.replace(['\r', '\n'], "");
         let content = format!(
-            "clipboard={}\nreceive_files={}\nswap_shortcut_keys={}\nallow_remote_settings={}\ndefault_view_only={}\nkvm_edge_dwell_ms={}\nkvm_pointer_scale={}\nrelay={}\nrelay_token={}\n",
+            "clipboard={}\nreceive_files={}\nswap_shortcut_keys={}\nallow_remote_settings={}\ndefault_view_only={}\nkvm_edge_dwell_ms={}\nkvm_pointer_scale={}\nkvm_remote_screen={}\nrelay={}\nrelay_token={}\n",
             b(self.clipboard),
             b(self.receive_files),
             b(self.swap_shortcut_keys),
@@ -111,6 +115,7 @@ impl Prefs {
             b(self.default_view_only),
             self.kvm_edge_dwell_ms.min(1000),
             self.kvm_pointer_scale.clamp(50, 200),
+            b(self.kvm_remote_screen),
             clean(&self.relay),
             clean(&self.relay_token),
         );
@@ -143,6 +148,7 @@ mod tests {
             default_view_only: true,
             kvm_edge_dwell_ms: 250,
             kvm_pointer_scale: 80,
+            kvm_remote_screen: true,
             relay: "relay.example.com".to_owned(),
             relay_token: "s3cr3t".to_owned(),
         };

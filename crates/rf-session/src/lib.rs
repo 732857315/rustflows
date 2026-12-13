@@ -19,6 +19,7 @@ pub mod restore;
 mod screen;
 mod ssh_tunnel;
 mod trust;
+pub mod video;
 pub mod wire;
 
 pub use agent::{Agent, AgentConn, AgentOptions, ViewStarter, ViewStream};
@@ -53,16 +54,18 @@ use rf_proto::msg::CloseReason;
 
 /// 按传输路径生成合适的控制端会话超时与心跳参数。
 ///
-/// Git 兜底通道往返延迟较高，适当放宽超时并降低空闲心跳频率以避免无意义评论风暴。
+/// 桌面直连 / 中继采用 750ms 心跳（仍为 3000ms 看门狗的 1/4），相比 250ms 减少 67% 空闲心跳包；
+/// Git 兜底通道往返延迟较高，进一步放宽超时并降低空闲心跳频率以避免无意义评论风暴。
 pub fn controller_config_for(path: PathKind, requested: CapabilitySet) -> ControllerConfig {
     match path {
         PathKind::Direct | PathKind::Relay => ControllerConfig {
             requested,
+            heartbeat_interval_ms: 750,
             ..ControllerConfig::default()
         },
         PathKind::P2p => ControllerConfig {
             requested,
-            heartbeat_interval_ms: 500,
+            heartbeat_interval_ms: 1_000,
             reply_timeout_ms: 15_000,
             consent_timeout_ms: 40_000,
             ..ControllerConfig::default()

@@ -127,6 +127,55 @@ impl Theme {
     }
 }
 
+/// 界面配色模式：默认跟随操作系统浅色/深色外观，也支持手动锁定深色或浅色。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum ThemeMode {
+    #[default]
+    System,
+    Dark,
+    Light,
+}
+
+impl ThemeMode {
+    pub(crate) const fn next(self) -> Self {
+        match self {
+            ThemeMode::System => ThemeMode::Dark,
+            ThemeMode::Dark => ThemeMode::Light,
+            ThemeMode::Light => ThemeMode::System,
+        }
+    }
+
+    pub(crate) const fn resolve_dark(self, system_dark: bool) -> bool {
+        match self {
+            ThemeMode::System => system_dark,
+            ThemeMode::Dark => true,
+            ThemeMode::Light => false,
+        }
+    }
+
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            ThemeMode::System => "跟随系统",
+            ThemeMode::Dark => "深色",
+            ThemeMode::Light => "浅色",
+        }
+    }
+
+    pub(crate) const fn toast(self, effective_dark: bool) -> &'static str {
+        match self {
+            ThemeMode::System => {
+                if effective_dark {
+                    "主题已切换为「跟随系统」（当前深色）"
+                } else {
+                    "主题已切换为「跟随系统」（当前浅色）"
+                }
+            }
+            ThemeMode::Dark => "已切换到深色主题",
+            ThemeMode::Light => "已切换到浅色主题",
+        }
+    }
+}
+
 /// sRGB → 线性，用于只能输出到 sRGB 表面时的转换。
 pub(crate) fn to_linear(c: Rgba) -> Rgba {
     let f = |v: f32| {
@@ -137,4 +186,28 @@ pub(crate) fn to_linear(c: Rgba) -> Rgba {
         }
     };
     [f(c[0]), f(c[1]), f(c[2]), c[3]]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn theme_mode_defaults_to_system_and_cycles() {
+        let m = ThemeMode::default();
+        assert_eq!(m, ThemeMode::System);
+        assert_eq!(m.label(), "跟随系统");
+        assert!(m.resolve_dark(true));
+        assert!(!m.resolve_dark(false));
+
+        let d = m.next();
+        assert_eq!(d, ThemeMode::Dark);
+        assert!(d.resolve_dark(false));
+
+        let l = d.next();
+        assert_eq!(l, ThemeMode::Light);
+        assert!(!l.resolve_dark(true));
+
+        assert_eq!(l.next(), ThemeMode::System);
+    }
 }

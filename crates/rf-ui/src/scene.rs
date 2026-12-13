@@ -7,12 +7,12 @@
 
 use rf_ui_core::{
     Action, ActionId, ArrangeView, Badge, Block, DeviceKind, FieldId, Item, ListRow, MetricCard,
-    PageIcon, PageId, PageSpec, TabItem, TerminalView, Tile, Tone, ToolbarAction, ToolbarTone,
-    VideoGridTile, VideoSurface, VideoView, View,
+    PageIcon, PageId, PageSpec, RemoteOverlay, TabItem, TerminalView, Tile, Tone, ToolbarAction,
+    ToolbarTone, VideoGridTile, VideoSurface, VideoView, View,
 };
 
 use crate::text::{Laid, Style, TextEngine};
-use crate::theme::{Rgba, Theme};
+use crate::theme::{Rgba, Theme, ThemeMode};
 
 /// 宽屏布局的最小逻辑宽度。
 pub(crate) const WIDE_BREAKPOINT: f32 = 720.0;
@@ -182,7 +182,7 @@ pub(crate) struct Frame<'a> {
     pub(crate) current: Option<&'a PageSpec>,
     pub(crate) view: &'a View,
     pub(crate) theme: Theme,
-    pub(crate) dark: bool,
+    pub(crate) theme_mode: ThemeMode,
     pub(crate) toast: Option<&'a str>,
     pub(crate) width: f32,
     pub(crate) height: f32,
@@ -379,11 +379,25 @@ pub(crate) fn build(f: &Frame<'_>, text: &mut TextEngine) -> Scene {
     } else {
         (216.0 * s).round()
     };
-    let top_h = if wide || immersive { 0.0 } else { (52.0 * s).round() };
+    let mobile_safe_top = if cfg!(any(target_os = "ios", target_os = "android")) && !wide {
+        (28.0 * s).round()
+    } else {
+        0.0
+    };
+    let mobile_safe_bottom = if cfg!(any(target_os = "ios", target_os = "android")) && !wide {
+        (14.0 * s).round()
+    } else {
+        0.0
+    };
+    let top_h = if wide || immersive {
+        mobile_safe_top
+    } else {
+        (52.0 * s).round() + mobile_safe_top
+    };
     let tab_h = if wide || (immersive && f.fullscreen) {
         0.0
     } else {
-        (62.0 * s).round()
+        (62.0 * s).round() + mobile_safe_bottom
     };
     let full = Rect::new(0.0, 0.0, w, h);
     let content = Rect::new(
@@ -476,14 +490,80 @@ pub(crate) fn build(f: &Frame<'_>, text: &mut TextEngine) -> Scene {
     } else if !immersive {
         b.rect(Rect::new(0.0, 0.0, w, top_h), th.surface, 0.0);
         b.line(0.0, top_h - px, w, th.border);
+        let bar_y = mobile_safe_top;
+        let bar_h = (top_h - mobile_safe_top).max(1.0);
         if let Some(page) = f.current {
             let laid = b.layout(&page.title, Style::Title, None, false);
             let (lw, lh) = (laid.width, laid.height);
-            b.place(laid, (w - lw) / 2.0, (top_h - lh) / 2.0, th.text);
+            b.place(laid, (w - lw) / 2.0, bar_y + (bar_h - lh) / 2.0, th.text);
         }
-        tab_bar(&mut b, f, Rect::new(0.0, h - tab_h, w, tab_h), px);
+        // 手机/窄屏顶栏右侧：同样提供「跟随系统 / 深色 / 浅色」三态配色切换胶囊。
+        let theme_label = f.theme_mode.label();
+        let tl = b.layout(theme_label, Style::Small, None, false);
+        let (tlw, tlh) = (tl.width, tl.height);
+        let ico_sz = 12.0 * s;
+        let pill_h = 28.0 * s;
+        let pill_w = ico_sz + 5.0 * s + tlw + 16.0 * s;
+        let theme_btn = Rect::new(
+            (w - 12.0 * s - pill_w).max(8.0 * s),
+            bar_y + (bar_h - pill_h) / 2.0,
+            pill_w,
+            pill_h,
+        );
+        let theme_bg = if f.hover == Some(Action::ToggleTheme) {
+            th.hover
+        } else {
+            th.neutral_soft
+        };
+        outline(&mut b, theme_btn, 8.0 * s, px, th.border, theme_bg);
+        let ix = theme_btn.x + 8.0 * s;
+        theme_icon(
+            &mut b,
+            f.theme_mode,
+            ix,
+            theme_btn.y + (theme_btn.h - ico_sz) / 2.0,
+            ico_sz,
+            match f.theme_mode {
+                ThemeMode::System => th.accent,
+                ThemeMode::Dark => th.warning,
+                ThemeMode::Light => th.accent,
+            },
+            theme_bg,
+        );
+        b.place(
+            tl,
+            ix + ico_sz + 5.0 * s,
+            theme_btn.y + (theme_btn.h - tlh) / 2.0,
+            th.text,
+        );
+        b.hit(theme_btn, Action::ToggleTheme);
+        tab_bar(
+            &mut b,
+            f,
+            Rect::new(0.0, h - tab_h, w, tab_h - mobile_safe_bottom),
+            px,
+        );
+        if mobile_safe_bottom > 0.0 {
+            b.rect(
+                Rect::new(0.0, h - mobile_safe_bottom, w, mobile_safe_bottom),
+                th.surface,
+                0.0,
+            );
+        }
     } else if tab_h > 0.0 {
-        tab_bar(&mut b, f, Rect::new(0.0, h - tab_h, w, tab_h), px);
+        tab_bar(
+            &mut b,
+            f,
+            Rect::new(0.0, h - tab_h, w, tab_h - mobile_safe_bottom),
+            px,
+        );
+        if mobile_safe_bottom > 0.0 {
+            b.rect(
+                Rect::new(0.0, h - mobile_safe_bottom, w, mobile_safe_bottom),
+                th.surface,
+                0.0,
+            );
+        }
     }
 
     // 右下角浮动提示（Toast），记录为独立浮层批次绘制在页面文字之上。
@@ -603,7 +683,7 @@ fn compact_sidebar(b: &mut Builder<'_>, f: &Frame<'_>, nav_w: f32, h: f32, px: f
         b.hit(item, action);
         y += item_sz + 8.0 * s;
     }
-    // 底部主题切换图标按钮（自定义矢量太阳/月亮，彻底杜绝系统字体缺字显示成 *）。
+    // 底部主题切换图标按钮（自动/深色/浅色三态矢量图标）。
     let btn = Rect::new(ix, h - item_sz - 14.0 * s, item_sz, item_sz);
     let hover = f.hover == Some(Action::ToggleTheme);
     let bg = if hover { th.hover } else { th.neutral_soft };
@@ -611,11 +691,15 @@ fn compact_sidebar(b: &mut Builder<'_>, f: &Frame<'_>, nav_w: f32, h: f32, px: f
     let icon_sz = 15.0 * s;
     theme_icon(
         b,
-        f.dark,
+        f.theme_mode,
         btn.x + (btn.w - icon_sz) / 2.0,
         btn.y + (btn.h - icon_sz) / 2.0,
         icon_sz,
-        if f.dark { th.warning } else { th.accent },
+        match f.theme_mode {
+            ThemeMode::System => th.accent,
+            ThemeMode::Dark => th.warning,
+            ThemeMode::Light => th.accent,
+        },
         bg,
     );
     b.hit(btn, Action::ToggleTheme);
@@ -687,11 +771,11 @@ fn sidebar(b: &mut Builder<'_>, f: &Frame<'_>, nav_w: f32, h: f32, px: f32) {
         y += 42.0 * s;
     }
 
-    // 底部：简洁单行版本 + 矢量图标主题切换胶囊。
+    // 底部：简洁单行版本 + 三态主题切换胶囊（跟随系统 / 深色 / 浅色）。
     let footer_h = 30.0 * s;
     let footer_y = h - 14.0 * s - footer_h;
     b.line(14.0 * s, footer_y - 10.0 * s, nav_w - 28.0 * s, th.border);
-    let theme_label = if f.dark { "浅色" } else { "深色" };
+    let theme_label = f.theme_mode.label();
     let tl = b.layout(theme_label, Style::Caption, None, false);
     let (tlw, tlh) = (tl.width, tl.height);
     let ico_sz = 12.0 * s;
@@ -706,11 +790,15 @@ fn sidebar(b: &mut Builder<'_>, f: &Frame<'_>, nav_w: f32, h: f32, px: f32) {
     let ix = theme_btn.x + 9.0 * s;
     theme_icon(
         b,
-        f.dark,
+        f.theme_mode,
         ix,
         theme_btn.y + (theme_btn.h - ico_sz) / 2.0,
         ico_sz,
-        if f.dark { th.warning } else { th.accent },
+        match f.theme_mode {
+            ThemeMode::System => th.accent,
+            ThemeMode::Dark => th.warning,
+            ThemeMode::Light => th.accent,
+        },
         theme_bg,
     );
     b.place(
@@ -776,38 +864,166 @@ fn outline(b: &mut Builder<'_>, r: Rect, radius: f32, t: f32, color: Rgba, bg: R
     );
 }
 
-/// 矢量绘制太阳（深色下提示切浅色）或弯月（浅色下提示切深色），全平台零字体缺字。
-fn theme_icon(b: &mut Builder<'_>, dark: bool, x: f32, y: f32, size: f32, color: Rgba, bg: Rgba) {
+/// 矢量绘制三态主题图标：半圆对比（跟随系统）、弯月（深色）、太阳（浅色），全平台零字体缺字。
+fn theme_icon(b: &mut Builder<'_>, mode: ThemeMode, x: f32, y: f32, size: f32, color: Rgba, bg: Rgba) {
     let s = b.s;
-    if dark {
-        // 太阳：中心圆 + 四向短射线。
-        let core = size * 0.44;
-        let cx = x + size / 2.0;
-        let cy = y + size / 2.0;
-        b.rect(
-            Rect::new(cx - core / 2.0, cy - core / 2.0, core, core),
-            color,
-            core / 2.0,
+    match mode {
+        ThemeMode::System => {
+            // 跟随系统：外圆环 + 左半圆实心对比，直观表达自动明暗。
+            let d = size * 0.82;
+            let ox = x + (size - d) / 2.0;
+            let oy = y + (size - d) / 2.0;
+            let ring = (1.5 * s).max(1.0);
+            outline(b, Rect::new(ox, oy, d, d), d / 2.0, ring, color, bg);
+            let old_clip = b.clip;
+            b.clip = b.clip.intersect(&Rect::new(ox, oy, d / 2.0, d));
+            b.rect(Rect::new(ox, oy, d, d), color, d / 2.0);
+            b.clip = old_clip;
+        }
+        ThemeMode::Light => {
+            // 浅色：太阳（中心圆 + 四向短射线）。
+            let core = size * 0.44;
+            let cx = x + size / 2.0;
+            let cy = y + size / 2.0;
+            b.rect(
+                Rect::new(cx - core / 2.0, cy - core / 2.0, core, core),
+                color,
+                core / 2.0,
+            );
+            let ray_len = (size * 0.18).max(1.5 * s);
+            let ray_t = (1.5 * s).max(1.0);
+            let off = core / 2.0 + 1.5 * s;
+            b.rect(Rect::new(cx - ray_t / 2.0, cy - off - ray_len, ray_t, ray_len), color, ray_t / 2.0);
+            b.rect(Rect::new(cx - ray_t / 2.0, cy + off, ray_t, ray_len), color, ray_t / 2.0);
+            b.rect(Rect::new(cx - off - ray_len, cy - ray_t / 2.0, ray_len, ray_t), color, ray_t / 2.0);
+            b.rect(Rect::new(cx + off, cy - ray_t / 2.0, ray_len, ray_t), color, ray_t / 2.0);
+        }
+        ThemeMode::Dark => {
+            // 深色：弯月（实心圆叠加偏移底色圆）。
+            let d = size * 0.78;
+            let ox = x + (size - d) / 2.0;
+            let oy = y + (size - d) / 2.0;
+            b.rect(Rect::new(ox, oy, d, d), color, d / 2.0);
+            let cut = d * 0.78;
+            b.rect(
+                Rect::new(ox + d * 0.34, oy - d * 0.12, cut, cut),
+                bg,
+                cut / 2.0,
+            );
+        }
+    }
+}
+
+/// 构建软件 KVM「远程无缝切屏」全屏叠加层场景：满屏等比渲染远端桌面 + 顶部极简半透明状态胶囊。
+pub(crate) fn build_overlay(
+    overlay: &RemoteOverlay,
+    width: f32,
+    height: f32,
+    scale: f32,
+    text: &mut TextEngine,
+) -> Scene {
+    let full = Rect::new(0.0, 0.0, width, height);
+    let mut b = Builder {
+        s: scale,
+        text,
+        quads: Vec::new(),
+        texts: Vec::new(),
+        images: Vec::new(),
+        videos: Vec::new(),
+        hits: Vec::new(),
+        terminal_size: None,
+        content_bottom: height,
+        clip: full,
+    };
+    if overlay.width > 0 && overlay.height > 0 {
+        let sx = width / overlay.width as f32;
+        let sy = height / overlay.height as f32;
+        let fit = sx.min(sy);
+        let dw = (overlay.width as f32 * fit).round().max(1.0);
+        let dh = (overlay.height as f32 * fit).round().max(1.0);
+        let dx = ((width - dw) / 2.0).round();
+        let dy = ((height - dh) / 2.0).round();
+        b.images.push(ImageQuad {
+            rect: Rect::new(dx, dy, dw, dh),
+            clip: full,
+            surface: overlay.surface.clone(),
+            opaque: true,
+        });
+    }
+    let overlay_quad_start = b.quads.len();
+    let overlay_text_start = b.texts.len();
+    let px = (1.0 * scale).max(1.0);
+    if overlay.width == 0 || overlay.height == 0 {
+        let msg = b.layout("正在无缝切入远端画面…", Style::Strong, None, false);
+        let pad_x = 24.0 * scale;
+        let pad_y = 14.0 * scale;
+        let cw = msg.width + pad_x * 2.0;
+        let ch = msg.height + pad_y * 2.0;
+        let card = Rect::new((width - cw) / 2.0, (height - ch) / 2.0, cw, ch);
+        outline(
+            &mut b,
+            card,
+            14.0 * scale,
+            px,
+            [0.23, 0.51, 0.96, 0.55],
+            [0.06, 0.09, 0.14, 0.92],
         );
-        let ray_len = (size * 0.18).max(1.5 * s);
-        let ray_t = (1.5 * s).max(1.0);
-        let off = core / 2.0 + 1.5 * s;
-        b.rect(Rect::new(cx - ray_t / 2.0, cy - off - ray_len, ray_t, ray_len), color, ray_t / 2.0);
-        b.rect(Rect::new(cx - ray_t / 2.0, cy + off, ray_t, ray_len), color, ray_t / 2.0);
-        b.rect(Rect::new(cx - off - ray_len, cy - ray_t / 2.0, ray_len, ray_t), color, ray_t / 2.0);
-        b.rect(Rect::new(cx + off, cy - ray_t / 2.0, ray_len, ray_t), color, ray_t / 2.0);
-    } else {
-        // 弯月：实心圆叠加偏移底色圆。
-        let d = size * 0.78;
-        let ox = x + (size - d) / 2.0;
-        let oy = y + (size - d) / 2.0;
-        b.rect(Rect::new(ox, oy, d, d), color, d / 2.0);
-        let cut = d * 0.78;
-        b.rect(
-            Rect::new(ox + d * 0.34, oy - d * 0.12, cut, cut),
-            bg,
-            cut / 2.0,
+        b.place(
+            msg,
+            card.x + pad_x,
+            card.y + pad_y,
+            [0.95, 0.97, 1.0, 1.0],
         );
+    }
+    if !overlay.banner.is_empty() {
+        let max_w = (width - 48.0 * scale).max(120.0 * scale);
+        let laid = b.layout(&overlay.banner, Style::Caption, Some(max_w), false);
+        let (lw, lh) = (laid.width, laid.height);
+        let pad_x = 16.0 * scale;
+        let pad_y = 7.0 * scale;
+        let dot = 7.0 * scale;
+        let pw = (lw + pad_x * 2.0 + dot + 8.0 * scale).min(width - 16.0 * scale);
+        let ph = lh + pad_y * 2.0;
+        let pill = Rect::new((width - pw) / 2.0, 12.0 * scale, pw, ph);
+        outline(
+            &mut b,
+            pill,
+            ph / 2.0,
+            px,
+            [0.23, 0.51, 0.96, 0.52],
+            [0.05, 0.07, 0.11, 0.80],
+        );
+        b.rect(
+            Rect::new(
+                pill.x + pad_x,
+                pill.y + (ph - dot) / 2.0,
+                dot,
+                dot,
+            ),
+            [0.13, 0.77, 0.37, 1.0],
+            dot / 2.0,
+        );
+        b.place(
+            laid,
+            pill.x + pad_x + dot + 8.0 * scale,
+            pill.y + (ph - lh) / 2.0,
+            [0.93, 0.95, 0.99, 0.96],
+        );
+    }
+    Scene {
+        clear: [0.024, 0.035, 0.059, 1.0],
+        quads: b.quads,
+        texts: b.texts,
+        overlay_quad_start,
+        overlay_text_start,
+        images: b.images,
+        video_areas: Vec::new(),
+        hits: Vec::new(),
+        focus_areas: Vec::new(),
+        drag_areas: Vec::new(),
+        terminal_size: None,
+        scroll: 0.0,
+        max_scroll: 0.0,
     }
 }
 
@@ -2627,7 +2843,7 @@ mod tests {
             current: pages.get(current),
             view,
             theme: Theme::LIGHT,
-            dark: false,
+            theme_mode: ThemeMode::System,
             toast: None,
             width: w,
             height: h,

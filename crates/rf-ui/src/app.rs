@@ -11,7 +11,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use rf_ui_core::{
-    Action, AppState, Block, Key, KeyInput, Modifiers, PageId, UiHost, VideoInput, View,
+    Action, AppState, Block, Key, KeyInput, Modifiers, PageId, RemoteOverlay, UiHost, VideoInput,
+    View,
 };
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
@@ -19,21 +20,32 @@ use winit::event::{ElementState, MouseButton, MouseScrollDelta, Touch, TouchPhas
 use winit::event::{Ime, KeyEvent, StartCause};
 use winit::event_loop::{ActiveEventLoop, ControlFlow};
 use winit::keyboard::{Key as WinitKey, KeyCode, ModifiersState, NamedKey, PhysicalKey};
-use winit::window::{CursorIcon, Fullscreen, Icon, Window, WindowId};
+use winit::window::{
+    CursorIcon, Fullscreen, Icon, Theme as WinitTheme, Window, WindowId, WindowLevel,
+};
 
 use crate::UiError;
 use crate::render::{RenderTarget, Renderer};
 use crate::scene::{self, DragArea, Focus, Frame, Hit, Rect, VideoArea};
 use crate::text::TextEngine;
-use crate::theme::Theme;
+use crate::theme::{Theme, ThemeMode};
 
 /// 触摸移动超过该逻辑距离后视为滚动。
 const TOUCH_SLOP: f32 = 10.0;
+/// 远程桌面触摸：超过该逻辑距离进入左键拖动。
+const VIDEO_DRAG_SLOP: f32 = 8.0;
+/// 远程桌面单指静止长按超过该时长触发右键点击（手机/平板/VR 单手势操作必备）。
+const VIDEO_LONG_PRESS: Duration = Duration::from_millis(450);
+/// 远程桌面双指轻点最长持续时间（短于该时间且移动极小视为快捷右键）。
+const VIDEO_TWO_FINGER_TAP: Duration = Duration::from_millis(320);
 /// 滚轮一行对应的逻辑像素。
 const WHEEL_LINE: f32 = 48.0;
 /// 取不到帧时的重试间隔。
 const RETRY_DELAY: Duration = Duration::from_millis(250);
-const TICK_INTERVAL: Duration = Duration::from_millis(100);
+/// 空闲轮询间隔（所有网络包与插件变化均通过 Waker 毫秒级唤醒，空闲仅需低频驱动定时器）。
+const TICK_INTERVAL: Duration = Duration::from_millis(200);
+/// 远程无缝切屏叠加窗隐藏超过该时长后释放其 GPU 视频纹理，归还显存。
+const OVERLAY_VRAM_TTL: Duration = Duration::from_secs(16);
 
 /// 插件通过唤醒器发出的事件。
 #[derive(Debug, Clone, Copy)]
@@ -49,6 +61,52 @@ struct Gfx {
     renderer: Renderer,
     /// Windows 最小化时会发出 `Resized(0, 0)`；此时跳过 `configure` 与渲染，避免 DX12/Vulkan 校验失败退出。
     minimized: bool,
+}
+
+/// 独立的无边框顶置全屏叠加窗口（软件 KVM「远程无缝切屏模式」专用）：
+/// 共享主窗口的 GPU Device/Queue，主窗口与用户正在使用的本地应用完全不受打扰，显示与隐藏均在毫秒级完成。
+struct OverlayGfx {
+    window: Arc<Window>,
+    surface: wgpu::Surface<'static>,
+    config: wgpu::SurfaceConfiguration,
+    renderer: Renderer,
+    visible: bool,
+}
+
+impl OverlayGfx {
+    fn new(event_loop: &ActiveEventLoop, main: &Gfx) -> Result<Self, UiError> {
+        let attributes = Window::default_attributes()
+            .with_title("RustFlows 远程无缝切屏")
+            .with_decorations(false)
+            .with_window_level(WindowLevel::AlwaysOnTop)
+            .with_visible(false);
+        let window = Arc::new(event_loop.create_window(attributes)?);
+        let surface = main.instance.create_surface(window.clone())?;
+        let size = window.inner_size();
+        let mut config = main.config.clone();
+        config.width = size.width.max(1);
+        config.height = size.height.max(1);
+        if size.width > 0 && size.height > 0 {
+            surface.configure(&main.device, &config);
+        }
+        let renderer = Renderer::new(&main.device, &main.queue, main.config.format);
+        Ok(Self {
+            window,
+            surface,
+            config,
+            renderer,
+            visible: false,
+        })
+    }
+
+    fn resize(&mut self, device: &wgpu::Device, size: PhysicalSize<u32>) {
+        if size.width == 0 || size.height == 0 {
+            return;
+        }
+        self.config.width = size.width;
+        self.config.height = size.height;
+        self.surface.configure(device, &self.config);
+    }
 }
 
 /// 解码编译期嵌入的透明双样条图标（`assets/icon.png`）供桌面窗口标题栏与任务栏使用。
@@ -167,6 +225,23 @@ struct TouchState {
     scrolling: bool,
 }
 
+/// 远程桌面画面上的单指/双指多点触控与 XR 手势状态：
+/// - 单指轻点：左键点击；单指拖动：左键拖选；单指静止长按 450ms：右键点击；
+/// - 双指拖动：平滑滚轮滚动；双指轻点：快捷右键点击。
+struct VideoTouchState {
+    page: PageId,
+    primary_id: u64,
+    primary_start: PhysicalPosition<f64>,
+    primary_last: PhysicalPosition<f64>,
+    started_at: Instant,
+    dragging: bool,
+    right_clicked: bool,
+    secondary_id: Option<u64>,
+    secondary_start: Option<PhysicalPosition<f64>>,
+    secondary_last: Option<PhysicalPosition<f64>>,
+    two_finger_moved: bool,
+}
+
 pub(crate) struct App {
     host: Box<dyn UiHost>,
     product: String,
@@ -174,7 +249,11 @@ pub(crate) struct App {
     state: AppState,
     text: TextEngine,
     gfx: Option<Gfx>,
-    dark: bool,
+    overlay_gfx: Option<OverlayGfx>,
+    overlay: Option<RemoteOverlay>,
+    overlay_hidden_since: Option<Instant>,
+    theme_mode: ThemeMode,
+    system_dark: bool,
     toast: Option<(String, Instant)>,
     scroll: f32,
     max_scroll: f32,
@@ -188,8 +267,8 @@ pub(crate) struct App {
     video_areas: Vec<VideoArea>,
     /// 在视频画面上按下、尚未松开的鼠标按钮（位 0 为左键）。
     video_buttons: u8,
-    /// 正在视频画面上的触摸：触摸编号与页面。
-    video_touch: Option<(u64, PageId)>,
+    /// 正在视频画面上的单指/双指触摸手势状态。
+    video_touch: Option<VideoTouchState>,
     /// 正在拖动的分组与上一次指针位置。
     dragging: Option<(DragArea, PhysicalPosition<f64>, Option<u64>)>,
     focus: Option<Focus>,
@@ -228,7 +307,11 @@ impl App {
             state,
             text: TextEngine::new(),
             gfx: None,
-            dark: true,
+            overlay_gfx: None,
+            overlay: None,
+            overlay_hidden_since: None,
+            theme_mode: ThemeMode::System,
+            system_dark: true,
             toast: None,
             scroll: 0.0,
             max_scroll: 0.0,
@@ -290,14 +373,123 @@ impl App {
         self.request_redraw();
     }
 
+    fn effective_dark(&self) -> bool {
+        self.theme_mode.resolve_dark(self.system_dark)
+    }
+
+    fn sync_overlay(&mut self, event_loop: &ActiveEventLoop) {
+        let next = self.host.remote_overlay();
+        let changed = self.overlay.as_ref().map(|o| (o.seq, o.width, o.height, o.banner.as_str()))
+            != next.as_ref().map(|o| (o.seq, o.width, o.height, o.banner.as_str()));
+        match next {
+            Some(ov) => {
+                self.overlay_hidden_since = None;
+                if self.overlay_gfx.is_none()
+                    && let Some(main) = &self.gfx
+                    && let Ok(og) = OverlayGfx::new(event_loop, main)
+                {
+                    self.overlay_gfx = Some(og);
+                }
+                if let Some(og) = &mut self.overlay_gfx {
+                    if !og.visible {
+                        let monitor = self
+                            .gfx
+                            .as_ref()
+                            .and_then(|g| g.window.current_monitor())
+                            .or_else(|| event_loop.primary_monitor());
+                        og.window.set_window_level(WindowLevel::AlwaysOnTop);
+                        og.window.set_fullscreen(Some(Fullscreen::Borderless(monitor)));
+                        og.window.set_visible(true);
+                        // Windows 上将无边框叠加窗置于前台可同步解除后台高权限窗口对 WH_KEYBOARD_LL 的 UIPI 屏蔽。
+                        #[cfg(target_os = "windows")]
+                        og.window.focus_window();
+                        og.visible = true;
+                        og.window.request_redraw();
+                    } else if changed {
+                        og.window.request_redraw();
+                    }
+                }
+                self.overlay = Some(ov);
+            }
+            None => {
+                self.overlay = None;
+                if let Some(og) = &mut self.overlay_gfx {
+                    if og.visible {
+                        og.window.set_fullscreen(None);
+                        og.window.set_visible(false);
+                        og.visible = false;
+                        self.overlay_hidden_since = Some(Instant::now());
+                    } else if self
+                        .overlay_hidden_since
+                        .is_some_and(|t| t.elapsed() >= OVERLAY_VRAM_TTL)
+                    {
+                        og.renderer.clear_images();
+                        self.overlay_hidden_since = None;
+                    }
+                }
+            }
+        }
+    }
+
+    fn redraw_overlay(&mut self) {
+        let (Some(main), Some(og), Some(ov)) =
+            (&self.gfx, &mut self.overlay_gfx, &self.overlay)
+        else {
+            return;
+        };
+        if !og.visible || og.config.width == 0 || og.config.height == 0 {
+            return;
+        }
+        let scale = og.window.scale_factor() as f32 * self.zoom;
+        let scene = scene::build_overlay(
+            ov,
+            og.config.width as f32,
+            og.config.height as f32,
+            scale,
+            &mut self.text,
+        );
+        let surface_texture = match og.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(t) => t,
+            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Suboptimal(_) => {
+                og.surface.configure(&main.device, &og.config);
+                og.window.request_redraw();
+                return;
+            }
+            wgpu::CurrentSurfaceTexture::Lost => {
+                if let Ok(surface) = main.instance.create_surface(og.window.clone()) {
+                    og.surface = surface;
+                    og.surface.configure(&main.device, &og.config);
+                    og.window.request_redraw();
+                }
+                return;
+            }
+            wgpu::CurrentSurfaceTexture::Timeout
+            | wgpu::CurrentSurfaceTexture::Occluded
+            | wgpu::CurrentSurfaceTexture::Validation => return,
+        };
+        let view = surface_texture
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let _ = og.renderer.render(
+            &main.device,
+            &main.queue,
+            RenderTarget {
+                view: &view,
+                width: og.config.width,
+                height: og.config.height,
+            },
+            &scene,
+            &mut self.text,
+        );
+        og.window.pre_present_notify();
+        main.queue.present(surface_texture);
+    }
+
     fn dispatch(&mut self, action: Action) {
         if action == Action::ToggleTheme {
-            self.dark = !self.dark;
-            self.show_toast(if self.dark {
-                "已切换到深色主题"
-            } else {
-                "已切换到浅色主题"
-            });
+            self.theme_mode = self.theme_mode.next();
+            let dark = self.effective_dark();
+            self.show_toast(self.theme_mode.toast(dark));
             return;
         }
         if matches!(action, Action::Invoke(_, a) if a == rf_ui_core::TOGGLE_FULLSCREEN) {
@@ -366,6 +558,7 @@ impl App {
                 // 有文字输入目标时才允许输入法（中文等）；视频画面直接发送物理键。
                 let text = matches!(focus, Some(Focus::Field(..) | Focus::Terminal(_)));
                 g.window.set_ime_allowed(text);
+                self.host.set_soft_keyboard(text);
             }
             self.request_redraw();
         }
@@ -477,16 +670,18 @@ impl App {
         }
     }
 
-    /// 驱动插件；当前页面内容变化时重绘。
+    /// 驱动插件；仅在窗口可见且当前页面内容变化时重绘，避免后台/空闲时重复构造整页 View。
     fn tick_host(&mut self) {
         let elapsed = self.clock_start.elapsed().as_millis().min(u64::MAX as u128) as u64;
-        // 只有当前页面内容因插件状态变化而改变时才重绘，空闲时不做无用的布局和渲染。
-        let page = self.state.current().map(|p| p.id);
-        let before = page.map(|p| self.host.view(p));
         self.host.tick(elapsed);
-        let after = page.map(|p| self.host.view(p));
-        if before != after {
-            self.request_redraw();
+        let visible = self.gfx.as_ref().is_some_and(|g| !g.minimized);
+        if visible
+            && let Some(page) = self.state.current().map(|p| p.id)
+        {
+            let after = self.host.view(page);
+            if after != self.last_view {
+                self.request_redraw();
+            }
         }
         if let Some(msg) = self.host.take_toast() {
             self.show_toast(msg);
@@ -863,6 +1058,7 @@ impl App {
             None => View::new(),
         };
         self.ensure_focus(page, &page_view);
+        let dark = self.effective_dark();
         let Some(g) = &mut self.gfx else {
             return;
         };
@@ -873,8 +1069,8 @@ impl App {
             pages: self.state.pages(),
             current,
             view: &page_view,
-            theme: Theme::pick(self.dark),
-            dark: self.dark,
+            theme: Theme::pick(dark),
+            theme_mode: self.theme_mode,
             toast: self.toast.as_ref().map(|(m, _)| m.as_str()),
             width: g.config.width as f32,
             height: g.config.height as f32,
@@ -959,16 +1155,58 @@ impl App {
         }
     }
 
+    /// 检查单指在远程桌面画面上是否已静止长按超过 450ms，若是则立即触发右键点击。
+    fn check_video_long_press(&mut self) {
+        let trigger = self.video_touch.as_ref().and_then(|vt| {
+            if !vt.dragging
+                && !vt.right_clicked
+                && vt.secondary_id.is_none()
+                && vt.started_at.elapsed() >= VIDEO_LONG_PRESS
+            {
+                Some((vt.page, vt.primary_last))
+            } else {
+                None
+            }
+        });
+        if let Some((page, pos)) = trigger {
+            if let Some(vt) = &mut self.video_touch {
+                vt.right_clicked = true;
+            }
+            if let Some(area) = self.video_areas.iter().find(|a| a.page == page).copied() {
+                let (x, y) = area.normalize(pos.x as f32, pos.y as f32);
+                self.host
+                    .video_input(page, VideoInput::PointerMove { x, y });
+            }
+            self.host.video_input(
+                page,
+                VideoInput::Button {
+                    button: 2,
+                    pressed: true,
+                },
+            );
+            self.host.video_input(
+                page,
+                VideoInput::Button {
+                    button: 2,
+                    pressed: false,
+                },
+            );
+        }
+    }
+
     fn touch(&mut self, t: Touch) {
-        // 视频画面上的触摸（手机、平板、头显的手柄射线与捏合）当作左键按下、移动、松开。
-        if let Some((id, page)) = self.video_touch {
-            if id == t.id {
-                if let Some(area) = self.video_areas.iter().find(|a| a.page == page).copied() {
-                    let (x, y) = area.normalize(t.location.x as f32, t.location.y as f32);
-                    self.host
-                        .video_input(page, VideoInput::PointerMove { x, y });
-                }
-                if matches!(t.phase, TouchPhase::Ended | TouchPhase::Cancelled) {
+        let scale = self.scale().max(0.1);
+        let drag_slop = f64::from(VIDEO_DRAG_SLOP * scale);
+        // 视频画面上的多点触控与 XR 手势：
+        // - 单指轻点 → 左键；单指拖动 → 左键拖动；单指长按 450ms → 右键；
+        // - 双指拖动 → 远端滚轮；双指轻点 → 快捷右键。
+        if let Some(mut vt) = self.video_touch.take() {
+            let page = vt.page;
+            let area = self.video_areas.iter().find(|a| a.page == page).copied();
+            if t.phase == TouchPhase::Started && vt.secondary_id.is_none() && t.id != vt.primary_id
+            {
+                // 第二根手指按下：若正在左键拖动则先释放左键，转入双指滚动 / 双指右键模式。
+                if vt.dragging {
                     self.host.video_input(
                         page,
                         VideoInput::Button {
@@ -976,9 +1214,187 @@ impl App {
                             pressed: false,
                         },
                     );
-                    self.video_touch = None;
+                    vt.dragging = false;
                 }
+                vt.secondary_id = Some(t.id);
+                vt.secondary_start = Some(t.location);
+                vt.secondary_last = Some(t.location);
+                vt.two_finger_moved = false;
+                self.video_touch = Some(vt);
+                return;
             }
+            if Some(t.id) == vt.secondary_id {
+                match t.phase {
+                    TouchPhase::Moved => {
+                        if let Some(prev) = vt.secondary_last {
+                            let dx = (t.location.x - prev.x) / f64::from(scale);
+                            let dy = (t.location.y - prev.y) / f64::from(scale);
+                            if let Some(st) = vt.secondary_start
+                                && ((t.location.x - st.x).abs().max((t.location.y - st.y).abs())
+                                    > drag_slop)
+                            {
+                                vt.two_finger_moved = true;
+                            }
+                            vt.secondary_last = Some(t.location);
+                            if vt.two_finger_moved && (dx.abs() >= 1.0 || dy.abs() >= 1.0) {
+                                self.host.video_input(
+                                    page,
+                                    VideoInput::Wheel {
+                                        dx: dx.round() as i32,
+                                        dy: dy.round() as i32,
+                                    },
+                                );
+                            }
+                        }
+                        self.video_touch = Some(vt);
+                    }
+                    TouchPhase::Ended | TouchPhase::Cancelled => {
+                        if t.phase == TouchPhase::Ended
+                            && !vt.two_finger_moved
+                            && !vt.right_clicked
+                            && vt.started_at.elapsed() <= VIDEO_TWO_FINGER_TAP
+                        {
+                            vt.right_clicked = true;
+                            if let Some(a) = area {
+                                let (x, y) = a.normalize(
+                                    vt.primary_last.x as f32,
+                                    vt.primary_last.y as f32,
+                                );
+                                self.host
+                                    .video_input(page, VideoInput::PointerMove { x, y });
+                            }
+                            self.host.video_input(
+                                page,
+                                VideoInput::Button {
+                                    button: 2,
+                                    pressed: true,
+                                },
+                            );
+                            self.host.video_input(
+                                page,
+                                VideoInput::Button {
+                                    button: 2,
+                                    pressed: false,
+                                },
+                            );
+                        }
+                        vt.secondary_id = None;
+                        vt.secondary_start = None;
+                        vt.secondary_last = None;
+                        // 第二根手指松开后，保持已消费状态，避免主指抬起误发左键。
+                        vt.right_clicked = true;
+                        self.video_touch = Some(vt);
+                    }
+                    TouchPhase::Started => self.video_touch = Some(vt),
+                }
+                return;
+            }
+            if t.id == vt.primary_id {
+                match t.phase {
+                    TouchPhase::Moved => {
+                        if vt.secondary_id.is_some() {
+                            // 双指滚动期间以主指位移驱动滚轮。
+                            let dx = (t.location.x - vt.primary_last.x) / f64::from(scale);
+                            let dy = (t.location.y - vt.primary_last.y) / f64::from(scale);
+                            if (t.location.x - vt.primary_start.x)
+                                .abs()
+                                .max((t.location.y - vt.primary_start.y).abs())
+                                > drag_slop
+                            {
+                                vt.two_finger_moved = true;
+                            }
+                            vt.primary_last = t.location;
+                            if vt.two_finger_moved && (dx.abs() >= 1.0 || dy.abs() >= 1.0) {
+                                self.host.video_input(
+                                    page,
+                                    VideoInput::Wheel {
+                                        dx: dx.round() as i32,
+                                        dy: dy.round() as i32,
+                                    },
+                                );
+                            }
+                        } else if !vt.right_clicked {
+                            let dist = (t.location.x - vt.primary_start.x)
+                                .abs()
+                                .max((t.location.y - vt.primary_start.y).abs());
+                            vt.primary_last = t.location;
+                            if !vt.dragging && dist > drag_slop {
+                                vt.dragging = true;
+                                if let Some(a) = area {
+                                    let (sx, sy) = a.normalize(
+                                        vt.primary_start.x as f32,
+                                        vt.primary_start.y as f32,
+                                    );
+                                    self.host
+                                        .video_input(page, VideoInput::PointerMove { x: sx, y: sy });
+                                }
+                                self.host.video_input(
+                                    page,
+                                    VideoInput::Button {
+                                        button: 1,
+                                        pressed: true,
+                                    },
+                                );
+                            }
+                            if vt.dragging
+                                && let Some(a) = area
+                            {
+                                let (x, y) =
+                                    a.normalize(t.location.x as f32, t.location.y as f32);
+                                self.host
+                                    .video_input(page, VideoInput::PointerMove { x, y });
+                            }
+                        }
+                        self.video_touch = Some(vt);
+                    }
+                    TouchPhase::Ended | TouchPhase::Cancelled => {
+                        if vt.dragging {
+                            self.host.video_input(
+                                page,
+                                VideoInput::Button {
+                                    button: 1,
+                                    pressed: false,
+                                },
+                            );
+                        } else if t.phase == TouchPhase::Ended
+                            && !vt.right_clicked
+                            && vt.secondary_id.is_none()
+                        {
+                            // 单指短轻点：瞬间左键点击（长按超过 450ms 则改发右键）。
+                            let btn = if vt.started_at.elapsed() >= VIDEO_LONG_PRESS {
+                                2
+                            } else {
+                                1
+                            };
+                            if let Some(a) = area {
+                                let (x, y) =
+                                    a.normalize(t.location.x as f32, t.location.y as f32);
+                                self.host
+                                    .video_input(page, VideoInput::PointerMove { x, y });
+                            }
+                            self.host.video_input(
+                                page,
+                                VideoInput::Button {
+                                    button: btn,
+                                    pressed: true,
+                                },
+                            );
+                            self.host.video_input(
+                                page,
+                                VideoInput::Button {
+                                    button: btn,
+                                    pressed: false,
+                                },
+                            );
+                        }
+                        // 主指结束：若仍有第二指，把会话结束清空，等待下次全新手势。
+                    }
+                    TouchPhase::Started => self.video_touch = Some(vt),
+                }
+                return;
+            }
+            // 其他无关触点，保留当前视频手势。
+            self.video_touch = Some(vt);
             return;
         }
         if t.phase == TouchPhase::Started
@@ -989,14 +1405,19 @@ impl App {
             let (x, y) = area.normalize(t.location.x as f32, t.location.y as f32);
             self.host
                 .video_input(area.page, VideoInput::PointerMove { x, y });
-            self.host.video_input(
-                area.page,
-                VideoInput::Button {
-                    button: 1,
-                    pressed: true,
-                },
-            );
-            self.video_touch = Some((t.id, area.page));
+            self.video_touch = Some(VideoTouchState {
+                page: area.page,
+                primary_id: t.id,
+                primary_start: t.location,
+                primary_last: t.location,
+                started_at: Instant::now(),
+                dragging: false,
+                right_clicked: false,
+                secondary_id: None,
+                secondary_start: None,
+                secondary_last: None,
+                two_finger_moved: false,
+            });
             return;
         }
         let slop = TOUCH_SLOP * self.scale();
@@ -1068,8 +1489,8 @@ impl ApplicationHandler<Wake> for App {
         }
         match Gfx::new(event_loop) {
             Ok(g) => {
-                // 默认采用现代专业深色工作台主题（侧栏左下角随时可一键切换浅色）。
-                self.dark = true;
+                // 默认跟随操作系统浅色/深色主题，侧栏左下角支持「跟随系统 / 深色 / 浅色」三态切换。
+                self.system_dark = matches!(g.window.theme(), Some(WinitTheme::Dark));
                 g.window.request_redraw();
                 self.gfx = Some(g);
             }
@@ -1082,6 +1503,7 @@ impl ApplicationHandler<Wake> for App {
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, _event: Wake) {
         self.tick_host();
+        self.sync_overlay(event_loop);
         if self.host.should_exit() {
             event_loop.exit();
         }
@@ -1089,8 +1511,10 @@ impl ApplicationHandler<Wake> for App {
 
     fn new_events(&mut self, event_loop: &ActiveEventLoop, _cause: StartCause) {
         let now = Instant::now();
+        self.check_video_long_press();
         if now >= self.next_tick {
             self.tick_host();
+            self.sync_overlay(event_loop);
             if self.host.should_exit() {
                 event_loop.exit();
                 return;
@@ -1109,10 +1533,34 @@ impl ApplicationHandler<Wake> for App {
     }
 
     fn suspended(&mut self, _event_loop: &ActiveEventLoop) {
+        self.overlay_gfx = None;
+        self.overlay = None;
         self.gfx = None;
     }
 
-    fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        if self.overlay_gfx.as_ref().is_some_and(|og| og.window.id() == id) {
+            match event {
+                WindowEvent::Resized(size) => {
+                    if let (Some(main), Some(og)) = (&self.gfx, &mut self.overlay_gfx) {
+                        og.resize(&main.device, size);
+                        if og.visible {
+                            og.window.request_redraw();
+                        }
+                    }
+                }
+                WindowEvent::RedrawRequested => self.redraw_overlay(),
+                WindowEvent::ScaleFactorChanged { .. } | WindowEvent::Occluded(false) => {
+                    if let Some(og) = &self.overlay_gfx
+                        && og.visible
+                    {
+                        og.window.request_redraw();
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::Resized(size) => {
@@ -1133,8 +1581,11 @@ impl ApplicationHandler<Wake> for App {
                 }
                 self.request_redraw();
             }
-            WindowEvent::ThemeChanged(_) => {
-                // 保持用户或默认的专业深色工作台主题，防止 Windows 浅色系统启动时把界面重置为浅色。
+            WindowEvent::ThemeChanged(theme) => {
+                self.system_dark = theme == WinitTheme::Dark;
+                if self.theme_mode == ThemeMode::System {
+                    self.request_redraw();
+                }
             }
             WindowEvent::RedrawRequested => self.redraw(event_loop),
             WindowEvent::CursorMoved { position, .. } => {

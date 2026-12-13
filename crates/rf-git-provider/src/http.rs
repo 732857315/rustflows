@@ -1,5 +1,7 @@
 //! GitHub REST v3、Gitee API v5、Gitea/Forgejo API v1 与 GitLab API v4 仓库内容接口。
 
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -10,6 +12,8 @@ use crate::{Provider, ProviderError, RepoApi, RepoComment, RepoFile, RepoIssue};
 
 /// 只发送通用的客户端名称。
 const USER_AGENT: &str = "RustFlows";
+/// 单个 `HttpRepo` 实例最多缓存的 ETag 条目数，防止长时间运行内存增长。
+const MAX_ETAG_ENTRIES: usize = 64;
 
 pub(crate) fn agent() -> ureq::Agent {
     ureq::Agent::config_builder()
@@ -151,6 +155,8 @@ pub struct HttpRepo {
     api_base: String,
     token: String,
     agent: ureq::Agent,
+    /// 按请求 URL 缓存 `(ETag, 上次响应 JSON)`：轮询无变更时返回 `304 Not Modified` 零正文、免限流。
+    etag_cache: Arc<Mutex<HashMap<String, (String, Value)>>>,
 }
 
 impl std::fmt::Debug for HttpRepo {
@@ -183,6 +189,7 @@ impl HttpRepo {
             api_base: normalize_base(provider, base_url),
             token,
             agent: agent(),
+            etag_cache: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -292,6 +299,63 @@ impl HttpRepo {
         }
         serde_json::from_str(&text)
             .map_err(|e| ProviderError::Service(format!("无法解析回应：{e}")))
+    }
+
+    /// 带 `If-None-Match` 条件缓存的只读 GET：命中 `304 Not Modified` 时零流量返回缓存且不消耗 GitHub 限流配额。
+    fn call_get_cached(&self, path: &str, query: &[(&str, &str)]) -> Result<Value, ProviderError> {
+        let url = self.url(path, query);
+        let cached = self
+            .etag_cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&url)
+            .cloned();
+        let mut req = self.auth(self.agent.get(&url));
+        if let Some((etag, _)) = &cached {
+            req = req.header("If-None-Match", etag);
+        }
+        let mut resp = req.call().map_err(net)?;
+        let status = resp.status().as_u16();
+        if status == 304
+            && let Some((_, value)) = cached
+        {
+            return Ok(value);
+        }
+        let etag = resp
+            .headers()
+            .get("etag")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        let text = resp
+            .body_mut()
+            .with_config()
+            .limit(4 * 1024 * 1024)
+            .read_to_string()
+            .map_err(net)?;
+        if !(200..300).contains(&status) {
+            self.etag_cache
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&url);
+            return Err(status_error(status, &text));
+        }
+        let value = if text.trim().is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_str(&text)
+                .map_err(|e| ProviderError::Service(format!("无法解析回应：{e}")))?
+        };
+        if let Some(tag) = etag {
+            let mut cache = self
+                .etag_cache
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if cache.len() >= MAX_ETAG_ENTRIES && !cache.contains_key(&url) {
+                cache.clear();
+            }
+            cache.insert(url, (tag, value.clone()));
+        }
+        Ok(value)
     }
 
     fn gitlab_project(&self, owner: &str, repo: &str) -> Result<String, ProviderError> {
@@ -407,11 +471,9 @@ impl RepoApi for HttpRepo {
             let mut out = Vec::new();
             for page in 1..=3u32 {
                 let page_str = page.to_string();
-                let v = match self.call(
-                    Method::Get,
+                let v = match self.call_get_cached(
                     &format!("/projects/{project}/repository/tree"),
                     &[("path", dir), ("per_page", "100"), ("page", &page_str)],
-                    None,
                 ) {
                     Err(ProviderError::NotFound) => return Ok(out),
                     other => other?,
@@ -445,7 +507,7 @@ impl RepoApi for HttpRepo {
             safe_path(repo)?,
             safe_path(dir)?
         );
-        let v = match self.call(Method::Get, &path, &[], None) {
+        let v = match self.call_get_cached(&path, &[]) {
             Err(ProviderError::NotFound) => return Ok(Vec::new()),
             other => other?,
         };
@@ -593,11 +655,9 @@ impl RepoApi for HttpRepo {
     fn list_open_issues(&self, owner: &str, repo: &str) -> Result<Vec<RepoIssue>, ProviderError> {
         if self.provider == Provider::GitLab {
             let project = self.gitlab_project(owner, repo)?;
-            let v = match self.call(
-                Method::Get,
+            let v = match self.call_get_cached(
                 &format!("/projects/{project}/issues"),
                 &[("state", "opened"), ("per_page", "30")],
-                None,
             ) {
                 Err(ProviderError::NotFound) => return Ok(Vec::new()),
                 other => other?,
@@ -609,7 +669,7 @@ impl RepoApi for HttpRepo {
             Provider::Gitea => &[("state", "open"), ("type", "issues"), ("limit", "30")],
             _ => &[("state", "open"), ("per_page", "30")],
         };
-        let v = match self.call(Method::Get, &path, query, None) {
+        let v = match self.call_get_cached(&path, query) {
             Err(ProviderError::NotFound) => return Ok(Vec::new()),
             other => other?,
         };
@@ -710,8 +770,7 @@ impl RepoApi for HttpRepo {
         let (v, is_gitlab) = match self.provider {
             Provider::GitLab => {
                 let project = self.gitlab_project(owner, repo)?;
-                let v = self.call(
-                    Method::Get,
+                let v = self.call_get_cached(
                     &format!("/projects/{project}/issues/{number}/notes"),
                     &[
                         ("sort", "asc"),
@@ -719,33 +778,28 @@ impl RepoApi for HttpRepo {
                         ("per_page", "100"),
                         ("page", &page_str),
                     ],
-                    None,
                 )?;
                 (v, true)
             }
             Provider::Gitea => {
-                let v = self.call(
-                    Method::Get,
+                let v = self.call_get_cached(
                     &format!(
                         "/repos/{}/{}/issues/{number}/comments",
                         safe_path(owner)?,
                         safe_path(repo)?
                     ),
                     &[("limit", "100"), ("page", &page_str)],
-                    None,
                 )?;
                 (v, false)
             }
             Provider::GitHub | Provider::Gitee => {
-                let v = self.call(
-                    Method::Get,
+                let v = self.call_get_cached(
                     &format!(
                         "/repos/{}/{}/issues/{number}/comments",
                         safe_path(owner)?,
                         safe_path(repo)?
                     ),
                     &[("per_page", "100"), ("page", &page_str)],
-                    None,
                 )?;
                 (v, false)
             }
@@ -944,5 +998,56 @@ mod tests {
         assert_eq!(notes[0].id, "2");
         assert!(safe_issue_number("I9ABC1").is_ok());
         assert!(safe_issue_number("../1").is_err());
+    }
+
+    #[test]
+    fn etag_304_reuses_cached_issues_without_body() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock http");
+        let addr = listener.local_addr().expect("local addr");
+        let server = std::thread::spawn(move || {
+            for round in 0..2 {
+                let (mut stream, _) = listener.accept().expect("accept");
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).expect("read req");
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if round == 0 {
+                    let body = r#"[{"number":7,"title":"rf-i1:kvm:a:b:c","body":"RFI1 OFFER"}]"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nETag: \"v1-tag\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    stream.write_all(resp.as_bytes()).expect("write 200");
+                } else {
+                    assert!(
+                        req.to_ascii_lowercase().contains("if-none-match: \"v1-tag\""),
+                        "二次轮询应携带 If-None-Match：{req}"
+                    );
+                    let resp = "HTTP/1.1 304 Not Modified\r\nETag: \"v1-tag\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    stream.write_all(resp.as_bytes()).expect("write 304");
+                }
+            }
+        });
+
+        let mut repo = HttpRepo::with_base(
+            Provider::Gitea,
+            Some(&format!("http://{addr}")),
+            "tok".to_owned(),
+        );
+        // 测试环境可能配置了系统代理，对本机回环 mock 禁用代理避免误走外部代理。
+        repo.agent = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .build()
+            .into();
+
+        let first = repo.list_open_issues("alice", "rustflows-account").expect("first");
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].number, "7");
+
+        let second = repo.list_open_issues("alice", "rustflows-account").expect("second 304");
+        assert_eq!(second, first);
+        server.join().expect("join server");
     }
 }

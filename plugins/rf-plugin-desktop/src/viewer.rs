@@ -31,6 +31,9 @@ use crate::stream::{
 };
 use rf_platform::VideoDecoder;
 
+/// 远程桌面窗口指针移动最小发送间隔（8ms ≈ 125Hz，避免 1000Hz 鼠标产生冗余网络包，点击前立即冲刷）。
+const DESKTOP_POINTER_COALESCE: Duration = Duration::from_millis(8);
+
 /// 观看一台设备。
 pub(crate) struct Viewer {
     link: Arc<Link>,
@@ -87,6 +90,10 @@ pub(crate) struct Viewer {
     pub(crate) remote_settings: Option<RemoteSettingsSnapshot>,
     pub(crate) remote_settings_relay: String,
     pub(crate) remote_settings_feedback: Option<(bool, String)>,
+    /// 指针移动去重与 8ms 合批状态。
+    last_pointer: Option<(u32, u16, u16)>,
+    pending_pointer: Option<InputEvent>,
+    last_pointer_at: Option<Instant>,
 }
 
 impl Viewer {
@@ -152,6 +159,9 @@ impl Viewer {
             remote_settings: None,
             remote_settings_relay: String::new(),
             remote_settings_feedback: None,
+            last_pointer: None,
+            pending_pointer: None,
+            last_pointer_at: None,
         };
         v.pump();
         v
@@ -202,6 +212,7 @@ impl Viewer {
                 ControllerOutput::Closed { reason } => {
                     self.active = false;
                     self.awaiting_consent = false;
+                    self.release_video_memory();
                     self.closed = Some(match &self.lost {
                         Some(d) if reason == CloseReason::TransportLost => format!("连接中断：{d}"),
                         _ => close_text(reason),
@@ -413,6 +424,7 @@ impl Viewer {
 
     /// 心跳与超时；同步本机剪贴板。
     pub(crate) fn tick(&mut self, platform: &dyn PlatformBackend) {
+        self.flush_pending_pointer();
         let now = self.now();
         self.session.handle_timeout(now);
         self.pump();
@@ -554,6 +566,71 @@ impl Viewer {
         }
     }
 
+    /// 触控 / VR 手柄单手势快捷右键（在当前光标处点击右键）。
+    pub(crate) fn send_right_click(&mut self) {
+        if !self.active || self.read_only || !self.granted.contains(Capability::Input) {
+            return;
+        }
+        self.flush_pending_pointer();
+        if let Ok(b) = MouseButton::from_wire(2) {
+            self.send_raw(InputEvent::Button {
+                button: b,
+                pressed: true,
+            });
+            self.send_raw(InputEvent::Button {
+                button: b,
+                pressed: false,
+            });
+        }
+    }
+
+    /// 触控 / XR 快捷单键轻点（如 Esc `0x29`、Win/⌘ `0xE3`）。
+    pub(crate) fn send_key_tap(&mut self, usage: u16) {
+        if !self.active || self.read_only || !self.granted.contains(Capability::Input) {
+            return;
+        }
+        if let Ok(u) = HidUsage::new(usage) {
+            self.send_raw(InputEvent::Key {
+                usage: u,
+                pressed: true,
+            });
+            self.send_raw(InputEvent::Key {
+                usage: u,
+                pressed: false,
+            });
+        }
+    }
+
+    /// 触控 / XR 快捷组合键（按远端系统自动选用 ⌘ 或 Ctrl，如复制 `0x06`、粘贴 `0x19`）。
+    pub(crate) fn send_peer_primary_shortcut(&mut self, key_usage: u16) {
+        if !self.active || self.read_only || !self.granted.contains(Capability::Input) {
+            return;
+        }
+        let mod_usage = if self.keys_for_peer.peer == Some(rf_platform::Os::MacOs) {
+            0xE3 // Left GUI (⌘)
+        } else {
+            0xE0 // Left Ctrl
+        };
+        if let (Ok(m), Ok(k)) = (HidUsage::new(mod_usage), HidUsage::new(key_usage)) {
+            self.send_raw(InputEvent::Key {
+                usage: m,
+                pressed: true,
+            });
+            self.send_raw(InputEvent::Key {
+                usage: k,
+                pressed: true,
+            });
+            self.send_raw(InputEvent::Key {
+                usage: k,
+                pressed: false,
+            });
+            self.send_raw(InputEvent::Key {
+                usage: m,
+                pressed: false,
+            });
+        }
+    }
+
     /// 把当前远端画面保存为 PNG 截图到指定目录。
     pub(crate) fn save_screenshot(&self, dir: &Path) -> Result<PathBuf, String> {
         let (w, h, bgra) = {
@@ -633,6 +710,24 @@ impl Viewer {
         }
     }
 
+    fn release_video_memory(&mut self) {
+        self.decoder.release_memory();
+        self.h264 = None;
+        self.surface.clear();
+        self.pending_pointer = None;
+        self.last_pointer = None;
+    }
+
+    fn flush_pending_pointer(&mut self) {
+        if let Some(ev) = self.pending_pointer.take() {
+            if let InputEvent::PointerAbsolute { display, x, y } = ev {
+                self.last_pointer = Some((display.0, x, y));
+            }
+            self.last_pointer_at = Some(Instant::now());
+            self.send(ev);
+        }
+    }
+
     /// 画面上的输入。
     pub(crate) fn input(&mut self, input: VideoInput) {
         match input {
@@ -641,13 +736,30 @@ impl Viewer {
                     return;
                 };
                 let n = |v: f64| (v.clamp(0.0, 1.0) * 65535.0).round() as u16;
-                self.send(InputEvent::PointerAbsolute {
+                let (nx, ny) = (n(x), n(y));
+                let coords = (display, nx, ny);
+                if self.last_pointer == Some(coords) && self.pending_pointer.is_none() {
+                    return;
+                }
+                let ev = InputEvent::PointerAbsolute {
                     display: DisplayId(display),
-                    x: n(x),
-                    y: n(y),
-                });
+                    x: nx,
+                    y: ny,
+                };
+                let due = self
+                    .last_pointer_at
+                    .is_none_or(|t| t.elapsed() >= DESKTOP_POINTER_COALESCE);
+                if due {
+                    self.pending_pointer = None;
+                    self.last_pointer = Some(coords);
+                    self.last_pointer_at = Some(Instant::now());
+                    self.send(ev);
+                } else {
+                    self.pending_pointer = Some(ev);
+                }
             }
             VideoInput::Button { button, pressed } => {
+                self.flush_pending_pointer();
                 if let Ok(b) = MouseButton::from_wire(u32::from(button)) {
                     let bit = 1u8 << (button - 1);
                     if pressed {
@@ -658,8 +770,12 @@ impl Viewer {
                     self.send(InputEvent::Button { button: b, pressed });
                 }
             }
-            VideoInput::Wheel { dx, dy } => self.send(InputEvent::Wheel { dx, dy }),
+            VideoInput::Wheel { dx, dy } => {
+                self.flush_pending_pointer();
+                self.send(InputEvent::Wheel { dx, dy });
+            }
             VideoInput::Key { usage, pressed } => {
+                self.flush_pending_pointer();
                 if let Ok(u) = HidUsage::new(usage) {
                     if pressed {
                         self.keys.insert(usage);
@@ -669,7 +785,10 @@ impl Viewer {
                     self.send(InputEvent::Key { usage: u, pressed });
                 }
             }
-            VideoInput::FocusLost => self.release_all(),
+            VideoInput::FocusLost => {
+                self.pending_pointer = None;
+                self.release_all();
+            }
         }
     }
 
@@ -699,6 +818,7 @@ impl Viewer {
     /// 主动断开。
     pub(crate) fn disconnect(&mut self) {
         self.release_all();
+        self.release_video_memory();
         self.session.close(CloseReason::LocalDisconnect);
         self.pump();
         self.link.close();

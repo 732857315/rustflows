@@ -65,6 +65,12 @@ const CYCLE_QUALITY: ActionId = ActionId("desktop-quality");
 const TOGGLE_MORE: ActionId = ActionId("desktop-more");
 const SEND_CAD: ActionId = ActionId("desktop-send-cad");
 const SEND_LOCK: ActionId = ActionId("desktop-send-lock");
+const SEND_RIGHT_CLICK: ActionId = ActionId("desktop-send-right-click");
+const SEND_ESC: ActionId = ActionId("desktop-send-esc");
+const SEND_SUPER: ActionId = ActionId("desktop-send-super");
+const SEND_COPY: ActionId = ActionId("desktop-send-copy");
+const SEND_PASTE: ActionId = ActionId("desktop-send-paste");
+const SHOW_SOFT_KBD: ActionId = ActionId("desktop-show-soft-kbd");
 const SCREENSHOT: ActionId = ActionId("desktop-screenshot");
 const TOGGLE_FILES: ActionId = ActionId("desktop-files");
 const FILES_HOME: ActionId = ActionId("desktop-files-home");
@@ -1827,6 +1833,31 @@ impl DesktopPlugin {
                 ));
                 view = view.toolbar(badges, actions);
 
+                // 手机、平板与 Meta Quest 3 / PICO / Android XR 头显：提供免物理键盘的触控/手柄快捷栏。
+                let form = rf_platform::device_profile().form;
+                let mobile_or_xr = matches!(
+                    form,
+                    FormFactor::Phone | FormFactor::Tablet | FormFactor::Headset
+                );
+                if mobile_or_xr && v.granted.contains(Capability::Input) && !v.read_only {
+                    let bar_label = if form == FormFactor::Headset {
+                        "XR 手势 · 长按/双指右键 · 双指滚轮"
+                    } else {
+                        "触控快捷 · 长按右键 · 双指滚动"
+                    };
+                    view = view.toolbar(
+                        vec![Badge::new(bar_label, Tone::Neutral)],
+                        vec![
+                            ToolbarAction::new("右键", SEND_RIGHT_CLICK),
+                            ToolbarAction::new("Esc", SEND_ESC),
+                            ToolbarAction::new("Win / ⌘", SEND_SUPER),
+                            ToolbarAction::new("复制", SEND_COPY),
+                            ToolbarAction::new("粘贴", SEND_PASTE),
+                            ToolbarAction::new("软键盘", SHOW_SOFT_KBD),
+                        ],
+                    );
+                }
+
                 if self.more_open {
                     let mut extra = vec![
                         ToolbarAction::new(if v.fit { "适应窗口" } else { "原始 1:1" }, TOGGLE_FIT)
@@ -2058,6 +2089,36 @@ impl Plugin for DesktopPlugin {
                     v.send_lock_screen();
                     self.bus.toast("已向远端发送锁屏快捷键");
                 }
+            }
+            SEND_RIGHT_CLICK => {
+                if let Some(v) = self.current_viewer_mut() {
+                    v.send_right_click();
+                }
+            }
+            SEND_ESC => {
+                if let Some(v) = self.current_viewer_mut() {
+                    v.send_key_tap(0x29);
+                }
+            }
+            SEND_SUPER => {
+                if let Some(v) = self.current_viewer_mut() {
+                    v.send_key_tap(0xE3);
+                }
+            }
+            SEND_COPY => {
+                if let Some(v) = self.current_viewer_mut() {
+                    v.send_peer_primary_shortcut(0x06);
+                    self.bus.toast("已发送复制快捷键");
+                }
+            }
+            SEND_PASTE => {
+                if let Some(v) = self.current_viewer_mut() {
+                    v.send_peer_primary_shortcut(0x19);
+                    self.bus.toast("已发送粘贴快捷键");
+                }
+            }
+            SHOW_SOFT_KBD => {
+                rf_platform::platform_backend().set_soft_keyboard(true);
             }
             SCREENSHOT => {
                 let dir = downloads_dir(&self.data_dir);

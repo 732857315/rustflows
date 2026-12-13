@@ -24,7 +24,10 @@ use rf_git_provider::{HttpRepo, Provider, ProviderError, RepoApi};
 use rf_link::{Fingerprint, Identity, Link, LinkError};
 use serde::{Deserialize, Serialize};
 
-pub use rf_git_provider::Provider as AccountProvider;
+pub use rf_git_provider::{
+    DeviceCode, DevicePoll, Provider as AccountProvider, detect_provider_from_token,
+    github_client_id, github_device_poll, github_device_start, open_browser,
+};
 pub use tunnel::{RepoEndpoint, TunnelTiming, connect_via_git_issue};
 
 /// 账号中的私有仓库名。
@@ -951,6 +954,19 @@ impl Personal {
         if self.lock().settings.enabled {
             self.send(Cmd::Sync);
         }
+    }
+
+    /// 重新检测本机已有的 git / gh / glab 凭据（清除曾忽略的平台标记并立即同步）。
+    pub fn rediscover_local(&self) {
+        {
+            let mut s = self.lock();
+            s.settings.enabled = true;
+            if !s.settings.ignored.is_empty() {
+                s.settings.ignored.clear();
+            }
+            s.save_settings();
+        }
+        self.send(Cmd::Sync);
     }
 
     /// 距上次同步（或请求）超过 `max_age` 时同步。
@@ -1957,6 +1973,9 @@ fn sync_one(
 fn issue_hub_loop(state: Arc<Mutex<State>>, cv: Arc<Condvar>) {
     let handled: Mutex<HashSet<(String, String, String, String)>> = Mutex::new(HashSet::new());
     let backoff: Mutex<HashMap<String, (u32, Instant)>> = Mutex::new(HashMap::new());
+    // 跨轮询周期复用 RepoApi 实例：保持 HTTPS TCP/TLS 长连接复用与 ETag 条件缓存（304 零正文、免限流）。
+    type ApiPoolKey = (String, String, String, usize);
+    let mut api_pool: HashMap<ApiPoolKey, Box<dyn RepoApi>> = HashMap::new();
     loop {
         let (my_fp16, endpoints, timing, services) = {
             let mut s = state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1984,106 +2003,137 @@ fn issue_hub_loop(state: Arc<Mutex<State>>, cv: Arc<Condvar>) {
             (fp16, eps, timing, services)
         };
 
+        let active_keys: HashSet<ApiPoolKey> = endpoints
+            .iter()
+            .map(|(k, ep)| {
+                (
+                    k.clone(),
+                    ep.owner.clone(),
+                    ep.repo.clone(),
+                    Arc::as_ptr(&ep.make) as *const () as usize,
+                )
+            })
+            .collect();
+        api_pool.retain(|k, _| active_keys.contains(k));
+
         // 按 (account_key, owner, repo) 去重，同时跳过处于退避窗口内的异常通道。
         let now = Instant::now();
         let mut polled: HashSet<(String, String, String)> = HashSet::new();
-        let ready_eps: Vec<(String, RepoEndpoint)> = {
+        let ready_eps: Vec<(String, RepoEndpoint, ApiPoolKey, Box<dyn RepoApi>)> = {
             let bo = backoff.lock().unwrap_or_else(PoisonError::into_inner);
             endpoints
                 .into_iter()
-                .filter(|(key, ep)| {
+                .filter_map(|(key, ep)| {
                     if !polled.insert((key.clone(), ep.owner.clone(), ep.repo.clone())) {
-                        return false;
+                        return None;
                     }
-                    bo.get(key).is_none_or(|(_, until)| now >= *until)
+                    if bo.get(&key).is_some_and(|(_, until)| now < *until) {
+                        return None;
+                    }
+                    let pool_key = (
+                        key.clone(),
+                        ep.owner.clone(),
+                        ep.repo.clone(),
+                        Arc::as_ptr(&ep.make) as *const () as usize,
+                    );
+                    let api = api_pool.remove(&pool_key).unwrap_or_else(|| (ep.make)());
+                    Some((key, ep, pool_key, api))
                 })
                 .collect()
         };
 
-        thread::scope(|scope| {
-            for (key, ep) in ready_eps {
-                let state = &state;
-                let handled = &handled;
-                let backoff = &backoff;
-                let my_fp16 = &my_fp16;
-                let services = &services;
-                let timing = &timing;
-                scope.spawn(move || {
-                    let api = (ep.make)();
-                    let issues = match api.list_open_issues(&ep.owner, &ep.repo) {
-                        Ok(list) => {
-                            backoff
-                                .lock()
-                                .unwrap_or_else(PoisonError::into_inner)
-                                .remove(&key);
-                            list
-                        }
-                        Err(_) => {
-                            let mut bo = backoff.lock().unwrap_or_else(PoisonError::into_inner);
-                            let fails = bo.get(&key).map_or(1, |(n, _)| n.saturating_add(1));
-                            let mult = 1u32 << fails.min(4);
-                            let delay = timing
-                                .issue_poll
-                                .saturating_mul(mult)
-                                .min(Duration::from_secs(60));
-                            bo.insert(key, (fails, Instant::now() + delay));
-                            return;
-                        }
-                    };
-                    for issue in issues {
-                        let Some(offer) = tunnel::parse_offer_title(&issue.title) else {
-                            continue;
+        let returned: Vec<(ApiPoolKey, Box<dyn RepoApi>)> = thread::scope(|scope| {
+            let handles: Vec<_> = ready_eps
+                .into_iter()
+                .map(|(key, ep, pool_key, api)| {
+                    let state = &state;
+                    let handled = &handled;
+                    let backoff = &backoff;
+                    let my_fp16 = &my_fp16;
+                    let services = &services;
+                    let timing = &timing;
+                    scope.spawn(move || {
+                        let issues = match api.list_open_issues(&ep.owner, &ep.repo) {
+                            Ok(list) => {
+                                backoff
+                                    .lock()
+                                    .unwrap_or_else(PoisonError::into_inner)
+                                    .remove(&key);
+                                list
+                            }
+                            Err(_) => {
+                                let mut bo =
+                                    backoff.lock().unwrap_or_else(PoisonError::into_inner);
+                                let fails = bo.get(&key).map_or(1, |(n, _)| n.saturating_add(1));
+                                let mult = 1u32 << fails.min(4);
+                                let delay = timing
+                                    .issue_poll
+                                    .saturating_mul(mult)
+                                    .min(Duration::from_secs(60));
+                                bo.insert(key, (fails, Instant::now() + delay));
+                                return (pool_key, api);
+                            }
                         };
-                        if offer.target_fp16 != *my_fp16 || !services.contains(&offer.service) {
-                            continue;
-                        }
-                        {
-                            let mut h = handled.lock().unwrap_or_else(PoisonError::into_inner);
-                            let dedup = (
-                                key.clone(),
-                                ep.owner.clone(),
-                                ep.repo.clone(),
-                                issue.number.clone(),
-                            );
-                            if !h.insert(dedup) {
+                        for issue in issues {
+                            let Some(offer) = tunnel::parse_offer_title(&issue.title) else {
+                                continue;
+                            };
+                            if offer.target_fp16 != *my_fp16 || !services.contains(&offer.service) {
                                 continue;
                             }
-                            if h.len() > 2048 {
-                                h.clear();
-                            }
-                        }
-                        let listener = {
-                            let s = state.lock().unwrap_or_else(PoisonError::into_inner);
-                            s.issue_listeners
-                                .get(&offer.service)
-                                .map(|l| (l.identity.clone(), l.tx.clone(), l.waker.clone()))
-                        };
-                        let Some((identity, tx, waker)) = listener else {
-                            continue;
-                        };
-                        let ep_clone = ep.clone();
-                        let timing_clone = timing.clone();
-                        let _ = thread::Builder::new()
-                            .name(format!("rf-issue-acc-{}", offer.service))
-                            .spawn(move || {
-                                if let Some(link) = tunnel::accept_incoming_issue(
-                                    ep_clone,
-                                    issue,
-                                    offer,
-                                    identity,
-                                    waker.clone(),
-                                    timing_clone,
-                                ) {
-                                    let _ = tx.send(link);
-                                    if let Some(w) = waker {
-                                        w();
-                                    }
+                            {
+                                let mut h = handled.lock().unwrap_or_else(PoisonError::into_inner);
+                                let dedup = (
+                                    key.clone(),
+                                    ep.owner.clone(),
+                                    ep.repo.clone(),
+                                    issue.number.clone(),
+                                );
+                                if !h.insert(dedup) {
+                                    continue;
                                 }
-                            });
-                    }
-                });
-            }
+                                if h.len() > 2048 {
+                                    h.clear();
+                                }
+                            }
+                            let listener = {
+                                let s = state.lock().unwrap_or_else(PoisonError::into_inner);
+                                s.issue_listeners
+                                    .get(&offer.service)
+                                    .map(|l| (l.identity.clone(), l.tx.clone(), l.waker.clone()))
+                            };
+                            let Some((identity, tx, waker)) = listener else {
+                                continue;
+                            };
+                            let ep_clone = ep.clone();
+                            let timing_clone = timing.clone();
+                            let _ = thread::Builder::new()
+                                .name(format!("rf-issue-acc-{}", offer.service))
+                                .spawn(move || {
+                                    if let Some(link) = tunnel::accept_incoming_issue(
+                                        ep_clone,
+                                        issue,
+                                        offer,
+                                        identity,
+                                        waker.clone(),
+                                        timing_clone,
+                                    ) {
+                                        let _ = tx.send(link);
+                                        if let Some(w) = waker {
+                                            w();
+                                        }
+                                    }
+                                });
+                        }
+                        (pool_key, api)
+                    })
+                })
+                .collect();
+            handles.into_iter().filter_map(|h| h.join().ok()).collect()
         });
+        for (k, api) in returned {
+            api_pool.insert(k, api);
+        }
 
         let s = state.lock().unwrap_or_else(PoisonError::into_inner);
         let _ = cv.wait_timeout(s, timing.issue_poll);

@@ -15,13 +15,15 @@ mod page;
 mod probe;
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use rf_link::{Fingerprint, Identity, LinkError, PathKind, RelayService};
 use rf_personal::{DeviceRecord, Personal};
-use rf_platform::{CaptureVerdict, InputCapture, Os, PlatformBackend};
+use rf_platform::{CaptureVerdict, InputCapture, PlatformBackend};
 use rf_plugin::{
     ActionId, AppBus, Capability, CapabilitySet, FieldId, Manifest, Maturity, PageId, PageSpec,
     Plugin, View, Waker,
@@ -54,7 +56,7 @@ const MANIFEST: Manifest = Manifest {
         Maturity::NotImplemented
     },
     capabilities: CapabilitySet::EMPTY.with(Capability::Input),
-    platforms: &[Os::MacOs, Os::Windows, Os::Linux, Os::Android],
+    platforms: rf_plugin::ALL_PLATFORMS,
 };
 
 /// 设备主页（统一工作台）。
@@ -182,12 +184,30 @@ pub(crate) struct ReconnectTarget {
     pub(crate) attempt: u32,
     pub(crate) next_at: Instant,
 }
+
+/// 正在进行中的 Git 平台登录向导状态（浏览器预填令牌引导或 GitHub 设备授权）。
+pub(crate) enum GitLoginFlow {
+    BrowserGuided {
+        provider: rf_personal::AccountProvider,
+        base_url: Option<String>,
+        url: String,
+        platform_name: String,
+        guide: String,
+    },
+    GithubDevice {
+        user_code: String,
+        verification_uri: String,
+        rx: mpsc::Receiver<Result<String, String>>,
+        cancel: Arc<AtomicBool>,
+    },
+}
 pub(crate) const COPY_LOCAL_IP: ActionId = ActionId("kvm-copy-ip");
 pub(crate) const COPY_LOCAL_FP: ActionId = ActionId("kvm-copy-fp");
 pub(crate) const TOGGLE_SHARE_QUICK: ActionId = ActionId("kvm-share-quick");
 pub(crate) const CONFIRM_STOP_SHARE: ActionId = ActionId("kvm-confirm-stop-share");
 pub(crate) const CANCEL_STOP_SHARE: ActionId = ActionId("kvm-cancel-stop-share");
 pub(crate) const TOGGLE_KVM_LOCK: ActionId = ActionId("kvm-toggle-lock");
+pub(crate) const TOGGLE_REMOTE_SCREEN: ActionId = ActionId("kvm-toggle-remote-screen");
 pub(crate) const SNAP_LEFT: ActionId = ActionId("kvm-snap-left");
 pub(crate) const SNAP_RIGHT: ActionId = ActionId("kvm-snap-right");
 pub(crate) const SNAP_TOP: ActionId = ActionId("kvm-snap-top");
@@ -295,6 +315,9 @@ struct KvmPlugin {
     restore_checked: bool,
     pending_locked_restore: bool,
     reconnect: Option<ReconnectTarget>,
+    /// 正在进行的 Git 平台登录向导与快捷令牌输入。
+    pub(crate) git_login: Option<GitLoginFlow>,
+    pub(crate) quick_login_token: String,
 }
 
 struct KvmSettingsHost(Option<Personal>);
@@ -330,10 +353,11 @@ impl RemoteSettingsHost for KvmSettingsHost {
 /// 键鼠共享的默认监听端口。
 pub(crate) const DEFAULT_PORT: u16 = 47801;
 
-/// 键鼠共享服务：只授予键鼠。
+/// 键鼠共享服务：必需键鼠控制能力；支持按需画面推流供控制端「远程无缝切屏模式」使用。
 const AGENT: AgentOptions = AgentOptions {
     grantable: CapabilitySet::EMPTY
         .with(Capability::Input)
+        .with(Capability::View)
         .with(Capability::ClipboardIn)
         .with(Capability::ClipboardOut)
         .with(Capability::FileIn),
@@ -360,6 +384,22 @@ pub fn plugin_with_bus(
     let share_off = share_off_path(&data_dir).exists();
     let prefs = Prefs::load(&prefs_path(&data_dir));
     let settings_host = Arc::new(KvmSettingsHost(personal.clone()));
+    let mut agent_opts = AGENT;
+    let can_capture = platform().info().capabilities.capture;
+    if !can_capture {
+        agent_opts.grantable = agent_opts.grantable.without(Capability::View);
+    }
+    let mut agent = Agent::new(agent_opts)
+        .with_transfers(
+            rf_session::prefs_path(&data_dir),
+            rf_session::downloads_dir(&data_dir),
+        )
+        .with_remote_settings_host(settings_host);
+    if can_capture {
+        agent = agent.with_view(Box::new(|link, displays| {
+            rf_session::video::start_stream(link, displays, rf_session::video::local_media(), true)
+        }));
+    }
     Box::new(KvmPlugin {
         personal,
         share_off,
@@ -385,16 +425,13 @@ pub fn plugin_with_bus(
         restore_checked: false,
         pending_locked_restore: false,
         reconnect: None,
+        git_login: None,
+        quick_login_token: String::new(),
         data_dir: data_dir.clone(),
         identity: None,
         identity_error: None,
         waker: None,
-        agent: Agent::new(AGENT)
-            .with_transfers(
-                rf_session::prefs_path(&data_dir),
-                rf_session::downloads_dir(&data_dir),
-            )
-            .with_remote_settings_host(settings_host),
+        agent,
         addr: String::new(),
         displays_polled: 0,
         connecting: None,
@@ -1107,6 +1144,8 @@ impl KvmPlugin {
                                     core.swap_keys = prefs.swap_shortcut_keys;
                                     core.set_dwell_ms(u64::from(prefs.kvm_edge_dwell_ms));
                                     core.set_pointer_scale_pct(prefs.kvm_pointer_scale);
+                                    core.set_waker(self.waker.clone());
+                                    core.set_remote_screen_mode(prefs.kvm_remote_screen);
                                     if std::mem::take(&mut self.pending_locked_restore) {
                                         core.set_locked(true, &platform());
                                     }
@@ -1293,6 +1332,340 @@ impl KvmPlugin {
                 .toast(format!("远端鼠标灵敏度已设为：{mult:.2}×"));
         }
     }
+
+    fn cancel_git_login(&mut self) {
+        if let Some(GitLoginFlow::GithubDevice { cancel, .. }) = self.git_login.take() {
+            cancel.store(true, Ordering::SeqCst);
+        }
+        self.quick_login_token.clear();
+    }
+
+    fn start_browser_guided_login(
+        &mut self,
+        provider: rf_personal::AccountProvider,
+        base_url: Option<String>,
+        platform_name: String,
+    ) {
+        self.cancel_git_login();
+        let url = provider.token_create_url(base_url.as_deref());
+        let guide = provider.token_scope_guide().to_owned();
+        let opened = platform()
+            .open_url(&url)
+            .map_err(|e| e.to_string())
+            .or_else(|_| rf_personal::open_browser(&url));
+        self.git_login = Some(GitLoginFlow::BrowserGuided {
+            provider,
+            base_url,
+            url: url.clone(),
+            platform_name: platform_name.clone(),
+            guide,
+        });
+        match opened {
+            Ok(()) => self.bus.toast(format!(
+                "已打开 {platform_name} 登录授权页，复制令牌后点「从剪贴板一键登录」"
+            )),
+            Err(_) => {
+                let _ = platform().set_clipboard_text(&url);
+                self.bus.toast(format!(
+                    "已复制 {platform_name} 授权网址，请在浏览器打开并生成令牌"
+                ));
+            }
+        }
+    }
+
+    fn start_github_login(&mut self) {
+        if let Some(client_id) = rf_personal::github_client_id() {
+            match rf_personal::github_device_start(&client_id) {
+                Ok(code) => {
+                    self.cancel_git_login();
+                    let _ = platform().set_clipboard_text(&code.user_code);
+                    let _ = platform()
+                        .open_url(&code.verification_uri)
+                        .map_err(|e| e.to_string())
+                        .or_else(|_| rf_personal::open_browser(&code.verification_uri));
+                    let (tx, rx) = mpsc::channel();
+                    let cancel = Arc::new(AtomicBool::new(false));
+                    let cancel_bg = cancel.clone();
+                    let waker = self.waker.clone();
+                    let device_code = code.device_code.clone();
+                    let mut interval = Duration::from_secs(code.interval.max(3));
+                    let deadline = Instant::now() + Duration::from_secs(code.expires_in);
+                    let _ = thread::Builder::new()
+                        .name("rf-gh-device-login".to_owned())
+                        .spawn(move || {
+                            while !cancel_bg.load(Ordering::SeqCst) && Instant::now() < deadline {
+                                let step = Duration::from_millis(250);
+                                let mut slept = Duration::ZERO;
+                                while slept < interval {
+                                    if cancel_bg.load(Ordering::SeqCst) {
+                                        return;
+                                    }
+                                    let chunk = (interval - slept).min(step);
+                                    thread::sleep(chunk);
+                                    slept += chunk;
+                                }
+                                match rf_personal::github_device_poll(&client_id, &device_code) {
+                                    Ok(rf_personal::DevicePoll::Pending) => {}
+                                    Ok(rf_personal::DevicePoll::SlowDown) => {
+                                        interval = (interval + Duration::from_secs(5))
+                                            .min(Duration::from_secs(30));
+                                    }
+                                    Ok(rf_personal::DevicePoll::Token(tok)) => {
+                                        let _ = tx.send(Ok(tok));
+                                        if let Some(w) = &waker {
+                                            w();
+                                        }
+                                        return;
+                                    }
+                                    Err(e) => {
+                                        let _ = tx.send(Err(e.to_string()));
+                                        if let Some(w) = &waker {
+                                            w();
+                                        }
+                                        return;
+                                    }
+                                }
+                            }
+                            if !cancel_bg.load(Ordering::SeqCst) {
+                                let _ = tx.send(Err("授权码已过期，请重新登录".to_owned()));
+                                if let Some(w) = &waker {
+                                    w();
+                                }
+                            }
+                        });
+                    self.git_login = Some(GitLoginFlow::GithubDevice {
+                        user_code: code.user_code.clone(),
+                        verification_uri: code.verification_uri,
+                        rx,
+                        cancel,
+                    });
+                    self.bus.toast(format!(
+                        "已打开 GitHub 授权页并复制授权码 {}，确认后自动登录",
+                        code.user_code
+                    ));
+                    return;
+                }
+                Err(_) => {
+                    // 设备授权暂时不可用时自动降级到浏览器预填令牌页，不卡住用户。
+                }
+            }
+        }
+        self.start_browser_guided_login(
+            rf_personal::AccountProvider::GitHub,
+            None,
+            "GitHub".to_owned(),
+        );
+    }
+
+    fn poll_git_login(&mut self) {
+        let outcome = match &self.git_login {
+            Some(GitLoginFlow::GithubDevice { rx, .. }) => rx.try_recv().ok(),
+            _ => None,
+        };
+        let Some(res) = outcome else {
+            return;
+        };
+        self.git_login = None;
+        match res {
+            Ok(token) => {
+                let label = std::mem::take(&mut self.backup_label);
+                self.add_account_open = false;
+                if let Some(p) = &self.personal {
+                    p.add_backup_account(
+                        rf_personal::AccountProvider::GitHub,
+                        None,
+                        &token,
+                        (!label.is_empty()).then_some(label.as_str()),
+                    );
+                    self.bus.toast("GitHub 浏览器授权登录成功，正在同步设备…");
+                }
+            }
+            Err(err) => {
+                self.bus.toast(format!("GitHub 授权未完成：{err}"));
+            }
+        }
+    }
+
+    fn finish_guided_or_smart_token(&mut self, raw_token: &str) {
+        let token = raw_token.trim();
+        if token.is_empty() || token.chars().any(char::is_whitespace) {
+            self.bus.toast("令牌格式无效：请先在浏览器复制完整的个人访问令牌");
+            return;
+        }
+        let target = match &self.git_login {
+            Some(GitLoginFlow::BrowserGuided {
+                provider,
+                base_url,
+                platform_name,
+                ..
+            }) => Some((*provider, base_url.clone(), platform_name.clone())),
+            _ => rf_personal::detect_provider_from_token(token)
+                .map(|p| (p, None, p.label().to_owned())),
+        };
+        let Some((provider, base_url, platform_name)) = target else {
+            self.bus.toast(
+                "无法自动识别该令牌所属平台，请点击下方对应平台按钮（+ GitHub / + Gitee / + GitLab / + Codeberg）",
+            );
+            return;
+        };
+        let label = std::mem::take(&mut self.backup_label);
+        self.token.clear();
+        self.quick_login_token.clear();
+        if base_url.is_some() {
+            self.custom_git_url.clear();
+        }
+        self.add_account_open = false;
+        self.cancel_git_login();
+        if let Some(p) = &self.personal {
+            p.add_backup_account(
+                provider,
+                base_url.as_deref(),
+                token,
+                (!label.is_empty()).then_some(label.as_str()),
+            );
+            self.bus
+                .toast(format!("正在验证 {platform_name} 令牌并同步设备…"));
+        }
+    }
+
+    /// 处理首页与设置页共用的 Git 平台登录动作；已处理返回 `true`。
+    fn handle_git_login_action(&mut self, action: ActionId) -> bool {
+        use crate::page::{
+            LOGIN_CANCEL, LOGIN_CODEBERG, LOGIN_COPY_URL, LOGIN_CUSTOM_GITEA,
+            LOGIN_CUSTOM_GITLAB, LOGIN_DETECT_LOCAL, LOGIN_GITEE, LOGIN_GITHUB, LOGIN_GITLAB,
+            LOGIN_OPEN_BROWSER, LOGIN_PASTE_CLIPBOARD, LOGIN_SUBMIT_TOKEN, LOGIN_SWITCH_PAT,
+        };
+        use rf_personal::AccountProvider;
+        match action {
+            LOGIN_GITHUB => self.start_github_login(),
+            LOGIN_GITEE => {
+                self.start_browser_guided_login(AccountProvider::Gitee, None, "Gitee".to_owned());
+            }
+            LOGIN_GITLAB => {
+                self.start_browser_guided_login(AccountProvider::GitLab, None, "GitLab".to_owned());
+            }
+            LOGIN_CODEBERG => {
+                self.start_browser_guided_login(
+                    AccountProvider::Gitea,
+                    None,
+                    "Codeberg".to_owned(),
+                );
+            }
+            LOGIN_CUSTOM_GITEA | LOGIN_CUSTOM_GITLAB => {
+                let url = self.custom_git_url.trim().to_owned();
+                if url.is_empty() {
+                    self.bus.toast("请先填写自建 Git 实例地址（如 https://git.example.com）");
+                    return true;
+                }
+                let (provider, name) = if action == LOGIN_CUSTOM_GITEA {
+                    (AccountProvider::Gitea, format!("自建 Gitea ({url})"))
+                } else {
+                    (AccountProvider::GitLab, format!("自建 GitLab ({url})"))
+                };
+                self.start_browser_guided_login(provider, Some(url), name);
+            }
+            LOGIN_DETECT_LOCAL => {
+                if let Some(p) = &self.personal {
+                    p.rediscover_local();
+                    self.bus.toast("正在检测本机 git / gh / glab 登录凭据并同步…");
+                }
+            }
+            LOGIN_PASTE_CLIPBOARD => {
+                let clip = platform().clipboard_text().unwrap_or_default();
+                let trimmed = clip.trim().to_owned();
+                if trimmed.is_empty() {
+                    self.bus.toast("剪贴板为空，请先在浏览器页面复制生成的访问令牌");
+                } else {
+                    self.finish_guided_or_smart_token(&trimmed);
+                }
+            }
+            LOGIN_SUBMIT_TOKEN => {
+                let tok = if !self.quick_login_token.trim().is_empty() {
+                    self.quick_login_token.clone()
+                } else {
+                    self.token.clone()
+                };
+                self.finish_guided_or_smart_token(&tok);
+            }
+            LOGIN_OPEN_BROWSER => {
+                let url = match &self.git_login {
+                    Some(GitLoginFlow::BrowserGuided { url, .. }) => Some(url.clone()),
+                    Some(GitLoginFlow::GithubDevice {
+                        verification_uri, ..
+                    }) => Some(verification_uri.clone()),
+                    None => None,
+                };
+                if let Some(url) = url {
+                    let opened = platform()
+                        .open_url(&url)
+                        .map_err(|e| e.to_string())
+                        .or_else(|_| rf_personal::open_browser(&url));
+                    match opened {
+                        Ok(()) => self.bus.toast("已重新在浏览器中打开登录授权页"),
+                        Err(_) => {
+                            let _ = platform().set_clipboard_text(&url);
+                            self.bus.toast("已复制登录网址，请在浏览器粘贴打开");
+                        }
+                    }
+                }
+            }
+            LOGIN_COPY_URL => match &self.git_login {
+                Some(GitLoginFlow::BrowserGuided { url, .. })
+                    if platform().set_clipboard_text(url).is_ok() =>
+                {
+                    self.bus.toast("已复制授权网址到剪贴板");
+                }
+                Some(GitLoginFlow::GithubDevice { user_code, .. })
+                    if platform().set_clipboard_text(user_code).is_ok() =>
+                {
+                    self.bus.toast(format!("已复制授权码 {user_code}"));
+                }
+                _ => {}
+            },
+            LOGIN_SWITCH_PAT => {
+                self.start_browser_guided_login(
+                    AccountProvider::GitHub,
+                    None,
+                    "GitHub".to_owned(),
+                );
+            }
+            LOGIN_CANCEL => {
+                self.cancel_git_login();
+                self.bus.toast("已取消登录向导");
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn toggle_remote_screen(&mut self) {
+        let path = prefs_path(&self.data_dir);
+        let mut prefs = Prefs::load(&path);
+        prefs.kvm_remote_screen = !prefs.kvm_remote_screen;
+        if prefs.save(&path).is_ok() {
+            let mut peer_supports = true;
+            if let Some(core) = &self.core
+                && let Ok(mut c) = core.lock()
+            {
+                c.set_remote_screen_mode(prefs.kvm_remote_screen);
+                peer_supports = c.supports_remote_screen();
+            }
+            if prefs.kvm_remote_screen {
+                if peer_supports {
+                    self.bus.toast(
+                        "已切换至「远程无缝切屏模式」：鼠标越边即全屏弹出对方画面，穿回边缘无缝返回本机",
+                    );
+                } else {
+                    self.bus.toast(
+                        "已开启「远程无缝切屏模式」，待对方更新至 v0.3.3 后自动启用画面切屏",
+                    );
+                }
+            } else {
+                self.bus
+                    .toast("已切换至「本地多屏直控模式」：鼠标越边直接控制身边电脑");
+            }
+        }
+    }
 }
 
 impl Plugin for KvmPlugin {
@@ -1301,20 +1674,22 @@ impl Plugin for KvmPlugin {
     }
 
     fn pages(&self) -> Vec<PageSpec> {
-        vec![
-            PageSpec {
-                id: PAGE,
-                title: "设备".to_owned(),
-                order: 0,
-                icon: rf_plugin::PageIcon::Devices,
-            },
-            PageSpec {
+        let mut out = vec![PageSpec {
+            id: PAGE,
+            title: "设备".to_owned(),
+            order: 0,
+            icon: rf_plugin::PageIcon::Devices,
+        }];
+        // 手机与头显等不支持全局键鼠捕获/注入的平台只保留「设备」工作台，不显示无法使用的键鼠共享标签。
+        if crate::page::can_control() || crate::page::can_share() {
+            out.push(PageSpec {
                 id: KVM_PAGE,
                 title: "键鼠共享".to_owned(),
                 order: 15,
                 icon: rf_plugin::PageIcon::Kvm,
-            },
-        ]
+            });
+        }
+        out
     }
 
     fn start(&mut self) -> std::io::Result<()> {
@@ -1363,6 +1738,7 @@ impl Plugin for KvmPlugin {
             }
             OPEN_KVM_PAGE => self.bus.select_page(KVM_PAGE),
             CYCLE_SCALE => self.cycle_pointer_scale(),
+            TOGGLE_REMOTE_SCREEN => self.toggle_remote_screen(),
             crate::page::CYCLE_DWELL => self.cycle_edge_dwell(),
             DISCONNECT => {
                 let is_active = self
@@ -1619,6 +1995,7 @@ impl Plugin for KvmPlugin {
                 self.connecting = None;
                 self.bus.toast("已取消自动重连");
             }
+            other if self.handle_git_login_action(other) => {}
             other => {
                 if let Some(i) = CONNECT_DEVICE.iter().position(|a| *a == other) {
                     let dev = if page == KVM_PAGE {
@@ -1655,6 +2032,8 @@ impl Plugin for KvmPlugin {
             self.device_search = value;
             self.device_page = 0;
             self.kvm_page_idx = 0;
+        } else if field == crate::page::QUICK_LOGIN_TOKEN {
+            self.quick_login_token = value.trim().to_owned();
         } else if field == RS_RELAY_FIELD
             && let Some(core) = &self.core
             && let Ok(mut c) = core.lock()
@@ -1691,6 +2070,7 @@ impl Plugin for KvmPlugin {
         {
             self.dial_reconnect_target(fp, addr);
         }
+        self.poll_git_login();
         self.agent.tick(&platform());
         if let Some(rx) = self.agent.conn.as_mut().and_then(|c| c.files.as_mut()) {
             self.received.append(&mut rx.saved);
@@ -1713,7 +2093,21 @@ impl Plugin for KvmPlugin {
             p.set_waker(waker.clone());
         }
         self.prober.set_waker(waker.clone());
+        if let Some(core) = &self.core
+            && let Ok(mut c) = core.lock()
+        {
+            c.set_waker(Some(waker.clone()));
+        }
         self.waker = Some(waker);
+    }
+
+    fn remote_overlay(&mut self) -> Option<rf_plugin::RemoteOverlay> {
+        let core = self.core.as_ref()?;
+        let c = core.lock().ok()?;
+        let peer = c.link().peer_fingerprint();
+        let ip = c.link().remote_addr().ip().to_string();
+        let name = self.peer_label(peer, ip);
+        c.remote_overlay(&name)
     }
 
     fn arrange_drag(&mut self, _page: PageId, group: u32, dx: f64, dy: f64) {
@@ -1819,6 +2213,9 @@ impl Plugin for KvmPlugin {
             }
             return;
         }
+        if self.handle_git_login_action(action) {
+            return;
+        }
         match action {
             TOGGLE_ADD_ACCOUNT => {
                 self.add_account_open = !self.add_account_open;
@@ -1859,6 +2256,7 @@ impl Plugin for KvmPlugin {
                     self.ctl_message = Some(format!("无法保存设置：{e}"));
                 }
             }
+            TOGGLE_REMOTE_SCREEN => self.toggle_remote_screen(),
             CYCLE_DWELL => self.cycle_edge_dwell(),
             CYCLE_SCALE => self.cycle_pointer_scale(),
             SAVE_RELAY => {
@@ -1985,6 +2383,7 @@ impl Plugin for KvmPlugin {
         let trimmed: String = value.trim().chars().take(MAX_FIELD).collect();
         match field {
             f if f == crate::page::TOKEN => self.token = trimmed,
+            f if f == crate::page::QUICK_LOGIN_TOKEN => self.quick_login_token = trimmed,
             f if f == crate::page::BACKUP_LABEL => self.backup_label = trimmed,
             f if f == crate::page::CUSTOM_GIT_URL => self.custom_git_url = trimmed,
             f if f == crate::page::SHARED_REPO => self.shared_repo = trimmed,
@@ -2534,6 +2933,8 @@ mod tests {
             restore_checked: false,
             pending_locked_restore: false,
             reconnect: None,
+            git_login: None,
+            quick_login_token: String::new(),
             data_dir: base.clone(),
             identity: None,
             identity_error: None,
@@ -2581,5 +2982,119 @@ mod tests {
         assert_eq!(resolved.name, "Cluster-Node-49");
 
         let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// 远程无缝切屏模式端到端验证：把对方排列在上方，鼠标穿过顶部边缘进入对方底部时立即弹出远端实时画面
+    /// 并提示「移回下边缘」，穿回本机时叠加层瞬间隐藏并暂停推流。
+    #[test]
+    fn remote_screen_mode_streams_overlay_on_top_edge_cross_and_hides_on_return() {
+        use rf_platform::{ScreenFrame, ScreenStream};
+
+        struct FakeStream {
+            sent: bool,
+        }
+        impl ScreenStream for FakeStream {
+            fn latest(&mut self) -> Option<ScreenFrame> {
+                if self.sent {
+                    return None;
+                }
+                self.sent = true;
+                Some(ScreenFrame {
+                    width: 64,
+                    height: 64,
+                    stride: 64 * 4,
+                    data: vec![0x42; 64 * 64 * 4],
+                })
+            }
+        }
+
+        let mock = Mock::default();
+        let agent_id = Identity::generate().unwrap();
+        let ctl_id = Identity::generate().unwrap();
+        let media = rf_session::video::Media {
+            capture: Arc::new(|_, _| Ok(Box::new(FakeStream { sent: false }))),
+            encoder: None,
+            decoder: None,
+        };
+        let mut agent = Agent::new(AGENT).with_view(Box::new(move |link, displays| {
+            rf_session::video::start_stream(link, displays, media.clone(), true)
+        }));
+        agent.start(&agent_id, None, 0);
+        let port = agent.listening().unwrap().port();
+        let link = rf_link::connect(&format!("127.0.0.1:{port}"), &ctl_id, None, None).unwrap();
+        let mut core = ControllerCore::new(
+            Arc::new(link),
+            local_screens(&mock),
+            ctl_id.fingerprint(),
+            None,
+        )
+        .unwrap();
+        core.set_remote_screen_mode(true);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            agent.tick(&mock);
+            while let Some(ev) = core.link().try_recv() {
+                core.on_link(ev, &mock);
+            }
+            core.tick();
+            if agent.conn.as_ref().is_some_and(|c| c.prompt.is_some()) {
+                agent.decide(true, &mock);
+            }
+            if core.active && core.arrangement().is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(core.active);
+        assert!(core.supports_remote_screen(), "被控端应授予按需画面能力");
+        // 把对方屏幕排列在本机上方，此时光标仍在本机，不应弹出叠加层。
+        assert!(core.snap_side(crate::layout::SnapSide::Top).is_some());
+        assert!(core.remote_overlay("StudioMac").is_none());
+
+        // 鼠标穿过本机顶部边缘（y = 0 继续上推 dy = -12）进入上方远端电脑底部。
+        let verdict = core.on_input(
+            rf_platform::CapturedInput::PointerMove {
+                x: 400.0,
+                y: 0.0,
+                dx: 0,
+                dy: -12,
+            },
+            &mock,
+        );
+        assert_eq!(verdict, CaptureVerdict::Swallow);
+        assert!(core.remote_active());
+        let ov = core
+            .remote_overlay("StudioMac")
+            .expect("越边进入上方电脑时应立即弹出无缝切屏叠加层");
+        assert!(ov.banner.contains("移回下边缘"), "banner={}", ov.banner);
+
+        // 等待远端按需推流送达首帧真实画面（64x64）。
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut got_frame = false;
+        while Instant::now() < deadline {
+            agent.tick(&mock);
+            while let Some(ev) = core.link().try_recv() {
+                core.on_link(ev, &mock);
+            }
+            core.tick();
+            if let Some(ov) = core.remote_overlay("StudioMac")
+                && ov.width == 64
+                && ov.height == 64
+            {
+                got_frame = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(got_frame, "无缝切屏激活后应立刻收到远端实时画面帧");
+
+        // 鼠标穿回下边缘回到本机：叠加层瞬间消失。
+        core.return_local(&mock);
+        assert!(!core.remote_active());
+        assert!(core.remote_overlay("StudioMac").is_none());
+
+        core.disconnect(&mock);
+        agent.stop();
     }
 }

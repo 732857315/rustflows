@@ -74,11 +74,13 @@ fn clamp_to_displays(from: CGPoint, to: CGPoint) -> CGPoint {
 
 /// 所有修饰键与 CapsLock 的 CGEventFlags 掩码位（保留方向键 NumericPad / Fn 等键固有标志位）。
 const ALL_MODIFIER_FLAGS: u64 = 0x001F_207F;
+/// macOS 键盘/鼠标事件标准非合并标志位（`NX_NONCOALESCEDMASK`），确保输入法与应用不丢事件。
+const NON_COALESCED_FLAG: u64 = 0x0000_0100;
 
 /// macOS 注入器。
 #[derive(Debug)]
 pub(crate) struct MacInjector {
-    /// 隔离的私有 CGEventSource，避免本机残留修饰键污染远端注入。
+    /// 系统 HID 事件源，保留真实键盘布局类型与标准标志位。
     source: Option<ffi::Owned>,
     /// 已按住的按钮（位 0..=4 对应按钮 1..=5）。
     buttons: u8,
@@ -91,8 +93,19 @@ pub(crate) struct MacInjector {
 
 impl Default for MacInjector {
     fn default() -> Self {
+        let source = ffi::hid_event_source();
+        // 新会话启动（含自动更新重启重连）时若 HID 修饰位残留非零标志，发送一次干净的 FLAGS_CHANGED 归零，
+        // 避免残留 Cmd/Option/Ctrl 导致首拍按键（如 w/e）误触发关闭窗口/查找/死键。
+        if ffi::hid_flags_state() & ALL_MODIFIER_FLAGS != 0
+            && let Some(e) = ffi::keyboard_event(source.as_ref(), 0x37, false)
+        {
+            ffi::set_type(&e, ffi::FLAGS_CHANGED);
+            ffi::set_field(&e, ffi::FIELD_USER_DATA, INJECT_MARK);
+            ffi::set_flags(&e, NON_COALESCED_FLAG);
+            ffi::post(&e);
+        }
         Self {
-            source: ffi::private_event_source(),
+            source,
             buttons: 0,
             modifiers: Vec::new(),
             last_click: None,
@@ -115,10 +128,14 @@ impl MacInjector {
             .fold(0, |acc, (_, device, generic)| acc | device | generic)
     }
 
+    fn compose_flags(&self, base_flags: u64) -> u64 {
+        (base_flags & !ALL_MODIFIER_FLAGS) | self.flags() | NON_COALESCED_FLAG
+    }
+
     fn post(&self, event: &ffi::Owned) {
         ffi::set_field(event, ffi::FIELD_USER_DATA, INJECT_MARK);
-        let preserved = ffi::event_flags(event.as_ptr()) & !ALL_MODIFIER_FLAGS;
-        ffi::set_flags(event, preserved | self.flags());
+        let next = self.compose_flags(ffi::event_flags(event.as_ptr()));
+        ffi::set_flags(event, next);
         ffi::post(event);
     }
 
@@ -489,10 +506,20 @@ mod tests {
     }
 
     #[test]
-    fn private_event_source_and_modifier_flags_work() {
+    fn hid_event_source_and_modifier_flags_work() {
         let mut inj = MacInjector::default();
         assert!(inj.source.is_some());
         assert_eq!(inj.flags(), 0);
+        // 即使系统原始事件标志缺失 NON_COALESCED_FLAG 或残留旧修饰位，compose_flags 都会清理并补齐。
+        let composed = inj.compose_flags(0x0010_0008);
+        assert_eq!(composed & ALL_MODIFIER_FLAGS, 0);
+        assert_ne!(composed & NON_COALESCED_FLAG, 0);
+        if let Some(ev) = ffi::keyboard_event(inj.source.as_ref(), 0x0E, true) {
+            let next = inj.compose_flags(ffi::event_flags(ev.as_ptr()));
+            ffi::set_flags(&ev, next);
+            assert_ne!(ffi::event_flags(ev.as_ptr()) & NON_COALESCED_FLAG, 0);
+            assert_eq!(ffi::event_flags(ev.as_ptr()) & ALL_MODIFIER_FLAGS, 0);
+        }
         inj.modifiers.push(0xE3);
         assert_eq!(inj.flags(), 0x0010_0008);
         assert_eq!(inj.flags() & !ALL_MODIFIER_FLAGS, 0);

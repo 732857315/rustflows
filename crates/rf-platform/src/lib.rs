@@ -257,6 +257,12 @@ pub fn platform_backend() -> impl PlatformBackend {
     backend::Backend
 }
 
+/// Android / Quest / PICO 启动时由 `android_main` 注册 `JavaVM *` 与 NativeActivity `jobject`。
+#[cfg(target_os = "android")]
+pub fn init_android_app(vm: *mut std::ffi::c_void, activity: *mut std::ffi::c_void) {
+    backend::init_android_app(vm, activity);
+}
+
 pub fn permission(permission: Permission) -> PermissionState {
     platform_backend().permission(permission)
 }

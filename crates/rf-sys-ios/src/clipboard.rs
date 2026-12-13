@@ -33,9 +33,11 @@ unsafe extern "C" {
 const UTF8: u32 = 0x0800_0100; // kCFStringEncodingUTF8
 
 type MsgId = unsafe extern "C" fn(Id, Sel) -> Id;
+type MsgIdId = unsafe extern "C" fn(Id, Sel, Id) -> Id;
 type MsgI64 = unsafe extern "C" fn(Id, Sel) -> i64;
 type MsgPtr = unsafe extern "C" fn(Id, Sel) -> *const c_char;
 type MsgVoidId = unsafe extern "C" fn(Id, Sel, Id);
+type MsgOpenUrl = unsafe extern "C" fn(Id, Sel, Id, Id, Id);
 
 fn msg<F: Copy>() -> F {
     let f = objc_msgSend as unsafe extern "C" fn();
@@ -122,6 +124,62 @@ pub(crate) fn set_text(value: &str) -> Result<(), PlatformError> {
         unsafe { send(pb, sel(c"setString:"), s) };
         // SAFETY: 释放上面创建的 CFString。
         unsafe { CFRelease(s.cast_const()) };
+        Ok(())
+    })
+}
+
+/// 通过 `UIApplication.sharedApplication openURL:options:completionHandler:` 在 Safari 中打开登录网址。
+pub(crate) fn open_url(url: &str) -> Result<(), PlatformError> {
+    let trimmed = url.trim();
+    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
+        return Err(PlatformError::Failed("无效的网址".to_owned()));
+    }
+    pooled(|| {
+        // SAFETY: 类名为静态 NUL 字符串。
+        let url_cls = unsafe { objc_getClass(c"NSURL".as_ptr()) };
+        // SAFETY: 同上。
+        let app_cls = unsafe { objc_getClass(c"UIApplication".as_ptr()) };
+        if url_cls.is_null() || app_cls.is_null() {
+            return Err(PlatformError::Failed("无法取得 UIApplication/NSURL".to_owned()));
+        }
+        // SAFETY: 由 UTF-8 字节创建不可变 CFString，并在下方释放。
+        let cf_str = unsafe {
+            CFStringCreateWithBytes(
+                std::ptr::null(),
+                trimmed.as_ptr(),
+                trimmed.len() as isize,
+                UTF8,
+                0,
+            )
+        };
+        if cf_str.is_null() {
+            return Err(PlatformError::Failed("无法构造网址字符串".to_owned()));
+        }
+        let make_url: MsgIdId = msg();
+        // SAFETY: +[NSURL URLWithString:] 接受 NSString * 并返回 autoreleased NSURL *。
+        let ns_url = unsafe { make_url(url_cls, sel(c"URLWithString:"), cf_str) };
+        // SAFETY: 释放上方创建的 CFString。
+        unsafe { CFRelease(cf_str.cast_const()) };
+        if ns_url.is_null() {
+            return Err(PlatformError::Failed("无法解析网址".to_owned()));
+        }
+        let shared_fn: MsgId = msg();
+        // SAFETY: +[UIApplication sharedApplication] 返回当前应用实例。
+        let app = unsafe { shared_fn(app_cls, sel(c"sharedApplication")) };
+        if app.is_null() {
+            return Err(PlatformError::Failed("无法取得 UIApplication 实例".to_owned()));
+        }
+        let open_fn: MsgOpenUrl = msg();
+        // SAFETY: -[UIApplication openURL:options:completionHandler:]，options 与 completionHandler 允许传 nil。
+        unsafe {
+            open_fn(
+                app,
+                sel(c"openURL:options:completionHandler:"),
+                ns_url,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            );
+        }
         Ok(())
     })
 }

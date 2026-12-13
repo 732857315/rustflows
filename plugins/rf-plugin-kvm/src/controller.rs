@@ -9,6 +9,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use rf_codec::tiles::TileDecoder;
 use rf_core::{ControllerOutput, ControllerSession};
 use rf_input::{EscapeHotkey, HidUsage, InputEvent, MouseButton};
 use rf_kvm::{
@@ -16,11 +17,15 @@ use rf_kvm::{
     KvmEngine, KvmOutput, LocalAction, LogicalPoint, LogicalRect, Rotation,
 };
 use rf_link::{ChannelKind, Fingerprint, Link, LinkEvent};
-use rf_platform::{CaptureVerdict, CapturedInput, PlatformBackend};
-use rf_plugin::ArrangeView;
+use rf_platform::{CaptureVerdict, CapturedInput, PlatformBackend, VideoDecoder};
+use rf_plugin::{ArrangeView, RemoteOverlay, VideoSurface, Waker};
 use rf_proto::msg::{CloseReason, control_message::Body as Control};
 use rf_proto::{Capability, CapabilitySet};
 
+use rf_session::video::{
+    CAP_H264, CAP_TILES, CAP_TILES_V2, DecoderFactory, QualityMode, decode_h264, encode_caps,
+    encode_keyframe_request, encode_pause, encode_quality, encode_select, local_media,
+};
 use rf_session::{
     ClipboardSync, Outbox, PeerKeys, RemoteSettingsMsg, RemoteSettingsPatch,
     RemoteSettingsSnapshot, Screen, close_text, decode_remote_settings,
@@ -32,6 +37,10 @@ use crate::layout::{Arrangement, SnapSide};
 
 /// 拓扑中对方屏幕编号的起点；本机屏幕从 1 开始编号。
 const REMOTE_BASE: u32 = 1 << 16;
+/// 高频鼠标（如 1000Hz 游戏鼠标）移动合批发送最小间隔：约 166Hz，兼顾丝滑跟手与 6 倍网络减负。
+const POINTER_COALESCE_INTERVAL: Duration = Duration::from_millis(6);
+/// 切回本机暂停远端画面超过该时长后，释放控制端解码缓冲与视频表面内存（约 16MB）。
+const VIDEO_RAM_RELEASE_TTL: Duration = Duration::from_secs(16);
 
 /// 由公钥指纹派生设备标识（取前 16 字节）。
 pub(crate) fn device_id(fp: Fingerprint) -> Option<DeviceId> {
@@ -131,6 +140,25 @@ pub(crate) struct ControllerCore {
     pub(crate) remote_settings: Option<RemoteSettingsSnapshot>,
     pub(crate) remote_settings_relay: String,
     pub(crate) remote_settings_feedback: Option<(bool, String)>,
+    /// 模式二「远程无缝切屏」：鼠标越边时自动在本机全屏弹出对方实时桌面，穿回边缘瞬间隐藏。
+    pub(crate) remote_screen_mode: bool,
+    /// 远端画面解码缓冲与 GPU 纹理表面（仅在无缝切屏模式激活远端时接收帧，其余时间零流量）。
+    video_surface: VideoSurface,
+    video_tiles: TileDecoder,
+    video_h264_factory: Option<DecoderFactory>,
+    video_h264: Option<Box<dyn VideoDecoder>>,
+    video_key_requested: Option<Instant>,
+    video_size: (u32, u32),
+    video_seq: u64,
+    video_display: Option<u32>,
+    video_paused: bool,
+    video_paused_since: Option<Instant>,
+    /// 上次发给远端的绝对指针位置，用于坐标去重（边缘钳位或亚像素不动时零发包）。
+    last_sent_pointer: Option<(u32, u16, u16)>,
+    /// 被 6ms 合批暂存的最新绝对指针位置，会在下个周期或任意按键/点击/切屏前立即冲刷。
+    pending_pointer: Option<InputEvent>,
+    last_pointer_sent_at: Option<Instant>,
+    waker: Option<Waker>,
 }
 
 impl ControllerCore {
@@ -151,6 +179,7 @@ impl ControllerCore {
                 link.path_kind(),
                 CapabilitySet::EMPTY
                     .with(Capability::Input)
+                    .with(Capability::View)
                     .with(Capability::ClipboardIn)
                     .with(Capability::ClipboardOut)
                     .with(Capability::FileIn),
@@ -187,6 +216,21 @@ impl ControllerCore {
             remote_settings: None,
             remote_settings_relay: String::new(),
             remote_settings_feedback: None,
+            remote_screen_mode: false,
+            video_surface: VideoSurface::new(),
+            video_tiles: TileDecoder::new(),
+            video_h264_factory: local_media().decoder,
+            video_h264: None,
+            video_key_requested: None,
+            video_size: (0, 0),
+            video_seq: 0,
+            video_display: None,
+            video_paused: true,
+            video_paused_since: None,
+            last_sent_pointer: None,
+            pending_pointer: None,
+            last_pointer_sent_at: None,
+            waker: None,
         };
         core.pump();
         Some(core)
@@ -226,6 +270,237 @@ impl ControllerCore {
         self.scale_rest = (0.0, 0.0);
     }
 
+    /// 绑定 UI 唤醒器，用于在越边切入/切出远程画面时毫秒级唤醒渲染线程。
+    pub(crate) fn set_waker(&mut self, waker: Option<Waker>) {
+        self.waker = waker;
+    }
+
+    /// 切换「本地直控 / 远程无缝切屏」模式，并即时同步远端推流的暂停/恢复状态。
+    pub(crate) fn set_remote_screen_mode(&mut self, on: bool) {
+        self.remote_screen_mode = on;
+        if !on {
+            self.release_video_memory();
+        }
+        self.sync_video_stream();
+        self.wake_ui();
+    }
+
+    fn release_video_memory(&mut self) {
+        self.video_tiles.release_memory();
+        self.video_h264 = None;
+        self.video_surface.clear();
+        self.video_size = (0, 0);
+        self.video_seq = 0;
+        self.video_paused_since = None;
+    }
+
+    /// 对方是否支持远程无缝切屏（已授予 `View` 画面能力）。
+    pub(crate) fn supports_remote_screen(&self) -> bool {
+        self.granted.contains(Capability::View)
+    }
+
+    fn wake_ui(&self) {
+        if let Some(w) = &self.waker {
+            w();
+        }
+    }
+
+    /// 根据当前模式与光标所在设备，按需唤醒或暂停远端屏幕推流，并跟随切换远端多显示器。
+    fn sync_video_stream(&mut self) {
+        if !self.active || !self.granted.contains(Capability::View) {
+            return;
+        }
+        let want_active = self.remote_screen_mode && self.remote_active();
+        if want_active {
+            if let Some(active_disp) = self.engine.active_display()
+                && let Some(remote_id) = self.remote_display(active_disp)
+                && self.video_display != Some(remote_id)
+            {
+                self.video_display = Some(remote_id);
+                self.video_tiles = TileDecoder::new();
+                self.video_h264 = None;
+                let _ = self.link.send(ChannelKind::Data, encode_select(remote_id));
+                let _ = self
+                    .link
+                    .send(ChannelKind::Data, encode_keyframe_request());
+            }
+            if self.video_paused {
+                self.video_paused = false;
+                self.video_paused_since = None;
+                let _ = self.link.send(ChannelKind::Data, encode_pause(false));
+                let _ = self
+                    .link
+                    .send(ChannelKind::Data, encode_keyframe_request());
+            }
+        } else if !self.video_paused {
+            self.video_paused = true;
+            self.video_paused_since = Some(Instant::now());
+            let _ = self.link.send(ChannelKind::Data, encode_pause(true));
+        }
+    }
+
+    /// 按当前屏幕排列方位计算「返回本机」的方向文案（例如远端在上方时提示「移回下边缘」）。
+    fn return_edge_hint(&self) -> &'static str {
+        let Some(arr) = &self.arrangement else {
+            return "移回本机边缘";
+        };
+        let center = |list: &[Screen]| -> Option<(f64, f64)> {
+            if list.is_empty() {
+                return None;
+            }
+            let (mut x0, mut y0, mut x1, mut y1) =
+                (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+            for s in list {
+                x0 = x0.min(s.x);
+                y0 = y0.min(s.y);
+                x1 = x1.max(s.x + s.w);
+                y1 = y1.max(s.y + s.h);
+            }
+            Some(((x0 + x1) * 0.5, (y0 + y1) * 0.5))
+        };
+        let remote = arr.placed_remote();
+        let (Some((lx, ly)), Some((rx, ry))) = (center(&arr.local), center(&remote)) else {
+            return "移回本机边缘";
+        };
+        let dx = rx - lx;
+        let dy = ry - ly;
+        if dy.abs() >= dx.abs() {
+            if dy < 0.0 {
+                "移回下边缘"
+            } else {
+                "移回上边缘"
+            }
+        } else if dx < 0.0 {
+            "移回右边缘"
+        } else {
+            "移回左边缘"
+        }
+    }
+
+    /// 远程无缝切屏全屏叠加层快照（仅在启用模式二且当前控制远端且对方支持画面时返回 `Some`）。
+    pub(crate) fn remote_overlay(&self, peer_name: &str) -> Option<RemoteOverlay> {
+        if !self.active
+            || !self.remote_screen_mode
+            || !self.remote_active()
+            || !self.granted.contains(Capability::View)
+        {
+            return None;
+        }
+        let escape_hint = if rf_platform::Os::current().is_apple() {
+            "Control+Option+Esc"
+        } else {
+            "Ctrl+Alt+Esc"
+        };
+        let edge_hint = self.return_edge_hint();
+        Some(RemoteOverlay {
+            surface: self.video_surface.clone(),
+            seq: self.video_seq,
+            width: self.video_size.0,
+            height: self.video_size.1,
+            banner: format!(
+                "无缝切屏 · 正在控制 {peer_name} · {edge_hint}或按 {escape_hint} 返回本机"
+            ),
+        })
+    }
+
+    fn present_tile_frame(&mut self) {
+        let (w, h) = self.video_tiles.size();
+        if w == 0 || h == 0 {
+            return;
+        }
+        let dirty = self.video_tiles.take_dirty();
+        let src = self.video_tiles.pixels();
+        let mut buf = self.video_surface.lock();
+        let full = (0, 0, w, h);
+        let rect = if (buf.width, buf.height) != (w, h) {
+            buf.width = w;
+            buf.height = h;
+            buf.pixels = vec![0; src.len()];
+            full
+        } else {
+            match dirty {
+                Some(d) => d,
+                None => return,
+            }
+        };
+        let (x, y, rw, rh) = rect;
+        let row = w as usize * 4;
+        for r in y as usize..(y + rh) as usize {
+            let a = r * row + x as usize * 4;
+            let b = a + rw as usize * 4;
+            buf.pixels[a..b].copy_from_slice(&src[a..b]);
+        }
+        buf.dirty = Some(match buf.dirty {
+            None => rect,
+            Some((dx, dy, dw, dh)) => {
+                let (x0, y0) = (dx.min(x), dy.min(y));
+                let (x1, y1) = ((dx + dw).max(x + rw), (dy + dh).max(y + rh));
+                (x0, y0, x1 - x0, y1 - y0)
+            }
+        });
+        buf.seq += 1;
+        self.video_size = (w, h);
+        self.video_seq = buf.seq;
+    }
+
+    fn on_h264(&mut self, w: u32, h: u32, annex_b: &[u8]) {
+        if self.video_h264.is_none()
+            && let Some(make) = &self.video_h264_factory
+        {
+            match make() {
+                Ok(d) => self.video_h264 = Some(d),
+                Err(_) => {
+                    self.video_h264_factory = None;
+                    let _ = self
+                        .link
+                        .send(ChannelKind::Data, encode_caps(CAP_TILES | CAP_TILES_V2));
+                    return;
+                }
+            }
+        }
+        let Some(dec) = &mut self.video_h264 else {
+            return;
+        };
+        match dec.decode(annex_b) {
+            Ok(Some(frame)) => {
+                let mut buf = self.video_surface.lock();
+                buf.width = frame.width;
+                buf.height = frame.height;
+                let row = frame.width as usize * 4;
+                let need = row * frame.height as usize;
+                if buf.pixels.len() != need {
+                    buf.pixels.resize(need, 0);
+                }
+                if frame.stride == row {
+                    buf.pixels.copy_from_slice(&frame.data[..need]);
+                } else {
+                    for y in 0..frame.height as usize {
+                        let src = &frame.data[y * frame.stride..][..row];
+                        buf.pixels[y * row..][..row].copy_from_slice(src);
+                    }
+                }
+                buf.seq += 1;
+                buf.dirty = None;
+                self.video_size = (frame.width, frame.height);
+                self.video_seq = buf.seq;
+            }
+            Ok(None) => {
+                let _ = (w, h);
+            }
+            Err(_) => {
+                if self
+                    .video_key_requested
+                    .is_none_or(|t| t.elapsed() > Duration::from_secs(1))
+                {
+                    self.video_key_requested = Some(Instant::now());
+                    let _ = self
+                        .link
+                        .send(ChannelKind::Data, encode_keyframe_request());
+                }
+            }
+        }
+    }
+
     /// 请求读取远端设备设置快照。
     pub(crate) fn request_remote_settings(&mut self) {
         if self.active {
@@ -260,6 +535,18 @@ impl ControllerCore {
                     self.active = granted.contains(Capability::Input);
                     if !self.active {
                         self.closed = Some("对方没有授予键鼠控制权限".to_owned());
+                    } else if granted.contains(Capability::View) {
+                        let caps = if self.video_h264_factory.is_some() {
+                            CAP_TILES | CAP_TILES_V2 | CAP_H264
+                        } else {
+                            CAP_TILES | CAP_TILES_V2
+                        };
+                        let _ = self.link.send(ChannelKind::Data, encode_caps(caps));
+                        let _ = self
+                            .link
+                            .send(ChannelKind::Data, encode_quality(QualityMode::Smart));
+                        self.video_paused = true;
+                        let _ = self.link.send(ChannelKind::Data, encode_pause(true));
                     }
                 }
                 ControllerOutput::InputReset { .. } => {
@@ -392,6 +679,18 @@ impl ControllerCore {
                 }
             }
             LinkEvent::Frame {
+                kind: ChannelKind::Video,
+                payload,
+            } => {
+                if self.active && self.remote_screen_mode && self.remote_active() {
+                    if let Some((w, h, _, annex_b)) = decode_h264(&payload) {
+                        self.on_h264(w, h, annex_b);
+                    } else if self.video_tiles.apply(&payload).is_ok() {
+                        self.present_tile_frame();
+                    }
+                }
+            }
+            LinkEvent::Frame {
                 kind: ChannelKind::Data,
                 payload,
             } if is_clipboard_message(&payload) => {
@@ -454,11 +753,31 @@ impl ControllerCore {
         self.pump();
     }
 
-    /// 定期驱动：心跳与超时（纯内存操作，微秒级完成，绝不阻塞键盘钩子锁）。
+    /// 定期驱动：心跳与超时、冲刷合批指针以及超时释放空闲视频内存（纯内存操作，微秒级完成，绝不阻塞键盘钩子锁）。
     pub(crate) fn tick(&mut self) {
         let now = self.now();
+        self.flush_pending_pointer(now);
+        if self.video_paused
+            && self
+                .video_paused_since
+                .is_some_and(|t| t.elapsed() >= VIDEO_RAM_RELEASE_TTL)
+        {
+            self.release_video_memory();
+        }
         self.session.handle_timeout(now);
         self.pump();
+    }
+
+    fn flush_pending_pointer(&mut self, now: u64) {
+        if let Some(ev) = self.pending_pointer.take() {
+            if let InputEvent::PointerAbsolute { display, x, y } = ev {
+                self.last_sent_pointer = Some((display.0, x, y));
+            }
+            self.last_pointer_sent_at = Some(Instant::now());
+            if self.session.send_input(now, ev).is_ok() {
+                self.forwarded += 1;
+            }
+        }
     }
 
     /// 取出待在 `core.lock()` 之外处理的剪贴板同步任务。
@@ -616,6 +935,7 @@ impl ControllerCore {
 
     fn apply(&mut self, out: KvmOutput, platform: &dyn PlatformBackend) {
         let now = self.now();
+        let switching = out.switched.is_some();
         for (device, event) in out.forwarded() {
             if device != self.remote_dev {
                 continue;
@@ -636,9 +956,36 @@ impl ControllerCore {
                     .unwrap_or(event),
                 other => self.keys_for_peer.map(other),
             };
-            if self.session.send_input(now, event).is_ok() {
-                self.forwarded += 1;
+            if let InputEvent::PointerAbsolute { display, x, y } = event {
+                let coords = (display.0, x, y);
+                if self.last_sent_pointer == Some(coords) && self.pending_pointer.is_none() {
+                    continue;
+                }
+                let due = switching
+                    || self
+                        .last_pointer_sent_at
+                        .is_none_or(|t| t.elapsed() >= POINTER_COALESCE_INTERVAL);
+                if due {
+                    self.pending_pointer = None;
+                    self.last_sent_pointer = Some(coords);
+                    self.last_pointer_sent_at = Some(Instant::now());
+                    if self.session.send_input(now, event).is_ok() {
+                        self.forwarded += 1;
+                    }
+                } else {
+                    self.pending_pointer = Some(event);
+                }
+            } else {
+                // 点击、滚轮与按键前立即冲刷暂存光标，保证点击坐标 100% 精准。
+                self.flush_pending_pointer(now);
+                if self.session.send_input(now, event).is_ok() {
+                    self.forwarded += 1;
+                }
             }
+        }
+        if switching {
+            self.flush_pending_pointer(now);
+            self.last_sent_pointer = None;
         }
         // 回到本机时必须先解冻光标，再归位光标（否则 macOS / Windows 会在解冻瞬间产生巨幅跳变位移）。
         if matches!(out.switched, Some(ActiveTarget::Local)) {
@@ -672,11 +1019,22 @@ impl ControllerCore {
                 if !self.frozen {
                     self.frozen = platform.freeze_pointer(true).is_ok();
                 }
+                self.sync_video_stream();
+                self.wake_ui();
             }
-            Some(ActiveTarget::Local) if self.stale => {
-                self.rebuild();
+            Some(ActiveTarget::Local) => {
+                self.sync_video_stream();
+                self.wake_ui();
+                if self.stale {
+                    self.rebuild();
+                }
             }
-            _ => {}
+            None => {
+                // 远端多显示器间跨屏移动时，无缝切屏画面自动跟随当前光标所在的远端显示器。
+                if self.remote_screen_mode && self.remote_active() {
+                    self.sync_video_stream();
+                }
+            }
         }
         self.pump();
     }
@@ -694,6 +1052,7 @@ impl ControllerCore {
     /// 主动断开。
     pub(crate) fn disconnect(&mut self, platform: &dyn PlatformBackend) {
         self.return_local(platform);
+        self.release_video_memory();
         self.session.close(CloseReason::LocalDisconnect);
         self.pump();
         self.link.close();

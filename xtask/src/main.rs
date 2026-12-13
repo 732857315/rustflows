@@ -171,6 +171,7 @@ const PLATFORMS: &[Platform] = &[
             "agent",
             "plugin-diagnostics",
             "plugin-desktop",
+            "plugin-kvm",
             "plugin-terminal",
             "plugin-transfer",
         ],
@@ -739,6 +740,7 @@ mod tests {
             for feature in [
                 "plugin-diagnostics",
                 "plugin-desktop",
+                "plugin-kvm",
                 "plugin-terminal",
                 "plugin-transfer",
             ] {
@@ -748,10 +750,6 @@ mod tests {
                     platform.name
                 );
             }
-            assert_eq!(
-                platform.features.contains(&"plugin-kvm"),
-                platform.name != "ios"
-            );
         }
     }
 

@@ -144,6 +144,8 @@ pub struct TileEncoder {
     lossy: Vec<bool>,
     /// 复用单图块像素缓冲，避免每块重复堆分配。
     scratch_raw: Vec<u8>,
+    /// 复用单图块 LZ4 压缩输出缓冲，消除每块热路径堆分配。
+    scratch_lz4: Vec<u8>,
     /// 复用单图块 JPEG 编码缓冲。
     scratch_jpeg: Vec<u8>,
     seq: u32,
@@ -159,6 +161,18 @@ impl TileEncoder {
     pub fn reset(&mut self) {
         self.known.iter_mut().for_each(|k| *k = false);
         self.lossy.iter_mut().for_each(|l| *l = false);
+    }
+
+    /// 彻底释放参考帧与临时缓冲区内存（用于切入 H.264 或长时间暂停省内存）。
+    pub fn release_memory(&mut self) {
+        self.width = 0;
+        self.height = 0;
+        self.reference = Vec::new();
+        self.known = Vec::new();
+        self.lossy = Vec::new();
+        self.scratch_raw = Vec::new();
+        self.scratch_lz4 = Vec::new();
+        self.scratch_jpeg = Vec::new();
     }
 
     /// 是否仍有待静止无损锐化的有损图块。
@@ -247,22 +261,22 @@ impl TileEncoder {
             }
             let (x, y, w, h) = tile_rect(self.width, self.height, tx, ty);
             self.extract_tile(&frame, x, y, w, h);
-            let lz4 = lz4_flex::compress(&self.scratch_raw);
+            let lz4_len = self.compress_tile_lz4();
             let use_jpeg = allow_jpeg
                 && w >= 8
                 && h >= 8
-                && lz4.len() > size_threshold
+                && lz4_len > size_threshold
                 && self.encode_tile_jpeg(w as u16, h as u16, jpeg_quality)
-                && self.scratch_jpeg.len() < lz4.len();
+                && self.scratch_jpeg.len() < lz4_len;
             if use_jpeg {
                 packet.push_v2(tx as u16, ty as u16, CODEC_JPEG, &self.scratch_jpeg);
                 pending.push((tx, ty, true));
                 pending_jpeg += 1;
             } else if v2 {
-                packet.push_v2(tx as u16, ty as u16, CODEC_LZ4, &lz4);
+                packet.push_v2(tx as u16, ty as u16, CODEC_LZ4, &self.scratch_lz4[..lz4_len]);
                 pending.push((tx, ty, false));
             } else {
-                packet.push_v1(tx as u16, ty as u16, &lz4);
+                packet.push_v1(tx as u16, ty as u16, &self.scratch_lz4[..lz4_len]);
                 pending.push((tx, ty, false));
             }
             if packet.len() >= max_packet {
@@ -336,8 +350,8 @@ impl TileEncoder {
         for (tx, ty) in targets {
             let (x, y, w, h) = tile_rect(self.width, self.height, tx, ty);
             self.extract_tile(&frame, x, y, w, h);
-            let lz4 = lz4_flex::compress(&self.scratch_raw);
-            packet.push_v2(tx as u16, ty as u16, CODEC_LZ4, &lz4);
+            let lz4_len = self.compress_tile_lz4();
+            packet.push_v2(tx as u16, ty as u16, CODEC_LZ4, &self.scratch_lz4[..lz4_len]);
             pending.push((tx, ty, false));
             if packet.len() >= max_packet {
                 let bytes = packet.len();
@@ -379,6 +393,21 @@ impl TileEncoder {
         }
     }
 
+    fn compress_tile_lz4(&mut self) -> usize {
+        let max_out = lz4_flex::block::get_maximum_output_size(self.scratch_raw.len());
+        if self.scratch_lz4.len() < max_out {
+            self.scratch_lz4.resize(max_out, 0);
+        }
+        lz4_flex::block::compress_into(&self.scratch_raw, &mut self.scratch_lz4)
+            .unwrap_or_else(|_| {
+                let fallback = lz4_flex::compress(&self.scratch_raw);
+                let n = fallback.len();
+                self.scratch_lz4.resize(n, 0);
+                self.scratch_lz4[..n].copy_from_slice(&fallback);
+                n
+            })
+    }
+
     fn encode_tile_jpeg(&mut self, w: u16, h: u16, quality: u8) -> bool {
         self.scratch_jpeg.clear();
         let encoder = JpegEncoder::new(&mut self.scratch_jpeg, quality);
@@ -412,7 +441,7 @@ struct Packet {
 
 impl Packet {
     fn new(v2: bool, width: u32, height: u32, seq: u32) -> Self {
-        let mut buf = Vec::with_capacity(64 * 1024);
+        let mut buf = Vec::with_capacity(16 * 1024);
         buf.extend_from_slice(if v2 { MAGIC_V2 } else { MAGIC_V1 });
         buf.extend_from_slice(&width.to_be_bytes());
         buf.extend_from_slice(&height.to_be_bytes());
@@ -457,12 +486,23 @@ pub struct TileDecoder {
     height: u32,
     pixels: Vec<u8>,
     dirty: Option<(u32, u32, u32, u32)>,
+    /// 复用单图块解压缓冲区，消除逐块 LZ4 解压时的堆分配。
+    scratch_raw: Vec<u8>,
 }
 
 impl TileDecoder {
     /// 新的解码器。
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// 释放整帧像素与临时缓冲区内存（断开或暂停远端画面时归还操作系统内存）。
+    pub fn release_memory(&mut self) {
+        self.width = 0;
+        self.height = 0;
+        self.pixels = Vec::new();
+        self.dirty = None;
+        self.scratch_raw = Vec::new();
     }
 
     /// 画面宽高。
@@ -528,23 +568,38 @@ impl TileDecoder {
             }
             let (x, y, w, h) = tile_rect(width, height, u32::from(tx), u32::from(ty));
             let expected = (w * h * 4) as usize;
-            let raw = match codec {
-                CODEC_LZ4 => lz4_flex::decompress(&packet[at..at + len], expected)
-                    .map_err(|_| TileError::Corrupt)?,
+            let decoded: &[u8] = match codec {
+                CODEC_LZ4 => {
+                    if self.scratch_raw.len() < expected {
+                        self.scratch_raw.resize(expected, 0);
+                    }
+                    let written = lz4_flex::block::decompress_into(
+                        &packet[at..at + len],
+                        &mut self.scratch_raw[..expected],
+                    )
+                    .map_err(|_| TileError::Corrupt)?;
+                    if written != expected {
+                        return Err(TileError::Corrupt);
+                    }
+                    &self.scratch_raw[..expected]
+                }
                 CODEC_JPEG => {
                     let mut dec = JpegDecoder::new_with_options(&packet[at..at + len], jpeg_opts);
-                    dec.decode().map_err(|_| TileError::Corrupt)?
+                    let raw = dec.decode().map_err(|_| TileError::Corrupt)?;
+                    if raw.len() != expected {
+                        return Err(TileError::Corrupt);
+                    }
+                    self.scratch_raw.clear();
+                    self.scratch_raw.extend_from_slice(&raw);
+                    &self.scratch_raw[..expected]
                 }
                 _ => return Err(TileError::Corrupt),
             };
-            if raw.len() != expected {
-                return Err(TileError::Corrupt);
-            }
             for r in 0..h as usize {
                 let dst = (y as usize + r) * row_bytes + x as usize * 4;
                 let src = r * w as usize * 4;
                 self.pixels[dst..dst + w as usize * 4]
-                    .copy_from_slice(&raw[src..src + w as usize * 4]);
+                    .copy_from_slice(&decoded[src..src + w as usize * 4]);
             }
             self.dirty = Some(match self.dirty {
                 None => (x, y, w, h),
@@ -747,5 +802,28 @@ mod tests {
         let mut big = p.clone();
         big[4..8].copy_from_slice(&100_000u32.to_be_bytes());
         assert_eq!(dec.apply(&big), Err(TileError::BadSize(100_000, 64)));
+    }
+
+    #[test]
+    fn release_memory_frees_buffers_and_resumes_cleanly() {
+        let (w, h) = (128, 128);
+        let img = frame(w, h, 42);
+        let mut enc = TileEncoder::new();
+        let mut dec = TileDecoder::new();
+        let s1 = run(&mut enc, &mut dec, &img, w, h);
+        assert_eq!(s1.sent, 4);
+        assert_eq!(dec.pixels(), &img[..]);
+
+        enc.release_memory();
+        dec.release_memory();
+        assert_eq!(dec.size(), (0, 0));
+        assert!(dec.pixels().is_empty());
+        assert_eq!(dec.pixels.capacity(), 0);
+        assert_eq!(enc.reference.capacity(), 0);
+
+        // 释放后再次编码应无损重建完整画面。
+        let s2 = run(&mut enc, &mut dec, &img, w, h);
+        assert_eq!(s2.sent, 4);
+        assert_eq!(dec.pixels(), &img[..]);
     }
 }

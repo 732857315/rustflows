@@ -11,24 +11,39 @@
 
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
+
+    <!-- VR / XR 可选特性声明（required="false" 以确保同一套清单完全兼容 Android 手机与平板）。 -->
+    <uses-feature
+        android:name="android.hardware.vr.headtracking"
+        android:required="false" />
+    <uses-feature
+        android:name="oculus.software.handtracking"
+        android:required="false" />
 
     <application
         android:allowBackup="false"
         android:hasCode="false"
         android:icon="@mipmap/ic_launcher"
         android:label="RustFlows">
-        <!-- Horizon OS：支持的头显型号。 -->
+        <!-- Horizon OS（Meta Quest 2 / Pro / 3 / 3S）支持型号与焦点感知。 -->
         <meta-data
             android:name="com.oculus.supportedDevices"
             android:value="quest2|questpro|quest3|quest3s" />
+        <meta-data
+            android:name="com.oculus.vr.focusaware"
+            android:value="true" />
         <activity
             android:name="android.app.NativeActivity"
-            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|density|uiMode"
-            android:exported="true">
-            <!-- Horizon OS 面板的默认与最小尺寸；手机上用于自由窗口模式。 -->
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|keyboard|navigation|density|uiMode"
+            android:exported="true"
+            android:resizeableActivity="true"
+            android:windowSoftInputMode="adjustResize">
+            <!-- Horizon OS / PICO / Android XR 2D 空间面板默认与最小尺寸（宽屏适配 2×2 多机远程桌面）。 -->
             <layout
-                android:defaultWidth="1024dp"
-                android:defaultHeight="640dp"
+                android:defaultWidth="1280dp"
+                android:defaultHeight="760dp"
                 android:minWidth="360dp"
                 android:minHeight="400dp" />
             <meta-data
