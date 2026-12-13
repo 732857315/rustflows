@@ -15,6 +15,7 @@ RustFlows 是一个使用 Rust 编写的跨平台远程桌面、软件 KVM 与�
 - **Git 驱动的多设备目录与跨账号协作**：复用本机 `gh` / `git` 登录，通过私有仓库 `rustflows-account` 同步设备（支持 **GitHub、Gitee、GitLab 及自建 Gitea / Forgejo / GitLab**），本人同账号设备免配对直连；还支持**跨账号共享仓库**（如 `alice/rustflows-team`），在 Git 平台增删协作者权限即可控制不同账号间互联（共享仓库设备默认仍需本机同意，绝不静默自动授权）。
 - **多标签 SSH 终端与独立无界面被控端**：内置原生 VT 终端模拟与桌面 OpenSSH 直连，支持最多 **8 路并发会话标签**、持久化主机簿、自动扫描 `~/.ssh/config` 别名、鼠标滚轮与 `Shift+PgUp/PgDn` 历史回看、一键复制屏幕、常用命令快捷栏；支持独立无图形 `rustflows agent`（`linux-headless` musl 静态构建，零 UI 依赖）与仅限本机回环（`127.0.0.1` / `::1`）的 `--ssh-forward` 转发，终端页输入 `user@rf://地址或指纹` 即可经加密路径/P2P/中继/Git 兜底登录远端 `sshd` 并保留 OpenSSH `known_hosts` 独立主机密钥校验。
 - **剪贴板与文件传输**：会话中双向同步文本剪贴板（防回声）；将文件拖入窗口即可分块传输并逐块 + 整文件 SHA-256 校验，自动清洗跨系统非法文件名且不覆盖已有文件。
+- **开机自动启动与 GitHub Releases 更新**：支持 macOS（`LaunchAgents`）、Windows（`HKCU\...\Run`）与 Linux（XDG `autostart`）用户级开机自启（可选完整应用或静默后台 `agent` 模式）；内置 GitHub Releases 版本检查、自动匹配平台安装包并校验 `SHA256SUMS` 下载，亦支持命令行 `rustflows check-update`。
 
 ## 快速上手
 

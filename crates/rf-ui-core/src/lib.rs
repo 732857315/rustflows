@@ -557,6 +557,8 @@ pub enum Block {
         secret: bool,
         /// 紧贴输入框右侧的按钮文字，点击等同回车。
         button: Option<String>,
+        /// 右侧按钮是否为强调主按钮。
+        button_primary: bool,
     },
     /// 设备卡片网格。
     Tiles(Vec<Tile>),
@@ -749,11 +751,12 @@ impl View {
             submit,
             secret: false,
             button: None,
+            button_primary: true,
         });
         self
     }
 
-    /// 追加输入框，右侧紧贴一个按钮（点击等同回车，触发 `submit`）。
+    /// 追加输入框，右侧紧贴一个主按钮（点击等同回车，触发 `submit`）。
     #[must_use]
     pub fn field_button(
         mut self,
@@ -772,6 +775,31 @@ impl View {
             submit: Some(submit),
             secret: false,
             button: Some(button.into()),
+            button_primary: true,
+        });
+        self
+    }
+
+    /// 追加输入框，右侧紧贴一个次要按钮（避免与主操作按钮抢占视觉焦点）。
+    #[must_use]
+    pub fn field_button_secondary(
+        mut self,
+        id: FieldId,
+        label: impl Into<String>,
+        value: impl Into<String>,
+        placeholder: impl Into<String>,
+        button: impl Into<String>,
+        submit: ActionId,
+    ) -> Self {
+        self.blocks.push(Block::Field {
+            id,
+            label: label.into(),
+            value: value.into(),
+            placeholder: placeholder.into(),
+            submit: Some(submit),
+            secret: false,
+            button: Some(button.into()),
+            button_primary: false,
         });
         self
     }
@@ -839,6 +867,7 @@ impl View {
             submit,
             secret: true,
             button: None,
+            button_primary: true,
         });
         self
     }

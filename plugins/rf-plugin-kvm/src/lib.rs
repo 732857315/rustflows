@@ -113,6 +113,7 @@ pub(crate) const LAUNCH_SSH_DEVICE: [ActionId; 8] = [
 pub(crate) const COPY_LOCAL_IP: ActionId = ActionId("kvm-copy-ip");
 pub(crate) const COPY_LOCAL_FP: ActionId = ActionId("kvm-copy-fp");
 pub(crate) const TOGGLE_SHARE_QUICK: ActionId = ActionId("kvm-share-quick");
+pub(crate) const SYNC_DEVICES: ActionId = ActionId("kvm-sync-devices");
 pub(crate) const LAUNCH_DESKTOP_ADDR: ActionId = ActionId("kvm-launch-desktop-addr");
 pub(crate) const LAUNCH_SSH_ADDR: ActionId = ActionId("kvm-launch-ssh-addr");
 pub(crate) const FILTER_ALL: ActionId = ActionId("kvm-filter-all");
@@ -327,14 +328,38 @@ impl KvmPlugin {
             .unwrap_or_else(|_| "root".to_owned())
     }
 
+    /// 按完整 64 位指纹或 8 位以上短码前缀（忽略连字符与大小写）匹配设备目录中的目标。
+    fn resolve_device_by_code(&self, raw: &str) -> Option<(usize, String)> {
+        let hex: String = raw
+            .chars()
+            .filter(|c| !matches!(c, '-' | ' ' | '·'))
+            .collect();
+        if hex.len() < 8 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let lower = hex.to_ascii_lowercase();
+        let mut matched: Option<(usize, String)> = None;
+        for (i, d) in self.my_devices().into_iter().enumerate() {
+            if d.fingerprint.to_ascii_lowercase().starts_with(&lower) {
+                if matched.is_some() {
+                    return None;
+                }
+                matched = Some((i, d.fingerprint));
+            }
+        }
+        matched
+    }
+
     fn launch_desktop_from_addr(&mut self) {
         let trimmed = self.addr.trim();
         if trimmed.is_empty() {
-            self.bus.toast("请先输入对方 IP 或 64 位设备指纹");
+            self.bus.toast("请先输入对方 IP、设备短码或 64 位指纹");
             return;
         }
         if Fingerprint::parse(trimmed).is_ok() {
             self.bus.launch_desktop(Some(trimmed.to_owned()), None);
+        } else if let Some((_, full_fp)) = self.resolve_device_by_code(trimmed) {
+            self.bus.launch_desktop(Some(full_fp), None);
         } else {
             self.bus.launch_desktop(None, Some(trimmed.to_owned()));
         }
@@ -351,6 +376,8 @@ impl KvmPlugin {
             trimmed.to_owned()
         } else if Fingerprint::parse(trimmed).is_ok() {
             format!("{}@rf://{trimmed}", Self::default_ssh_user())
+        } else if let Some((_, full_fp)) = self.resolve_device_by_code(trimmed) {
+            format!("{}@rf://{full_fp}", Self::default_ssh_user())
         } else {
             format!("{}@{trimmed}", Self::default_ssh_user())
         };
@@ -390,11 +417,7 @@ impl KvmPlugin {
         }
         let trimmed = self.addr.trim().to_owned();
         if !reverify
-            && Fingerprint::parse(&trimmed).is_ok()
-            && let Some(idx) = self
-                .my_devices()
-                .iter()
-                .position(|d| d.fingerprint.eq_ignore_ascii_case(&trimmed))
+            && let Some((idx, _)) = self.resolve_device_by_code(&trimmed)
         {
             self.connect_device(idx);
             return;
@@ -772,6 +795,14 @@ impl Plugin for KvmPlugin {
                 } else {
                     self.start_sharing();
                     self.bus.toast("已开启本机键鼠共享");
+                }
+            }
+            SYNC_DEVICES => {
+                if let Some(p) = &self.personal {
+                    p.sync();
+                    self.bus.toast("正在同步 Git 设备目录…");
+                } else {
+                    self.bus.toast("请前往「设置 → 账号与协作」登录 Git 账号");
                 }
             }
             FILTER_ALL => self.device_filter = DeviceFilter::All,

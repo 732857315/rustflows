@@ -154,6 +154,9 @@ pub(crate) struct Scene {
     pub(crate) clear: Rgba,
     pub(crate) quads: Vec<Quad>,
     pub(crate) texts: Vec<TextItem>,
+    /// 浮层（Toast 等）在 `quads` / `texts` 中的起始下标，绘制在主页面文字之上，避免叠字。
+    pub(crate) overlay_quad_start: usize,
+    pub(crate) overlay_text_start: usize,
     pub(crate) images: Vec<ImageQuad>,
     pub(crate) video_areas: Vec<VideoArea>,
     pub(crate) hits: Vec<Hit>,
@@ -404,7 +407,9 @@ pub(crate) fn build(f: &Frame<'_>, text: &mut TextEngine) -> Scene {
         tab_bar(&mut b, f, Rect::new(0.0, h - tab_h, w, tab_h), px);
     }
 
-    // 右下角浮动提示（Toast）。
+    // 右下角浮动提示（Toast），记录为独立浮层批次绘制在页面文字之上。
+    let overlay_quad_start = b.quads.len();
+    let overlay_text_start = b.texts.len();
     if let Some(msg) = f.toast {
         let laid = b.layout(msg, Style::Strong, Some((w - 80.0 * s).max(120.0 * s)), false);
         let (tw, tht) = (laid.width, laid.height);
@@ -458,6 +463,8 @@ pub(crate) fn build(f: &Frame<'_>, text: &mut TextEngine) -> Scene {
         clear: th.bg,
         quads: b.quads,
         texts: b.texts,
+        overlay_quad_start,
+        overlay_text_start,
         images: b.images,
         video_areas,
         hits,
@@ -1199,8 +1206,12 @@ fn metrics(
     let th = f.theme;
     let px = s.max(1.0).round();
     let gap = 12.0 * s;
-    let cols = (((w + gap) / (190.0 * s + gap)).floor() as usize)
+    let mut cols = (((w + gap) / (190.0 * s + gap)).floor() as usize)
         .clamp(1, cards.len().min(4));
+    // 4 张指标卡在中等宽度下避免 3+1 孤单换行，改为对称 2×2。
+    if cards.len() == 4 && cols == 3 {
+        cols = 2;
+    }
     let cw = (w - gap * (cols - 1) as f32) / cols as f32;
     let pad = 14.0 * s;
     let inner = (cw - 2.0 * pad - 6.0 * s).max(40.0 * s);
@@ -1556,6 +1567,7 @@ fn render_view(b: &mut Builder<'_>, f: &Frame<'_>, x: f32, y: f32, w: f32, wide:
                 secret,
                 submit,
                 button: attached,
+                button_primary,
             } => {
                 // 保密内容只显示圆点（每个字符一个，最多 32 个）。
                 let masked;
@@ -1567,7 +1579,7 @@ fn render_view(b: &mut Builder<'_>, f: &Frame<'_>, x: f32, y: f32, w: f32, wide:
                 };
                 let attached = attached
                     .as_deref()
-                    .map(|l| (l, submit.map(|a| Action::Invoke(page.id, a))));
+                    .map(|l| (l, submit.map(|a| Action::Invoke(page.id, a)), *button_primary));
                 y += field(
                     b,
                     f,
@@ -1684,7 +1696,7 @@ fn field(
     label: &str,
     value: &str,
     placeholder: &str,
-    attached: Option<(&str, Option<Action>)>,
+    attached: Option<(&str, Option<Action>, bool)>,
     x: f32,
     y: f32,
     w: f32,
@@ -1703,11 +1715,11 @@ fn field(
     } else {
         w.min(720.0 * s)
     };
-    let bw = attached.map_or(0.0, |(l, _)| button_width(b, l) + 8.0 * s);
+    let bw = attached.map_or(0.0, |(l, _, _)| button_width(b, l) + 8.0 * s);
     let bx = Rect::new(x, top, (total - bw).max(80.0 * s), 40.0 * s);
-    if let Some((l, a)) = attached {
+    if let Some((l, a, primary)) = attached {
         let br = Rect::new(bx.right() + 8.0 * s, top, bw - 8.0 * s, bx.h);
-        button_at(b, f, l, a, true, false, br);
+        button_at(b, f, l, a, primary, false, br);
     }
     let t = s.max(1.0).round();
     let border = if focused { th.accent } else { th.border };
@@ -1736,12 +1748,27 @@ fn field(
     let shift = (typed_w + 2.0 * s - inner.w).max(0.0);
     let saved = b.clip;
     b.clip = saved.intersect(&inner);
-    b.place(laid, inner.x - shift, bx.y + (bx.h - tht) / 2.0, color);
+    let placeholder_pad = if focused && value.is_empty() {
+        6.0 * s
+    } else {
+        0.0
+    };
+    b.place(
+        laid,
+        inner.x - shift + placeholder_pad,
+        bx.y + (bx.h - tht) / 2.0,
+        color,
+    );
     if focused {
         let caret_h = (Style::Body.size_px(s) * 1.2).round();
+        let caret_x = if value.is_empty() {
+            inner.x
+        } else {
+            inner.x - shift + typed_w + s
+        };
         b.rect(
             Rect::new(
-                inner.x - shift + typed_w + s,
+                caret_x,
                 bx.y + (bx.h - caret_h) / 2.0,
                 2.0 * t,
                 caret_h,

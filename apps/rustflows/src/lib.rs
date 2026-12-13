@@ -31,12 +31,15 @@ compile_error!("至少需要启用一个角色：controller、agent 或 server")
 
 #[cfg(all(feature = "agent", not(any(target_os = "android", target_os = "ios"))))]
 mod agent;
+mod autostart;
 #[cfg(any(target_os = "android", target_os = "ios"))]
 pub mod ffi;
 #[cfg(feature = "server")]
 mod server;
+mod system;
 #[cfg(feature = "controller")]
 mod ui;
+mod updater;
 
 use std::fmt;
 
@@ -98,7 +101,7 @@ pub fn host() -> Result<Host, HostError> {
     #[allow(unused_mut)]
     let mut builder = Host::builder(
         "RustFlows",
-        format!("{} · {}", env!("CARGO_PKG_VERSION"), Os::current().name()),
+        format!("v{} · {}", env!("CARGO_PKG_VERSION"), Os::current().name()),
         Os::current(),
     )
     .info(info)
@@ -158,6 +161,7 @@ pub fn host() -> Result<Host, HostError> {
     {
         builder = builder.plugin(rf_plugin_diagnostics::plugin());
     }
+    builder = builder.plugin(system::plugin(data_dir(), bus));
     let mut host = builder.build()?;
     host.start()?;
     Ok(host)
@@ -250,7 +254,15 @@ pub fn build_info() -> BuildInfo {
             let p = rf_platform::device_profile();
             match p.model {
                 Some(model) => format!("{model} · {}", p.os_label),
-                None => p.os_label,
+                None => {
+                    let host = gethostname::gethostname().to_string_lossy().into_owned();
+                    let host = host.trim().trim_end_matches(".local");
+                    if host.is_empty() {
+                        p.os_label
+                    } else {
+                        format!("{host} · {}", p.os_label)
+                    }
+                }
             }
         },
     }
@@ -277,10 +289,33 @@ impl BuildInfo {
             AgentInput::None => "系统不允许注入，只能被观看",
         };
         let yes_no = |b: bool| if b { "是" } else { "否" }.to_owned();
-        let backend_state = match (self.backend_implemented, self.backend_partial) {
-            (true, _) => "已实现",
-            (false, true) => "部分实现",
-            (false, false) => "未实现",
+        let backend_state = if self.backend_implemented {
+            "全部能力已就绪".to_owned()
+        } else if self.backend_partial {
+            let caps = rf_platform::backend_info().capabilities;
+            let mut list = Vec::new();
+            if caps.capture {
+                list.push("屏幕采集");
+            }
+            if caps.hardware_encode || caps.hardware_decode {
+                list.push("硬件编解码");
+            }
+            if caps.global_input_capture || caps.inject_keyboard {
+                list.push("键鼠");
+            }
+            if caps.terminal {
+                list.push("终端");
+            }
+            if caps.file_transfer {
+                list.push("文件传输");
+            }
+            if list.is_empty() {
+                "基础能力".to_owned()
+            } else {
+                list.join(" · ")
+            }
+        } else {
+            "未实现".to_owned()
         };
         vec![
             ("目标平台", format!("{} ({})", self.os.name(), self.arch)),

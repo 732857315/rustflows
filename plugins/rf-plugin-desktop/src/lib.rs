@@ -67,6 +67,8 @@ const FILES_UP: ActionId = ActionId("desktop-files-up");
 const FILES_REFRESH: ActionId = ActionId("desktop-files-refresh");
 const COPY_LOCAL_IP: ActionId = ActionId("desktop-copy-ip");
 const COPY_LOCAL_FP: ActionId = ActionId("desktop-copy-fp");
+const TOGGLE_SHARE_QUICK: ActionId = ActionId("desktop-share-quick");
+const SYNC_DEVICES: ActionId = ActionId("desktop-sync-devices");
 const MAX_VIEWERS: usize = 4;
 const SELECT_VIEWER: [ActionId; MAX_VIEWERS] = [
     ActionId("desktop-viewer-0"),
@@ -431,8 +433,26 @@ impl DesktopPlugin {
             self.connect_by_fingerprint(fp);
             return;
         }
+        let code_hex: String = raw
+            .chars()
+            .filter(|c| !matches!(c, '-' | ' ' | '·'))
+            .collect();
+        if code_hex.len() >= 8 && code_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            let lower = code_hex.to_ascii_lowercase();
+            let matches: Vec<usize> = self
+                .my_devices()
+                .iter()
+                .enumerate()
+                .filter(|(_, d)| d.fingerprint.to_ascii_lowercase().starts_with(&lower))
+                .map(|(i, _)| i)
+                .collect();
+            if matches.len() == 1 {
+                self.connect_device(matches[0]);
+                return;
+            }
+        }
         let Some(addr) = normalize_addr(&raw, DEFAULT_PORT) else {
-            self.message = Some("请输入对方 IP 或 64 位设备指纹，例如 192.168.1.20".to_owned());
+            self.message = Some("请输入对方 IP、设备短码或 64 位设备指纹，例如 192.168.1.20".to_owned());
             return;
         };
         let expected = if reverify {
@@ -898,55 +918,57 @@ impl DesktopPlugin {
             view = view.metrics(vec![
                 MetricCard {
                     label: "本机桌面共享".to_owned(),
-                    value: if sharing { "已开启" } else { "已关闭" }.to_owned(),
-                    detail: if self.agent.relay_connected() {
-                        "直连 · P2P · 中继就绪".to_owned()
+                    value: if sharing { "已开启" } else { "已暂停" }.to_owned(),
+                    detail: if !can_share() {
+                        "本机系统不支持被控采集".to_owned()
+                    } else if self.agent.relay_connected() {
+                        "中继就绪 · 点击暂停".to_owned()
                     } else if sharing {
-                        "直连 · P2P · Git 通道就绪".to_owned()
+                        "P2P / Git 就绪 · 点击暂停".to_owned()
                     } else {
-                        "可在设置中开启被控".to_owned()
+                        "点击开启允许远程观看".to_owned()
                     },
-                    tone: if sharing { Tone::Positive } else { Tone::Neutral },
-                    action: None,
+                    tone: if sharing { Tone::Positive } else { Tone::Warning },
+                    action: can_share().then_some(TOGGLE_SHARE_QUICK),
                 },
                 MetricCard {
-                    label: "本机地址（点击复制）".to_owned(),
+                    label: "本机地址".to_owned(),
                     value: local_ip,
-                    detail: self
-                        .agent
-                        .listening()
-                        .map_or_else(|| "未监听".to_owned(), |a| format!("双栈端口 {}", a.port())),
+                    detail: self.agent.listening().map_or_else(
+                        || "点击复制局域网 IP".to_owned(),
+                        |a| format!("端口 {} · 点击复制", a.port()),
+                    ),
                     tone: Tone::Accent,
                     action: Some(COPY_LOCAL_IP),
                 },
                 MetricCard {
-                    label: "设备短码（点击复制指纹）".to_owned(),
+                    label: "本机设备码".to_owned(),
                     value: short_id,
-                    detail: "供对方跨网直接输入指纹连接".to_owned(),
+                    detail: "点击复制完整 64 位指纹".to_owned(),
                     tone: Tone::Accent,
                     action: Some(COPY_LOCAL_FP),
                 },
                 MetricCard {
                     label: "可观看设备".to_owned(),
                     value: format!("{} 台", devices.len()),
-                    detail: format!("支持最多 {MAX_VIEWERS} 路并发 2×2 宫格"),
+                    detail: format!("支持最多 {MAX_VIEWERS} 路宫格 · 点击同步"),
                     tone: if devices.is_empty() {
                         Tone::Neutral
                     } else {
                         Tone::Positive
                     },
-                    action: None,
+                    action: self.personal.as_ref().map(|_| SYNC_DEVICES),
                 },
             ]);
         }
 
         view = view
-            .section("快速连接（IP / 公网地址 / 64 位设备指纹）")
+            .section("快速连接（IP / 设备短码 / 64 位设备指纹）")
             .field_button(
                 ADDR,
                 "",
                 self.addr.clone(),
-                "输入对方 IP（192.168.1.20）或 64 位设备指纹",
+                "输入对方 IP（192.168.1.20）、设备短码或 64 位设备指纹",
                 "连接桌面",
                 CONNECT,
             );
@@ -1449,6 +1471,21 @@ impl Plugin for DesktopPlugin {
                 if let Some(id) = self.identity() {
                     let fp = rf_personal::fingerprint_hex(id.fingerprint());
                     self.bus.copy_text(&fp, "本机设备指纹");
+                }
+            }
+            TOGGLE_SHARE_QUICK => {
+                if self.agent.listening().is_some() {
+                    self.stop_sharing();
+                    self.bus.toast("已暂停本机桌面共享");
+                } else {
+                    self.start_sharing();
+                    self.bus.toast("已开启本机桌面共享");
+                }
+            }
+            SYNC_DEVICES => {
+                if let Some(p) = &self.personal {
+                    p.sync();
+                    self.bus.toast("正在同步 Git 设备目录…");
                 }
             }
             ALLOW => {

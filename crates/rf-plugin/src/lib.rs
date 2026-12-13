@@ -616,7 +616,14 @@ impl Host {
         let about = View::new()
             .card(Some("运行环境"), fields)
             .card(Some("功能模块"), plugins);
-        groups.push(("关于".to_owned(), about.blocks));
+        // 若插件贡献了“关于”内容（例如版本更新），合并后固定放在最后一个标签页。
+        let mut extra_about = Vec::new();
+        if let Some(pos) = groups.iter().position(|(t, _)| t == "关于") {
+            let (_, blocks) = groups.remove(pos);
+            extra_about = blocks;
+        }
+        extra_about.extend(about.blocks);
+        groups.push(("关于".to_owned(), extra_about));
 
         if self.settings_tab >= groups.len() {
             self.settings_tab = 0;

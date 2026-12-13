@@ -820,7 +820,7 @@ impl TerminalPlugin {
                 "连接",
                 CONNECT,
             )
-            .field_button(
+            .field_button_secondary(
                 HOST_ALIAS,
                 "",
                 self.host_alias.clone(),

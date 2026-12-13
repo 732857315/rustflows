@@ -1,0 +1,318 @@
+//! 跨平台开机自动启动管理（无管理员权限、零 unsafe）：
+//!
+//! - macOS：`~/Library/LaunchAgents/io.rustflows.app.plist`
+//! - Windows：`HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 中的 `RustFlows`
+//! - Linux：`${XDG_CONFIG_HOME:-~/.config}/autostart/rustflows.desktop`
+//! - iOS / Android：移动系统不支持用户级自启，返回 `supported = false`。
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use std::path::PathBuf;
+use std::path::Path;
+
+/// 开机自启模式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LaunchMode {
+    /// 启动完整应用（含图形界面与共享服务）。
+    App,
+    /// 静默仅启动后台被控端（`rustflows agent`，不打开窗口）。
+    Agent,
+}
+
+/// 当前开机自启状态快照。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AutostartStatus {
+    pub(crate) supported: bool,
+    pub(crate) enabled: bool,
+    pub(crate) mode: LaunchMode,
+    pub(crate) location: String,
+}
+
+/// 当前系统是否支持开机自启。
+pub(crate) const fn is_supported() -> bool {
+    cfg!(any(
+        target_os = "macos",
+        target_os = "windows",
+        target_os = "linux"
+    ))
+}
+
+/// 读取当前开机自启状态。
+pub(crate) fn status() -> AutostartStatus {
+    if !is_supported() {
+        return AutostartStatus {
+            supported: false,
+            enabled: false,
+            mode: LaunchMode::App,
+            location: String::new(),
+        };
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let path = macos_plist_path();
+        let (enabled, mode) = match &path {
+            Some(p) if p.exists() => {
+                let text = std::fs::read_to_string(p).unwrap_or_default();
+                let mode = if text.contains("<string>agent</string>") {
+                    LaunchMode::Agent
+                } else {
+                    LaunchMode::App
+                };
+                (true, mode)
+            }
+            _ => (false, LaunchMode::App),
+        };
+        AutostartStatus {
+            supported: true,
+            enabled,
+            mode,
+            location: path
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "~/Library/LaunchAgents/io.rustflows.app.plist".to_owned()),
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let path = linux_desktop_path();
+        let (enabled, mode) = match &path {
+            Some(p) if p.exists() => {
+                let text = std::fs::read_to_string(p).unwrap_or_default();
+                let mode = if text.contains(" agent") {
+                    LaunchMode::Agent
+                } else {
+                    LaunchMode::App
+                };
+                (true, mode)
+            }
+            _ => (false, LaunchMode::App),
+        };
+        AutostartStatus {
+            supported: true,
+            enabled,
+            mode,
+            location: path
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "~/.config/autostart/rustflows.desktop".to_owned()),
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let out = std::process::Command::new("reg")
+            .args([
+                "query",
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+                "/v",
+                "RustFlows",
+            ])
+            .output();
+        let (enabled, mode) = match out {
+            Ok(o) if o.status.success() => {
+                let s = String::from_utf8_lossy(&o.stdout);
+                let mode = if s.contains(" agent") {
+                    LaunchMode::Agent
+                } else {
+                    LaunchMode::App
+                };
+                (true, mode)
+            }
+            _ => (false, LaunchMode::App),
+        };
+        AutostartStatus {
+            supported: true,
+            enabled,
+            mode,
+            location: r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run\RustFlows".to_owned(),
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    {
+        AutostartStatus {
+            supported: false,
+            enabled: false,
+            mode: LaunchMode::App,
+            location: String::new(),
+        }
+    }
+}
+
+/// 启用或关闭开机自启。
+pub(crate) fn set(enabled: bool, mode: LaunchMode) -> Result<AutostartStatus, String> {
+    if !is_supported() {
+        return Err("当前系统不支持开机自动启动".to_owned());
+    }
+    let exe = std::env::current_exe().map_err(|e| format!("无法获取当前程序路径：{e}"))?;
+    #[cfg(target_os = "macos")]
+    {
+        let path = macos_plist_path().ok_or_else(|| "无法定位用户主目录".to_owned())?;
+        if enabled {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("无法创建 LaunchAgents 目录：{e}"))?;
+            }
+            let plist = render_macos_plist(&exe, mode);
+            std::fs::write(&path, plist).map_err(|e| format!("无法写入启动项配置：{e}"))?;
+        } else if path.exists() {
+            std::fs::remove_file(&path).map_err(|e| format!("无法移除启动项配置：{e}"))?;
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let path = linux_desktop_path().ok_or_else(|| "无法定位 autostart 目录".to_owned())?;
+        if enabled {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("无法创建 autostart 目录：{e}"))?;
+            }
+            let content = render_linux_desktop(&exe, mode);
+            std::fs::write(&path, content).map_err(|e| format!("无法写入自启配置：{e}"))?;
+        } else if path.exists() {
+            std::fs::remove_file(&path).map_err(|e| format!("无法移除自启配置：{e}"))?;
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+        if enabled {
+            let cmd = match mode {
+                LaunchMode::App => format!("\"{}\"", exe.display()),
+                LaunchMode::Agent => format!("\"{}\" agent", exe.display()),
+            };
+            let out = std::process::Command::new("reg")
+                .args(["add", key, "/v", "RustFlows", "/t", "REG_SZ", "/d", &cmd, "/f"])
+                .output()
+                .map_err(|e| format!("无法调用 reg.exe：{e}"))?;
+            if !out.status.success() {
+                return Err(format!(
+                    "写入注册表启动项失败：{}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ));
+            }
+        } else {
+            let _ = std::process::Command::new("reg")
+                .args(["delete", key, "/v", "RustFlows", "/f"])
+                .output();
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    {
+        let _ = (exe, enabled, mode);
+    }
+    Ok(status())
+}
+
+#[cfg(target_os = "macos")]
+fn macos_plist_path() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    Some(
+        PathBuf::from(home)
+            .join("Library")
+            .join("LaunchAgents")
+            .join("io.rustflows.app.plist"),
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn linux_desktop_path() -> Option<PathBuf> {
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
+    Some(base.join("autostart").join("rustflows.desktop"))
+}
+
+#[allow(dead_code)]
+fn xml_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+#[allow(dead_code)]
+pub(crate) fn render_macos_plist(exe: &Path, mode: LaunchMode) -> String {
+    let exe_esc = xml_escape(&exe.to_string_lossy());
+    let args = match mode {
+        LaunchMode::App => format!("    <string>{exe_esc}</string>\n"),
+        LaunchMode::Agent => format!("    <string>{exe_esc}</string>\n    <string>agent</string>\n"),
+    };
+    let process_type = match mode {
+        LaunchMode::App => "Interactive",
+        LaunchMode::Agent => "Background",
+    };
+    let keep_alive = match mode {
+        LaunchMode::App => "  <key>KeepAlive</key>\n  <false/>\n",
+        LaunchMode::Agent => {
+            "  <key>KeepAlive</key>\n  <dict>\n    <key>SuccessfulExit</key>\n    <false/>\n  </dict>\n"
+        }
+    };
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
+<plist version=\"1.0\">\n\
+<dict>\n\
+  <key>Label</key>\n\
+  <string>io.rustflows.app</string>\n\
+  <key>ProgramArguments</key>\n\
+  <array>\n\
+{args}  </array>\n\
+  <key>RunAtLoad</key>\n\
+  <true/>\n\
+{keep_alive}\
+  <key>ProcessType</key>\n\
+  <string>{process_type}</string>\n\
+</dict>\n\
+</plist>\n"
+    )
+}
+
+#[allow(dead_code)]
+pub(crate) fn render_linux_desktop(exe: &Path, mode: LaunchMode) -> String {
+    let raw = exe.to_string_lossy().replace('"', "\\\"");
+    let exec = match mode {
+        LaunchMode::App => format!("\"{raw}\""),
+        LaunchMode::Agent => format!("\"{raw}\" agent"),
+    };
+    format!(
+        "[Desktop Entry]\n\
+Type=Application\n\
+Name=RustFlows\n\
+Comment=Cross-platform Remote Desktop, KVM & SSH\n\
+Exec={exec}\n\
+Terminal=false\n\
+X-GNOME-Autostart-enabled=true\n"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn macos_plist_renders_both_modes_and_escapes_xml() {
+        let exe = Path::new("/Applications/Rust & Flows.app/Contents/MacOS/rustflows");
+        let app = render_macos_plist(exe, LaunchMode::App);
+        assert!(app.contains("Rust &amp; Flows.app"));
+        assert!(app.contains("<string>Interactive</string>"));
+        assert!(!app.contains("<string>agent</string>"));
+
+        let agent = render_macos_plist(exe, LaunchMode::Agent);
+        assert!(agent.contains("<string>agent</string>"));
+        assert!(agent.contains("<string>Background</string>"));
+        assert!(agent.contains("<key>SuccessfulExit</key>"));
+    }
+
+    #[test]
+    fn linux_desktop_entry_renders_both_modes() {
+        let exe = Path::new("/usr/local/bin/rustflows");
+        let app = render_linux_desktop(exe, LaunchMode::App);
+        assert!(app.contains("Exec=\"/usr/local/bin/rustflows\"\n"));
+        let agent = render_linux_desktop(exe, LaunchMode::Agent);
+        assert!(agent.contains("Exec=\"/usr/local/bin/rustflows\" agent\n"));
+    }
+}

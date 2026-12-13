@@ -53,9 +53,13 @@ plugin-terminal = ["dep:rf-plugin-terminal"]
 plugin-transfer = ["dep:rf-plugin-transfer"]
 
 [dependencies]
+gethostname.workspace = true
 rf-platform.workspace = true
 rf-plugin.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
 thiserror.workspace = true
+ureq.workspace = true
 rf-ui-core = { workspace = true, optional = true }
 rf-ui = { workspace = true, optional = true }
 rf-link = { workspace = true, optional = true }

@@ -17,7 +17,7 @@ use crate::{
     ADDR, ALLOW, CONNECT, CONNECT_DEVICE, COPY_LOCAL_FP, COPY_LOCAL_IP, DEFAULT_PORT, DENY,
     DISCONNECT, DROP_PEER, DeviceFilter, FILTER_ALL, FILTER_OWN, FILTER_SHARED, KvmPlugin,
     LAUNCH_DESKTOP_ADDR, LAUNCH_DESKTOP_DEVICE, LAUNCH_SSH_ADDR, LAUNCH_SSH_DEVICE, REVERIFY,
-    TOGGLE_SHARE_QUICK, platform,
+    SYNC_DEVICES, TOGGLE_SHARE_QUICK, platform,
 };
 
 /// 设置：允许其他设备连接本机。
@@ -148,20 +148,24 @@ impl KvmPlugin {
             Some(ref a) if !a.accounts.is_empty() => {
                 let first = &a.accounts[0];
                 let repo_hint = if a.shared_repos.is_empty() {
-                    format!("{} ({})", first.provider.label(), first.login)
+                    format!("{} · 点击同步", first.login)
                 } else {
-                    format!(
-                        "{} · {} 个共享库",
-                        first.login,
-                        a.shared_repos.len()
-                    )
+                    format!("{} · {} 个共享库 · 同步", first.login, a.shared_repos.len())
                 };
                 MetricCard {
-                    label: "互联网络".to_owned(),
-                    value: format!("{} 台远端", peers.len()),
+                    label: format!("{} 互联", first.provider.label()),
+                    value: if peers.is_empty() {
+                        "已登录".to_owned()
+                    } else {
+                        format!("{} 台设备", peers.len())
+                    },
                     detail: repo_hint,
-                    tone: Tone::Positive,
-                    action: None,
+                    tone: if peers.is_empty() {
+                        Tone::Accent
+                    } else {
+                        Tone::Positive
+                    },
+                    action: Some(SYNC_DEVICES),
                 }
             }
             Some(ref a) if a.enabled && !a.synced => MetricCard {
@@ -193,10 +197,10 @@ impl KvmPlugin {
                 action: Some(COPY_LOCAL_IP),
             },
             MetricCard {
-                label: "设备短码".to_owned(),
+                label: "本机设备码".to_owned(),
                 value: fp_short,
                 detail: "点击复制完整 64 位设备指纹".to_owned(),
-                tone: Tone::Neutral,
+                tone: Tone::Accent,
                 action: Some(COPY_LOCAL_FP),
             },
             share_card,
@@ -204,24 +208,31 @@ impl KvmPlugin {
         ])
     }
 
-    /// 统一快速直连栏：支持 IP、64 位设备指纹或 `user@host`，一键直达远程桌面 / KVM / SSH。
+    /// 统一快速直连栏：支持 IP、设备短码/64 位指纹或 `user@host`，一键直达远程桌面 / KVM / SSH。
     fn quick_connect(&self, view: View) -> View {
         let port_hint = match self.agent.listening().map(|a| a.port()) {
             Some(p) if p != DEFAULT_PORT => format!("本机 KVM 端口 {p}"),
-            _ => "直连 → P2P 打洞 → Git 密文兜底".to_owned(),
+            _ => "直连 · P2P 打洞 · Git 兜底".to_owned(),
         };
         let mut actions = Vec::new();
         if can_control() {
             actions.push(ToolbarAction::new("键鼠共享 (KVM)", CONNECT));
         }
         actions.push(ToolbarAction::new("SSH 终端", LAUNCH_SSH_ADDR));
+        if self
+            .personal
+            .as_ref()
+            .is_some_and(|p| !p.view().accounts.is_empty())
+        {
+            actions.push(ToolbarAction::new("同步设备", SYNC_DEVICES));
+        }
 
         view.section("快速直连")
             .field_button(
                 ADDR,
                 "",
                 self.addr.clone(),
-                "输入对方 IP（如 192.168.1.20）、64 位设备指纹，或 user@host",
+                "输入对方 IP（192.168.1.20）、设备短码 / 64 位指纹，或 user@host",
                 "远程桌面",
                 LAUNCH_DESKTOP_ADDR,
             )
@@ -521,19 +532,21 @@ impl KvmPlugin {
                     Badge::new("KVM 暂停", Tone::Warning)
                 });
             }
+            if let Some(a) = self.agent.listening() {
+                local_chips.push(Badge::new(format!("端口 {}", a.port()), Tone::Neutral));
+            }
             if self.agent.relay_connected() {
                 local_chips.push(Badge::new("中继就绪", Tone::Positive));
             } else {
                 local_chips.push(Badge::new("P2P + Git", Tone::Neutral));
             }
-            if let Some(id) = &self.identity {
-                let short = short_fp_display(&rf_personal::fingerprint_hex(id.fingerprint()));
-                local_chips.push(Badge::new(short, Tone::Neutral));
-            }
-            let secondary = if ip.is_empty() {
-                Vec::new()
+            let local_action = if can_share() {
+                Some((
+                    if sharing { "暂停被控" } else { "开启被控" }.to_owned(),
+                    TOGGLE_SHARE_QUICK,
+                ))
             } else {
-                vec![("复制 IP".to_owned(), COPY_LOCAL_IP)]
+                None
             };
             tiles.push(Tile {
                 kind: match profile.form {
@@ -553,8 +566,8 @@ impl KvmPlugin {
                 online: Some(true),
                 badge: Some(Badge::new("本机", Tone::Accent)),
                 chips: local_chips,
-                action: Some(("复制指纹".to_owned(), COPY_LOCAL_FP)),
-                secondary_actions: secondary,
+                action: local_action,
+                secondary_actions: Vec::new(),
                 highlight: false,
             });
         }
@@ -669,6 +682,15 @@ impl KvmPlugin {
                     Tone::Neutral,
                     "登录 Git 账号即可免服务器跨公网互联",
                     "在本机用 git / gh 登录 GitHub / Gitee / GitLab，或前往「设置 → 账号与协作」粘贴令牌；同账号设备自动发现，加入共享仓库即可跨账号互联。",
+                    None,
+                    vec![],
+                );
+            }
+            Some(a) if a.enabled && !a.accounts.is_empty() && all_peers.is_empty() => {
+                view = view.notice(
+                    Tone::Neutral,
+                    "还没有发现其他在线设备",
+                    "在另一台电脑登录同一个 Git 账号（或在「设置 → 账号与协作」加入共享仓库）后自动显示，支持直连 / P2P 打洞 / Git 兜底。",
                     None,
                     vec![],
                 );

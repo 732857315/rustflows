@@ -45,6 +45,7 @@ pub(crate) struct Renderer {
     viewport: Viewport,
     atlas: TextAtlas,
     text: TextRenderer,
+    overlay_text: TextRenderer,
 }
 
 impl Renderer {
@@ -162,6 +163,8 @@ impl Renderer {
         };
         let mut atlas = TextAtlas::with_color_mode(device, queue, &cache, format, mode);
         let text = TextRenderer::new(&mut atlas, device, wgpu::MultisampleState::default(), None);
+        let overlay_text =
+            TextRenderer::new(&mut atlas, device, wgpu::MultisampleState::default(), None);
         Self {
             pipeline,
             image_pipeline,
@@ -177,6 +180,7 @@ impl Renderer {
             viewport,
             atlas,
             text,
+            overlay_text,
         }
     }
 
@@ -445,7 +449,7 @@ impl Renderer {
 
         self.prepare_images(device, queue, scene, (width, height));
         self.viewport.update(queue, Resolution { width, height });
-        let areas = scene.texts.iter().map(|t| {
+        fn to_area(t: &crate::scene::TextItem) -> TextArea<'_> {
             let c = t.color;
             let to_u8 = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
             TextArea {
@@ -462,14 +466,25 @@ impl Renderer {
                 default_color: Color::rgba(to_u8(c[0]), to_u8(c[1]), to_u8(c[2]), to_u8(c[3])),
                 custom_glyphs: &[],
             }
-        });
+        }
+        let split_t = scene.overlay_text_start.min(scene.texts.len());
+        let split_q = (scene.overlay_quad_start.min(scene.quads.len())) as u32;
         self.text.prepare(
             device,
             queue,
             &mut text.fonts,
             &mut self.atlas,
             &self.viewport,
-            areas,
+            scene.texts[..split_t].iter().map(to_area),
+            &mut self.swash,
+        )?;
+        self.overlay_text.prepare(
+            device,
+            queue,
+            &mut text.fonts,
+            &mut self.atlas,
+            &self.viewport,
+            scene.texts[split_t..].iter().map(to_area),
             &mut self.swash,
         )?;
 
@@ -499,11 +514,11 @@ impl Renderer {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            if count > 0 {
+            if split_q > 0 {
                 pass.set_pipeline(&self.pipeline);
                 pass.set_bind_group(0, &self.bind_group, &[]);
                 pass.set_vertex_buffer(0, self.instances.slice(..count * INSTANCE_STRIDE));
-                pass.draw(0..6, 0..count as u32);
+                pass.draw(0..6, 0..split_q);
             }
             for img in &scene.images {
                 let Some(gpu) = self.images.get(&img.surface.id()) else {
@@ -523,6 +538,16 @@ impl Renderer {
             }
             pass.set_scissor_rect(0, 0, width, height);
             self.text.render(&self.atlas, &self.viewport, &mut pass)?;
+            if u64::from(split_q) < count {
+                pass.set_pipeline(&self.pipeline);
+                pass.set_bind_group(0, &self.bind_group, &[]);
+                pass.set_vertex_buffer(0, self.instances.slice(..count * INSTANCE_STRIDE));
+                pass.draw(0..6, split_q..count as u32);
+            }
+            if split_t < scene.texts.len() {
+                self.overlay_text
+                    .render(&self.atlas, &self.viewport, &mut pass)?;
+            }
         }
         queue.submit(Some(encoder.finish()));
         self.atlas.trim();
