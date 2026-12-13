@@ -139,6 +139,8 @@ pub(crate) struct VideoArea {
     /// 可见部分。
     pub(crate) visible: Rect,
     pub(crate) page: PageId,
+    /// 画面已出帧且处于可交互控制态时隐藏本机系统光标，仅显示远端画面内的光标，彻底消除双光标。
+    pub(crate) hide_local_cursor: bool,
 }
 
 impl VideoArea {
@@ -235,7 +237,7 @@ struct Builder<'a> {
     quads: Vec<Quad>,
     texts: Vec<TextItem>,
     images: Vec<ImageQuad>,
-    videos: Vec<(Rect, PageId, Rect)>,
+    videos: Vec<(Rect, PageId, Rect, bool)>,
     /// 原始点击区域、目标及其裁剪矩形；滚动平移之后再裁剪。
     hits: Vec<(Rect, Target, Rect)>,
     terminal_size: Option<(PageId, u16, u16)>,
@@ -460,7 +462,7 @@ pub(crate) fn build(f: &Frame<'_>, text: &mut TextEngine) -> Scene {
     for img in &mut b.images {
         img.rect.y -= scroll;
     }
-    for (rect, _, _) in &mut b.videos {
+    for (rect, _, _, _) in &mut b.videos {
         rect.y -= scroll;
     }
 
@@ -609,12 +611,13 @@ pub(crate) fn build(f: &Frame<'_>, text: &mut TextEngine) -> Scene {
     let video_areas = b
         .videos
         .iter()
-        .filter_map(|(rect, page, clip)| {
+        .filter_map(|(rect, page, clip, hide_local_cursor)| {
             let visible = rect.intersect(clip);
             (visible.w > 0.0 && visible.h > 0.0).then_some(VideoArea {
                 rect: *rect,
                 visible,
                 page: *page,
+                hide_local_cursor: *hide_local_cursor,
             })
         })
         .collect();
@@ -919,12 +922,13 @@ fn theme_icon(b: &mut Builder<'_>, mode: ThemeMode, x: f32, y: f32, size: f32, c
     }
 }
 
-/// 构建软件 KVM「远程无缝切屏」全屏叠加层场景：满屏等比渲染远端桌面 + 顶部极简半透明状态胶囊。
+/// 构建软件 KVM「远程无缝切屏」全屏叠加层场景：满屏等比渲染远端桌面，并在切入初期短暂显示顶部半透明状态胶囊。
 pub(crate) fn build_overlay(
     overlay: &RemoteOverlay,
     width: f32,
     height: f32,
     scale: f32,
+    show_banner: bool,
     text: &mut TextEngine,
 ) -> Scene {
     let full = Rect::new(0.0, 0.0, width, height);
@@ -958,29 +962,7 @@ pub(crate) fn build_overlay(
     let overlay_quad_start = b.quads.len();
     let overlay_text_start = b.texts.len();
     let px = (1.0 * scale).max(1.0);
-    if overlay.width == 0 || overlay.height == 0 {
-        let msg = b.layout("正在无缝切入远端画面…", Style::Strong, None, false);
-        let pad_x = 24.0 * scale;
-        let pad_y = 14.0 * scale;
-        let cw = msg.width + pad_x * 2.0;
-        let ch = msg.height + pad_y * 2.0;
-        let card = Rect::new((width - cw) / 2.0, (height - ch) / 2.0, cw, ch);
-        outline(
-            &mut b,
-            card,
-            14.0 * scale,
-            px,
-            [0.23, 0.51, 0.96, 0.55],
-            [0.06, 0.09, 0.14, 0.92],
-        );
-        b.place(
-            msg,
-            card.x + pad_x,
-            card.y + pad_y,
-            [0.95, 0.97, 1.0, 1.0],
-        );
-    }
-    if !overlay.banner.is_empty() {
+    if show_banner && !overlay.banner.is_empty() {
         let max_w = (width - 48.0 * scale).max(120.0 * scale);
         let laid = b.layout(&overlay.banner, Style::Caption, Some(max_w), false);
         let (lw, lh) = (laid.width, laid.height);
@@ -2427,7 +2409,8 @@ fn video(
     }
     b.focus_area(rect, Focus::Video(page));
     let clip = b.clip;
-    b.videos.push((rect, page, clip));
+    let hide_local_cursor = view.width > 0 && view.height > 0 && view.interactive;
+    b.videos.push((rect, page, clip, hide_local_cursor));
     vh + t
 }
 
@@ -2543,7 +2526,8 @@ fn video_grid(
 
         if tile.active {
             b.focus_area(img_rect, Focus::Video(page));
-            b.videos.push((img_rect, page, clip));
+            let hide_local_cursor = tile.width > 0 && tile.height > 0 && tile.interactive;
+            b.videos.push((img_rect, page, clip, hide_local_cursor));
         } else {
             b.hit(card_rect, Action::Invoke(page, tile.select));
         }

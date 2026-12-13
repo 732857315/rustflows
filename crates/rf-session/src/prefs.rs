@@ -22,6 +22,10 @@ pub struct Prefs {
     pub kvm_pointer_scale: u16,
     /// 软件 KVM 远程无缝切屏模式：电脑不在身边时，鼠标越边即在本机全屏显示对方实时画面，穿回边缘无缝恢复本机。
     pub kvm_remote_screen: bool,
+    /// 被远程控制时默认开启「黑屏防窥」（本机物理屏幕变黑并屏蔽旁人本机键鼠误触，远端画面仍清晰可控）。
+    pub privacy_screen_on_remote: bool,
+    /// 解除远程控制后自动熄灭本机物理屏幕（防止离开后桌面暴露）。
+    pub sleep_display_on_disconnect: bool,
     /// 可选的密文中继服务器地址（例如 `relay.example.com:47800`）。
     pub relay: String,
     /// 可选的中继访问口令（仅保存在本机，权限 0600，不上传到 Git）。
@@ -39,6 +43,8 @@ impl Default for Prefs {
             kvm_edge_dwell_ms: 0,
             kvm_pointer_scale: 100,
             kvm_remote_screen: false,
+            privacy_screen_on_remote: false,
+            sleep_display_on_disconnect: false,
             relay: String::new(),
             relay_token: String::new(),
         }
@@ -76,6 +82,8 @@ impl Prefs {
                     }
                 }
                 "kvm_remote_screen" => p.kvm_remote_screen = val == "1",
+                "privacy_screen_on_remote" => p.privacy_screen_on_remote = val == "1",
+                "sleep_display_on_disconnect" => p.sleep_display_on_disconnect = val == "1",
                 "relay" => p.relay = val.to_owned(),
                 "relay_token" => p.relay_token = val.to_owned(),
                 _ => {}
@@ -107,7 +115,7 @@ impl Prefs {
         let b = |v: bool| if v { 1 } else { 0 };
         let clean = |s: &str| s.replace(['\r', '\n'], "");
         let content = format!(
-            "clipboard={}\nreceive_files={}\nswap_shortcut_keys={}\nallow_remote_settings={}\ndefault_view_only={}\nkvm_edge_dwell_ms={}\nkvm_pointer_scale={}\nkvm_remote_screen={}\nrelay={}\nrelay_token={}\n",
+            "clipboard={}\nreceive_files={}\nswap_shortcut_keys={}\nallow_remote_settings={}\ndefault_view_only={}\nkvm_edge_dwell_ms={}\nkvm_pointer_scale={}\nkvm_remote_screen={}\nprivacy_screen_on_remote={}\nsleep_display_on_disconnect={}\nrelay={}\nrelay_token={}\n",
             b(self.clipboard),
             b(self.receive_files),
             b(self.swap_shortcut_keys),
@@ -116,6 +124,8 @@ impl Prefs {
             self.kvm_edge_dwell_ms.min(1000),
             self.kvm_pointer_scale.clamp(50, 200),
             b(self.kvm_remote_screen),
+            b(self.privacy_screen_on_remote),
+            b(self.sleep_display_on_disconnect),
             clean(&self.relay),
             clean(&self.relay_token),
         );
@@ -149,6 +159,8 @@ mod tests {
             kvm_edge_dwell_ms: 250,
             kvm_pointer_scale: 80,
             kvm_remote_screen: true,
+            privacy_screen_on_remote: true,
+            sleep_display_on_disconnect: true,
             relay: "relay.example.com".to_owned(),
             relay_token: "s3cr3t".to_owned(),
         };

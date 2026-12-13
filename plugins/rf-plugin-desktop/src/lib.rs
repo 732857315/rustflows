@@ -59,6 +59,10 @@ const DROP_PEER: ActionId = ActionId("desktop-drop");
 const TOGGLE_SHARE: ActionId = ActionId("desktop-share");
 const TOGGLE_DEFAULT_VIEW_ONLY: ActionId = ActionId("desktop-default-view-only");
 const TOGGLE_ALLOW_REMOTE_SETTINGS: ActionId = ActionId("desktop-allow-remote-settings");
+const TOGGLE_LOCAL_PRIVACY_DEFAULT: ActionId = ActionId("desktop-local-privacy-default");
+const TOGGLE_LOCAL_SLEEP_ON_END: ActionId = ActionId("desktop-local-sleep-on-end");
+const TOGGLE_PRIVACY_SCREEN: ActionId = ActionId("desktop-privacy-screen");
+const TOGGLE_SLEEP_ON_DISCONNECT: ActionId = ActionId("desktop-sleep-on-disconnect");
 const TOGGLE_FIT: ActionId = ActionId("desktop-fit");
 const TOGGLE_READONLY: ActionId = ActionId("desktop-readonly");
 const CYCLE_QUALITY: ActionId = ActionId("desktop-quality");
@@ -88,6 +92,8 @@ const RS_TOGGLE_CLIPBOARD: ActionId = ActionId("desktop-rs-clipboard");
 const RS_TOGGLE_FILES: ActionId = ActionId("desktop-rs-files");
 const RS_TOGGLE_SWAP: ActionId = ActionId("desktop-rs-swap");
 const RS_TOGGLE_VIEW_ONLY: ActionId = ActionId("desktop-rs-view-only");
+const RS_TOGGLE_PRIVACY_DEFAULT: ActionId = ActionId("desktop-rs-privacy-default");
+const RS_TOGGLE_SLEEP_ON_END: ActionId = ActionId("desktop-rs-sleep-on-end");
 const RS_CYCLE_DWELL: ActionId = ActionId("desktop-rs-dwell");
 const RS_TOGGLE_AUTO_ACCEPT: ActionId = ActionId("desktop-rs-auto-accept");
 const RS_TOGGLE_AUTOSTART: ActionId = ActionId("desktop-rs-autostart");
@@ -1652,6 +1658,18 @@ impl DesktopPlugin {
                 "防止误点远端窗口，需手动点击解锁后才转发键鼠",
                 snap.default_view_only,
                 RS_TOGGLE_VIEW_ONLY,
+            )
+            .toggle(
+                "远端：被远程控制时默认开启黑屏防窥",
+                "远程连入时自动将远端物理屏幕变黑并屏蔽旁人本机键鼠误触，远端画面仍清晰可控",
+                snap.privacy_screen_on_remote,
+                RS_TOGGLE_PRIVACY_DEFAULT,
+            )
+            .toggle(
+                "远端：解除远程控制后自动熄灭屏幕",
+                "断开远程连接后自动关闭远端物理显示器，防止离开后桌面暴露",
+                snap.sleep_display_on_disconnect,
+                RS_TOGGLE_SLEEP_ON_END,
             );
         if let Some(auto_acc) = snap.auto_accept {
             view = view.toggle(
@@ -1808,6 +1826,12 @@ impl DesktopPlugin {
                 if v.read_only || !v.granted.contains(Capability::Input) {
                     badges.push(Badge::new("只读", Tone::Warning));
                 }
+                if v.peer_privacy_active {
+                    badges.push(Badge::new("黑屏防窥中", Tone::Accent));
+                }
+                if v.peer_sleep_on_disconnect {
+                    badges.push(Badge::new("断开熄屏", Tone::Neutral));
+                }
 
                 let mut actions = Vec::new();
                 if v.displays.len() > 1 {
@@ -1827,6 +1851,19 @@ impl DesktopPlugin {
                     format!("画质:{}", v.quality.label()),
                     CYCLE_QUALITY,
                 ));
+                if v.granted.contains(Capability::Input) {
+                    actions.push(
+                        ToolbarAction::new(
+                            if v.peer_privacy_active {
+                                "解除黑屏"
+                            } else {
+                                "黑屏防窥"
+                            },
+                            TOGGLE_PRIVACY_SCREEN,
+                        )
+                        .with_active(v.peer_privacy_active),
+                    );
+                }
                 if v.can_browse_files() {
                     actions.push(
                         ToolbarAction::new("文件", TOGGLE_FILES).with_active(v.files_open),
@@ -1904,6 +1941,17 @@ impl DesktopPlugin {
                     if v.granted.contains(Capability::Input) {
                         extra.push(
                             ToolbarAction::new(
+                                if v.peer_sleep_on_disconnect {
+                                    "断开熄屏:开"
+                                } else {
+                                    "断开熄屏:关"
+                                },
+                                TOGGLE_SLEEP_ON_DISCONNECT,
+                            )
+                            .with_active(v.peer_sleep_on_disconnect),
+                        );
+                        extra.push(
+                            ToolbarAction::new(
                                 if v.read_only { "解锁操作" } else { "锁定只读" },
                                 TOGGLE_READONLY,
                             )
@@ -1966,6 +2014,9 @@ impl DesktopPlugin {
                             } else {
                                 format!("只读预览（点击切换）· {ppath}")
                             };
+                            let interactive = active
+                                && !peer.read_only
+                                && peer.granted.contains(Capability::Input);
                             VideoGridTile::new(
                                 pname,
                                 sub,
@@ -1973,11 +2024,13 @@ impl DesktopPlugin {
                                 active,
                                 SELECT_VIEWER[i],
                             )
+                            .with_interactive(interactive)
                         })
                         .collect();
                     view = view.video_grid(tiles);
                 } else {
-                    view = view.video_with_fit(v.surface.clone(), v.fit);
+                    let interactive = !v.read_only && v.granted.contains(Capability::Input);
+                    view = view.video_with_options(v.surface.clone(), v.fit, interactive);
                 }
                 view = self.transfers(view);
             } else if v.awaiting_consent {
@@ -2100,6 +2153,36 @@ impl Plugin for DesktopPlugin {
             }
             TOGGLE_MORE => {
                 self.more_open = !self.more_open;
+            }
+            TOGGLE_PRIVACY_SCREEN => {
+                if let Some(v) = self.current_viewer_mut() {
+                    if !v.granted.contains(Capability::Input) {
+                        self.bus.toast("当前为只读观看会话，无法切换远端隐私黑屏");
+                    } else {
+                        let next = !v.peer_privacy_active;
+                        v.set_peer_privacy(next);
+                        self.bus.toast(if next {
+                            "已开启远端隐私黑屏防窥（物理屏幕变黑并屏蔽旁人键鼠）"
+                        } else {
+                            "已解除远端隐私黑屏"
+                        });
+                    }
+                }
+            }
+            TOGGLE_SLEEP_ON_DISCONNECT => {
+                if let Some(v) = self.current_viewer_mut() {
+                    if !v.granted.contains(Capability::Input) {
+                        self.bus.toast("当前为只读观看会话，无法设置断开自动熄屏");
+                    } else {
+                        let next = !v.peer_sleep_on_disconnect;
+                        v.set_peer_sleep_on_disconnect(next);
+                        self.bus.toast(if next {
+                            "已开启：解除远程控制后自动熄灭远端屏幕"
+                        } else {
+                            "已关闭：解除远程控制后保持远端屏幕亮起"
+                        });
+                    }
+                }
             }
             TOGGLE_READONLY => {
                 if let Some(v) = self.current_viewer_mut() {
@@ -2298,6 +2381,32 @@ impl Plugin for DesktopPlugin {
                 {
                     v.update_remote_settings(RemoteSettingsPatch {
                         default_view_only: Some(!cur),
+                        ..RemoteSettingsPatch::default()
+                    });
+                }
+            }
+            RS_TOGGLE_PRIVACY_DEFAULT => {
+                if let Some(v) = self.current_viewer_mut()
+                    && let Some(cur) = v
+                        .remote_settings
+                        .as_ref()
+                        .map(|s| s.privacy_screen_on_remote)
+                {
+                    v.update_remote_settings(RemoteSettingsPatch {
+                        privacy_screen_on_remote: Some(!cur),
+                        ..RemoteSettingsPatch::default()
+                    });
+                }
+            }
+            RS_TOGGLE_SLEEP_ON_END => {
+                if let Some(v) = self.current_viewer_mut()
+                    && let Some(cur) = v
+                        .remote_settings
+                        .as_ref()
+                        .map(|s| s.sleep_display_on_disconnect)
+                {
+                    v.update_remote_settings(RemoteSettingsPatch {
+                        sleep_display_on_disconnect: Some(!cur),
                         ..RemoteSettingsPatch::default()
                     });
                 }
@@ -2604,6 +2713,21 @@ impl Plugin for DesktopPlugin {
                 self.agent.listening().is_some(),
                 TOGGLE_SHARE,
             );
+            if platform().info().capabilities.privacy_screen {
+                view = view
+                    .toggle(
+                        "被远程控制时默认开启黑屏防窥",
+                        "有人远程连入时自动将本机物理屏幕变黑并屏蔽旁人本机键鼠，远端画面仍清晰可控；断开或按 Ctrl+Alt+Esc / ⌃⌥Esc 立即恢复",
+                        prefs.privacy_screen_on_remote,
+                        TOGGLE_LOCAL_PRIVACY_DEFAULT,
+                    )
+                    .toggle(
+                        "解除远程控制后自动熄灭屏幕",
+                        "远端断开连接或结束控制后自动关闭本机显示器，防止离开后桌面内容暴露",
+                        prefs.sleep_display_on_disconnect,
+                        TOGGLE_LOCAL_SLEEP_ON_END,
+                    );
+            }
         }
         view = view
             .toggle(
@@ -2653,6 +2777,30 @@ impl Plugin for DesktopPlugin {
                         "新远程桌面连接将默认开启只读保护"
                     } else {
                         "新远程桌面连接默认允许操作"
+                    });
+                }
+            }
+            TOGGLE_LOCAL_PRIVACY_DEFAULT => {
+                let path = prefs_path(&self.data_dir);
+                let mut prefs = Prefs::load(&path);
+                prefs.privacy_screen_on_remote = !prefs.privacy_screen_on_remote;
+                if prefs.save(&path).is_ok() {
+                    self.bus.toast(if prefs.privacy_screen_on_remote {
+                        "已开启：本机被远程控制时将默认黑屏防窥"
+                    } else {
+                        "已关闭：本机被远程控制时保持屏幕正常显示"
+                    });
+                }
+            }
+            TOGGLE_LOCAL_SLEEP_ON_END => {
+                let path = prefs_path(&self.data_dir);
+                let mut prefs = Prefs::load(&path);
+                prefs.sleep_display_on_disconnect = !prefs.sleep_display_on_disconnect;
+                if prefs.save(&path).is_ok() {
+                    self.bus.toast(if prefs.sleep_display_on_disconnect {
+                        "已开启：解除远程控制后将自动熄灭本机屏幕"
+                    } else {
+                        "已关闭：解除远程控制后不自动熄屏"
                     });
                 }
             }

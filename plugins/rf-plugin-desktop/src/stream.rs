@@ -7,7 +7,9 @@ use rf_session::{Screen, ViewStream};
 
 pub(crate) use rf_session::video::{
     CAP_H264, CAP_TILES, CAP_TILES_V2, DecoderFactory, Media, QualityMode, decode_h264,
-    decode_pong, encode_caps, encode_keyframe_request, encode_ping, encode_quality, encode_select,
+    decode_pong, decode_privacy_state, decode_sleep_on_disconnect_state, encode_caps,
+    encode_keyframe_request, encode_ping, encode_privacy_set, encode_quality, encode_select,
+    encode_sleep_on_disconnect_set,
 };
 #[cfg(test)]
 pub(crate) use rf_session::video::{Capture, EncoderFactory};

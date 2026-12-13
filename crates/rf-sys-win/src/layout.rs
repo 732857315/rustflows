@@ -121,10 +121,21 @@ impl Layout {
             .or_else(|| self.monitors.first().map(|(m, _)| m))
     }
 
-    /// 主显示器物理中心坐标（转发输入到远端时用于将系统指针停泊在远离四边的位置）。
+    /// 主显示器物理中心坐标（触控板/绝对指针回退模式下转发输入时，保留四向充足位移余量）。
     pub fn primary_center(&self) -> Option<(i32, i32)> {
         self.primary()
             .map(|m| (m.x + m.width / 2, m.y + m.height / 2))
+    }
+
+    /// 虚拟桌面最右下角隐身停泊点：标准 Windows 箭头光标热点在左上角 (0, 0)，
+    /// 停在最外侧显示器的 `(right - 1, bottom - 1)` 可让整个光标图案完全落出画面外，
+    /// 即使在本地直控模式或系统覆盖层下也彻底消除“残留第二个鼠标”。
+    pub fn hidden_park_corner(&self) -> Option<(i32, i32)> {
+        self.monitors
+            .iter()
+            .map(|(m, _)| m)
+            .max_by_key(|m| (m.x + m.width, m.y + m.height))
+            .map(|m| (m.x + m.width - 1, m.y + m.height - 1))
     }
 
     /// 返回 `(x_clamped, y_clamped)`：物理坐标 `(x, y)` 在 X / Y 轴上是否正贴虚拟桌面外缘且位移朝外。
@@ -356,6 +367,7 @@ mod tests {
             mon(2, 1920, 0, 1920, 1080, 1.0, false),
         ]);
         assert_eq!(l.primary_center(), Some((960, 540)));
+        assert_eq!(l.hidden_park_corner(), Some((3839, 1079)));
         // 主屏内部移动：不是贴边。
         assert!(!l.is_clamped_edge_push(500, 500, 10, 0));
         // 主屏右缘往右推：紧邻副屏 2，未被系统钳位。

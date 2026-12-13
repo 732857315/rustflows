@@ -506,6 +506,10 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
                         return 1;
                     }
                     RAW_INPUT_SEEN.store(false, Ordering::Release);
+                    // 降级回 WH_MOUSE_LL 相对位移模式：若光标此前隐身停在右下角，移到主屏中心保证四向移动空间。
+                    if let Some((px, py)) = cached_layout().primary_center() {
+                        let _ = schedule_cursor_pos(px, py, 40);
+                    }
                 }
                 if now < WARP_SUPPRESS_UNTIL_MS.load(Ordering::Acquire) {
                     STATE.with(|s| {
@@ -1062,14 +1066,21 @@ fn schedule_cursor_pos(px: i32, py: i32, suppress_ms: u64) -> bool {
 }
 
 /// 冻结/解冻指针：
-/// - 统一停泊在主屏中心（而非屏幕外缘），确保切回本机前不会因贴边触发反弹、多屏接缝或任务栏误触，
-///   同时若切到触控板/绝对指针触发 `WH_MOUSE_LL` 回退时在四向均保有充足位移余量；
+/// - 物理鼠标已激活 Raw Input 时停泊在虚拟桌面最右下角 `hidden_park_corner()`，使 Windows 箭头光标本体完全落出画面外，
+///   彻底根除无缝切屏和本地直控中的双鼠标；未见 Raw Input（触控板/绝对指针回退）时停泊在主屏中心以保留四向余量；
+/// - 切回本机后由 `HAS_PENDING_CURSOR` 与 `WARP_SUPPRESS_UNTIL_MS` 严密防反弹，绝不会因停在角落而误弹回远端；
 /// - 绝不在越边时盲目拆装 `WH_KEYBOARD_LL`（仅在 Raw Input 真实检测到漏键时才按需自愈）。
 pub(crate) fn set_frozen(frozen: bool) -> Result<(), PlatformError> {
     let was_frozen = FROZEN.swap(frozen, Ordering::SeqCst);
     let tid = HOOK_THREAD_ID.load(Ordering::Acquire);
     if frozen {
-        if let Some((px, py)) = cached_layout().primary_center() {
+        let layout = cached_layout();
+        let park = if RAW_INPUT_SEEN.load(Ordering::Acquire) {
+            layout.hidden_park_corner().or_else(|| layout.primary_center())
+        } else {
+            layout.primary_center()
+        };
+        if let Some((px, py)) = park {
             let _ = schedule_cursor_pos(px, py, 80);
         }
     } else if was_frozen && tid != 0 {

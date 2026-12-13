@@ -53,6 +53,10 @@ pub struct RemoteSettingsSnapshot {
     pub relay: String,
     /// 远端「同一账号设备免确认直连」状态（无账号上下文时为 None）。
     pub auto_accept: Option<bool>,
+    /// 远端被控时是否默认开启物理黑屏防窥。
+    pub privacy_screen_on_remote: bool,
+    /// 远端解除远程控制后是否自动熄灭物理显示器。
+    pub sleep_display_on_disconnect: bool,
 }
 
 /// 一次原子远程设置修改请求（只修改 `Some(...)` 的字段）。
@@ -67,6 +71,8 @@ pub struct RemoteSettingsPatch {
     pub autostart_agent: Option<bool>,
     pub relay: Option<String>,
     pub auto_accept: Option<bool>,
+    pub privacy_screen_on_remote: Option<bool>,
+    pub sleep_display_on_disconnect: Option<bool>,
 }
 
 /// 远程设置协议消息。
@@ -158,6 +164,8 @@ fn push_snapshot(out: &mut Vec<u8>, s: &RemoteSettingsSnapshot) {
     out.push(u8::from(s.autostart_agent));
     push_str(out, &s.relay);
     push_opt_bool(out, s.auto_accept);
+    out.push(u8::from(s.privacy_screen_on_remote));
+    out.push(u8::from(s.sleep_display_on_disconnect));
 }
 
 fn read_snapshot(buf: &[u8], pos: &mut usize) -> Option<RemoteSettingsSnapshot> {
@@ -186,6 +194,19 @@ fn read_snapshot(buf: &[u8], pos: &mut usize) -> Option<RemoteSettingsSnapshot> 
     *pos += 1;
     let relay = read_str(buf, pos)?.to_owned();
     let auto_accept = read_opt_bool(buf, pos)?;
+    // 向后兼容旧版被控端：可选尾部字段缺失时默认 false。
+    let privacy_screen_on_remote = if let Some(&b) = buf.get(*pos) {
+        *pos += 1;
+        b != 0
+    } else {
+        false
+    };
+    let sleep_display_on_disconnect = if let Some(&b) = buf.get(*pos) {
+        *pos += 1;
+        b != 0
+    } else {
+        false
+    };
     Some(RemoteSettingsSnapshot {
         device_name,
         os_label,
@@ -202,6 +223,8 @@ fn read_snapshot(buf: &[u8], pos: &mut usize) -> Option<RemoteSettingsSnapshot> 
         autostart_agent,
         relay,
         auto_accept,
+        privacy_screen_on_remote,
+        sleep_display_on_disconnect,
     })
 }
 
@@ -247,6 +270,8 @@ pub fn encode_remote_settings_update(patch: &RemoteSettingsPatch) -> Vec<u8> {
         None => out.push(0),
     }
     push_opt_bool(&mut out, patch.auto_accept);
+    push_opt_bool(&mut out, patch.privacy_screen_on_remote);
+    push_opt_bool(&mut out, patch.sleep_display_on_disconnect);
     out
 }
 
@@ -313,6 +338,16 @@ pub fn decode_remote_settings(payload: &[u8]) -> Option<RemoteSettingsMsg> {
                 _ => return None,
             };
             let auto_accept = read_opt_bool(body, &mut pos)?;
+            let privacy_screen_on_remote = if pos < body.len() {
+                read_opt_bool(body, &mut pos)?
+            } else {
+                None
+            };
+            let sleep_display_on_disconnect = if pos < body.len() {
+                read_opt_bool(body, &mut pos)?
+            } else {
+                None
+            };
             Some(RemoteSettingsMsg::UpdateReq(RemoteSettingsPatch {
                 clipboard,
                 receive_files,
@@ -323,6 +358,8 @@ pub fn decode_remote_settings(payload: &[u8]) -> Option<RemoteSettingsMsg> {
                 autostart_agent,
                 relay,
                 auto_accept,
+                privacy_screen_on_remote,
+                sleep_display_on_disconnect,
             }))
         }
         OP_UPDATE_RESP => {
@@ -397,6 +434,8 @@ pub(crate) fn build_local_snapshot(
         autostart_agent: auto.mode == LaunchMode::Agent,
         relay: prefs.relay,
         auto_accept: host.and_then(RemoteSettingsHost::auto_accept),
+        privacy_screen_on_remote: prefs.privacy_screen_on_remote,
+        sleep_display_on_disconnect: prefs.sleep_display_on_disconnect,
     }
 }
 
@@ -453,6 +492,20 @@ pub(crate) fn apply_local_patch(
         prefs.default_view_only = v;
         prefs_dirty = true;
         changed.push("默认只读保护");
+    }
+    if let Some(v) = patch.privacy_screen_on_remote
+        && prefs.privacy_screen_on_remote != v
+    {
+        prefs.privacy_screen_on_remote = v;
+        prefs_dirty = true;
+        changed.push("被控默认黑屏防窥");
+    }
+    if let Some(v) = patch.sleep_display_on_disconnect
+        && prefs.sleep_display_on_disconnect != v
+    {
+        prefs.sleep_display_on_disconnect = v;
+        prefs_dirty = true;
+        changed.push("解除控制自动熄屏");
     }
     if let Some(ms) = patch.kvm_edge_dwell_ms {
         let clamped = ms.min(1000);
@@ -566,6 +619,8 @@ mod tests {
             autostart_agent: true,
             relay: "relay.example.com:47800".to_owned(),
             auto_accept: Some(true),
+            privacy_screen_on_remote: true,
+            sleep_display_on_disconnect: true,
         };
         let encoded = encode_remote_settings_state(&snap);
         assert_eq!(

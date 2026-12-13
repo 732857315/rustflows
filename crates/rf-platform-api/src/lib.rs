@@ -29,6 +29,7 @@ pub struct BackendCapabilities {
     pub global_input_capture: bool,
     pub terminal: bool,
     pub file_transfer: bool,
+    pub privacy_screen: bool,
 }
 
 impl BackendCapabilities {
@@ -42,6 +43,7 @@ impl BackendCapabilities {
         global_input_capture: false,
         terminal: false,
         file_transfer: false,
+        privacy_screen: false,
     };
 }
 
@@ -387,6 +389,22 @@ pub trait PlatformBackend {
 
     /// 请求显示或隐藏系统虚拟软键盘（手机、平板与 VR/XR 头显输入文字时使用）。
     fn set_soft_keyboard(&self, _visible: bool) {}
+
+    /// 开启或关闭本机「隐私黑屏防窥」：让本机物理显示器变黑并阻止旁人通过本机键鼠攻击，
+    /// 同时保持远端画面清晰采集与远端键鼠正常控制。本机按下紧急热键或断连时自动恢复。
+    fn set_privacy_screen(&self, _enabled: bool) -> Result<(), PlatformError> {
+        Err(PlatformError::Unsupported)
+    }
+
+    /// 本机「隐私黑屏防窥」当前是否处于激活状态。
+    fn privacy_screen_active(&self) -> bool {
+        false
+    }
+
+    /// 立即熄灭本机物理显示器（用于解除远程控制后自动熄屏防窥）。
+    fn sleep_display(&self) -> Result<(), PlatformError> {
+        Err(PlatformError::Unsupported)
+    }
 }
 
 #[derive(Debug, Clone, Copy)]

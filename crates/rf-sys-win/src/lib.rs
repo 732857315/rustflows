@@ -20,6 +20,8 @@ mod display;
 #[cfg(target_os = "windows")]
 mod input;
 #[cfg(target_os = "windows")]
+mod privacy;
+#[cfg(target_os = "windows")]
 mod screen;
 
 #[cfg(target_os = "windows")]
@@ -77,7 +79,7 @@ mod backend {
         Permission, PermissionState, PlatformError, ScreenStream,
     };
 
-    use crate::{clipboard, display, input, screen};
+    use crate::{clipboard, display, input, privacy, screen};
 
     /// 后端名称。
     pub const NAME: &str = "rf-sys-win";
@@ -96,6 +98,7 @@ mod backend {
             global_input_capture: true,
             terminal: true,
             file_transfer: true,
+            privacy_screen: true,
             ..BackendCapabilities::NONE
         },
     };
@@ -158,9 +161,21 @@ mod backend {
             input::warp(x, y)
         }
 
-        /// 转发到其他设备时把本机光标停泊在主屏中心，避免 `WH_MOUSE_LL` 在屏幕边缘被 Windows 钳位丢方向。
+        /// 转发到其他设备时把本机光标隐身停泊在屏幕角落（触控板回退时停在中心）。
         fn freeze_pointer(&self, frozen: bool) -> Result<(), PlatformError> {
             input::set_frozen(frozen)
+        }
+
+        fn set_privacy_screen(&self, enabled: bool) -> Result<(), PlatformError> {
+            privacy::set_privacy_screen(enabled)
+        }
+
+        fn privacy_screen_active(&self) -> bool {
+            privacy::is_active()
+        }
+
+        fn sleep_display(&self) -> Result<(), PlatformError> {
+            privacy::sleep_display()
         }
     }
 }

@@ -192,6 +192,7 @@ pub fn run_agent(opts: AgentCliOptions) -> Result<(), RunError> {
         return Err(RunError::Agent(
             agent
                 .message
+                .take()
                 .unwrap_or_else(|| format!("无法监听端口 {}", opts.port)),
         ));
     };

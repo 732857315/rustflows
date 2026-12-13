@@ -71,14 +71,16 @@ pub fn local_media() -> Media {
     }
 }
 
-/// 画面最大宽度（逻辑/物理像素上限）。
-const MAX_WIDTH: u32 = 1920;
+/// 局域网 / P2P 直连画面最大宽度（支持 2K 2560×1440 原生 1:1 与 Retina 高清锐利文字）。
+const MAX_WIDTH_LAN: u32 = 2560;
+/// 公网中继通道画面最大宽度（兼顾清晰度与中继带宽）。
+const MAX_WIDTH_RELAY: u32 = 1920;
 /// Git 密文兜底通道下的画面最大宽度（减小单帧体积，提升可用性）。
 const GIT_MAX_WIDTH: u32 = 960;
 /// Git 密文兜底通道下两帧之间的最小发送间隔。
 const GIT_FRAME_INTERVAL: Duration = Duration::from_millis(1000);
-/// 局域网 / P2P 单包目标大小（512 KB，使整幅混合帧尽量一包送达、杜绝横条撕裂）。
-const PACKET_LAN: usize = 512 * 1024;
+/// 局域网 / P2P 单包目标大小（1 MiB，使 2K 混合帧尽量一包送达、杜绝横条撕裂）。
+const PACKET_LAN: usize = 1024 * 1024;
 /// 中继单包目标大小。
 const PACKET_RELAY: usize = 256 * 1024;
 /// 正常检查新画面的短间隔（4ms，低延迟跟进 60Hz 采集）。
@@ -86,13 +88,13 @@ const POLL_IDLE: Duration = Duration::from_millis(4);
 /// 冷暂停时定期复核连接存活的极低频间隔（实际恢复通过 Condvar 亚毫秒级即时唤醒）。
 const POLL_COLD_PAUSED: Duration = Duration::from_secs(2);
 /// 暂停后保留采集流热备的时长：越边来回切换时首帧零重建延迟，超时自动释放省电。
-const PAUSE_WARM_TTL: Duration = Duration::from_secs(15);
+const PAUSE_WARM_TTL: Duration = Duration::from_secs(60);
 /// 发送队列短暂积压时的让出间隔。
 const POLL_BACKLOG: Duration = Duration::from_millis(2);
-/// 画面静止超过此时间后渐进补发无损图块恢复像素级清晰度。
-const REFINE_AFTER: Duration = Duration::from_millis(220);
-/// 每次静止锐化最多补发的图块数。
-const REFINE_BATCH: usize = 28;
+/// 大面积运动停止超过此时间后即渐进补发无损图块恢复像素级清晰度（小面积鼠标移动不打断锐化）。
+const REFINE_AFTER: Duration = Duration::from_millis(90);
+/// 每次静止锐化最多补发的图块数（2K 屏幕在 ~250ms 内完全还原为 100% 原画无损文字）。
+const REFINE_BATCH: usize = 64;
 /// 发送队列中等待的视频包达到这个数量时，H.264 暂不编码新画面。
 const MAX_BACKLOG: usize = 3;
 const FPS: u32 = 60;
@@ -152,6 +154,10 @@ const QUALITY_MAGIC: &[u8; 6] = b"RFDQLT";
 const PING_MAGIC: &[u8; 6] = b"RFDPNG";
 const PONG_MAGIC: &[u8; 6] = b"RFDPON";
 const PAUSE_MAGIC: &[u8; 6] = b"RFDPSE";
+const PRIVACY_SET_MAGIC: &[u8; 6] = b"RFDPRV";
+const PRIVACY_STATE_MAGIC: &[u8; 6] = b"RFDPVS";
+const SLEEP_END_SET_MAGIC: &[u8; 6] = b"RFDSLP";
+const SLEEP_END_STATE_MAGIC: &[u8; 6] = b"RFDSLS";
 /// H.264 视频包：`"RFH1"`、宽 u32、高 u32、标志 u8（位 0 为关键帧），然后是 Annex B 字节流。
 pub const H264_MAGIC: &[u8; 4] = b"RFH1";
 
@@ -203,6 +209,67 @@ pub fn encode_pause(paused: bool) -> Vec<u8> {
 /// 解析暂停/恢复推流请求。
 pub fn decode_pause(bytes: &[u8]) -> Option<bool> {
     let [flag] = bytes.strip_prefix(PAUSE_MAGIC.as_slice())? else {
+        return None;
+    };
+    Some(*flag != 0)
+}
+
+/// 控制端请求开启或关闭被控端「隐私黑屏防窥」。
+pub fn encode_privacy_set(enabled: bool) -> Vec<u8> {
+    let mut out = PRIVACY_SET_MAGIC.to_vec();
+    out.push(u8::from(enabled));
+    out
+}
+
+/// 解析「隐私黑屏防窥」切换请求。
+pub fn decode_privacy_set(bytes: &[u8]) -> Option<bool> {
+    let [flag] = bytes.strip_prefix(PRIVACY_SET_MAGIC.as_slice())? else {
+        return None;
+    };
+    Some(*flag != 0)
+}
+
+/// 被控端向控制端同步隐私黑屏能力与当前实时状态 `(supported, active)`。
+pub fn encode_privacy_state(supported: bool, active: bool) -> Vec<u8> {
+    let mut out = PRIVACY_STATE_MAGIC.to_vec();
+    out.push(u8::from(supported));
+    out.push(u8::from(active));
+    out
+}
+
+/// 解析被控端回传的隐私黑屏状态 `(supported, active)`。
+pub fn decode_privacy_state(bytes: &[u8]) -> Option<(bool, bool)> {
+    let [supported, active] = bytes.strip_prefix(PRIVACY_STATE_MAGIC.as_slice())? else {
+        return None;
+    };
+    Some((*supported != 0, *active != 0))
+}
+
+/// 控制端请求设置当前会话「解除控制后自动熄灭被控端屏幕」。
+pub fn encode_sleep_on_disconnect_set(enabled: bool) -> Vec<u8> {
+    let mut out = SLEEP_END_SET_MAGIC.to_vec();
+    out.push(u8::from(enabled));
+    out
+}
+
+/// 解析「解除控制后自动熄屏」设置请求。
+pub fn decode_sleep_on_disconnect_set(bytes: &[u8]) -> Option<bool> {
+    let [flag] = bytes.strip_prefix(SLEEP_END_SET_MAGIC.as_slice())? else {
+        return None;
+    };
+    Some(*flag != 0)
+}
+
+/// 被控端向控制端同步当前会话「解除控制后自动熄屏」状态。
+pub fn encode_sleep_on_disconnect_state(enabled: bool) -> Vec<u8> {
+    let mut out = SLEEP_END_STATE_MAGIC.to_vec();
+    out.push(u8::from(enabled));
+    out
+}
+
+/// 解析被控端回传的「解除控制后自动熄屏」状态。
+pub fn decode_sleep_on_disconnect_state(bytes: &[u8]) -> Option<bool> {
+    let [flag] = bytes.strip_prefix(SLEEP_END_STATE_MAGIC.as_slice())? else {
         return None;
     };
     Some(*flag != 0)
@@ -369,9 +436,9 @@ pub fn start_stream(
     }))
 }
 
-/// 桌面场景自适应 H.264 目标码率：1080p60 约 5.2 Mbps（较原 10.4 Mbps 节省约 50% 带宽且文字依然清晰）。
+/// 桌面场景高清 H.264 目标码率：1080p60 约 10.4 Mbps、2560×1600@60 约 20.5 Mbps，确保代码与细小文字锐利。
 fn bitrate(width: u32, height: u32) -> u32 {
-    (u64::from(width) * u64::from(height) * u64::from(FPS) / 24).clamp(1_200_000, 12_000_000) as u32
+    (u64::from(width) * u64::from(height) * u64::from(FPS) / 12).clamp(2_000_000, 24_000_000) as u32
 }
 
 struct H264State {
@@ -380,9 +447,15 @@ struct H264State {
 }
 
 fn run(link: &Link, controls: &Controls, media: &Media) {
-    let git_mode = link.path_kind() == PathKind::Git;
-    let max_width = if git_mode { GIT_MAX_WIDTH } else { MAX_WIDTH };
-    let packet_limit = match link.path_kind() {
+    let path = link.path_kind();
+    let git_mode = path == PathKind::Git;
+    let relay_mode = path == PathKind::Relay;
+    let max_width = match path {
+        PathKind::Git => GIT_MAX_WIDTH,
+        PathKind::Relay => MAX_WIDTH_RELAY,
+        PathKind::Direct | PathKind::P2p => MAX_WIDTH_LAN,
+    };
+    let packet_limit = match path {
         PathKind::Git => 36 * 1024,
         PathKind::Relay => PACKET_RELAY,
         PathKind::Direct | PathKind::P2p => PACKET_LAN,
@@ -396,14 +469,14 @@ fn run(link: &Link, controls: &Controls, media: &Media) {
     let mut last_git_send = Instant::now()
         .checked_sub(GIT_FRAME_INTERVAL)
         .unwrap_or_else(Instant::now);
-    let mut last_motion = Instant::now();
+    let mut last_heavy_motion = Instant::now();
     let mut retry_at = Instant::now();
     let mut pending = false;
     let mut need_key = true;
     while !controls.stop.load(Ordering::SeqCst) && !link.is_closed() {
         if controls.paused.load(Ordering::SeqCst) {
             let since = *paused_since.get_or_insert_with(Instant::now);
-            // 暂停期间立刻停止发包；若此前已开启采集，保留 15 秒热备后彻底释放采集流与 8MB+ 参考帧内存。
+            // 暂停期间立刻停止发包；若此前已开启采集，保留热备窗口以实现越边切屏 0ms 瞬出画面，超时释放内存。
             if current.is_some() {
                 if since.elapsed() >= PAUSE_WARM_TTL {
                     current = None;
@@ -444,7 +517,6 @@ fn run(link: &Link, controls: &Controls, media: &Media) {
         {
             last_frame = Some(f);
             pending = true;
-            last_motion = Instant::now();
         }
         if controls.keyframe.swap(false, Ordering::SeqCst) {
             need_key = true;
@@ -476,12 +548,12 @@ fn run(link: &Link, controls: &Controls, media: &Media) {
                     // 走硬件 H.264 时不再需要 8MB+ 的软件图块参考帧，立即归还内存。
                     tiles.release_memory();
                     if let Some(make) = &media.encoder {
-                        let base_rate = match link.path_kind() {
-                            PathKind::Relay => (bitrate(f.width, f.height) / 2).max(1_000_000),
+                        let base_rate = match path {
+                            PathKind::Relay => (bitrate(f.width, f.height) / 2).max(1_500_000),
                             _ => bitrate(f.width, f.height),
                         };
                         let rate = match quality {
-                            QualityMode::Fast => (base_rate / 2).max(800_000),
+                            QualityMode::Fast => (base_rate / 2).max(1_000_000),
                             QualityMode::Smart | QualityMode::Lossless => base_rate,
                         };
                         match make(f.width, f.height, FPS, rate) {
@@ -525,9 +597,13 @@ fn run(link: &Link, controls: &Controls, media: &Media) {
                     TileMode::Fast { quality: 62 }
                 } else {
                     match quality {
-                        QualityMode::Smart => TileMode::Smart { quality: 82 },
+                        QualityMode::Smart => TileMode::Smart {
+                            quality: if relay_mode { 84 } else { 90 },
+                        },
                         QualityMode::Lossless => TileMode::Lossless,
-                        QualityMode::Fast => TileMode::Fast { quality: 68 },
+                        QualityMode::Fast => TileMode::Fast {
+                            quality: if relay_mode { 68 } else { 74 },
+                        },
                     }
                 };
                 let stats = tiles.encode_with_mode(
@@ -541,17 +617,24 @@ fn run(link: &Link, controls: &Controls, media: &Media) {
                     tile_mode,
                     |p| link.send(ChannelKind::Video, p).is_ok(),
                 );
+                // 只有大面积有损运动（如整屏滚动/切换）才推迟无损锐化；
+                // 移动鼠标或打字等局部无损更新绝不阻断背景渐进无损锐化，确保文字在 ~250ms 内恢复 100% 原画。
+                if stats.jpeg_sent > 0 || stats.changed > 24 {
+                    last_heavy_motion = Instant::now();
+                }
                 if git_mode {
                     last_git_send = Instant::now();
                 }
                 pending = stats.backlogged;
             }
-        } else if !want_h264
+        }
+        if !pending
+            && !want_h264
             && !git_mode
             && supports_v2
             && quality == QualityMode::Smart
             && tiles.has_lossy_tiles()
-            && last_motion.elapsed() >= REFINE_AFTER
+            && last_heavy_motion.elapsed() >= REFINE_AFTER
             && link.bulk_backlog() == 0
             && let Some(f) = &last_frame
         {
@@ -583,6 +666,24 @@ mod tests {
         assert_eq!(decode_pause(&encode_pause(true)), Some(true));
         assert_eq!(decode_pause(&encode_pause(false)), Some(false));
         assert_eq!(decode_pause(b"RFDPSE"), None);
+        assert_eq!(decode_privacy_set(&encode_privacy_set(true)), Some(true));
+        assert_eq!(decode_privacy_set(&encode_privacy_set(false)), Some(false));
+        assert_eq!(
+            decode_privacy_state(&encode_privacy_state(true, true)),
+            Some((true, true))
+        );
+        assert_eq!(
+            decode_privacy_state(&encode_privacy_state(false, false)),
+            Some((false, false))
+        );
+        assert_eq!(
+            decode_sleep_on_disconnect_set(&encode_sleep_on_disconnect_set(true)),
+            Some(true)
+        );
+        assert_eq!(
+            decode_sleep_on_disconnect_state(&encode_sleep_on_disconnect_state(true)),
+            Some(true)
+        );
         assert_eq!(
             decode_u32(&encode_caps(CAP_TILES | CAP_H264 | CAP_TILES_V2), CAPS_MAGIC),
             Some(7)
@@ -598,7 +699,8 @@ mod tests {
             Some((1280, 800, true, &[0, 0, 0, 1, 0x65][..]))
         );
         assert_eq!(decode_h264(b"RFH1\x00"), None);
-        assert_eq!(bitrate(1920, 1080), 5_184_000);
-        assert_eq!(bitrate(100, 100), 1_200_000);
+        assert_eq!(bitrate(1920, 1080), 10_368_000);
+        assert_eq!(bitrate(2560, 1600), 20_480_000);
+        assert_eq!(bitrate(100, 100), 2_000_000);
     }
 }

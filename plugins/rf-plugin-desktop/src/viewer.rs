@@ -27,7 +27,8 @@ use rf_session::{
 
 use crate::stream::{
     CAP_H264, CAP_TILES, CAP_TILES_V2, DecoderFactory, QualityMode, decode_h264, decode_pong,
-    encode_caps, encode_keyframe_request, encode_ping, encode_quality, encode_select,
+    decode_privacy_state, decode_sleep_on_disconnect_state, encode_caps, encode_keyframe_request,
+    encode_ping, encode_privacy_set, encode_quality, encode_select, encode_sleep_on_disconnect_set,
 };
 use rf_platform::VideoDecoder;
 
@@ -94,6 +95,11 @@ pub(crate) struct Viewer {
     last_pointer: Option<(u32, u16, u16)>,
     pending_pointer: Option<InputEvent>,
     last_pointer_at: Option<Instant>,
+    /// 被控端是否支持及当前是否开启了「隐私黑屏防窥」。
+    pub(crate) peer_privacy_supported: bool,
+    pub(crate) peer_privacy_active: bool,
+    /// 当前会话解除控制后是否自动熄灭被控端屏幕。
+    pub(crate) peer_sleep_on_disconnect: bool,
 }
 
 impl Viewer {
@@ -162,6 +168,9 @@ impl Viewer {
             last_pointer: None,
             pending_pointer: None,
             last_pointer_at: None,
+            peer_privacy_supported: false,
+            peer_privacy_active: false,
+            peer_sleep_on_disconnect: false,
         };
         v.pump();
         v
@@ -313,6 +322,23 @@ impl Viewer {
                 if let Some(sent) = decode_pong(&payload) {
                     let rtt = now.saturating_sub(sent).min(u64::from(u32::MAX)) as u32;
                     self.rtt_ms = Some(rtt);
+                }
+            }
+            LinkEvent::Frame {
+                kind: ChannelKind::Data,
+                payload,
+            } if decode_privacy_state(&payload).is_some() => {
+                if let Some((supported, active)) = decode_privacy_state(&payload) {
+                    self.peer_privacy_supported = supported;
+                    self.peer_privacy_active = active;
+                }
+            }
+            LinkEvent::Frame {
+                kind: ChannelKind::Data,
+                payload,
+            } if decode_sleep_on_disconnect_state(&payload).is_some() => {
+                if let Some(enabled) = decode_sleep_on_disconnect_state(&payload) {
+                    self.peer_sleep_on_disconnect = enabled;
                 }
             }
             LinkEvent::Frame {
@@ -767,6 +793,24 @@ impl Viewer {
         let mut writer = enc.write_header().map_err(|e| e.to_string())?;
         writer.write_image_data(&rgba).map_err(|e| e.to_string())?;
         Ok(path)
+    }
+
+    /// 切换远端「隐私黑屏防窥」（仅在授予键鼠控制权限后可用）。
+    pub(crate) fn set_peer_privacy(&mut self, enabled: bool) {
+        if self.active && self.granted.contains(Capability::Input) {
+            self.peer_privacy_active = enabled;
+            let _ = self.link.send(ChannelKind::Data, encode_privacy_set(enabled));
+        }
+    }
+
+    /// 切换当前会话「解除控制后自动熄灭远端屏幕」。
+    pub(crate) fn set_peer_sleep_on_disconnect(&mut self, enabled: bool) {
+        if self.active && self.granted.contains(Capability::Input) {
+            self.peer_sleep_on_disconnect = enabled;
+            let _ = self
+                .link
+                .send(ChannelKind::Data, encode_sleep_on_disconnect_set(enabled));
+        }
     }
 
     /// 把文件发给对方。

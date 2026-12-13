@@ -208,6 +208,8 @@ pub(crate) const CONFIRM_STOP_SHARE: ActionId = ActionId("kvm-confirm-stop-share
 pub(crate) const CANCEL_STOP_SHARE: ActionId = ActionId("kvm-cancel-stop-share");
 pub(crate) const TOGGLE_KVM_LOCK: ActionId = ActionId("kvm-toggle-lock");
 pub(crate) const TOGGLE_REMOTE_SCREEN: ActionId = ActionId("kvm-toggle-remote-screen");
+pub(crate) const TOGGLE_PRIVACY_SCREEN: ActionId = ActionId("kvm-privacy-screen");
+pub(crate) const TOGGLE_SLEEP_ON_DISCONNECT: ActionId = ActionId("kvm-sleep-on-disconnect");
 pub(crate) const SNAP_LEFT: ActionId = ActionId("kvm-snap-left");
 pub(crate) const SNAP_RIGHT: ActionId = ActionId("kvm-snap-right");
 pub(crate) const SNAP_TOP: ActionId = ActionId("kvm-snap-top");
@@ -220,6 +222,8 @@ pub(crate) const RS_TOGGLE_CLIPBOARD: ActionId = ActionId("kvm-rs-clipboard");
 pub(crate) const RS_TOGGLE_FILES: ActionId = ActionId("kvm-rs-files");
 pub(crate) const RS_TOGGLE_SWAP: ActionId = ActionId("kvm-rs-swap");
 pub(crate) const RS_TOGGLE_VIEW_ONLY: ActionId = ActionId("kvm-rs-view-only");
+pub(crate) const RS_TOGGLE_PRIVACY_DEFAULT: ActionId = ActionId("kvm-rs-privacy-default");
+pub(crate) const RS_TOGGLE_SLEEP_ON_END: ActionId = ActionId("kvm-rs-sleep-on-end");
 pub(crate) const RS_CYCLE_DWELL: ActionId = ActionId("kvm-rs-dwell");
 pub(crate) const RS_TOGGLE_AUTO_ACCEPT: ActionId = ActionId("kvm-rs-auto-accept");
 pub(crate) const RS_TOGGLE_AUTOSTART: ActionId = ActionId("kvm-rs-autostart");
@@ -1793,6 +1797,34 @@ impl Plugin for KvmPlugin {
             OPEN_KVM_PAGE => self.bus.select_page(KVM_PAGE),
             CYCLE_SCALE => self.cycle_pointer_scale(),
             TOGGLE_REMOTE_SCREEN => self.toggle_remote_screen(),
+            TOGGLE_PRIVACY_SCREEN => {
+                if let Some(core) = &self.core
+                    && let Ok(mut c) = core.lock()
+                    && c.active
+                {
+                    let next = !c.peer_privacy_active;
+                    c.set_peer_privacy(next);
+                    self.bus.toast(if next {
+                        "已开启远端隐私黑屏防窥（物理屏幕变黑并屏蔽旁人键鼠）"
+                    } else {
+                        "已解除远端隐私黑屏"
+                    });
+                }
+            }
+            TOGGLE_SLEEP_ON_DISCONNECT => {
+                if let Some(core) = &self.core
+                    && let Ok(mut c) = core.lock()
+                    && c.active
+                {
+                    let next = !c.peer_sleep_on_disconnect;
+                    c.set_peer_sleep_on_disconnect(next);
+                    self.bus.toast(if next {
+                        "已开启：断开控制后自动熄灭远端屏幕"
+                    } else {
+                        "已关闭：断开控制后不自动熄灭远端屏幕"
+                    });
+                }
+            }
             crate::page::CYCLE_DWELL => self.cycle_edge_dwell(),
             DISCONNECT => {
                 let is_active = self
@@ -1891,6 +1923,34 @@ impl Plugin for KvmPlugin {
                 {
                     c.update_remote_settings(RemoteSettingsPatch {
                         default_view_only: Some(!cur),
+                        ..RemoteSettingsPatch::default()
+                    });
+                }
+            }
+            RS_TOGGLE_PRIVACY_DEFAULT => {
+                if let Some(core) = &self.core
+                    && let Ok(mut c) = core.lock()
+                    && let Some(cur) = c
+                        .remote_settings
+                        .as_ref()
+                        .map(|s| s.privacy_screen_on_remote)
+                {
+                    c.update_remote_settings(RemoteSettingsPatch {
+                        privacy_screen_on_remote: Some(!cur),
+                        ..RemoteSettingsPatch::default()
+                    });
+                }
+            }
+            RS_TOGGLE_SLEEP_ON_END => {
+                if let Some(core) = &self.core
+                    && let Ok(mut c) = core.lock()
+                    && let Some(cur) = c
+                        .remote_settings
+                        .as_ref()
+                        .map(|s| s.sleep_display_on_disconnect)
+                {
+                    c.update_remote_settings(RemoteSettingsPatch {
+                        sleep_display_on_disconnect: Some(!cur),
                         ..RemoteSettingsPatch::default()
                     });
                 }
@@ -2320,6 +2380,34 @@ impl Plugin for KvmPlugin {
                 }
             }
             TOGGLE_REMOTE_SCREEN => self.toggle_remote_screen(),
+            TOGGLE_PRIVACY_SCREEN => {
+                if let Some(core) = &self.core
+                    && let Ok(mut c) = core.lock()
+                    && c.active
+                {
+                    let next = !c.peer_privacy_active;
+                    c.set_peer_privacy(next);
+                    self.bus.toast(if next {
+                        "已开启远端隐私黑屏防窥（物理屏幕变黑并屏蔽旁人键鼠）"
+                    } else {
+                        "已解除远端隐私黑屏"
+                    });
+                }
+            }
+            TOGGLE_SLEEP_ON_DISCONNECT => {
+                if let Some(core) = &self.core
+                    && let Ok(mut c) = core.lock()
+                    && c.active
+                {
+                    let next = !c.peer_sleep_on_disconnect;
+                    c.set_peer_sleep_on_disconnect(next);
+                    self.bus.toast(if next {
+                        "已开启：断开控制后自动熄灭远端屏幕"
+                    } else {
+                        "已关闭：断开控制后不自动熄灭远端屏幕"
+                    });
+                }
+            }
             CYCLE_DWELL => self.cycle_edge_dwell(),
             CYCLE_SCALE => self.cycle_pointer_scale(),
             SAVE_RELAY => {

@@ -21,6 +21,7 @@ use winit::event::{ElementState, MouseButton, MouseScrollDelta, Touch, TouchPhas
 use winit::event::{Ime, KeyEvent, StartCause};
 use winit::event_loop::{ActiveEventLoop, ControlFlow};
 use winit::keyboard::{Key as WinitKey, KeyCode, ModifiersState, NamedKey, PhysicalKey};
+use winit::monitor::MonitorHandle;
 use winit::window::{
     CursorIcon, Fullscreen, Icon, Theme as WinitTheme, Window, WindowId, WindowLevel,
 };
@@ -45,8 +46,10 @@ const WHEEL_LINE: f32 = 48.0;
 const RETRY_DELAY: Duration = Duration::from_millis(250);
 /// 空闲轮询间隔（所有网络包与插件变化均通过 Waker 毫秒级唤醒，空闲仅需低频驱动定时器）。
 const TICK_INTERVAL: Duration = Duration::from_millis(200);
-/// 远程无缝切屏叠加窗隐藏超过该时长后释放其 GPU 视频纹理，归还显存。
-const OVERLAY_VRAM_TTL: Duration = Duration::from_secs(16);
+/// 远程无缝切屏叠加窗隐藏超过该时长后释放其 GPU 视频纹理，归还显存（保留 2 分钟使来回越边零黑框零延迟）。
+const OVERLAY_VRAM_TTL: Duration = Duration::from_secs(120);
+/// 远程无缝切屏切入后顶部状态胶囊显示时长，超时自动隐去以免遮挡远端菜单栏。
+const OVERLAY_BANNER_DURATION: Duration = Duration::from_secs(3);
 
 /// 插件通过唤醒器发出的事件。
 #[derive(Debug, Clone, Copy)]
@@ -59,43 +62,76 @@ struct Gfx {
     config: wgpu::SurfaceConfiguration,
     device: wgpu::Device,
     queue: wgpu::Queue,
+    backend: wgpu::Backend,
     renderer: Renderer,
     /// Windows 最小化时会发出 `Resized(0, 0)`；此时跳过 `configure` 与渲染，避免 DX12/Vulkan 校验失败退出。
     minimized: bool,
 }
 
 /// 独立的无边框顶置全屏叠加窗口（软件 KVM「远程无缝切屏模式」专用）：
-/// 共享主窗口的 GPU Device/Queue，主窗口与用户正在使用的本地应用完全不受打扰，显示与隐藏均在毫秒级完成。
+/// 共享主窗口的 GPU Device/Queue，创建即按目标显示器尺寸定位、先绘制首帧再显示、隐藏时不退全屏，
+/// 彻底杜绝进出切屏瞬间的黑框闪烁，并全程隐藏本机光标以消除双光标。
 struct OverlayGfx {
     window: Arc<Window>,
     surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
     renderer: Renderer,
     visible: bool,
+    monitor_rect: Option<(i32, i32, u32, u32)>,
 }
 
 impl OverlayGfx {
-    fn new(event_loop: &ActiveEventLoop, main: &Gfx) -> Result<Self, UiError> {
-        #[allow(unused_mut)]
+    fn new(
+        event_loop: &ActiveEventLoop,
+        main: &Gfx,
+        monitor: Option<MonitorHandle>,
+    ) -> Result<Self, UiError> {
+        let monitor_rect = monitor.as_ref().map(|m| {
+            let p = m.position();
+            let s = m.size();
+            (p.x, p.y, s.width.max(1), s.height.max(1))
+        });
         let mut attributes = Window::default_attributes()
             .with_title("RustFlows 远程无缝切屏")
             .with_decorations(false)
+            .with_resizable(false)
             .with_window_level(WindowLevel::AlwaysOnTop)
             .with_visible(false);
+        if let Some((x, y, w, h)) = monitor_rect {
+            attributes = attributes
+                .with_position(PhysicalPosition::new(x, y))
+                .with_inner_size(PhysicalSize::new(w, h));
+        }
         #[cfg(target_os = "windows")]
         {
             use winit::platform::windows::WindowAttributesExtWindows;
-            attributes = attributes.with_skip_taskbar(true);
+            attributes = attributes.with_skip_taskbar(true).with_active(false);
+            if matches!(main.backend, wgpu::Backend::Dx12 | wgpu::Backend::Vulkan) {
+                // 跳过 Windows DWM 的默认黑色 GDI 重定向位图，直接呈现 DXGI 交换链，根除弹出瞬间的黑框。
+                attributes = attributes.with_no_redirection_bitmap(true);
+            }
         }
+        #[cfg(target_os = "macos")]
+        {
+            use winit::platform::macos::WindowAttributesExtMacOS;
+            attributes = attributes.with_has_shadow(false).with_borderless_game(true);
+        }
+        let _ = main.backend;
         let window = Arc::new(event_loop.create_window(attributes)?);
+        window.set_cursor_visible(false);
         let surface = main.instance.create_surface(window.clone())?;
         let size = window.inner_size();
+        let (init_w, init_h) = if size.width > 0 && size.height > 0 {
+            (size.width, size.height)
+        } else if let Some((_, _, w, h)) = monitor_rect {
+            (w, h)
+        } else {
+            (1, 1)
+        };
         let mut config = main.config.clone();
-        config.width = size.width.max(1);
-        config.height = size.height.max(1);
-        if size.width > 0 && size.height > 0 {
-            surface.configure(&main.device, &config);
-        }
+        config.width = init_w;
+        config.height = init_h;
+        surface.configure(&main.device, &config);
         let renderer = Renderer::new(&main.device, &main.queue, main.config.format);
         Ok(Self {
             window,
@@ -103,11 +139,33 @@ impl OverlayGfx {
             config,
             renderer,
             visible: false,
+            monitor_rect,
         })
+    }
+
+    fn sync_monitor(&mut self, monitor: Option<&MonitorHandle>, device: &wgpu::Device) {
+        let Some(m) = monitor else {
+            return;
+        };
+        let p = m.position();
+        let s = m.size();
+        let rect = (p.x, p.y, s.width.max(1), s.height.max(1));
+        if self.monitor_rect == Some(rect) {
+            return;
+        }
+        self.monitor_rect = Some(rect);
+        self.window.set_outer_position(PhysicalPosition::new(rect.0, rect.1));
+        let _ = self
+            .window
+            .request_inner_size(PhysicalSize::new(rect.2, rect.3));
+        self.resize(device, PhysicalSize::new(rect.2, rect.3));
     }
 
     fn resize(&mut self, device: &wgpu::Device, size: PhysicalSize<u32>) {
         if size.width == 0 || size.height == 0 {
+            return;
+        }
+        if self.config.width == size.width && self.config.height == size.height {
             return;
         }
         self.config.width = size.width;
@@ -164,6 +222,7 @@ impl Gfx {
             // 只在 GPU 对不可信内容开放时需要（防指纹），本程序不需要。
             apply_limit_buckets: false,
         }))?;
+        let backend = adapter.get_info().backend;
         let (device, queue) =
             pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
                 label: Some("rf-ui"),
@@ -208,6 +267,7 @@ impl Gfx {
             config,
             device,
             queue,
+            backend,
             renderer,
             minimized,
         })
@@ -258,6 +318,8 @@ pub(crate) struct App {
     gfx: Option<Gfx>,
     overlay_gfx: Option<OverlayGfx>,
     overlay: Option<RemoteOverlay>,
+    overlay_shown_at: Option<Instant>,
+    overlay_banner_visible: bool,
     overlay_hidden_since: Option<Instant>,
     theme_mode: ThemeMode,
     system_dark: bool,
@@ -286,6 +348,8 @@ pub(crate) struct App {
     window_focused: bool,
     /// 上一次提交给系统的鼠标手型（避免重复调用系统 API）。
     cursor_icon: CursorIcon,
+    /// 本机窗口光标当前是否可见（远程桌面可交互画面上自动隐藏，彻底杜绝双光标）。
+    cursor_visible: bool,
     /// 用户主动取消了焦点：在切换页面之前不再自动聚焦。
     blurred: bool,
     modifiers: ModifiersState,
@@ -317,6 +381,8 @@ impl App {
             gfx: None,
             overlay_gfx: None,
             overlay: None,
+            overlay_shown_at: None,
+            overlay_banner_visible: false,
             overlay_hidden_since: None,
             theme_mode: ThemeMode::System,
             system_dark: true,
@@ -339,6 +405,7 @@ impl App {
             field_select_all: false,
             window_focused: true,
             cursor_icon: CursorIcon::Default,
+            cursor_visible: true,
             blurred: false,
             modifiers: ModifiersState::empty(),
             last_view: View::new(),
@@ -400,42 +467,108 @@ impl App {
 
     fn sync_overlay(&mut self, event_loop: &ActiveEventLoop) {
         let next = self.host.remote_overlay();
-        let changed = self.overlay.as_ref().map(|o| (o.seq, o.width, o.height, o.banner.as_str()))
-            != next.as_ref().map(|o| (o.seq, o.width, o.height, o.banner.as_str()));
+        let changed = self
+            .overlay
+            .as_ref()
+            .map(|o| (o.seq, o.width, o.height, o.banner.as_str()))
+            != next
+                .as_ref()
+                .map(|o| (o.seq, o.width, o.height, o.banner.as_str()));
         match next {
             Some(ov) => {
                 self.overlay_hidden_since = None;
+                let monitor = self
+                    .gfx
+                    .as_ref()
+                    .and_then(|g| g.window.current_monitor())
+                    .or_else(|| event_loop.primary_monitor());
                 if self.overlay_gfx.is_none()
                     && let Some(main) = &self.gfx
-                    && let Ok(og) = OverlayGfx::new(event_loop, main)
+                    && let Ok(og) = OverlayGfx::new(event_loop, main, monitor.clone())
                 {
                     self.overlay_gfx = Some(og);
                 }
-                if let Some(og) = &mut self.overlay_gfx {
-                    if !og.visible {
-                        let monitor = self
-                            .gfx
-                            .as_ref()
-                            .and_then(|g| g.window.current_monitor())
-                            .or_else(|| event_loop.primary_monitor());
+                let has_frame = ov.width > 0 && ov.height > 0;
+                self.overlay = Some(ov);
+                // 首帧尚未解码完成前绝不显示叠加窗，彻底避免弹出“正在切入”纯黑屏或黑框。
+                if !has_frame {
+                    return;
+                }
+                let need_show = self.overlay_gfx.as_ref().is_some_and(|og| !og.visible);
+                if need_show {
+                    if let (Some(main), Some(og)) = (&self.gfx, &mut self.overlay_gfx) {
+                        og.sync_monitor(monitor.as_ref(), &main.device);
                         og.window.set_window_level(WindowLevel::AlwaysOnTop);
-                        og.window.set_fullscreen(Some(Fullscreen::Borderless(monitor)));
+                        #[cfg(target_os = "macos")]
+                        {
+                            use winit::platform::macos::WindowExtMacOS;
+                            if og.window.current_monitor().is_some() {
+                                og.window.set_simple_fullscreen(true);
+                            }
+                        }
+                        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+                        {
+                            og.window.set_fullscreen(Some(Fullscreen::Borderless(monitor)));
+                        }
+                        og.window.set_cursor_visible(false);
+                    }
+                    self.overlay_shown_at = Some(Instant::now());
+                    self.overlay_banner_visible = true;
+                    // 关键：隐藏状态下先向交换链渲染并提交首帧远端画面，再把窗口置为可见，杜绝黑框闪烁。
+                    let pre_presented = self.render_overlay_now(true);
+                    if let Some(og) = &mut self.overlay_gfx {
                         og.window.set_visible(true);
+                        #[cfg(target_os = "macos")]
+                        {
+                            use winit::platform::macos::WindowExtMacOS;
+                            if !og.window.simple_fullscreen()
+                                && og.window.current_monitor().is_some()
+                            {
+                                og.window.set_simple_fullscreen(true);
+                            }
+                        }
+                        og.window.set_cursor_visible(false);
                         og.visible = true;
+                    }
+                    if !pre_presented && !self.render_overlay_now(false)
+                        && let Some(og) = &self.overlay_gfx
+                    {
                         og.window.request_redraw();
-                    } else if changed {
+                    }
+                } else {
+                    let want_banner = self
+                        .overlay_shown_at
+                        .is_some_and(|t| t.elapsed() < OVERLAY_BANNER_DURATION);
+                    let banner_changed = want_banner != self.overlay_banner_visible;
+                    if banner_changed {
+                        self.overlay_banner_visible = want_banner;
+                    }
+                    if (changed || banner_changed)
+                        && let Some(og) = &self.overlay_gfx
+                    {
                         og.window.request_redraw();
                     }
                 }
-                self.overlay = Some(ov);
             }
             None => {
                 self.overlay = None;
+                self.overlay_shown_at = None;
+                self.overlay_banner_visible = false;
                 let mut just_hidden = false;
                 if let Some(og) = &mut self.overlay_gfx {
                     if og.visible {
-                        og.window.set_fullscreen(None);
+                        // 关键：先隐藏窗口再恢复光标与全屏态，避免窗口缩小成黑框闪现。
                         og.window.set_visible(false);
+                        og.window.set_cursor_visible(true);
+                        #[cfg(target_os = "macos")]
+                        {
+                            use winit::platform::macos::WindowExtMacOS;
+                            og.window.set_simple_fullscreen(false);
+                        }
+                        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+                        {
+                            og.window.set_fullscreen(None);
+                        }
                         og.visible = false;
                         just_hidden = true;
                         self.overlay_hidden_since = Some(Instant::now());
@@ -454,21 +587,23 @@ impl App {
         }
     }
 
-    fn redraw_overlay(&mut self) {
+    fn render_overlay_now(&mut self, allow_hidden: bool) -> bool {
         let (Some(main), Some(og), Some(ov)) =
             (&self.gfx, &mut self.overlay_gfx, &self.overlay)
         else {
-            return;
+            return false;
         };
-        if !og.visible {
-            return;
+        if !allow_hidden && !og.visible {
+            return false;
+        }
+        if ov.width == 0 || ov.height == 0 {
+            return false;
         }
         let cur = og.window.inner_size();
-        if cur.width == 0 || cur.height == 0 {
-            return;
-        }
-        if (og.config.width, og.config.height) != (cur.width, cur.height) {
+        if cur.width > 0 && cur.height > 0 {
             og.resize(&main.device, cur);
+        } else if og.config.width == 0 || og.config.height == 0 {
+            return false;
         }
         let scale = og.window.scale_factor() as f32 * self.zoom;
         let scene = scene::build_overlay(
@@ -476,26 +611,31 @@ impl App {
             og.config.width as f32,
             og.config.height as f32,
             scale,
+            self.overlay_banner_visible,
             &mut self.text,
         );
         let surface_texture = match og.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(t) => t,
             wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Suboptimal(_) => {
                 og.surface.configure(&main.device, &og.config);
-                og.window.request_redraw();
-                return;
+                if og.visible {
+                    og.window.request_redraw();
+                }
+                return false;
             }
             wgpu::CurrentSurfaceTexture::Lost => {
                 if let Ok(surface) = main.instance.create_surface(og.window.clone()) {
                     og.surface = surface;
                     og.surface.configure(&main.device, &og.config);
-                    og.window.request_redraw();
+                    if og.visible {
+                        og.window.request_redraw();
+                    }
                 }
-                return;
+                return false;
             }
             wgpu::CurrentSurfaceTexture::Timeout
             | wgpu::CurrentSurfaceTexture::Occluded
-            | wgpu::CurrentSurfaceTexture::Validation => return,
+            | wgpu::CurrentSurfaceTexture::Validation => return false,
         };
         let view = surface_texture
             .texture
@@ -513,6 +653,7 @@ impl App {
         );
         og.window.pre_present_notify();
         main.queue.present(surface_texture);
+        true
     }
 
     fn dispatch(&mut self, action: Action) {
@@ -548,6 +689,18 @@ impl App {
     }
 
     fn update_cursor_icon(&mut self) {
+        let hide_local = self.window_focused
+            && self.dragging.is_none()
+            && self.cursor.is_some_and(|p| {
+                self.video_at(p).is_some_and(|a| a.hide_local_cursor) && self.hit_at(p).is_none()
+            });
+        let want_visible = !hide_local;
+        if want_visible != self.cursor_visible {
+            self.cursor_visible = want_visible;
+            if let Some(g) = &self.gfx {
+                g.window.set_cursor_visible(want_visible);
+            }
+        }
         let next = if self.dragging.is_some() {
             CursorIcon::Grabbing
         } else if let Some(p) = self.cursor {
@@ -1211,6 +1364,7 @@ impl App {
         self.drag_areas = scene.drag_areas;
         self.video_areas = scene.video_areas;
         self.last_view = page_view;
+        self.update_cursor_icon();
         if let Err(e) = result {
             self.error = Some(e);
             event_loop.exit();
@@ -1612,7 +1766,16 @@ impl ApplicationHandler<Wake> for App {
                         }
                     }
                 }
-                WindowEvent::RedrawRequested => self.redraw_overlay(),
+                WindowEvent::RedrawRequested => {
+                    let _ = self.render_overlay_now(false);
+                }
+                WindowEvent::CursorEntered { .. } | WindowEvent::CursorMoved { .. } => {
+                    if let Some(og) = &self.overlay_gfx
+                        && og.visible
+                    {
+                        og.window.set_cursor_visible(false);
+                    }
+                }
                 WindowEvent::ScaleFactorChanged { .. } | WindowEvent::Occluded(false) => {
                     if let Some(og) = &self.overlay_gfx
                         && og.visible
@@ -1642,6 +1805,7 @@ impl ApplicationHandler<Wake> for App {
                 if !focused && matches!(self.focus, Some(Focus::Video(_))) {
                     self.set_focus(None);
                 }
+                self.update_cursor_icon();
                 self.request_redraw();
             }
             WindowEvent::ThemeChanged(theme) => {

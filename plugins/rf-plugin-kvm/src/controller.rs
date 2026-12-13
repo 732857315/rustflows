@@ -23,8 +23,10 @@ use rf_proto::msg::{CloseReason, control_message::Body as Control};
 use rf_proto::{Capability, CapabilitySet};
 
 use rf_session::video::{
-    CAP_H264, CAP_TILES, CAP_TILES_V2, DecoderFactory, QualityMode, decode_h264, encode_caps,
-    encode_keyframe_request, encode_pause, encode_quality, encode_select, local_media,
+    CAP_H264, CAP_TILES, CAP_TILES_V2, DecoderFactory, QualityMode, decode_h264,
+    decode_privacy_state, decode_sleep_on_disconnect_state, encode_caps, encode_keyframe_request,
+    encode_pause, encode_privacy_set, encode_quality, encode_select,
+    encode_sleep_on_disconnect_set, local_media,
 };
 use rf_session::{
     ClipboardSync, Outbox, PeerKeys, RemoteSettingsMsg, RemoteSettingsPatch,
@@ -39,8 +41,8 @@ use crate::layout::{Arrangement, SnapSide};
 const REMOTE_BASE: u32 = 1 << 16;
 /// 高频鼠标（如 1000Hz 游戏鼠标）移动合批发送最小间隔：约 166Hz，兼顾丝滑跟手与 6 倍网络减负。
 const POINTER_COALESCE_INTERVAL: Duration = Duration::from_millis(6);
-/// 切回本机暂停远端画面超过该时长后，释放控制端解码缓冲与视频表面内存（约 16MB）。
-const VIDEO_RAM_RELEASE_TTL: Duration = Duration::from_secs(16);
+/// 切回本机暂停远端画面超过该时长后，释放控制端解码缓冲与视频表面内存（保留 2 分钟热备使高频越边切换零黑框零延迟）。
+const VIDEO_RAM_RELEASE_TTL: Duration = Duration::from_secs(120);
 
 /// 由公钥指纹派生设备标识（取前 16 字节）。
 pub(crate) fn device_id(fp: Fingerprint) -> Option<DeviceId> {
@@ -323,6 +325,10 @@ pub(crate) struct ControllerCore {
     /// 被 6ms 合批暂存的最新绝对指针位置，会在下个周期或任意按键/点击/切屏前立即冲刷。
     pending_pointer: Option<InputEvent>,
     last_pointer_sent_at: Option<Instant>,
+    /// 远端隐私黑屏防窥与解除控制自动熄屏状态。
+    pub(crate) peer_privacy_supported: bool,
+    pub(crate) peer_privacy_active: bool,
+    pub(crate) peer_sleep_on_disconnect: bool,
     waker: Option<Waker>,
 }
 
@@ -402,6 +408,9 @@ impl ControllerCore {
             last_sent_pointer: None,
             pending_pointer: None,
             last_pointer_sent_at: None,
+            peer_privacy_supported: false,
+            peer_privacy_active: false,
+            peer_sleep_on_disconnect: false,
             waker: None,
         };
         core.pump();
@@ -575,6 +584,24 @@ impl ControllerCore {
             "Ctrl+Alt+Esc"
         };
         format!("无缝切屏 · 正在控制 {peer_name} · {edge_hint}或按 {escape_hint} 返回本机")
+    }
+
+    /// 切换远端「隐私黑屏防窥」（使被控端物理屏幕变黑并防旁人攻击）。
+    pub(crate) fn set_peer_privacy(&mut self, enabled: bool) {
+        if self.active {
+            self.peer_privacy_active = enabled;
+            let _ = self.link.send(ChannelKind::Data, encode_privacy_set(enabled));
+        }
+    }
+
+    /// 切换当前会话「解除控制后自动熄灭远端屏幕」。
+    pub(crate) fn set_peer_sleep_on_disconnect(&mut self, enabled: bool) {
+        if self.active {
+            self.peer_sleep_on_disconnect = enabled;
+            let _ = self
+                .link
+                .send(ChannelKind::Data, encode_sleep_on_disconnect_set(enabled));
+        }
     }
 
     /// 请求读取远端设备设置快照。
@@ -797,6 +824,23 @@ impl ControllerCore {
                         }
                         RemoteSettingsMsg::GetReq | RemoteSettingsMsg::UpdateReq(_) => {}
                     }
+                }
+            }
+            LinkEvent::Frame {
+                kind: ChannelKind::Data,
+                payload,
+            } if decode_privacy_state(&payload).is_some() => {
+                if let Some((supported, active)) = decode_privacy_state(&payload) {
+                    self.peer_privacy_supported = supported;
+                    self.peer_privacy_active = active;
+                }
+            }
+            LinkEvent::Frame {
+                kind: ChannelKind::Data,
+                payload,
+            } if decode_sleep_on_disconnect_state(&payload).is_some() => {
+                if let Some(enabled) = decode_sleep_on_disconnect_state(&payload) {
+                    self.peer_sleep_on_disconnect = enabled;
                 }
             }
             LinkEvent::Frame {

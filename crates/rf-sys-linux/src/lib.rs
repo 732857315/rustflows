@@ -18,12 +18,16 @@ pub use backend::*;
 
 #[cfg(target_os = "linux")]
 mod backend {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     use rf_platform_api::{
         BackendCapabilities, BackendInfo, CaptureHandler, DisplayDesc, InputCapture, InputInjector,
         Permission, PermissionState, PlatformError, ScreenStream,
     };
 
     use crate::clipboard;
+
+    static PRIVACY_ACTIVE: AtomicBool = AtomicBool::new(false);
 
     /// 后端名称。
     pub const NAME: &str = "rf-sys-linux";
@@ -40,6 +44,7 @@ mod backend {
             inject_keyboard: cfg!(not(target_env = "musl")),
             inject_pointer: cfg!(not(target_env = "musl")),
             global_input_capture: cfg!(not(target_env = "musl")),
+            privacy_screen: cfg!(not(target_env = "musl")),
             ..BackendCapabilities::NONE
         },
     };
@@ -61,6 +66,7 @@ mod backend {
                         inject_keyboard: has_x11 && has_xtest,
                         inject_pointer: has_x11 && has_xtest,
                         global_input_capture: has_x11,
+                        privacy_screen: has_x11,
                         ..BackendCapabilities::NONE
                     },
                 }
@@ -165,6 +171,59 @@ mod backend {
 
         fn set_clipboard_text(&self, text: &str) -> Result<(), PlatformError> {
             clipboard::set_text(text)
+        }
+
+        fn set_privacy_screen(&self, enabled: bool) -> Result<(), PlatformError> {
+            use std::process::Command;
+            if std::env::var_os("DISPLAY").is_none() {
+                return Err(PlatformError::Unsupported);
+            }
+            let out = Command::new("xrandr")
+                .arg("--query")
+                .output()
+                .map_err(|_| PlatformError::Unsupported)?;
+            if !out.status.success() {
+                return Err(PlatformError::Unsupported);
+            }
+            let brightness = if enabled { "0" } else { "1" };
+            let mut applied = false;
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                if let Some((name, rest)) = line.split_once(' ')
+                    && rest.starts_with("connected")
+                    && Command::new("xrandr")
+                        .args(["--output", name, "--brightness", brightness])
+                        .status()
+                        .is_ok_and(|s| s.success())
+                {
+                    applied = true;
+                }
+            }
+            if applied {
+                PRIVACY_ACTIVE.store(enabled, Ordering::Release);
+                Ok(())
+            } else {
+                Err(PlatformError::Failed("无法通过 xrandr 调整显示器亮度".to_owned()))
+            }
+        }
+
+        fn privacy_screen_active(&self) -> bool {
+            PRIVACY_ACTIVE.load(Ordering::Acquire)
+        }
+
+        fn sleep_display(&self) -> Result<(), PlatformError> {
+            use std::process::Command;
+            if std::env::var_os("DISPLAY").is_none() {
+                return Err(PlatformError::Unsupported);
+            }
+            let ok = Command::new("xset")
+                .args(["dpms", "force", "off"])
+                .status()
+                .is_ok_and(|s| s.success());
+            if ok {
+                Ok(())
+            } else {
+                Err(PlatformError::Failed("无法通过 xset 关闭显示器".to_owned()))
+            }
         }
     }
 }

@@ -12,6 +12,7 @@ mod ffi;
 mod icon;
 mod input;
 mod keymap;
+mod privacy;
 mod screen;
 mod video;
 
@@ -43,6 +44,7 @@ pub const INFO: BackendInfo = BackendInfo {
         inject_keyboard: true,
         inject_pointer: true,
         global_input_capture: true,
+        privacy_screen: true,
         ..BackendCapabilities::NONE
     },
 };
@@ -146,5 +148,17 @@ impl rf_platform_api::PlatformBackend for Backend {
 
     fn h264_decoder(&self) -> Result<Box<dyn VideoDecoder>, PlatformError> {
         Ok(Box::new(video::VtDecoder::new()))
+    }
+
+    fn set_privacy_screen(&self, enabled: bool) -> Result<(), PlatformError> {
+        privacy::set_privacy_screen(enabled)
+    }
+
+    fn privacy_screen_active(&self) -> bool {
+        privacy::is_active()
+    }
+
+    fn sleep_display(&self) -> Result<(), PlatformError> {
+        privacy::sleep_display()
     }
 }

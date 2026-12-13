@@ -113,6 +113,14 @@ unsafe extern "C" {
     fn CGAssociateMouseAndMouseCursorPosition(connected: i32) -> i32;
     fn CGDisplayHideCursor(display: u32) -> i32;
     fn CGDisplayShowCursor(display: u32) -> i32;
+    fn CGSetDisplayTransferByTable(
+        display: u32,
+        table_size: u32,
+        red_table: *const f32,
+        green_table: *const f32,
+        blue_table: *const f32,
+    ) -> i32;
+    fn CGDisplayRestoreColorSyncSettings();
     fn CGEventTapCreate(
         tap: u32,
         place: u32,
@@ -379,4 +387,30 @@ pub(crate) fn screen_capture_allowed() -> bool {
 pub(crate) fn input_monitoring_allowed() -> bool {
     // SAFETY: 只读查询，不弹窗。
     unsafe { CGPreflightListenEventAccess() }
+}
+
+/// 通过公开 CoreGraphics 硬件显示 LUT 将全部活动物理显示器置黑（WindowServer 帧缓冲仍保持正常，
+/// 因此 `CGDisplayStream` 采集到的远端画面依然清晰明亮）；关闭或进程退出时恢复 ColorSync 校准。
+pub(crate) fn set_displays_blackout(blackout: bool) -> bool {
+    if !blackout {
+        // SAFETY: 公开 CoreGraphics API，恢复所有显示器的原始 ColorSync 色彩曲线。
+        unsafe { CGDisplayRestoreColorSyncSettings() };
+        return true;
+    }
+    let displays = active_displays();
+    if displays.is_empty() {
+        return false;
+    }
+    let zeros = [0.0f32, 0.0f32];
+    let mut any_ok = false;
+    for (id, _, _) in displays {
+        // SAFETY: zeros 为 2 元素有效只读数组，table_size = 2 与数组长度一致。
+        let err = unsafe {
+            CGSetDisplayTransferByTable(id, 2, zeros.as_ptr(), zeros.as_ptr(), zeros.as_ptr())
+        };
+        if err == 0 {
+            any_ok = true;
+        }
+    }
+    any_ok
 }

@@ -472,10 +472,31 @@ pub(crate) fn warp(x: f64, y: f64) -> Result<(), PlatformError> {
     }
 }
 
+fn hidden_park_point() -> CGPoint {
+    let rect = ffi::active_displays()
+        .into_iter()
+        .map(|(_, r, _)| r)
+        .max_by(|a, b| {
+            let ar = a.origin.x + a.size.width;
+            let br = b.origin.x + b.size.width;
+            let ab = a.origin.y + a.size.height;
+            let bb = b.origin.y + b.size.height;
+            ar.total_cmp(&br).then_with(|| ab.total_cmp(&bb))
+        })
+        .unwrap_or_else(ffi::main_display_bounds);
+    CGPoint {
+        x: rect.origin.x + (rect.size.width - 1.0).max(0.0),
+        y: rect.origin.y + (rect.size.height - 1.0).max(0.0),
+    }
+}
+
 pub(crate) fn freeze(frozen: bool) -> Result<(), PlatformError> {
     suppress_warp_window(100);
     if ffi::associate_mouse(!frozen) {
         if frozen {
+            // macOS 后台进程调用 CGDisplayHideCursor 可能被 WindowServer 忽略；
+            // 同步将冻结光标停泊在最外侧屏幕的右下角像素外缘，确保本地直控与无缝切屏下绝不残留第二个光标。
+            let _ = ffi::warp(hidden_park_point());
             if !CURSOR_HIDDEN.swap(true, Ordering::SeqCst) {
                 ffi::set_cursor_hidden(true);
             }

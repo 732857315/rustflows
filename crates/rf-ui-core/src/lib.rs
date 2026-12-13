@@ -126,6 +126,8 @@ pub struct VideoView {
     pub height: u32,
     /// `true` 表示按窗口等比自适应缩放；`false` 表示 1:1 原始像素比例。
     pub fit: bool,
+    /// `true` 表示当前可交互控制远端（悬停画面时隐藏本机系统光标，只显示远端光标，杜绝双光标）。
+    pub interactive: bool,
 }
 
 /// 远程无缝切屏全屏叠加层（软件 KVM 模式二）：鼠标越边进入不在身边的远端电脑时，
@@ -668,6 +670,8 @@ pub struct VideoGridTile {
     pub height: u32,
     /// 是否为当前接收输入的活动图块。
     pub active: bool,
+    /// 当前图块是否处于可交互控制态（用于悬停时隐藏本机系统光标，杜绝双光标）。
+    pub interactive: bool,
     /// 点击非活动图块时触发的选择操作。
     pub select: ActionId,
 }
@@ -693,8 +697,16 @@ impl VideoGridTile {
             width,
             height,
             active,
+            interactive: active,
             select,
         }
+    }
+
+    /// 显式设置图块是否可交互控制（只读模式下保留本机光标）。
+    #[must_use]
+    pub fn with_interactive(mut self, interactive: bool) -> Self {
+        self.interactive = interactive;
+        self
     }
 }
 
@@ -927,7 +939,18 @@ impl View {
 
     /// 追加视频画面并指定缩放模式（`fit = true` 适应窗口，`false` 原始 1:1）。
     #[must_use]
-    pub fn video_with_fit(mut self, surface: VideoSurface, fit: bool) -> Self {
+    pub fn video_with_fit(self, surface: VideoSurface, fit: bool) -> Self {
+        self.video_with_options(surface, fit, true)
+    }
+
+    /// 追加视频画面并指定缩放模式与是否可交互控制。
+    #[must_use]
+    pub fn video_with_options(
+        mut self,
+        surface: VideoSurface,
+        fit: bool,
+        interactive: bool,
+    ) -> Self {
         let (seq, width, height) = {
             let b = surface.lock();
             (b.seq, b.width, b.height)
@@ -938,6 +961,7 @@ impl View {
             width,
             height,
             fit,
+            interactive,
         }));
         self
     }

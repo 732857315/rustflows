@@ -22,8 +22,9 @@ use crate::{
     RECONNECT_MAX_ATTEMPTS, RETRY_RECONNECT_NOW, REVERIFY, RS_CYCLE_DWELL, RS_REFRESH,
     RS_RELAY_FIELD, RS_SAVE_RELAY, RS_TOGGLE_AUTO_ACCEPT, RS_TOGGLE_AUTOSTART,
     RS_TOGGLE_AUTOSTART_AGENT, RS_TOGGLE_CLIPBOARD, RS_TOGGLE_FILES, RS_TOGGLE_SWAP,
-    RS_TOGGLE_VIEW_ONLY, SNAP_BOTTOM, SNAP_LEFT, SNAP_RIGHT, SNAP_TOP, SYNC_DEVICES,
-    TOGGLE_KVM_LOCK, TOGGLE_REMOTE_SCREEN, TOGGLE_REMOTE_SETTINGS, TOGGLE_SHARE_QUICK,
+    RS_TOGGLE_PRIVACY_DEFAULT, RS_TOGGLE_SLEEP_ON_END, RS_TOGGLE_VIEW_ONLY, SNAP_BOTTOM,
+    SNAP_LEFT, SNAP_RIGHT, SNAP_TOP, SYNC_DEVICES, TOGGLE_KVM_LOCK, TOGGLE_PRIVACY_SCREEN,
+    TOGGLE_REMOTE_SCREEN, TOGGLE_REMOTE_SETTINGS, TOGGLE_SHARE_QUICK, TOGGLE_SLEEP_ON_DISCONNECT,
     TOGGLE_VIEW_MODE, platform,
 };
 
@@ -833,44 +834,63 @@ impl KvmPlugin {
 
     /// 本机控制其他设备：等待同意、正在控制（含屏幕排列）、身份变化、错误。返回是否已连接。
     fn outgoing(&self, mut view: View) -> (View, bool) {
+        struct OutgoingSnap {
+            active: bool,
+            awaiting_consent: bool,
+            remote: bool,
+            locked: bool,
+            remote_screen_mode: bool,
+            peer_supports_view: bool,
+            arrangement: Option<rf_plugin::ArrangeView>,
+            layout_error: Option<String>,
+            code: String,
+            peer: rf_link::Fingerprint,
+            ip: String,
+            path: &'static str,
+            remote_settings: Option<rf_session::RemoteSettingsSnapshot>,
+            remote_relay: String,
+            peer_privacy_active: bool,
+            peer_sleep_on_disconnect: bool,
+        }
         let state = self.core.as_ref().and_then(|c| {
-            c.lock().ok().map(|c| {
-                (
-                    c.active,
-                    c.awaiting_consent,
-                    c.remote_active(),
-                    c.is_locked(),
-                    c.remote_screen_mode,
-                    c.supports_remote_screen(),
-                    c.arrange_view(),
-                    c.layout_error.clone(),
-                    c.link().verification_code(),
-                    c.link().peer_fingerprint(),
-                    c.link().remote_addr().ip().to_string(),
-                    c.link().path_kind().label(),
-                    c.remote_settings.clone(),
-                    c.remote_settings_relay.clone(),
-                )
+            c.lock().ok().map(|c| OutgoingSnap {
+                active: c.active,
+                awaiting_consent: c.awaiting_consent,
+                remote: c.remote_active(),
+                locked: c.is_locked(),
+                remote_screen_mode: c.remote_screen_mode,
+                peer_supports_view: c.supports_remote_screen(),
+                arrangement: c.arrange_view(),
+                layout_error: c.layout_error.clone(),
+                code: c.link().verification_code(),
+                peer: c.link().peer_fingerprint(),
+                ip: c.link().remote_addr().ip().to_string(),
+                path: c.link().path_kind().label(),
+                remote_settings: c.remote_settings.clone(),
+                remote_relay: c.remote_settings_relay.clone(),
+                peer_privacy_active: c.peer_privacy_active,
+                peer_sleep_on_disconnect: c.peer_sleep_on_disconnect,
             })
         });
         let mut connected = false;
         match state {
-            Some((
-                true,
-                _,
+            Some(OutgoingSnap {
+                active: true,
                 remote,
                 locked,
                 remote_screen_mode,
                 peer_supports_view,
                 arrangement,
                 layout_error,
-                _,
                 peer,
                 ip,
                 path,
                 remote_settings,
                 remote_relay,
-            )) => {
+                peer_privacy_active,
+                peer_sleep_on_disconnect,
+                ..
+            }) => {
                 connected = true;
                 let name = self
                     .personal
@@ -894,26 +914,33 @@ impl KvmPlugin {
                     "Ctrl+Alt+Esc"
                 };
                 let scale_label = format_scale_label(self.cached_pointer_scale);
+                let mut badges = vec![
+                    Badge::new(
+                        format!("{name} · {path}"),
+                        if locked { Tone::Warning } else { Tone::Positive },
+                    ),
+                    Badge::new(now, if remote { Tone::Accent } else { Tone::Neutral }),
+                    Badge::new(
+                        if remote_screen_mode {
+                            "无缝切屏"
+                        } else {
+                            "本地直控"
+                        },
+                        if remote_screen_mode {
+                            Tone::Accent
+                        } else {
+                            Tone::Neutral
+                        },
+                    ),
+                ];
+                if peer_privacy_active {
+                    badges.push(Badge::new("远端黑屏防窥中", Tone::Accent));
+                }
+                if peer_sleep_on_disconnect {
+                    badges.push(Badge::new("断开自动熄屏", Tone::Neutral));
+                }
                 view = view.toolbar(
-                    vec![
-                        Badge::new(
-                            format!("{name} · {path}"),
-                            if locked { Tone::Warning } else { Tone::Positive },
-                        ),
-                        Badge::new(now, if remote { Tone::Accent } else { Tone::Neutral }),
-                        Badge::new(
-                            if remote_screen_mode {
-                                "无缝切屏"
-                            } else {
-                                "本地直控"
-                            },
-                            if remote_screen_mode {
-                                Tone::Accent
-                            } else {
-                                Tone::Neutral
-                            },
-                        ),
-                    ],
+                    badges,
                     vec![
                         ToolbarAction::new(
                             if remote_screen_mode {
@@ -924,6 +951,24 @@ impl KvmPlugin {
                             TOGGLE_REMOTE_SCREEN,
                         )
                         .with_active(remote_screen_mode),
+                        ToolbarAction::new(
+                            if peer_privacy_active {
+                                "解除远端黑屏"
+                            } else {
+                                "远端黑屏防窥"
+                            },
+                            TOGGLE_PRIVACY_SCREEN,
+                        )
+                        .with_active(peer_privacy_active),
+                        ToolbarAction::new(
+                            if peer_sleep_on_disconnect {
+                                "断开熄屏:开"
+                            } else {
+                                "断开熄屏:关"
+                            },
+                            TOGGLE_SLEEP_ON_DISCONNECT,
+                        )
+                        .with_active(peer_sleep_on_disconnect),
                         ToolbarAction::new("放左侧", SNAP_LEFT),
                         ToolbarAction::new("放右侧", SNAP_RIGHT),
                         ToolbarAction::new("放上方", SNAP_TOP),
@@ -987,7 +1032,14 @@ impl KvmPlugin {
                     view = view.notice(Tone::Negative, e, "", None, vec![]);
                 }
             }
-            Some((false, true, .., code, peer, ip, _, _, _)) => {
+            Some(OutgoingSnap {
+                active: false,
+                awaiting_consent: true,
+                code,
+                peer,
+                ip,
+                ..
+            }) => {
                 let own = self.personal.as_ref().and_then(|p| p.same_account(peer));
                 let (title, detail, code) = match own {
                     Some(d) => (format!("正在连接 {}", d.name), String::new(), None),
@@ -1118,6 +1170,18 @@ impl KvmPlugin {
                 "防止误点远端窗口，需手动解锁后才转发键鼠",
                 snap.default_view_only,
                 RS_TOGGLE_VIEW_ONLY,
+            )
+            .toggle(
+                "远端：被远程控制时默认开启黑屏防窥",
+                "远程连入时自动将远端物理屏幕变黑并屏蔽旁人本机键鼠误触，远端画面仍清晰可控",
+                snap.privacy_screen_on_remote,
+                RS_TOGGLE_PRIVACY_DEFAULT,
+            )
+            .toggle(
+                "远端：解除远程控制后自动熄灭屏幕",
+                "断开远程连接后自动关闭远端物理显示器，防止离开后桌面暴露",
+                snap.sleep_display_on_disconnect,
+                RS_TOGGLE_SLEEP_ON_END,
             );
         if let Some(auto_acc) = snap.auto_accept {
             view = view.toggle(
