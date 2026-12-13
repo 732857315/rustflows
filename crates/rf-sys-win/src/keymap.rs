@@ -413,6 +413,51 @@ impl KbdCoalescer {
     }
 }
 
+/// `WH_MOUSE_LL` 活跃移动掉钩检测器：
+///
+/// 绝不以「距离上次钩子回调的空闲时长」误判掉钩（否则在远端点击打字 2 秒后一碰鼠标就会误拆重挂钩子）；
+/// 仅当**持续收到硬件 Raw Input 鼠标位移达 350ms 且期间 `WH_MOUSE_LL` 一次也未推进**时，才判定钩子被系统移除并请求重挂。
+#[derive(Debug, Default)]
+pub struct MouseHookWatchdog {
+    missed_since_ms: Option<u64>,
+    last_rearm_ms: u64,
+}
+
+impl MouseHookWatchdog {
+    /// 判定活跃鼠标移动期间 `WH_MOUSE_LL` 失联的最小持续时长（毫秒）。
+    pub const MISS_WINDOW_MS: u64 = 350;
+    /// 两次重挂请求之间的最小节流间隔（毫秒）。
+    pub const REARM_COOLDOWN_MS: u64 = 3_000;
+
+    /// 收到一次硬件 Raw Input 鼠标移动时调用；返回 `true` 表示需要重挂低级钩子。
+    pub fn on_raw_mouse(&mut self, now_ms: u64, last_mouse_hook_ms: u64) -> bool {
+        if let Some(since) = self.missed_since_ms {
+            if last_mouse_hook_ms >= since || now_ms.saturating_sub(last_mouse_hook_ms) <= 200 {
+                self.missed_since_ms = None;
+                return false;
+            }
+            if now_ms.saturating_sub(since) >= Self::MISS_WINDOW_MS
+                && now_ms.saturating_sub(self.last_rearm_ms) >= Self::REARM_COOLDOWN_MS
+            {
+                self.missed_since_ms = None;
+                self.last_rearm_ms = now_ms;
+                return true;
+            }
+            false
+        } else {
+            if now_ms.saturating_sub(last_mouse_hook_ms) > 200 {
+                self.missed_since_ms = Some(now_ms);
+            }
+            false
+        }
+    }
+
+    /// 每次 `WH_MOUSE_LL` 正常触发时复位计时。
+    pub fn on_hook_alive(&mut self) {
+        self.missed_since_ms = None;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -488,6 +533,25 @@ mod tests {
         c.clear();
         assert!(!c.has_pending());
         assert!(c.flush_expired(600).is_empty());
+    }
+
+    #[test]
+    fn mouse_watchdog_ignores_typing_idle_and_rearms_only_on_real_hook_loss() {
+        let mut wd = MouseHookWatchdog::default();
+        // 用户在 Mac 上点击打字 10 秒未动鼠标（last_mouse_hook_ms = 1_000），随后开始移动鼠标：
+        // 首帧 WM_INPUT 可能抢先 WH_MOUSE_LL 1ms 到达，绝不能误触发重挂！
+        assert!(!wd.on_raw_mouse(11_000, 1_000));
+        // 1ms 后 WH_MOUSE_LL 正常触发（last_mouse_hook_ms 更新为 11_001），看门狗立刻复位。
+        assert!(!wd.on_raw_mouse(11_005, 11_001));
+        assert!(!wd.on_raw_mouse(11_500, 11_495));
+
+        // 真正掉钩（例如 UAC/锁屏后 WH_MOUSE_LL 彻底停止，而 Raw Input 持续 400ms）：
+        assert!(!wd.on_raw_mouse(20_000, 11_495));
+        assert!(!wd.on_raw_mouse(20_200, 11_495));
+        assert!(wd.on_raw_mouse(20_350, 11_495), "持续活跃移动 350ms 无钩子回调应触发重挂");
+        // 冷却期内不重复重挂。
+        assert!(!wd.on_raw_mouse(20_800, 11_495));
+        assert!(!wd.on_raw_mouse(21_300, 11_495));
     }
 
     #[test]

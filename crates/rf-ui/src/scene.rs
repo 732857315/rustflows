@@ -328,14 +328,14 @@ struct Card {
 
 impl Card {
     fn begin(b: &mut Builder<'_>, theme: &Theme, x: f32, y: f32, w: f32) -> Card {
-        let r = 14.0 * b.s;
+        let r = 12.0 * b.s;
         let t = b.s.max(1.0).round();
-        let shadow = b.rect(Rect::new(x, y + 2.0 * b.s, w, 0.0), theme.shadow, r);
+        let shadow = b.rect(Rect::new(x, y + 1.5 * b.s, w, 0.0), theme.shadow, r);
         let border = b.rect(Rect::new(x, y, w, 0.0), theme.border, r);
         let fill = b.rect(
             Rect::new(x + t, y + t, w - 2.0 * t, 0.0),
             theme.surface,
-            r - t,
+            (r - t).max(0.0),
         );
         Card {
             shadow,
@@ -377,7 +377,7 @@ pub(crate) fn build(f: &Frame<'_>, text: &mut TextEngine) -> Scene {
     } else if compact_nav {
         (58.0 * s).round()
     } else {
-        (216.0 * s).round()
+        (212.0 * s).round()
     };
     let mobile_safe_top = if cfg!(any(target_os = "ios", target_os = "android")) && !wide {
         (28.0 * s).round()
@@ -711,8 +711,8 @@ fn sidebar(b: &mut Builder<'_>, f: &Frame<'_>, nav_w: f32, h: f32, px: f32) {
     let th = f.theme;
     b.rect(Rect::new(0.0, 0.0, nav_w, h), th.sidebar, 0.0);
     b.rect(Rect::new(nav_w - px, 0.0, px, h), th.border, 0.0);
-    let logo_sz = 38.0 * s;
-    let (mx, my) = (16.0 * s, 16.0 * s);
+    let logo_sz = 34.0 * s;
+    let (mx, my) = (16.0 * s, 18.0 * s);
     if let Some(surface) = brand_icon_surface() {
         b.images.push(ImageQuad {
             rect: Rect::new(mx.round(), my.round(), logo_sz.round(), logo_sz.round()),
@@ -732,7 +732,7 @@ fn sidebar(b: &mut Builder<'_>, f: &Frame<'_>, nav_w: f32, h: f32, px: f32) {
 
     let mut y = my + logo_sz + 22.0 * s;
     for page in f.pages {
-        let item = Rect::new(12.0 * s, y, nav_w - 24.0 * s, 38.0 * s);
+        let item = Rect::new(10.0 * s, y, nav_w - 20.0 * s, 36.0 * s);
         let action = Action::Select(page.id);
         let selected = f.current.is_some_and(|c| c.id == page.id);
         let bg = if selected {
@@ -743,17 +743,22 @@ fn sidebar(b: &mut Builder<'_>, f: &Frame<'_>, nav_w: f32, h: f32, px: f32) {
             th.sidebar
         };
         if bg != th.sidebar {
-            b.rect(item, bg, 10.0 * s);
+            b.rect(item, bg, 8.0 * s);
         }
         if selected {
             b.rect(
-                Rect::new(item.x + 2.0 * s, item.y + 8.0 * s, 3.0 * s, item.h - 16.0 * s),
+                Rect::new(
+                    item.x + 2.0 * s,
+                    item.y + 8.0 * s,
+                    3.0 * s,
+                    item.h - 16.0 * s,
+                ),
                 th.accent,
                 1.5 * s,
             );
         }
         let color = if selected { th.accent } else { th.muted };
-        let isz = 17.0 * s;
+        let isz = 16.0 * s;
         icon(
             b,
             page.icon,
@@ -766,27 +771,27 @@ fn sidebar(b: &mut Builder<'_>, f: &Frame<'_>, nav_w: f32, h: f32, px: f32) {
         let laid = b.layout(&page.title, Style::Strong, None, false);
         let lh = laid.height;
         let tc = if selected { th.accent } else { th.text };
-        b.place(laid, item.x + 42.0 * s, item.y + (item.h - lh) / 2.0, tc);
+        b.place(laid, item.x + 40.0 * s, item.y + (item.h - lh) / 2.0, tc);
         b.hit(item, action);
-        y += 42.0 * s;
+        y += 40.0 * s;
     }
 
     // 底部：简洁单行版本 + 三态主题切换胶囊（跟随系统 / 深色 / 浅色）。
-    let footer_h = 30.0 * s;
+    let footer_h = 28.0 * s;
     let footer_y = h - 14.0 * s - footer_h;
-    b.line(14.0 * s, footer_y - 10.0 * s, nav_w - 28.0 * s, th.border);
+    b.line(12.0 * s, footer_y - 11.0 * s, nav_w - 24.0 * s, th.border);
     let theme_label = f.theme_mode.label();
     let tl = b.layout(theme_label, Style::Caption, None, false);
     let (tlw, tlh) = (tl.width, tl.height);
     let ico_sz = 12.0 * s;
-    let pill_w = ico_sz + 5.0 * s + tlw + 18.0 * s;
-    let theme_btn = Rect::new(nav_w - 14.0 * s - pill_w, footer_y, pill_w, footer_h);
+    let pill_w = ico_sz + 6.0 * s + tlw + 18.0 * s;
+    let theme_btn = Rect::new(nav_w - 12.0 * s - pill_w, footer_y, pill_w, footer_h);
     let theme_bg = if f.hover == Some(Action::ToggleTheme) {
         th.hover
     } else {
-        th.neutral_soft
+        th.surface
     };
-    outline(b, theme_btn, 8.0 * s, px, th.border, theme_bg);
+    outline(b, theme_btn, 7.0 * s, px, th.border, theme_bg);
     let ix = theme_btn.x + 9.0 * s;
     theme_icon(
         b,
@@ -803,16 +808,16 @@ fn sidebar(b: &mut Builder<'_>, f: &Frame<'_>, nav_w: f32, h: f32, px: f32) {
     );
     b.place(
         tl,
-        ix + ico_sz + 5.0 * s,
+        ix + ico_sz + 6.0 * s,
         theme_btn.y + (theme_btn.h - tlh) / 2.0,
         th.text,
     );
     b.hit(theme_btn, Action::ToggleTheme);
 
-    let ver_max = (theme_btn.x - 22.0 * s).max(40.0 * s);
+    let ver_max = (theme_btn.x - 20.0 * s).max(40.0 * s);
     let ver = b.layout(f.version, Style::Caption, Some(ver_max), false);
     let vh = ver.height;
-    b.place(ver, 16.0 * s, footer_y + (footer_h - vh) / 2.0, th.muted);
+    b.place(ver, 14.0 * s, footer_y + (footer_h - vh) / 2.0, th.muted);
 }
 
 /// 窄屏底部标签栏：图标加文字。
@@ -869,14 +874,14 @@ fn theme_icon(b: &mut Builder<'_>, mode: ThemeMode, x: f32, y: f32, size: f32, c
     let s = b.s;
     match mode {
         ThemeMode::System => {
-            // 跟随系统：外圆环 + 左半圆实心对比，直观表达自动明暗。
-            let d = size * 0.82;
-            let ox = x + (size - d) / 2.0;
-            let oy = y + (size - d) / 2.0;
-            let ring = (1.5 * s).max(1.0);
+            // 跟随系统：像素对齐的外圆环 + 清晰左半圆实心对比，直观表达自动明暗。
+            let d = (size * 0.86).round().max(8.0);
+            let ox = (x + (size - d) / 2.0).round();
+            let oy = (y + (size - d) / 2.0).round();
+            let ring = (1.4 * s).max(1.0).round();
             outline(b, Rect::new(ox, oy, d, d), d / 2.0, ring, color, bg);
             let old_clip = b.clip;
-            b.clip = b.clip.intersect(&Rect::new(ox, oy, d / 2.0, d));
+            b.clip = b.clip.intersect(&Rect::new(ox, oy, (d / 2.0).round(), d));
             b.rect(Rect::new(ox, oy, d, d), color, d / 2.0);
             b.clip = old_clip;
         }
@@ -1218,10 +1223,10 @@ fn badge_width(b: &mut Builder<'_>, badge: &Badge) -> f32 {
     b.layout(&badge.text, Style::Small, None, false).width + 16.0 * b.s
 }
 
-const BUTTON_H: f32 = 38.0;
+const BUTTON_H: f32 = 34.0;
 
 fn button_width(b: &mut Builder<'_>, label: &str) -> f32 {
-    b.layout(label, Style::Button, None, false).width + 36.0 * b.s
+    b.layout(label, Style::Button, None, false).width + 30.0 * b.s
 }
 
 /// 按钮，返回宽高。`action` 为 None 时显示为不可用且不注册点击区域。
@@ -1238,20 +1243,26 @@ fn button_at(
 ) {
     let s = b.s;
     let th = f.theme;
+    let px = s.max(1.0).round();
     let laid = b.layout(label, Style::Button, None, false);
     let (lw, lh) = (laid.width, laid.height);
     let hovered = action.is_some() && f.hover == action;
     let pressed = action.is_some() && f.pressed == action;
-    let (bg, fg) = match (action.is_some(), primary) {
-        (false, _) => (th.neutral_soft, th.muted),
-        (true, true) if pressed => (th.accent_pressed, th.on_accent),
-        (true, true) if hovered => (th.accent_hover, th.on_accent),
-        (true, true) => (th.accent, th.on_accent),
-        (true, false) if hovered || pressed => (th.border, th.text),
-        (true, false) if on_soft => (th.surface, th.text),
-        (true, false) => (th.neutral_soft, th.text),
+    let radius = 8.0 * s;
+    let (bg, fg, border) = match (action.is_some(), primary) {
+        (false, _) => (th.neutral_soft, th.muted, Some(th.border)),
+        (true, true) if pressed => (th.accent_pressed, th.on_accent, None),
+        (true, true) if hovered => (th.accent_hover, th.on_accent, None),
+        (true, true) => (th.accent, th.on_accent, None),
+        (true, false) if hovered || pressed => (th.hover, th.text, Some(th.border)),
+        (true, false) if on_soft => (th.elevated, th.text, Some(th.border)),
+        (true, false) => (th.surface, th.text, Some(th.border)),
     };
-    b.rect(rect, bg, 10.0 * s);
+    if let Some(bc) = border {
+        outline(b, rect, radius, px, bc, bg);
+    } else {
+        b.rect(rect, bg, radius);
+    }
     b.place(
         laid,
         rect.x + (rect.w - lw) / 2.0,
@@ -1471,7 +1482,7 @@ fn tiles(
     (cy - gap - y).max(0.0)
 }
 
-/// 分段/多会话标签栏。返回高度。
+/// 现代下划线式标签栏：底部细分割线贯穿内容宽度，激活项高亮并带圆角强调指示条，告别大块灰底留白。返回高度。
 fn tabs(
     b: &mut Builder<'_>,
     f: &Frame<'_>,
@@ -1487,45 +1498,68 @@ fn tabs(
     let s = b.s;
     let th = f.theme;
     let px = s.max(1.0).round();
-    let pad = 4.0 * s;
-    let item_h = 32.0 * s;
-    let gap = 6.0 * s;
-    let bg_idx = b.rect(Rect::new(x, y, w, 0.0), th.neutral_soft, 11.0 * s);
-    let mut cx = x + pad;
-    let mut cy = y + pad;
+    let item_h = 34.0 * s;
+    let gap = 4.0 * s;
+    let mut cx = x;
+    let mut cy = y;
+    let mut active_indicator: Option<Rect> = None;
     for item in items {
-        let laid = b.layout(&item.label, Style::Small, None, false);
+        let style = if item.active { Style::Strong } else { Style::Muted };
+        let laid = b.layout(&item.label, style, None, false);
         let (lw, lh) = (laid.width, laid.height);
         let badge_w = item
             .badge
             .as_ref()
             .map_or(0.0, |tg| badge_width(b, tg) + 6.0 * s);
         let close_w = if item.close.is_some() { 20.0 * s } else { 0.0 };
-        let iw = (lw + 24.0 * s + badge_w + close_w).min(w - 2.0 * pad);
-        if cx > x + pad && cx + iw > x + w - pad {
-            cx = x + pad;
-            cy += item_h + gap;
+        let pad_x = 12.0 * s;
+        let iw = (lw + 2.0 * pad_x + badge_w + close_w).min(w);
+        if cx > x && cx + iw > x + w {
+            cx = x;
+            cy += item_h + 4.0 * s;
         }
         let rect = Rect::new(cx, cy, iw, item_h);
         let act = Action::Invoke(page, item.action);
         let hovered = f.hover == Some(act);
-        if item.active {
-            outline(b, rect, 8.0 * s, px, th.border, th.elevated);
-        } else if hovered {
-            b.rect(rect, th.hover, 8.0 * s);
+        if !item.active && hovered {
+            b.rect(
+                Rect::new(rect.x, rect.y + 3.0 * s, rect.w, rect.h - 6.0 * s),
+                th.hover,
+                7.0 * s,
+            );
         }
-        let tc = if item.active { th.accent } else { th.text };
-        b.place(laid, cx + 12.0 * s, cy + (item_h - lh) / 2.0, tc);
-        let mut rx = cx + 12.0 * s + lw;
+        let tc = if item.active {
+            th.accent
+        } else if hovered {
+            th.text
+        } else {
+            th.muted
+        };
+        b.place(laid, cx + pad_x, cy + (item_h - lh) / 2.0, tc);
+        let mut rx = cx + pad_x + lw;
         if let Some(tg) = &item.badge {
             rx += 6.0 * s;
-            let (_, bh) = badge(b, &th, tg, rx, cy + (item_h - (lh + 4.0 * s)) / 2.0);
-            let _ = bh;
+            let bh = b.layout(&tg.text, Style::Small, None, false).height + 4.0 * s;
+            let _ = badge(b, &th, tg, rx, cy + (item_h - bh) / 2.0);
             rx += badge_width(b, tg);
+        }
+        if item.active {
+            let ind_h = (2.5 * s).max(2.0).round();
+            active_indicator = Some(Rect::new(
+                cx + pad_x * 0.5,
+                cy + item_h - ind_h + px,
+                (iw - pad_x).max(16.0 * s),
+                ind_h,
+            ));
         }
         if let Some(close_act) = item.close {
             let ca = Action::Invoke(page, close_act);
-            let cr = Rect::new(cx + iw - 22.0 * s, cy + 5.0 * s, 18.0 * s, item_h - 10.0 * s);
+            let cr = Rect::new(
+                cx + iw - 22.0 * s,
+                cy + 6.0 * s,
+                18.0 * s,
+                item_h - 12.0 * s,
+            );
             if f.hover == Some(ca) {
                 b.rect(cr, th.danger_soft, 5.0 * s);
             }
@@ -1546,8 +1580,11 @@ fn tabs(
         let _ = rx;
         cx += iw + gap;
     }
-    let total_h = (cy + item_h + pad) - y;
-    b.quads[bg_idx].rect.h = total_h;
+    let total_h = (cy + item_h + px) - y;
+    b.line(x, y + total_h - px, w, th.border);
+    if let Some(ind) = active_indicator {
+        b.rect(ind, th.accent, ind.h / 2.0);
+    }
     total_h
 }
 
@@ -1612,7 +1649,7 @@ fn toolbar(
         let a = Action::Invoke(page, act.action);
         let hovered = f.hover == Some(a);
         let pressed = f.pressed == Some(a);
-        let (bg, fg) = match act.tone {
+        let (bg, fg, border) = match act.tone {
             ToolbarTone::Primary => (
                 if pressed {
                     th.accent_pressed
@@ -1622,6 +1659,7 @@ fn toolbar(
                     th.accent
                 },
                 th.on_accent,
+                None,
             ),
             ToolbarTone::Danger => (
                 if hovered || pressed {
@@ -1634,18 +1672,24 @@ fn toolbar(
                 } else {
                     th.danger
                 },
+                None,
             ),
-            ToolbarTone::Default if act.active => (th.accent_soft, th.accent),
+            ToolbarTone::Default if act.active => (th.accent_soft, th.accent, None),
             ToolbarTone::Default => (
                 if hovered || pressed {
-                    th.border
+                    th.hover
                 } else {
-                    th.neutral_soft
+                    th.surface
                 },
                 th.text,
+                Some(th.border),
             ),
         };
-        b.rect(rect, bg, 8.0 * s);
+        if let Some(bc) = border {
+            outline(b, rect, 7.0 * s, px, bc, bg);
+        } else {
+            b.rect(rect, bg, 7.0 * s);
+        }
         b.place(
             laid,
             rect.x + (rect.w - lw) / 2.0,
@@ -1777,28 +1821,44 @@ fn list_rows(
             .badge
             .as_ref()
             .map_or(0.0, |tg| badge_width(b, tg) + 12.0 * s);
-        let text_w = (w - 2.0 * pad - badge_col - actions_w - 16.0 * s).max(60.0 * s);
+        let inline_text_w = w - 2.0 * pad - badge_col - actions_w - 16.0 * s;
+        let stack_actions = !row.actions.is_empty() && inline_text_w < 170.0 * s;
+        let text_w = if stack_actions {
+            (w - 2.0 * pad - badge_col).max(80.0 * s)
+        } else {
+            inline_text_w.max(60.0 * s)
+        };
         let th_title = b.layout(&row.title, Style::Strong, Some(text_w), false).height;
         let th_detail = if row.detail.is_empty() {
             0.0
         } else {
             b.layout(&row.detail, Style::Caption, Some(text_w), false).height + 3.0 * s
         };
-        let row_h = (th_title + th_detail).max(btn_h) + 22.0 * s;
+        let row_h = if stack_actions {
+            14.0 * s + (th_title + th_detail).max(22.0 * s) + 12.0 * s + btn_h + 14.0 * s
+        } else {
+            (th_title + th_detail).max(btn_h) + 26.0 * s
+        };
         let row_rect = Rect::new(x + px, cy + px, w - 2.0 * px, row_h - px);
         // 第一个按钮悬停时轻微高亮整行。
         if let Some((_, first_act, _)) = row.actions.first()
             && f.hover == Some(Action::Invoke(page, *first_act))
         {
-            b.rect(row_rect, th.hover, if rows.len() == 1 { 12.0 * s } else { 0.0 });
+            b.rect(row_rect, th.hover, if rows.len() == 1 { 11.0 * s } else { 0.0 });
         }
         let mut lx = x + pad;
+        let top_block_h = if stack_actions {
+            (th_title + th_detail).max(22.0 * s)
+        } else {
+            row_h
+        };
+        let top_base_y = if stack_actions { cy + 14.0 * s } else { cy };
         if let Some(tg) = &row.badge {
             let bh = b.layout(&tg.text, Style::Small, None, false).height + 4.0 * s;
-            badge(b, &th, tg, lx, cy + (row_h - bh) / 2.0);
+            badge(b, &th, tg, lx, top_base_y + (top_block_h - bh) / 2.0);
             lx += badge_col;
         }
-        let ty = cy + (row_h - th_title - th_detail) / 2.0;
+        let ty = top_base_y + (top_block_h - th_title - th_detail) / 2.0;
         b.label(&row.title, Style::Strong, lx, ty, Some(text_w), th.text);
         if !row.detail.is_empty() {
             b.label(
@@ -1810,20 +1870,25 @@ fn list_rows(
                 th.muted,
             );
         }
-        let mut bx = x + w - pad - actions_w;
-        let by = cy + (row_h - btn_h) / 2.0;
-        for ((label, act, primary), bw) in row.actions.iter().zip(btn_widths) {
-            let br = Rect::new(bx, by, bw, btn_h);
-            button_at(
-                b,
-                f,
-                label,
-                Some(Action::Invoke(page, *act)),
-                *primary,
-                false,
-                br,
-            );
-            bx += bw + 8.0 * s;
+        if !row.actions.is_empty() {
+            let (mut bx, by) = if stack_actions {
+                (x + pad, cy + row_h - 14.0 * s - btn_h)
+            } else {
+                (x + w - pad - actions_w, cy + (row_h - btn_h) / 2.0)
+            };
+            for ((label, act, primary), bw) in row.actions.iter().zip(btn_widths) {
+                let br = Rect::new(bx, by, bw, btn_h);
+                button_at(
+                    b,
+                    f,
+                    label,
+                    Some(Action::Invoke(page, *act)),
+                    *primary,
+                    false,
+                    br,
+                );
+                bx += bw + 8.0 * s;
+            }
         }
         cy += row_h;
     }
@@ -1842,8 +1907,8 @@ fn toggles(
 ) -> f32 {
     let s = b.s;
     let th = f.theme;
-    let pad = 18.0 * s;
-    let (sw, sh) = (44.0 * s, 26.0 * s);
+    let pad = 16.0 * s;
+    let (sw, sh) = (38.0 * s, 22.0 * s);
     let text_w = (w - 2.0 * pad - sw - 16.0 * s).max(40.0 * s);
     let card = Card::begin(b, &th, x, y, w);
     let mut cy = y;
@@ -1857,7 +1922,7 @@ fn toggles(
         } else {
             b.layout(detail, Style::Caption, Some(text_w), false).height + 3.0 * s
         };
-        let row_h = (lh + dh).max(sh) + 2.0 * 14.0 * s;
+        let row_h = (lh + dh).max(sh) + 2.0 * 13.0 * s;
         let row = Rect::new(x, cy, w, row_h);
         let act = Action::Invoke(page, *action);
         if f.hover == Some(act) {
@@ -1870,7 +1935,7 @@ fn toggles(
                     row.h - 2.0 * inset,
                 ),
                 th.hover,
-                if rows.len() == 1 { 13.0 * s } else { 0.0 },
+                if rows.len() == 1 { 11.0 * s } else { 0.0 },
             );
         }
         let ty = cy + (row_h - lh - dh) / 2.0;
@@ -1898,6 +1963,12 @@ fn toggles(
         } else {
             sx + 2.0 * s
         };
+        // 滑块柔和微阴影 + 纯白圆形手柄。
+        b.rect(
+            Rect::new(kx, sy + 2.8 * s, k, k),
+            [0.0, 0.0, 0.0, 0.14],
+            k / 2.0,
+        );
         b.rect(
             Rect::new(kx, sy + 2.0 * s, k, k),
             [1.0, 1.0, 1.0, 1.0],
@@ -1974,7 +2045,9 @@ fn render_view(
     let gap = if immersive { 8.0 * s } else { 14.0 * s };
     let mut y = y;
     if wide && !immersive {
-        y += b.label(&page.title, Style::Display, x, y, Some(w), th.text) + 18.0 * s;
+        let followed_by_tabs = matches!(f.view.blocks.first(), Some(Block::Tabs(_)));
+        let title_gap = if followed_by_tabs { 10.0 * s } else { 16.0 * s };
+        y += b.label(&page.title, Style::Display, x, y, Some(w), th.text) + title_gap;
     }
     let blocks = &f.view.blocks;
     let mut i = 0;
@@ -1982,9 +2055,9 @@ fn render_view(
         match &blocks[i] {
             Block::Section(title) => {
                 if i > 0 {
-                    y += 14.0 * s;
+                    y += 8.0 * s;
                 }
-                y += b.label(title, Style::Label, x, y, Some(w), th.muted) + 10.0 * s;
+                y += b.label(title, Style::Label, x, y, Some(w), th.muted) + 8.0 * s;
             }
             Block::Text(text) => {
                 y += b.label(text, Style::Muted, x, y, Some(w), th.muted) + gap;
@@ -2728,18 +2801,22 @@ fn card(
 ) -> f32 {
     let s = b.s;
     let th = f.theme;
-    let pad = if wide { 20.0 * s } else { 16.0 * s };
+    let pad = if wide { 18.0 * s } else { 15.0 * s };
     let inner = (w - 2.0 * pad).max(40.0 * s);
     let card = Card::begin(b, &th, x, y, w);
     let mut cy = y + pad;
     if let Some(title) = title {
-        cy += b.label(title, Style::Title, x + pad, cy, Some(inner), th.text) + 12.0 * s;
+        cy += b.label(title, Style::Title, x + pad, cy, Some(inner), th.text) + 10.0 * s;
+        if !items.is_empty() {
+            b.line(x + pad, cy, inner, th.border);
+            cy += 11.0 * s;
+        }
     }
-    let label_w = if wide { 140.0 * s } else { 104.0 * s };
+    let label_w = if wide { 128.0 * s } else { 96.0 * s };
     for (i, item) in items.iter().enumerate() {
         if i > 0 {
             b.line(x + pad, cy, inner, th.border);
-            cy += 12.0 * s;
+            cy += 11.0 * s;
         }
         match item {
             Item::Field { label, value } => {
@@ -2760,7 +2837,7 @@ fn card(
                     Some(value_w),
                     th.text,
                 );
-                cy += lh.max(vh) + 12.0 * s;
+                cy += lh.max(vh) + 11.0 * s;
             }
             Item::Status {
                 title,
@@ -2771,8 +2848,8 @@ fn card(
                 let name_w = (inner - bw - 12.0 * s).max(40.0 * s);
                 let nh = b.label(title, Style::Strong, x + pad, cy, Some(name_w), th.text);
                 badge(b, &th, tag, x + w - pad - bw, cy);
-                cy += nh + 2.0 * s;
-                cy += b.label(detail, Style::Muted, x + pad, cy, Some(inner), th.muted) + 12.0 * s;
+                cy += nh + 3.0 * s;
+                cy += b.label(detail, Style::Caption, x + pad, cy, Some(inner), th.muted) + 11.0 * s;
             }
             Item::Check {
                 badge: tag,
@@ -2783,12 +2860,12 @@ fn card(
                 let text_w = (inner - col).max(40.0 * s);
                 badge(b, &th, tag, x + pad, cy + s);
                 let tx = x + pad + col;
-                cy += b.label(title, Style::Strong, tx, cy, Some(text_w), th.text) + 2.0 * s;
-                cy += b.label(detail, Style::Muted, tx, cy, Some(text_w), th.muted) + 12.0 * s;
+                cy += b.label(title, Style::Strong, tx, cy, Some(text_w), th.text) + 3.0 * s;
+                cy += b.label(detail, Style::Caption, tx, cy, Some(text_w), th.muted) + 11.0 * s;
             }
         }
     }
-    card.end(b, cy + pad - 12.0 * s)
+    card.end(b, cy + pad - 11.0 * s)
 }
 
 #[cfg(test)]

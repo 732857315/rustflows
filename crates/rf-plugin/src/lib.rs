@@ -362,6 +362,7 @@ pub struct HostBuilder {
     version: String,
     os: Os,
     info: Vec<(String, String)>,
+    about_info: Vec<(String, String)>,
     reserved: Vec<&'static str>,
     plugins: Vec<Box<dyn Plugin>>,
     bus: AppBus,
@@ -383,10 +384,17 @@ impl HostBuilder {
         self.bus = bus;
         self
     }
-    /// 本机信息，显示在概览页。
+    /// 本机技术环境信息（显示在“诊断”页；无诊断插件时回退到“关于”页）。
     #[must_use]
     pub fn info(mut self, rows: Vec<(String, String)>) -> Self {
         self.info = rows;
+        self
+    }
+
+    /// 面向用户的简洁本机概览（显示在“关于”页）。
+    #[must_use]
+    pub fn about_info(mut self, rows: Vec<(String, String)>) -> Self {
+        self.about_info = rows;
         self
     }
 
@@ -435,6 +443,7 @@ impl HostBuilder {
             product: self.product,
             version: self.version,
             info: self.info,
+            about_info: self.about_info,
             plugins: self.plugins,
             bus: self.bus,
             started: false,
@@ -533,6 +542,7 @@ pub struct Host {
     product: String,
     version: String,
     info: Vec<(String, String)>,
+    about_info: Vec<(String, String)>,
     plugins: Vec<Box<dyn Plugin>>,
     bus: AppBus,
     started: bool,
@@ -573,6 +583,7 @@ impl Host {
             version: version.into(),
             os,
             info: Vec::new(),
+            about_info: Vec::new(),
             reserved: Vec::new(),
             plugins: Vec::new(),
             bus: AppBus::new(),
@@ -667,15 +678,16 @@ impl Host {
         }
         self.settings_owner = owner;
 
-        let fields = self
-            .info
-            .iter()
-            .map(|(label, value)| Item::Field {
-                label: label.clone(),
-                value: value.clone(),
-            })
-            .collect();
-        let plugins = self
+        let to_fields = |rows: &[(String, String)]| -> Vec<Item> {
+            rows.iter()
+                .map(|(label, value)| Item::Field {
+                    label: label.clone(),
+                    value: value.clone(),
+                })
+                .collect()
+        };
+        let tech_fields = to_fields(&self.info);
+        let plugins: Vec<Item> = self
             .manifests()
             .map(|m| Item::Status {
                 title: m.name.to_owned(),
@@ -683,9 +695,35 @@ impl Host {
                 detail: m.summary.to_owned(),
             })
             .collect();
-        let about = View::new()
-            .card(Some("运行环境"), fields)
-            .card(Some("功能模块"), plugins);
+
+        // 若存在「诊断」标签页，将底层技术环境与插件清单收纳到诊断页，让「关于」页保持干净克制。
+        let has_diag = if let Some((_, diag_blocks)) = groups.iter_mut().find(|(t, _)| t == "诊断")
+        {
+            let mut diag_extra = View::new();
+            if !tech_fields.is_empty() {
+                diag_extra = diag_extra.card(Some("运行环境"), tech_fields.clone());
+            }
+            if !plugins.is_empty() {
+                diag_extra = diag_extra.card(Some("已加载模块"), plugins.clone());
+            }
+            diag_blocks.extend(diag_extra.blocks);
+            true
+        } else {
+            false
+        };
+
+        let mut about = View::new();
+        let about_rows = if !self.about_info.is_empty() {
+            to_fields(&self.about_info)
+        } else {
+            tech_fields
+        };
+        if !about_rows.is_empty() {
+            about = about.card(Some("关于本机"), about_rows);
+        }
+        if !has_diag && !plugins.is_empty() {
+            about = about.card(Some("功能模块"), plugins);
+        }
         // 若插件贡献了“关于”内容（例如版本更新），合并后固定放在最后一个标签页。
         let mut extra_about = Vec::new();
         if let Some(pos) = groups.iter().position(|(t, _)| t == "关于") {

@@ -116,8 +116,14 @@ fn build_host(publish_self: bool) -> Result<Host, HostError> {
         feature = "plugin-terminal"
     )))]
     let _ = publish_self;
-    let info = build_info()
+    let bi = build_info();
+    let info = bi
         .rows()
+        .into_iter()
+        .map(|(label, value)| (label.to_owned(), value))
+        .collect();
+    let about_info = bi
+        .about_rows()
         .into_iter()
         .map(|(label, value)| (label.to_owned(), value))
         .collect();
@@ -125,10 +131,11 @@ fn build_host(publish_self: bool) -> Result<Host, HostError> {
     #[allow(unused_mut)]
     let mut builder = Host::builder(
         "RustFlows",
-        format!("v{} · {}", env!("CARGO_PKG_VERSION"), Os::current().name()),
+        format!("v{}", env!("CARGO_PKG_VERSION")),
         Os::current(),
     )
     .info(info)
+    .about_info(about_info)
     .reserved_commands(RESERVED_COMMANDS)
     .bus(bus.clone());
     // 本人设备目录：键鼠共享、远程桌面与 SSH 终端共用（支持同账号与跨账号共享仓库互联）。
@@ -305,7 +312,47 @@ fn join<T: fmt::Display>(items: &[T]) -> String {
 }
 
 impl BuildInfo {
-    /// 键值形式的构建信息。命令行 `info` 与界面“概览”页共用。
+    /// 面向「设置 → 关于」展示的简洁本机概览（屏蔽内部 crate 名与编译特性等底层诊断细节）。
+    pub fn about_rows(&self) -> Vec<(&'static str, String)> {
+        let caps = rf_platform::backend_info().capabilities;
+        let mut list = Vec::new();
+        if caps.global_input_capture || caps.inject_keyboard {
+            list.push("键鼠共享");
+        }
+        if caps.capture {
+            list.push("远程桌面");
+        }
+        if caps.hardware_encode || caps.hardware_decode {
+            list.push("硬件编解码");
+        }
+        if caps.terminal {
+            list.push("SSH 终端");
+        }
+        if caps.file_transfer {
+            list.push("文件传输");
+        }
+        let cap_text = if list.is_empty() {
+            "控制端视图".to_owned()
+        } else {
+            list.join(" · ")
+        };
+        // 去掉与“系统平台”行重复的尾部 ` · macOS` / ` · Windows` 后缀。
+        let device_name = self
+            .device
+            .split(" · ")
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&self.device)
+            .to_owned();
+        vec![
+            ("当前版本", format!("v{}", self.version)),
+            ("本机设备", device_name),
+            ("系统平台", format!("{} ({})", self.os.name(), self.arch)),
+            ("就绪能力", cap_text),
+        ]
+    }
+
+    /// 键值形式的构建信息。命令行 `info` 与界面“诊断”页共用。
     pub fn rows(&self) -> Vec<(&'static str, String)> {
         let limits = self.os.limits();
         let agent_input = match limits.agent_input {

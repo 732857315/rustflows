@@ -48,14 +48,15 @@ impl Style {
 
     fn size(self) -> f32 {
         match self {
-            Style::Brand => 16.0,
-            Style::Display => 26.0,
-            Style::Label => 13.0,
-            Style::Caption => 12.5,
-            Style::Code => 30.0,
-            Style::Title => 16.0,
-            Style::Body | Style::Strong | Style::Button => 15.0,
-            Style::Muted => 14.0,
+            Style::Brand => 15.5,
+            Style::Display => 23.0,
+            Style::Label => 12.5,
+            Style::Caption => 12.0,
+            Style::Code => 28.0,
+            Style::Title => 15.5,
+            Style::Body | Style::Strong => 14.0,
+            Style::Button => 13.5,
+            Style::Muted => 13.5,
             Style::Small => 12.0,
             Style::Mono | Style::MonoBold => 13.0,
         }

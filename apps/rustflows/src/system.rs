@@ -12,8 +12,8 @@ use std::sync::mpsc;
 use rf_platform::PlatformBackend;
 
 use rf_plugin::{
-    ActionId, AppBus, Badge, CapabilitySet, CommandOutcome, CommandSpec, Item, Manifest, Maturity,
-    PageId, Plugin, Tone, ToolbarAction, View, Waker,
+    ActionId, AppBus, Badge, CapabilitySet, CommandOutcome, CommandSpec, Item, ListRow, Manifest,
+    Maturity, PageId, Plugin, Tone, ToolbarAction, View, Waker,
 };
 
 use rf_session::autostart::{self, AutostartStatus, LaunchMode};
@@ -56,6 +56,9 @@ enum UpdateState {
     Idle,
     Checking,
     UpToDate {
+        latest: String,
+    },
+    Ahead {
         latest: String,
     },
     NoReleaseYet,
@@ -261,7 +264,15 @@ impl SystemPlugin {
                         CheckOutcome::UpToDate { latest, .. } => {
                             self.update_state = UpdateState::UpToDate { latest };
                             if !silent {
-                                self.bus.toast(format!("当前 v{CURRENT_VERSION} 已是最新版本"));
+                                self.bus.toast(format!("当前 v{CURRENT_VERSION} 已是最新正式版"));
+                            }
+                        }
+                        CheckOutcome::Ahead { latest, .. } => {
+                            self.update_state = UpdateState::Ahead { latest: latest.clone() };
+                            if !silent {
+                                self.bus.toast(format!(
+                                    "当前 v{CURRENT_VERSION} 高于最新正式版 {latest}"
+                                ));
                             }
                         }
                         CheckOutcome::NoReleaseYet { .. } => {
@@ -354,82 +365,58 @@ impl SystemPlugin {
     }
 
     fn about_update_view(&self) -> View {
-        let mut view = View::new()
-            .section(format!("软件更新（GitHub · {}）", self.repo))
-            .toggle(
-                "启动与后台自动检查 GitHub 新版本",
-                format!("当前版本 v{CURRENT_VERSION}；启动时及运行期间每 30 分钟自动检查最新 Release"),
-                self.prefs.auto_check,
-                TOGGLE_AUTO_CHECK,
-            );
-        if updater::can_self_update() {
-            view = view.toggle(
-                "发现正式新版时自动强制更新并重启（默认开启）",
-                "自动下载匹配本机架构的安装包、强制校验 SHA256SUMS、原子替换程序并重启到最新版",
-                self.prefs.auto_install,
-                TOGGLE_AUTO_INSTALL,
-            );
-        }
-
-        let mut actions = Vec::new();
-        match &self.update_state {
-            UpdateState::Idle => {
-                view = view.summary(
-                    Badge::new(format!("v{CURRENT_VERSION}"), Tone::Accent),
-                    "点击「检查更新」查询 GitHub Releases 最新版本",
-                );
-                actions.push(ToolbarAction::primary("检查更新", CHECK_UPDATE));
-                actions.push(ToolbarAction::new("打开 GitHub 发布页", OPEN_RELEASE_URL));
-            }
-            UpdateState::Checking => {
-                view = view.summary(
-                    Badge::new("检查中…", Tone::Accent),
-                    format!("正在查询 github.com/{} 最新版本…", self.repo),
-                );
-                actions.push(ToolbarAction::new("打开 GitHub 发布页", OPEN_RELEASE_URL));
-            }
-            UpdateState::UpToDate { latest } => {
-                view = view.summary(
-                    Badge::new("已是最新", Tone::Positive),
-                    format!("当前 v{CURRENT_VERSION} 已与最新正式版 {latest} 保持一致"),
-                );
-                actions.push(ToolbarAction::new("重新检查", CHECK_UPDATE));
-                actions.push(ToolbarAction::new("打开 GitHub 发布页", OPEN_RELEASE_URL));
-            }
-            UpdateState::NoReleaseYet => {
-                view = view.summary(
-                    Badge::new("开发版", Tone::Accent),
-                    format!(
-                        "当前 v{CURRENT_VERSION} 为最新开发版（github.com/{} 尚未发布正式 Release）",
-                        self.repo
-                    ),
-                );
-                actions.push(ToolbarAction::new("重新检查", CHECK_UPDATE));
-                actions.push(ToolbarAction::new("打开 GitHub 仓库", OPEN_RELEASE_URL));
-            }
+        let mut view = View::new();
+        let (status_badge, status_title, status_detail, row_actions) = match &self.update_state {
+            UpdateState::Idle => (
+                Badge::new("正式通道", Tone::Neutral),
+                format!("RustFlows v{CURRENT_VERSION}"),
+                format!("发布源：github.com/{} · 启动与后台每 30 分钟自动检测", self.repo),
+                vec![
+                    ("检查更新".to_owned(), CHECK_UPDATE, true),
+                    ("发布页".to_owned(), OPEN_RELEASE_URL, false),
+                ],
+            ),
+            UpdateState::Checking => (
+                Badge::new("检查中…", Tone::Accent),
+                format!("RustFlows v{CURRENT_VERSION}"),
+                format!("正在查询 github.com/{} 最新正式版…", self.repo),
+                vec![("发布页".to_owned(), OPEN_RELEASE_URL, false)],
+            ),
+            UpdateState::UpToDate { latest } => (
+                Badge::new("已是最新", Tone::Positive),
+                format!("RustFlows v{CURRENT_VERSION}"),
+                format!("已与最新正式版 {latest} 保持一致（github.com/{}）", self.repo),
+                vec![
+                    ("重新检查".to_owned(), CHECK_UPDATE, false),
+                    ("发布页".to_owned(), OPEN_RELEASE_URL, false),
+                ],
+            ),
+            UpdateState::Ahead { latest } => (
+                Badge::new("超前版本", Tone::Accent),
+                format!("RustFlows v{CURRENT_VERSION}"),
+                format!("当前版本高于最新正式版 {latest}（本地构建或预发布版）"),
+                vec![
+                    ("重新检查".to_owned(), CHECK_UPDATE, false),
+                    ("发布页".to_owned(), OPEN_RELEASE_URL, false),
+                ],
+            ),
+            UpdateState::NoReleaseYet => (
+                Badge::new("开发版", Tone::Accent),
+                format!("RustFlows v{CURRENT_VERSION}"),
+                format!("仓库 github.com/{} 尚未发布正式 Release", self.repo),
+                vec![
+                    ("重新检查".to_owned(), CHECK_UPDATE, false),
+                    ("GitHub 仓库".to_owned(), OPEN_RELEASE_URL, false),
+                ],
+            ),
             UpdateState::Available(info) => {
                 let date = if info.published_at.is_empty() {
                     String::new()
                 } else {
-                    format!(" · 发布于 {}", info.published_at)
+                    format!(" · {}", info.published_at)
                 };
-                view = view.summary(
-                    Badge::new(format!("新版本 {}", info.tag), Tone::Positive),
-                    format!("{}（当前 v{CURRENT_VERSION}）{date}", info.title),
-                );
+                let mut acts = Vec::new();
                 if is_mobile_sandbox() {
-                    let hint = if cfg!(target_os = "android") {
-                        let is_headset = rf_platform::device_profile().form
-                            == rf_platform::FormFactor::Headset;
-                        if is_headset {
-                            "点击下方按钮在系统浏览器直接下载适配头显的 quest.apk，下载完成后点击即可覆盖升级。"
-                        } else {
-                            "点击下方按钮在系统浏览器直接下载适配本机的 android.apk，下载完成后点击通知即可覆盖升级。"
-                        }
-                    } else {
-                        "点击下方按钮在 Safari 打开最新 IPA / 发布页，下载后使用 AltStore / SideStore / TrollStore 覆盖签名更新。"
-                    };
-                    view = view.text(hint);
                     if let Some(asset) = &info.asset {
                         let size_suffix = if asset.size > 0 {
                             format!("（{}）", updater::format_bytes(asset.size))
@@ -437,89 +424,144 @@ impl SystemPlugin {
                             String::new()
                         };
                         let label = if cfg!(target_os = "android") {
-                            format!("浏览器下载安装新版 APK{size_suffix}")
+                            format!("下载新版 APK{size_suffix}")
                         } else {
-                            format!("Safari 下载新版 IPA{size_suffix}")
+                            format!("Safari 下载 IPA{size_suffix}")
                         };
-                        actions.push(ToolbarAction::primary(label, OPEN_DOWNLOAD_URL));
-                        actions.push(ToolbarAction::new("复制下载链接", COPY_DOWNLOAD_URL));
+                        acts.push((label, OPEN_DOWNLOAD_URL, true));
+                        acts.push(("复制链接".to_owned(), COPY_DOWNLOAD_URL, false));
                     }
                 } else if let Some(asset) = &info.asset {
-                    let action_prefix = if updater::can_self_update() {
-                        "下载并自动更新"
+                    let prefix = if updater::can_self_update() {
+                        "立即更新"
                     } else {
                         "下载更新"
                     };
-                    let dl_label = if asset.size > 0 {
-                        format!("{action_prefix}（{}）", updater::format_bytes(asset.size))
+                    let label = if asset.size > 0 {
+                        format!("{prefix}（{}）", updater::format_bytes(asset.size))
                     } else {
-                        action_prefix.to_owned()
+                        prefix.to_owned()
                     };
-                    actions.push(ToolbarAction::primary(dl_label, DOWNLOAD_UPDATE));
+                    acts.push((label, DOWNLOAD_UPDATE, true));
                 }
-                actions.push(ToolbarAction::new("打开 Release 页面", OPEN_RELEASE_URL));
-                actions.push(ToolbarAction::new("重新检查", CHECK_UPDATE));
+                acts.push(("发布页".to_owned(), OPEN_RELEASE_URL, false));
+                acts.push(("重新检查".to_owned(), CHECK_UPDATE, false));
+                (
+                    Badge::new(format!("新版本 {}", info.tag), Tone::Positive),
+                    format!("发现新版本 {}", info.tag),
+                    format!("当前 v{CURRENT_VERSION} → {}{date}", info.title),
+                    acts,
+                )
             }
-            UpdateState::Downloading { info, auto_apply } => {
-                view = view.summary(
-                    Badge::new(if *auto_apply { "自动更新中…" } else { "下载中…" }, Tone::Accent),
-                    if *auto_apply {
-                        format!("正在下载 {}、校验 SHA-256 并准备自动替换重启…", info.tag)
-                    } else {
-                        format!("正在下载 {} 并计算 SHA-256 校验和…", info.tag)
-                    },
-                );
-                actions.push(ToolbarAction::new("打开 Release 页面", OPEN_RELEASE_URL));
-            }
-            UpdateState::Downloaded {
-                info,
-                result,
-                install_error,
-            } => {
-                let tag_badge = if result.verified_against_checksums {
-                    Badge::new("SHA-256 已校验", Tone::Positive)
+            UpdateState::Downloading { info, auto_apply } => (
+                Badge::new(
+                    if *auto_apply { "自动更新中" } else { "下载中" },
+                    Tone::Accent,
+                ),
+                format!("正在获取 {}", info.tag),
+                if *auto_apply {
+                    "正在下载安装包、校验 SHA-256，完成后将自动替换并恢复会话…".to_owned()
                 } else {
-                    Badge::new("下载完成", Tone::Positive)
-                };
-                view = view.summary(
-                    tag_badge,
-                    format!(
-                        "{} 已保存到 {}",
-                        info.tag,
-                        result.path.display()
-                    ),
-                );
-                if let Some(err) = install_error {
-                    view = view.notice(
-                        Tone::Warning,
-                        "自动替换未能完成（已保留校验后的更新包）",
-                        err.clone(),
-                        None,
-                        vec![],
-                    );
-                }
+                    "正在下载安装包并计算 SHA-256 校验和…".to_owned()
+                },
+                vec![("发布页".to_owned(), OPEN_RELEASE_URL, false)],
+            ),
+            UpdateState::Downloaded { info, result, .. } => {
+                let mut acts = Vec::new();
                 if updater::can_self_update() && result.verified_against_checksums {
-                    actions.push(ToolbarAction::primary("立即替换并重启", APPLY_UPDATE));
-                    actions.push(ToolbarAction::new("打开更新目录", OPEN_UPDATES_DIR));
+                    acts.push(("立即替换并重启".to_owned(), APPLY_UPDATE, true));
+                    acts.push(("更新目录".to_owned(), OPEN_UPDATES_DIR, false));
                 } else if !is_mobile_sandbox() {
-                    actions.push(ToolbarAction::primary("打开更新目录", OPEN_UPDATES_DIR));
+                    acts.push(("打开更新目录".to_owned(), OPEN_UPDATES_DIR, true));
                 }
-                actions.push(ToolbarAction::new("打开 Release 页面", OPEN_RELEASE_URL));
+                acts.push(("发布页".to_owned(), OPEN_RELEASE_URL, false));
+                (
+                    Badge::new(
+                        if result.verified_against_checksums {
+                            "SHA-256 已校验"
+                        } else {
+                            "已下载"
+                        },
+                        Tone::Positive,
+                    ),
+                    format!("{} 已就绪", info.tag),
+                    format!("已保存至 {}", result.path.display()),
+                    acts,
+                )
             }
-            UpdateState::Error(err) => {
-                view = view.notice(
-                    Tone::Warning,
-                    "检查或下载更新未完成",
-                    err.clone(),
-                    None,
-                    vec![],
-                );
-                actions.push(ToolbarAction::primary("重试检查", CHECK_UPDATE));
-                actions.push(ToolbarAction::new("打开 GitHub 发布页", OPEN_RELEASE_URL));
-            }
+            UpdateState::Error(_) => (
+                Badge::new("检查失败", Tone::Warning),
+                format!("RustFlows v{CURRENT_VERSION}"),
+                "暂时无法获取 GitHub Releases 信息，请检查网络或代理设置".to_owned(),
+                vec![
+                    ("重试检查".to_owned(), CHECK_UPDATE, true),
+                    ("发布页".to_owned(), OPEN_RELEASE_URL, false),
+                ],
+            ),
+        };
+
+        view = view.list_rows(vec![ListRow {
+            badge: Some(status_badge),
+            title: status_title,
+            detail: status_detail,
+            actions: row_actions,
+        }]);
+
+        if let UpdateState::Error(err) = &self.update_state {
+            view = view.notice(
+                Tone::Warning,
+                "更新检查详情",
+                err.clone(),
+                None,
+                vec![],
+            );
+        }
+        if let UpdateState::Downloaded {
+            install_error: Some(err),
+            ..
+        } = &self.update_state
+        {
+            view = view.notice(
+                Tone::Warning,
+                "自动替换未能完成（已保留校验后的更新包）",
+                err.clone(),
+                None,
+                vec![],
+            );
+        }
+        if let UpdateState::Available(_) = &self.update_state
+            && is_mobile_sandbox()
+        {
+            let hint = if cfg!(target_os = "android") {
+                let is_headset =
+                    rf_platform::device_profile().form == rf_platform::FormFactor::Headset;
+                if is_headset {
+                    "点击「下载新版 APK」将直接拉起系统浏览器获取 quest.apk，下载后点击即可覆盖升级。"
+                } else {
+                    "点击「下载新版 APK」将直接拉起系统浏览器获取 android.apk，下载后点击即可覆盖升级。"
+                }
+            } else {
+                "点击「Safari 下载 IPA」在浏览器获取安装包，通过 AltStore / SideStore / TrollStore 覆盖签名更新。"
+            };
+            view = view.text(hint);
         }
 
-        view = view.toolbar(vec![Badge::new("GitHub Releases", Tone::Neutral)], actions);
+        view = view
+            .section("更新策略")
+            .toggle(
+                "自动检查新版本",
+                "启动时及运行期间每 30 分钟检查一次 GitHub Releases",
+                self.prefs.auto_check,
+                TOGGLE_AUTO_CHECK,
+            );
+        if updater::can_self_update() {
+            view = view.toggle(
+                "发现正式新版自动更新并重启",
+                "自动下载匹配架构的安装包并校验 SHA-256，校验通过后原地升级并恢复当前连接",
+                self.prefs.auto_install,
+                TOGGLE_AUTO_INSTALL,
+            );
+        }
 
         match &self.update_state {
             UpdateState::Available(info) if !info.notes.is_empty() => {
@@ -630,9 +672,9 @@ impl Plugin for SystemPlugin {
         let mut sections = Vec::new();
         if self.autostart.supported {
             let mut general = View::new().toggle(
-                "开机自动启动 RustFlows（默认开启）",
+                "开机自动启动 RustFlows",
                 if self.autostart.enabled {
-                    format!("已写入 {}，重启后自动恢复后台服务防止失联", self.autostart.location)
+                    format!("已写入 {}，重启后自动恢复后台服务", self.autostart.location)
                 } else {
                     "登录系统后自动启动，确保重启后依然可以随时远程连接本机".to_owned()
                 },
@@ -858,7 +900,14 @@ impl Plugin for SystemPlugin {
                 Ok(CommandOutcome::Success)
             }
             Ok(CheckOutcome::UpToDate { latest, .. }) => {
-                writeln!(out, "当前 v{CURRENT_VERSION} 已是最新版本（{latest}）")?;
+                writeln!(out, "当前 v{CURRENT_VERSION} 已是最新正式版（{latest}）")?;
+                Ok(CommandOutcome::Success)
+            }
+            Ok(CheckOutcome::Ahead { latest, .. }) => {
+                writeln!(
+                    out,
+                    "当前 v{CURRENT_VERSION} 高于最新正式版 {latest}（本地构建或预发布版）"
+                )?;
                 Ok(CommandOutcome::Success)
             }
             Ok(CheckOutcome::NoReleaseYet { repo, .. }) => {

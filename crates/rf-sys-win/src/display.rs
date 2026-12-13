@@ -83,10 +83,10 @@ fn enumerate() -> Layout {
     Layout::new(monitors)
 }
 
-/// 当前显示器布局。注入与捕获每个事件都要用到，结果缓存两秒且刷新时不持有缓存锁，
-/// 避免后台轮询 `EnumDisplayMonitors` 阻塞全局低级键鼠钩子线程。
+static CACHE: Mutex<Option<(Instant, Layout)>> = Mutex::new(None);
+
+/// 当前显示器布局。刷新时不持有缓存锁，由 UI 轮询与注入器按需刷新。
 pub(crate) fn layout() -> Layout {
-    static CACHE: Mutex<Option<(Instant, Layout)>> = Mutex::new(None);
     {
         let cache = CACHE
             .lock()
@@ -103,4 +103,19 @@ pub(crate) fn layout() -> Layout {
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     *cache = Some((Instant::now(), l.clone()));
     l
+}
+
+/// 零阻塞读取已缓存的显示器布局（专供低级键鼠钩子线程 `rf-win-hooks` 使用）：
+/// 一旦初始化后绝不在钩子回调中同步调用 `EnumDisplayMonitors` / `GetDpiForMonitor`，
+/// 避免 DWM / 显卡驱动瞬时阻塞触发 Windows `LowLevelHooksTimeout` 导致钩子失效。
+pub(crate) fn cached_layout() -> Layout {
+    {
+        let cache = CACHE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((_, l)) = cache.as_ref() {
+            return l.clone();
+        }
+    }
+    layout()
 }

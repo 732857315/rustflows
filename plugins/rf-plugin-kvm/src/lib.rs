@@ -267,6 +267,8 @@ struct KvmPlugin {
     /// 该地址上的设备身份与记住的不同，等待用户选择重新验证。
     mismatch: Option<String>,
     core: Option<Arc<Mutex<ControllerCore>>>,
+    /// 当前连接对端的指纹十六进制缓存：列表渲染与筛选无需反复抢占 `core.lock()`，降低与全局键鼠钩子的锁竞争。
+    connected_peer_hex: Option<String>,
     /// 控制端剪贴板同步器（放在 `core` 锁之外，避免系统剪贴板阻塞全局键盘钩子）。
     clipboard: Option<rf_session::ClipboardSync>,
     /// 控制端无缝切屏画面解码器（独占于界面线程，完全在 `core` 锁之外，绝不阻塞全局键鼠钩子）。
@@ -451,6 +453,7 @@ pub fn plugin_with_bus(
         session_addr: None,
         mismatch: None,
         core: None,
+        connected_peer_hex: None,
         clipboard: None,
         video_decoder: controller::KvmVideoDecoder::new(),
         capture: None,
@@ -736,14 +739,10 @@ impl KvmPlugin {
             .as_ref()
             .map(|p| p.view().devices)
             .unwrap_or_default();
-        let connected_to = self
-            .core
-            .as_ref()
-            .and_then(|c| c.lock().ok().map(|c| c.link().peer_fingerprint()))
-            .map(rf_personal::fingerprint_hex);
+        let connected_to = self.connected_peer_hex.as_deref();
         devices.sort_by(|a, b| {
             let rank = |d: &DeviceRecord| -> (u8, u8, u8) {
-                let active = u8::from(connected_to.as_deref() != Some(d.fingerprint.as_str()));
+                let active = u8::from(connected_to != Some(d.fingerprint.as_str()));
                 let online = match self.prober.online(&d.fingerprint) {
                     Some(true) => 0,
                     None => 1,
@@ -783,16 +782,12 @@ impl KvmPlugin {
 
     /// 经标签筛选与搜索词过滤后的全量设备列表。
     pub(crate) fn filtered_devices(&self) -> Vec<DeviceRecord> {
-        let connected_to = self
-            .core
-            .as_ref()
-            .and_then(|c| c.lock().ok().map(|c| c.link().peer_fingerprint()))
-            .map(rf_personal::fingerprint_hex);
+        let connected_to = self.connected_peer_hex.as_deref();
         self.all_devices()
             .into_iter()
             .filter(|d| {
                 let is_shared = self.is_shared_device(&d.fingerprint);
-                let is_online = connected_to.as_deref() == Some(d.fingerprint.as_str())
+                let is_online = connected_to == Some(d.fingerprint.as_str())
                     || self.prober.online(&d.fingerprint) == Some(true);
                 match self.device_filter {
                     DeviceFilter::All => true,
@@ -1124,6 +1119,7 @@ impl KvmPlugin {
         self.clipboard = None;
         self.video_decoder.release_memory();
         self.capture = None;
+        self.connected_peer_hex = None;
         if let Some(core) = self.core.take()
             && let Ok(mut c) = core.lock()
         {
@@ -1170,6 +1166,8 @@ impl KvmPlugin {
                                         core.set_locked(true, &platform());
                                     }
                                     self.video_decoder.release_memory();
+                                    self.connected_peer_hex =
+                                        Some(rf_personal::fingerprint_hex(peer_fp));
                                     self.core = Some(Arc::new(Mutex::new(core)));
                                     self.clipboard = None;
                                     if reconnected.is_some() {
@@ -1290,6 +1288,7 @@ impl KvmPlugin {
             self.capture = None;
             self.clipboard = None;
             self.video_decoder.release_memory();
+            self.connected_peer_hex = None;
             self.core = None;
             self.ctl_message = None;
             if active
@@ -3016,6 +3015,7 @@ mod tests {
             session_addr: None,
             mismatch: None,
             core: None,
+        connected_peer_hex: None,
             clipboard: None,
             video_decoder: controller::KvmVideoDecoder::new(),
             capture: None,

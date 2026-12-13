@@ -45,20 +45,29 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::convert::{hwheel_from_windows, wheel_from_windows, wheel_to_windows};
-use crate::display::{ensure_dpi_aware, layout};
+use crate::display::{cached_layout, ensure_dpi_aware, layout};
 use crate::keymap::{
-    HID_PAUSE, HookKeyAction, KbdCoalescer, ScanCode, hid_to_scan, hook_key_to_hid, raw_key_to_hid,
+    HID_PAUSE, HookKeyAction, KbdCoalescer, MouseHookWatchdog, ScanCode, hid_to_scan,
+    hook_key_to_hid, raw_key_to_hid,
 };
 
 /// 本程序注入事件的标记（`dwExtraInfo`）。
 const INJECT_MARK: usize = 0x5246_4C57; // "RFLW"
 /// `RAWMOUSE.usFlags` 绝对坐标标志位。
 const RAW_MOUSE_MOVE_ABSOLUTE: u16 = 0x0001;
+/// `RAWMOUSE.usButtonFlags` 按键松开位（用于极少数 `WH_MOUSE_LL` 丢包时的松键防粘连兜底）。
+const RI_MOUSE_LEFT_BUTTON_UP: u16 = 0x0002;
+const RI_MOUSE_RIGHT_BUTTON_UP: u16 = 0x0008;
+const RI_MOUSE_MIDDLE_BUTTON_UP: u16 = 0x0020;
+const RI_MOUSE_BUTTON_4_UP: u16 = 0x0080;
+const RI_MOUSE_BUTTON_5_UP: u16 = 0x0200;
 /// 正在向远端转发输入。
 static FROZEN: AtomicBool = AtomicBool::new(false);
 /// 已成功收到硬件/触控板 Raw Input 相对位移：冻结时直接由 `WM_INPUT` 驱动相对位移，
 /// `WH_MOUSE_LL` 只需吞掉本机光标移动，完全无需 `SetCursorPos` 停泊，根除回弹/瞬移。
 static RAW_INPUT_SEEN: AtomicBool = AtomicBool::new(false);
+/// 最近一次收到相对硬件 Raw Input 鼠标位移的时间戳（毫秒），用于检测切到触控板/绝对指针时的平滑降级。
+static LAST_RAW_MOUSE_MS: AtomicU64 = AtomicU64::new(0);
 /// 最近一次本程序调用 `SetCursorPos` 后的抑制截止时间（毫秒），屏蔽合成 `WM_MOUSEMOVE` 假位移。
 static WARP_SUPPRESS_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
 /// 最近一次本程序调用 `SendInput` 的时间戳（毫秒），用于过滤 `hDevice == null` 的自身回声。
@@ -99,12 +108,12 @@ fn suppress_warp_window(ms: u64) {
 }
 
 /// 读取 Windows 系统鼠标速度设置（1..=20，默认 10 对应 1.0x）以校准 Raw Input 硬件位移手感。
-/// 结果缓存 2 秒，避免高回报率鼠标（1000Hz）每次 `WM_INPUT` 都调用 `SystemParametersInfoW` 拖慢钩子线程。
+/// 启动钩子线程前预热并缓存 30 秒，避免高频 `WM_INPUT` 反复调用 `SystemParametersInfoW`。
 fn windows_mouse_gain() -> f64 {
     static CACHE: Mutex<Option<(Instant, f64)>> = Mutex::new(None);
     if let Ok(guard) = CACHE.lock()
         && let Some((at, gain)) = *guard
-        && at.elapsed() < Duration::from_secs(2)
+        && at.elapsed() < Duration::from_secs(30)
     {
         return gain;
     }
@@ -377,6 +386,10 @@ struct HookState {
     raw_rest: (f64, f64),
     /// `WH_KEYBOARD_LL` 与 `WM_INPUT` 键盘协同去重与 UIPI 兜底器。
     kbd: KbdCoalescer,
+    /// `WH_MOUSE_LL` 活跃移动掉钩检测器（避免在远端打字空闲后误拆重挂钩子）。
+    mouse_watchdog: MouseHookWatchdog,
+    /// 冻结期间连续收到 `WH_MOUSE_LL` 位移而无相对 `WM_INPUT` 的计数（用于触控板/绝对指针自动无缝接管）。
+    hook_moves_without_raw: u32,
 }
 
 thread_local! {
@@ -406,7 +419,7 @@ fn dispatch(input: CapturedInput) -> CaptureVerdict {
 fn pointer_move(x: i32, y: i32) -> CapturedInput {
     // 钩子在系统移动光标之前调用：此时的光标位置就是上一个位置。
     let from = cursor();
-    let l = layout();
+    let l = cached_layout();
     let (lx, ly) = l.to_logical(x, y, from);
     let scale = l.scale_at(from.0, from.1);
     let mut fx = f64::from(x - from.0) / scale;
@@ -457,16 +470,44 @@ fn translate_mouse(message: u32, info: &MSLLHOOKSTRUCT) -> Option<CapturedInput>
 
 unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 {
-        LAST_MOUSE_HOOK_MS.store(mono_ms(), Ordering::Relaxed);
+        let now = mono_ms();
+        LAST_MOUSE_HOOK_MS.store(now, Ordering::Relaxed);
+        STATE.with(|s| {
+            if let Ok(mut g) = s.try_borrow_mut()
+                && let Some(st) = g.as_mut()
+            {
+                st.mouse_watchdog.on_hook_alive();
+            }
+        });
         // SAFETY: HC_ACTION 时 lparam 指向回调期间有效的 MSLLHOOKSTRUCT。
         let info = unsafe { *(lparam as *const MSLLHOOKSTRUCT) };
         if info.dwExtraInfo != INJECT_MARK {
             if wparam as u32 == WM_MOUSEMOVE {
                 if FROZEN.load(Ordering::Acquire) && RAW_INPUT_SEEN.load(Ordering::Acquire) {
-                    // 冻结期间由 Raw Input（WM_INPUT）提供真实未钳位硬件位移；钩子只负责定住本机光标。
-                    return 1;
+                    // 若用户从物理鼠标切换到不产出相对 Raw Input 的精密触控板/虚拟指针，
+                    // 连续多次收到 WH_MOUSE_LL 位移而 120ms 内无相对 WM_INPUT，则自动降级回 WH_MOUSE_LL 驱动，避免远端光标停摆。
+                    let fallback_to_hook = STATE.with(|s| {
+                        s.try_borrow_mut()
+                            .ok()
+                            .and_then(|mut g| {
+                                g.as_mut().map(|st| {
+                                    st.hook_moves_without_raw =
+                                        st.hook_moves_without_raw.saturating_add(1);
+                                    st.hook_moves_without_raw > 4
+                                        && now.saturating_sub(
+                                            LAST_RAW_MOUSE_MS.load(Ordering::Acquire),
+                                        ) > 120
+                                })
+                            })
+                            .unwrap_or(false)
+                    });
+                    if !fallback_to_hook {
+                        // 正常情况下由 Raw Input（WM_INPUT）提供真实未钳位硬件位移；钩子只负责定住本机光标。
+                        return 1;
+                    }
+                    RAW_INPUT_SEEN.store(false, Ordering::Release);
                 }
-                if mono_ms() < WARP_SUPPRESS_UNTIL_MS.load(Ordering::Acquire) {
+                if now < WARP_SUPPRESS_UNTIL_MS.load(Ordering::Acquire) {
                     STATE.with(|s| {
                         if let Ok(mut s) = s.try_borrow_mut()
                             && let Some(st) = s.as_mut()
@@ -611,7 +652,32 @@ fn handle_raw_input(hwnd: HWND, lparam: LPARAM) {
     }
     // SAFETY: 已检查 `raw.header.dwType == RIM_TYPEMOUSE`，读取 `mouse` 联合体字段合法。
     let mouse = unsafe { raw.data.mouse };
+    let now = mono_ms();
+    let frozen = FROZEN.load(Ordering::Acquire);
+    // 若 WH_MOUSE_LL 短时失联导致按键松开丢失，通过 Raw Input 松键标志兜底释放，杜绝拖拽卡死或无法越边返回。
+    // SAFETY: `Anonymous` 联合体中读取 `usButtonFlags`（始终有效，与 `ulButtons` 同位宽）。
+    let btn_flags = unsafe { mouse.Anonymous.Anonymous.usButtonFlags };
+    if frozen
+        && btn_flags != 0
+        && now.saturating_sub(LAST_MOUSE_HOOK_MS.load(Ordering::Relaxed)) > 120
+    {
+        for (mask, btn) in [
+            (RI_MOUSE_LEFT_BUTTON_UP, 1u8),
+            (RI_MOUSE_RIGHT_BUTTON_UP, 2u8),
+            (RI_MOUSE_MIDDLE_BUTTON_UP, 3u8),
+            (RI_MOUSE_BUTTON_4_UP, 4u8),
+            (RI_MOUSE_BUTTON_5_UP, 5u8),
+        ] {
+            if btn_flags & mask != 0 {
+                let _ = dispatch(CapturedInput::Button {
+                    button: btn,
+                    pressed: false,
+                });
+            }
+        }
+    }
     if (mouse.usFlags & RAW_MOUSE_MOVE_ABSOLUTE) != 0 {
+        RAW_INPUT_SEEN.store(false, Ordering::Release);
         return;
     }
     let (mut raw_dx, mut raw_dy) = (mouse.lLastX, mouse.lLastY);
@@ -619,12 +685,22 @@ fn handle_raw_input(hwnd: HWND, lparam: LPARAM) {
         return;
     }
     RAW_INPUT_SEEN.store(true, Ordering::Release);
-    // 若鼠标持续产出 Raw Input 而 WH_MOUSE_LL 超过 2 秒未触发（如经历 UAC / 锁屏后被系统移除），
-    // 立刻无缝重挂鼠标与键盘双钩子以恢复完整拦截。
-    let now = mono_ms();
-    if now.saturating_sub(LAST_MOUSE_HOOK_MS.load(Ordering::Relaxed)) > 2_000
-        && now.saturating_sub(LAST_REARM_MS.load(Ordering::Relaxed)) > 2_000
-    {
+    LAST_RAW_MOUSE_MS.store(now, Ordering::Release);
+    // 仅在持续活跃鼠标移动 ≥ 350ms 且期间 WH_MOUSE_LL 一次未响应时才判定真正掉钩并重挂，
+    // 绝不因在远端点击打字空闲而误拆重挂鼠标/键盘钩子。
+    let last_mouse_hook = LAST_MOUSE_HOOK_MS.load(Ordering::Relaxed);
+    let need_rearm_all = STATE.with(|s| {
+        s.try_borrow_mut()
+            .ok()
+            .and_then(|mut g| {
+                g.as_mut().map(|st| {
+                    st.hook_moves_without_raw = 0;
+                    st.mouse_watchdog.on_raw_mouse(now, last_mouse_hook)
+                })
+            })
+            .unwrap_or(false)
+    });
+    if need_rearm_all {
         let tid = HOOK_THREAD_ID.load(Ordering::Acquire);
         if tid != 0 {
             LAST_REARM_MS.store(now, Ordering::Relaxed);
@@ -633,9 +709,15 @@ fn handle_raw_input(hwnd: HWND, lparam: LPARAM) {
         }
     }
 
+    if !frozen
+        && (HAS_PENDING_CURSOR.load(Ordering::Acquire)
+            || now < WARP_SUPPRESS_UNTIL_MS.load(Ordering::Acquire))
+    {
+        // 回到本机后的异步光标归位尚未落地期间忽略外推判定，防止残留旧坐标把光标立刻反弹回远端。
+        return;
+    }
     let from = cursor();
-    let l = layout();
-    let frozen = FROZEN.load(Ordering::Acquire);
+    let l = cached_layout();
     if !frozen {
         let (cx, cy) = l.clamped_edge_axes(from.0, from.1, raw_dx, raw_dy);
         if !cx {
@@ -697,9 +779,9 @@ fn flush_raw_keyboard_fallback(hwnd: HWND) {
     for (usage, pressed) in expired {
         let _ = dispatch(CapturedInput::Key { usage, pressed });
     }
-    // 既然触发了 Raw Input 键盘兜底，说明 WH_KEYBOARD_LL 未响应：快速节流请求重挂钩子以恢复完整拦截。
+    // 既然触发了 Raw Input 键盘兜底，说明 WH_KEYBOARD_LL 未响应：节流请求重挂钩子以恢复完整拦截。
     let tid = HOOK_THREAD_ID.load(Ordering::Acquire);
-    if tid != 0 && now.saturating_sub(LAST_REARM_MS.load(Ordering::Relaxed)) > 1_000 {
+    if tid != 0 && now.saturating_sub(LAST_REARM_MS.load(Ordering::Relaxed)) > 3_000 {
         LAST_REARM_MS.store(now, Ordering::Relaxed);
         // SAFETY: tid 为当前存活的钩子线程编号。
         unsafe { PostThreadMessageW(tid, WM_REARM_KBD_HOOK, 0, 0) };
@@ -798,6 +880,9 @@ fn create_raw_input_window(module: *mut core::ffi::c_void) -> Option<(HWND, Vec<
 
 fn hook_thread(handler: CaptureHandler, ready: &mpsc::Sender<Result<u32, PlatformError>>) {
     ensure_dpi_aware();
+    // 启动钩子之前预热显示器缓存与鼠标速度缓存，确保钩子回调与 WM_INPUT 零系统枚举阻塞。
+    let _ = layout();
+    let _ = windows_mouse_gain();
     let mut msg = MSG::default();
     // SAFETY: 让本线程建立消息队列，之后 PostThreadMessageW 才能送达。
     unsafe { PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_NOREMOVE) };
@@ -809,6 +894,8 @@ fn hook_thread(handler: CaptureHandler, ready: &mpsc::Sender<Result<u32, Platfor
             hook_rest: (0.0, 0.0),
             raw_rest: (0.0, 0.0),
             kbd: KbdCoalescer::default(),
+            mouse_watchdog: MouseHookWatchdog::default(),
+            hook_moves_without_raw: 0,
         });
     });
     // SAFETY: 取本进程模块句柄，不增加引用计数。
@@ -888,6 +975,14 @@ fn hook_thread(handler: CaptureHandler, ready: &mpsc::Sender<Result<u32, Platfor
                 let px = PENDING_CURSOR_X.load(Ordering::Acquire);
                 let py = PENDING_CURSOR_Y.load(Ordering::Acquire);
                 suppress_warp_window(80);
+                STATE.with(|s| {
+                    if let Ok(mut g) = s.try_borrow_mut()
+                        && let Some(st) = g.as_mut()
+                    {
+                        st.hook_rest = (0.0, 0.0);
+                        st.raw_rest = (0.0, 0.0);
+                    }
+                });
                 // SAFETY: 在顶层消息循环（零锁、零借用）中执行物理坐标移动。
                 let _ = unsafe { SetCursorPos(px, py) };
             }
@@ -926,6 +1021,7 @@ fn hook_thread(handler: CaptureHandler, ready: &mpsc::Sender<Result<u32, Platfor
     }
     FROZEN.store(false, Ordering::SeqCst);
     RAW_INPUT_SEEN.store(false, Ordering::SeqCst);
+    LAST_RAW_MOUSE_MS.store(0, Ordering::Release);
     HANDLER.with(|h| h.borrow_mut().take());
     STATE.with(|s| s.borrow_mut().take());
 }
@@ -966,32 +1062,14 @@ fn schedule_cursor_pos(px: i32, py: i32, suppress_ms: u64) -> bool {
 }
 
 /// 冻结/解冻指针：
-/// - 正常情况下 Raw Input（`WM_INPUT`）接管冻结态相对位移，并将本机指针异步停泊到主屏右侧 1px 处，
-///   避免屏幕边缘残留可见光标或误触任务栏悬停，且绝不修改全局系统光标资源或抢占窗口焦点；
-/// - 若系统环境未收到 Raw Input（极少数虚拟指针设备），回退为停泊到主屏中心并短暂屏蔽合成位移。
+/// - 统一停泊在主屏中心（而非屏幕外缘），确保切回本机前不会因贴边触发反弹、多屏接缝或任务栏误触，
+///   同时若切到触控板/绝对指针触发 `WH_MOUSE_LL` 回退时在四向均保有充足位移余量；
+/// - 绝不在越边时盲目拆装 `WH_KEYBOARD_LL`（仅在 Raw Input 真实检测到漏键时才按需自愈）。
 pub(crate) fn set_frozen(frozen: bool) -> Result<(), PlatformError> {
     let was_frozen = FROZEN.swap(frozen, Ordering::SeqCst);
     let tid = HOOK_THREAD_ID.load(Ordering::Acquire);
     if frozen {
-        if !was_frozen && tid != 0 {
-            let now = mono_ms();
-            if now.saturating_sub(LAST_KBD_HOOK_MS.load(Ordering::Relaxed)) > 1_500
-                && now.saturating_sub(LAST_REARM_MS.load(Ordering::Relaxed)) > 1_000
-            {
-                LAST_REARM_MS.store(now, Ordering::Relaxed);
-                // SAFETY: tid 为当前存活的钩子线程编号，消息队列已创建。
-                unsafe { PostThreadMessageW(tid, WM_REARM_KBD_HOOK, 0, 0) };
-            }
-        }
-        let target = if RAW_INPUT_SEEN.load(Ordering::Acquire) {
-            // 停泊在主屏右侧中点 1px 处（避开右下角任务栏「显示桌面」与右上角关闭按钮）。
-            layout()
-                .primary()
-                .map(|m| (m.x + m.width - 1, m.y + m.height / 2))
-        } else {
-            layout().primary_center()
-        };
-        if let Some((px, py)) = target {
+        if let Some((px, py)) = cached_layout().primary_center() {
             let _ = schedule_cursor_pos(px, py, 80);
         }
     } else if was_frozen && tid != 0 {
@@ -1003,7 +1081,7 @@ pub(crate) fn set_frozen(frozen: bool) -> Result<(), PlatformError> {
 
 /// 把光标移到逻辑点，并短暂屏蔽 `SetCursorPos` 自身触发的合成 `WM_MOUSEMOVE` 假位移。
 pub(crate) fn warp(x: f64, y: f64) -> Result<(), PlatformError> {
-    let (px, py) = layout().to_physical(x, y);
+    let (px, py) = cached_layout().to_physical(x, y);
     if schedule_cursor_pos(px, py, 60) {
         Ok(())
     } else {

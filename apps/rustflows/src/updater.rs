@@ -50,10 +50,6 @@ impl SemVer {
             pre: pre.filter(|p| !p.is_empty()),
         })
     }
-
-    pub(crate) fn is_newer_than(&self, other: &Self) -> bool {
-        self > other
-    }
 }
 
 impl Ord for SemVer {
@@ -108,8 +104,10 @@ pub(crate) struct ReleaseInfo {
 /// 检查更新结果。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum CheckOutcome {
-    /// 已是最新版本。
+    /// 当前版本与最新正式版完全一致。
     UpToDate { current: String, latest: String },
+    /// 当前版本高于最新正式版（本地开发构建或预发布超前版本）。
+    Ahead { current: String, latest: String },
     /// 发现更新版本。
     Available(Box<ReleaseInfo>),
     /// 仓库尚未发布任何 Release（404），视为当前开发版正常状态。
@@ -249,11 +247,20 @@ fn check_latest_via_web_redirect(repo: &str, current: &str) -> Result<CheckOutco
         patch: 0,
         pre: None,
     });
-    if !latest_ver.is_newer_than(&cur_ver) {
-        return Ok(CheckOutcome::UpToDate {
-            current: current.to_owned(),
-            latest: tag,
-        });
+    match cur_ver.cmp(&latest_ver) {
+        Ordering::Equal => {
+            return Ok(CheckOutcome::UpToDate {
+                current: current.to_owned(),
+                latest: tag,
+            });
+        }
+        Ordering::Greater => {
+            return Ok(CheckOutcome::Ahead {
+                current: current.to_owned(),
+                latest: tag,
+            });
+        }
+        Ordering::Less => {}
     }
 
     let sums_url = format!("https://github.com/{repo}/releases/download/{tag}/SHA256SUMS");
@@ -358,11 +365,20 @@ pub(crate) fn parse_release_response(
         patch: 0,
         pre: None,
     });
-    if !latest_ver.is_newer_than(&cur_ver) {
-        return Ok(CheckOutcome::UpToDate {
-            current: current.to_owned(),
-            latest: tag,
-        });
+    match cur_ver.cmp(&latest_ver) {
+        Ordering::Equal => {
+            return Ok(CheckOutcome::UpToDate {
+                current: current.to_owned(),
+                latest: tag,
+            });
+        }
+        Ordering::Greater => {
+            return Ok(CheckOutcome::Ahead {
+                current: current.to_owned(),
+                latest: tag,
+            });
+        }
+        Ordering::Less => {}
     }
     let title = val
         .get("name")
@@ -1016,9 +1032,9 @@ mod tests {
         let v010_beta = SemVer::parse("v0.1.0-beta.1").unwrap();
         let v020 = SemVer::parse("v0.2.0").unwrap();
         assert_eq!(v010, v010_tag);
-        assert!(v010.is_newer_than(&v010_beta));
-        assert!(v020.is_newer_than(&v010));
-        assert!(!v010.is_newer_than(&v020));
+        assert!(v010 > v010_beta);
+        assert!(v020 > v010);
+        assert!(v010 < v020);
         assert_eq!(SemVer::parse("not-a-ver"), None);
     }
 
@@ -1136,5 +1152,13 @@ mod tests {
         assert!(info.checksums_url.is_some());
         let same = parse_release_response(json, DEFAULT_REPO, "0.2.0").unwrap();
         assert!(matches!(same, CheckOutcome::UpToDate { .. }));
+        let ahead = parse_release_response(json, DEFAULT_REPO, "0.3.4").unwrap();
+        assert_eq!(
+            ahead,
+            CheckOutcome::Ahead {
+                current: "0.3.4".to_owned(),
+                latest: "v0.2.0".to_owned(),
+            }
+        );
     }
 }

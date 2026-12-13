@@ -386,6 +386,18 @@ impl App {
         self.theme_mode.resolve_dark(self.system_dark)
     }
 
+    /// 将当前配色模式同步到系统原生窗口标题栏（macOS / Windows 深浅标题栏与内容区严格一致）。
+    fn sync_window_theme(&self) {
+        if let Some(g) = &self.gfx {
+            let target = match self.theme_mode {
+                ThemeMode::System => None,
+                ThemeMode::Dark => Some(WinitTheme::Dark),
+                ThemeMode::Light => Some(WinitTheme::Light),
+            };
+            g.window.set_theme(target);
+        }
+    }
+
     fn sync_overlay(&mut self, event_loop: &ActiveEventLoop) {
         let next = self.host.remote_overlay();
         let changed = self.overlay.as_ref().map(|o| (o.seq, o.width, o.height, o.banner.as_str()))
@@ -506,6 +518,7 @@ impl App {
     fn dispatch(&mut self, action: Action) {
         if action == Action::ToggleTheme {
             self.theme_mode = self.theme_mode.next();
+            self.sync_window_theme();
             let dark = self.effective_dark();
             self.show_toast(self.theme_mode.toast(dark));
             return;
@@ -1632,8 +1645,9 @@ impl ApplicationHandler<Wake> for App {
                 self.request_redraw();
             }
             WindowEvent::ThemeChanged(theme) => {
-                self.system_dark = theme == WinitTheme::Dark;
+                // 仅在跟随系统模式时更新系统深浅记录，避免手动调用 set_theme 覆盖系统实际外观。
                 if self.theme_mode == ThemeMode::System {
+                    self.system_dark = theme == WinitTheme::Dark;
                     self.request_redraw();
                 }
             }
