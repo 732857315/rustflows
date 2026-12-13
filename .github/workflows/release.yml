@@ -123,7 +123,24 @@ jobs:
           cp assets/icon.svg "release-out/${PKG}/icon.svg"
           chmod +x "release-out/${PKG}/rustflows"
           tar -C release-out -czf "release-out/${PKG}.tar.gz" "${PKG}"
-      - name: Package zip (Windows)
+      - name: Package macOS .app & .dmg installer
+        if: startsWith(matrix.asset_suffix, 'macos-')
+        shell: bash
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+          SUFFIX: ${{ matrix.asset_suffix }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          bash packaging/macos/package_dmg.sh "target/${TARGET}/release/rustflows" "${TAG}" "${SUFFIX}" "release-out"
+      - name: Package Linux .deb installer
+        if: matrix.asset_suffix == 'linux-x86_64'
+        shell: bash
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          bash packaging/linux/package_deb.sh "target/${TARGET}/release/rustflows" "${TAG}" "release-out"
+      - name: Package zip & Windows Setup installer (.exe)
         if: matrix.archive == 'zip'
         shell: pwsh
         env:
@@ -143,11 +160,34 @@ jobs:
           Copy-Item "README.md" "$dir\README.md"
           Copy-Item "assets\icon.svg" "$dir\icon.svg"
           Compress-Archive -Path "$dir\*" -DestinationPath "release-out\$pkg.zip" -Force
+
+          $iscc = (Get-Command iscc -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -First 1)
+          if (-not $iscc -and (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe")) {
+            $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          }
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          }
+          $ver = $env:TAG.TrimStart('v')
+          $exeAbs = (Resolve-Path $exe).Path
+          $outAbs = (Resolve-Path "release-out").Path
+          & $iscc `
+            "/DMyAppVersion=$ver" `
+            "/DMyExePath=$exeAbs" `
+            "/DMyOutputDir=$outAbs" `
+            "/DMyOutputBaseFilename=rustflows-$env:TAG-$env:SUFFIX-setup" `
+            "packaging\windows\rustflows.iss"
+          if ($LASTEXITCODE -ne 0) { throw "Inno Setup build failed with exit code $LASTEXITCODE" }
+          Get-ChildItem "release-out\*.exe"
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
           name: release-${{ matrix.asset_suffix }}
           path: |
+            release-out/*.dmg
+            release-out/*-setup.exe
+            release-out/*.deb
             release-out/*.tar.gz
             release-out/*.zip
 
@@ -257,8 +297,8 @@ jobs:
       - name: Generate SHA256SUMS
         working-directory: dist-release
         run: |
-          ls -la
-          sha256sum rustflows-* > SHA256SUMS
+          LC_ALL=C ls -la
+          LC_ALL=C sha256sum rustflows-* > SHA256SUMS
           cat SHA256SUMS
       - name: Sync Git tag & Publish GitHub Release
         env:
@@ -271,12 +311,32 @@ jobs:
             git tag -f "${TAG}" "${GITHUB_SHA}"
             git push origin "refs/tags/${TAG}" --force
           fi
+          cat > release-notes.md <<EOF
+          ### 直接可用的原生安装包（推荐下载）
+
+          | 平台 | 直接安装文件 | 说明 |
+          | --- | --- | --- |
+          | **Windows (64位)** | \`rustflows-${TAG}-windows-x86_64-setup.exe\` | 双击安装向导，自动创建桌面/开始菜单图标并支持应用内免弹窗自动更新 |
+          | **macOS (Apple Silicon M1–M4)** | \`rustflows-${TAG}-macos-arm64.dmg\` | 双击打开，把 \`RustFlows.app\` 拖入「应用程序」即用 |
+          | **macOS (Intel)** | \`rustflows-${TAG}-macos-x86_64.dmg\` | 双击打开，把 \`RustFlows.app\` 拖入「应用程序」即用 |
+          | **Linux (Ubuntu / Debian)** | \`rustflows-${TAG}-linux-x86_64.deb\` | 双击安装或 \`sudo apt install ./rustflows-${TAG}-linux-x86_64.deb\` |
+          | **Android 手机 / 平板** | \`rustflows-${TAG}-android.apk\` | 已签名 APK，直接安装 |
+          | **Meta Quest 3 / VR 头显** | \`rustflows-${TAG}-quest.apk\` | Quest / Horizon OS 直接安装 |
+          | **iOS / iPadOS** | \`rustflows-${TAG}-ios-unsigned.ipa\` | 支持 AltStore / SideStore / Sideloadly / TrollStore 侧载安装 |
+
+          > 其余 \`.zip\` / \`.tar.gz\` 为绿色便携版与应用内原地自动更新包；全部文件均可通过 \`SHA256SUMS\` 校验。
+          EOF
+          FILES=()
+          while IFS= read -r f; do
+            FILES+=("$f")
+          done < <(LC_ALL=C ls -1 dist-release/*)
           if gh release view "${TAG}" >/dev/null 2>&1; then
-            gh release upload "${TAG}" dist-release/* --clobber
-            gh release edit "${TAG}" --title "RustFlows ${TAG}" --latest
+            gh release upload "${TAG}" "${FILES[@]}" --clobber
+            gh release edit "${TAG}" --title "RustFlows ${TAG}" --notes-file release-notes.md --latest
           else
-            gh release create "${TAG}" dist-release/* \
+            gh release create "${TAG}" "${FILES[@]}" \
               --title "RustFlows ${TAG}" \
+              --notes-file release-notes.md \
               --generate-notes \
               --latest
           fi

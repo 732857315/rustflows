@@ -490,14 +490,30 @@ pub(crate) fn pick_platform_asset_for(
             if n.contains("universal") {
                 score += 5;
             }
-            if os == "macos" && (n.ends_with(".dmg") || n.ends_with(".zip") || n.ends_with(".tar.gz")) {
-                score += 3;
+            // 桌面端内置自动更新优先选用可直接原子替换的压缩包（.tar.gz / .zip），
+            // 安装向导（.dmg / -setup.exe / .msi / .deb）作为无压缩包时的兜底展示项。
+            if os == "macos" {
+                if n.ends_with(".tar.gz") || n.ends_with(".zip") {
+                    score += 6;
+                } else if n.ends_with(".dmg") {
+                    score += 2;
+                }
             }
-            if os == "windows" && (n.ends_with(".msi") || n.ends_with(".exe") || n.ends_with(".zip")) {
-                score += 3;
+            if os == "windows" {
+                if n.ends_with(".zip") {
+                    score += 6;
+                } else if n.ends_with(".msi") || n.ends_with(".exe") {
+                    score += 2;
+                }
             }
             if os == "linux" && !n.contains("headless") {
-                score += 2;
+                if n.ends_with(".tar.gz") {
+                    score += 6;
+                } else if n.ends_with(".deb") || n.ends_with(".appimage") {
+                    score += 2;
+                } else {
+                    score += 1;
+                }
             }
             if os == "android" && n.ends_with(".apk") {
                 score += 4;
@@ -863,7 +879,50 @@ pub(crate) fn stage_binary_replacement(
         let _ = std::fs::remove_file(&staged_bin);
         return Err(format!("替换新版本失败，已恢复旧版本：{e}"));
     }
+    #[cfg(target_os = "macos")]
+    refresh_macos_app_bundle(&current_exe, tag);
     Ok(current_exe)
+}
+
+/// 若 macOS 当前运行在 `RustFlows.app/Contents/MacOS/rustflows` 内，原地更新后同步刷新
+/// `Info.plist` 版本号与 ad-hoc 签名，确保 Apple Silicon 下重启与系统权限正常延续。
+#[cfg(target_os = "macos")]
+fn refresh_macos_app_bundle(current_exe: &Path, tag: &str) {
+    let Some(macos_dir) = current_exe.parent() else {
+        return;
+    };
+    if macos_dir.file_name().and_then(|n| n.to_str()) != Some("MacOS") {
+        return;
+    }
+    let Some(contents_dir) = macos_dir.parent() else {
+        return;
+    };
+    if contents_dir.file_name().and_then(|n| n.to_str()) != Some("Contents") {
+        return;
+    }
+    let Some(app_bundle) = contents_dir.parent() else {
+        return;
+    };
+    if app_bundle.extension().and_then(|e| e.to_str()) != Some("app") {
+        return;
+    }
+    let ver = tag.trim().trim_start_matches(['v', 'V']);
+    let plist = contents_dir.join("Info.plist");
+    if !ver.is_empty() && plist.is_file() {
+        let _ = hidden_command("/usr/libexec/PlistBuddy")
+            .args([
+                "-c",
+                &format!("Set :CFBundleShortVersionString {ver}"),
+                "-c",
+                &format!("Set :CFBundleVersion {ver}"),
+            ])
+            .arg(&plist)
+            .status();
+    }
+    let _ = hidden_command("/usr/bin/codesign")
+        .args(["--force", "--sign", "-"])
+        .arg(app_bundle)
+        .status();
 }
 
 /// 在旧进程已释放所有监听端口并完成状态落盘后，拉起替换好的新版本进程；失败时自动回滚 `.old`。
@@ -1047,13 +1106,38 @@ mod tests {
                 size: 100,
             },
             ReleaseAsset {
+                name: "rustflows-v0.2.0-macos-arm64.dmg".into(),
+                download_url: "https://github.com/a/b/releases/download/v0.2.0/1d".into(),
+                size: 100,
+            },
+            ReleaseAsset {
                 name: "rustflows-v0.2.0-macos-x86_64.tar.gz".into(),
                 download_url: "https://github.com/a/b/releases/download/v0.2.0/2".into(),
                 size: 100,
             },
             ReleaseAsset {
+                name: "rustflows-v0.2.0-macos-x86_64.dmg".into(),
+                download_url: "https://github.com/a/b/releases/download/v0.2.0/2d".into(),
+                size: 100,
+            },
+            ReleaseAsset {
                 name: "rustflows-v0.2.0-windows-x86_64.zip".into(),
                 download_url: "https://github.com/a/b/releases/download/v0.2.0/3".into(),
+                size: 100,
+            },
+            ReleaseAsset {
+                name: "rustflows-v0.2.0-windows-x86_64-setup.exe".into(),
+                download_url: "https://github.com/a/b/releases/download/v0.2.0/3s".into(),
+                size: 100,
+            },
+            ReleaseAsset {
+                name: "rustflows-v0.2.0-linux-x86_64.tar.gz".into(),
+                download_url: "https://github.com/a/b/releases/download/v0.2.0/3l".into(),
+                size: 100,
+            },
+            ReleaseAsset {
+                name: "rustflows-v0.2.0-linux-x86_64.deb".into(),
+                download_url: "https://github.com/a/b/releases/download/v0.2.0/3d".into(),
                 size: 100,
             },
             ReleaseAsset {
@@ -1094,6 +1178,12 @@ mod tests {
                 .unwrap()
                 .name,
             "rustflows-v0.2.0-windows-x86_64.zip"
+        );
+        assert_eq!(
+            pick_platform_asset(&assets, "linux", "x86_64")
+                .unwrap()
+                .name,
+            "rustflows-v0.2.0-linux-x86_64.tar.gz"
         );
         assert_eq!(
             pick_platform_asset(&assets, "android", "aarch64")
