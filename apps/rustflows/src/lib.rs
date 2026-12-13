@@ -31,6 +31,8 @@ compile_error!("至少需要启用一个角色：controller、agent 或 server")
 
 #[cfg(any(target_os = "android", target_os = "ios"))]
 pub mod ffi;
+#[cfg(feature = "server")]
+mod server;
 #[cfg(feature = "controller")]
 mod ui;
 
@@ -39,6 +41,8 @@ use std::fmt;
 use rf_platform::{AgentInput, Os};
 
 pub use rf_plugin::{CommandOutcome, CommandSpec, Host, HostError, Manifest, Maturity};
+#[cfg(feature = "server")]
+pub use server::{ServerOptions, run_server};
 #[cfg(feature = "controller")]
 pub use ui::{Snapshot, SnapshotOptions, UiError, ui_snapshot};
 
@@ -303,6 +307,9 @@ pub enum RunError {
     /// 界面运行失败。
     #[error("界面运行失败：{0}")]
     Ui(String),
+    /// 中继服务器运行失败。
+    #[error("中继服务器失败：{0}")]
+    Server(String),
     /// 插件装配失败。
     #[error("插件装配失败：{0}")]
     Host(#[from] HostError),
@@ -316,6 +323,8 @@ pub fn run(role: Role) -> Result<(), RunError> {
     match role {
         #[cfg(feature = "controller")]
         Role::Controller => ui::launch(),
+        #[cfg(feature = "server")]
+        Role::Server => server::run_server(server::ServerOptions::default()),
         _ => Err(RunError::NotImplemented(role)),
     }
 }
@@ -361,16 +370,15 @@ mod tests {
         }
     }
 
-    /// 控制端会打开窗口，不在单元测试里启动；其余角色如实报告状态。
+    /// 控制端会打开窗口、server 会常驻监听，不在单元测试里启动；未实现角色如实报告状态。
     #[test]
     fn run_reports_honestly() {
-        for r in [Role::Agent, Role::Server] {
-            let expected = if r.compiled() {
-                RunError::NotImplemented(r)
-            } else {
-                RunError::NotCompiled(r)
-            };
-            assert_eq!(run(r), Err(expected));
-        }
+        let r = Role::Agent;
+        let expected = if r.compiled() {
+            RunError::NotImplemented(r)
+        } else {
+            RunError::NotCompiled(r)
+        };
+        assert_eq!(run(r), Err(expected));
     }
 }

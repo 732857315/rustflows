@@ -55,6 +55,7 @@ struct Platform {
 const DESKTOP: &[&str] = &[
     "controller",
     "agent",
+    "server",
     "cli",
     "plugin-diagnostics",
     "plugin-desktop",

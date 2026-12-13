@@ -1,10 +1,35 @@
-//! 控制端发起连接：补全默认端口，在后台线程中依次尝试地址。
+//! 控制端发起连接：补全默认端口，先尝试直连地址，失败时自动经零信任密文中继回退。
 
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
+use std::time::Duration;
 
-use rf_link::{Fingerprint, Identity, Link, LinkError, Waker};
+use rf_link::{Fingerprint, Identity, Link, LinkError, RelayService, Waker};
+
+/// 有中继兜底时，每个局域网直连候选的快速尝试超时。
+const DIRECT_FAST_TIMEOUT: Duration = Duration::from_millis(1200);
+
+/// 经中继连接的兜底目标。
+#[derive(Clone)]
+pub struct RelayTarget {
+    /// 中继地址（含端口）。
+    pub addr: String,
+    /// 目标服务类型。
+    pub service: RelayService,
+    /// 可选访问口令。
+    pub token: Option<String>,
+}
+
+impl std::fmt::Debug for RelayTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RelayTarget")
+            .field("addr", &self.addr)
+            .field("service", &self.service)
+            .field("has_token", &self.token.is_some())
+            .finish()
+    }
+}
 
 /// 补全默认端口；空地址返回 None。支持 IPv4、主机名和 IPv6（带或不带方括号）。
 pub fn normalize_addr(input: &str, default_port: u16) -> Option<String> {
@@ -32,10 +57,22 @@ pub struct Connecting {
     pub addr: String,
 }
 
-/// 在后台线程中依次尝试 `targets`，第一个成功的即为结果。`expected` 为对方的公钥指纹
+/// 在后台线程中依次尝试直连地址，第一个成功的即为结果。`expected` 为对方的公钥指纹
 /// （已知设备）；为 None 时首次连接，双方核对验证码。
 pub fn connect_in_background(
     targets: Vec<String>,
+    identity: Arc<Identity>,
+    expected: Option<Fingerprint>,
+    waker: Option<Waker>,
+    remember_as: String,
+) -> std::io::Result<Connecting> {
+    connect_with_relay(targets, None, identity, expected, waker, remember_as)
+}
+
+/// 优先尝试局域网/直连地址；全部失败且提供了中继与目标指纹时，自动改走零信任密文中继。
+pub fn connect_with_relay(
+    targets: Vec<String>,
+    relay: Option<RelayTarget>,
     identity: Arc<Identity>,
     expected: Option<Fingerprint>,
     waker: Option<Waker>,
@@ -45,12 +82,35 @@ pub fn connect_in_background(
     thread::Builder::new()
         .name("rf-session-connect".to_owned())
         .spawn(move || {
+            let has_relay = relay.is_some() && expected.is_some();
             let mut result = Err(LinkError::Closed);
             for t in &targets {
-                result = rf_link::connect(t, &identity, expected, waker.clone());
+                result = if has_relay {
+                    rf_link::connect_with_timeout(
+                        t,
+                        DIRECT_FAST_TIMEOUT,
+                        &identity,
+                        expected,
+                        waker.clone(),
+                    )
+                } else {
+                    rf_link::connect(t, &identity, expected, waker.clone())
+                };
                 if result.is_ok() {
                     break;
                 }
+            }
+            if result.is_err()
+                && let (Some(r), Some(target_fp)) = (relay, expected)
+            {
+                result = rf_link::connect_via_relay(
+                    &r.addr,
+                    target_fp,
+                    r.service,
+                    r.token.as_deref(),
+                    &identity,
+                    waker.clone(),
+                );
             }
             let _ = tx.send(result);
             if let Some(w) = waker {
@@ -65,6 +125,10 @@ pub fn connect_in_background(
 
 #[cfg(test)]
 mod tests {
+    use std::net::SocketAddr;
+
+    use rf_link::{PathKind, RelayConfig, RelayServer, RelayStandby};
+
     use super::*;
 
     #[test]
@@ -77,5 +141,54 @@ mod tests {
         assert_eq!(n("[fe80::1]").as_deref(), Some("[fe80::1]:47801"));
         assert_eq!(n("[fe80::1]:9000").as_deref(), Some("[fe80::1]:9000"));
         assert_eq!(n("  "), None);
+    }
+
+    #[test]
+    fn unreachable_direct_falls_back_to_relay() {
+        let relay = RelayServer::start(RelayConfig {
+            listen: SocketAddr::from(([127, 0, 0, 1], 0)),
+            ..RelayConfig::default()
+        })
+        .unwrap();
+        let relay_addr = relay.local_addr().to_string();
+        let agent_id = Arc::new(Identity::generate().unwrap());
+        let ctl_id = Arc::new(Identity::generate().unwrap());
+        let (tx, rx) = mpsc::channel();
+        let standby = RelayStandby::start(
+            relay_addr.clone(),
+            RelayService::Desktop,
+            None,
+            agent_id.clone(),
+            tx,
+            None,
+        )
+        .unwrap();
+        for _ in 0..100 {
+            if standby.is_connected() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(standby.is_connected());
+
+        // 127.0.0.1:1 立即连接拒绝，应自动回退到中继并完成端到端认证。
+        let connecting = connect_with_relay(
+            vec!["127.0.0.1:1".to_owned()],
+            Some(RelayTarget {
+                addr: relay_addr,
+                service: RelayService::Desktop,
+                token: None,
+            }),
+            ctl_id.clone(),
+            Some(agent_id.fingerprint()),
+            None,
+            String::new(),
+        )
+        .unwrap();
+        let ctl = connecting.rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+        let agent = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(ctl.path_kind(), PathKind::Relay);
+        assert_eq!(ctl.peer_fingerprint(), agent_id.fingerprint());
+        assert_eq!(agent.peer_fingerprint(), ctl_id.fingerprint());
     }
 }

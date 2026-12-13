@@ -18,7 +18,7 @@ pub mod wire;
 
 pub use agent::{Agent, AgentConn, AgentOptions, ViewStarter, ViewStream};
 pub use clipboard::{ClipboardSync, MAX_CLIPBOARD_BYTES, is_clipboard_message};
-pub use connect::{Connecting, connect_in_background, normalize_addr};
+pub use connect::{Connecting, RelayTarget, connect_in_background, connect_with_relay, normalize_addr};
 pub use files::{
     CHUNK, FileReceiver, MAX_FILE_BYTES, Outbox, Outgoing, downloads_dir, is_file_ack,
 };

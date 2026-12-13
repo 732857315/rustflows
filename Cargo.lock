@@ -2279,6 +2279,7 @@ dependencies = [
 name = "rustflows"
 version = "0.0.0"
 dependencies = [
+ "rf-link",
  "rf-personal",
  "rf-platform",
  "rf-plugin",

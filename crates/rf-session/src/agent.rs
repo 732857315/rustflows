@@ -10,13 +10,16 @@
 use std::net::{SocketAddr, TcpStream};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use rf_core::{AgentConfig, AgentOutput, AgentSession, ConsentDecision, LeaseArbiter, SessionId};
 use rf_input::InputEvent;
-use rf_link::{ChannelKind, Fingerprint, Identity, Link, LinkEvent, Listener, Waker};
+use rf_link::{
+    ChannelKind, Fingerprint, Identity, Link, LinkEvent, Listener, PathKind, RelayService,
+    RelayStandby, Waker,
+};
 use rf_platform::{InputInjector, Os, PlatformBackend};
 use rf_proto::msg::CloseReason;
 use rf_proto::{Capability, CapabilitySet};
@@ -118,9 +121,17 @@ impl AgentConn {
         self.link.verification_code()
     }
 
-    /// 对方地址（IP）。
+    /// 对方地址（IP）或中继标识。
     pub fn remote(&self) -> String {
-        self.link.remote_addr().ip().to_string()
+        match self.link.path_kind() {
+            PathKind::Direct => self.link.remote_addr().ip().to_string(),
+            PathKind::Relay => format!("经中继 {}", self.link.remote_addr().ip()),
+        }
+    }
+
+    /// 连接路径（直连或中继）。
+    pub fn path_kind(&self) -> PathKind {
+        self.link.path_kind()
     }
 
     fn now(&self) -> u64 {
@@ -136,7 +147,10 @@ pub struct Agent {
     prefs_path: Option<std::path::PathBuf>,
     files_dir: Option<std::path::PathBuf>,
     listener: Option<ListenerHandle>,
+    incoming_tx: Option<Sender<Link>>,
     incoming: Option<Receiver<Link>>,
+    relay: Option<RelayStandby>,
+    relay_spec: Option<(String, Option<String>, RelayService)>,
     /// 当前连接。
     pub conn: Option<AgentConn>,
     arbiter: LeaseArbiter,
@@ -165,7 +179,10 @@ impl Agent {
             prefs_path: None,
             files_dir: None,
             listener: None,
+            incoming_tx: None,
             incoming: None,
+            relay: None,
+            relay_spec: None,
             conn: None,
             arbiter: LeaseArbiter::default(),
             next_session: 0,
@@ -198,6 +215,37 @@ impl Agent {
         self.listener.as_ref().map(|l| l.addr)
     }
 
+    /// 是否已在中继服务器上在线待命。
+    pub fn relay_connected(&self) -> bool {
+        self.relay.as_ref().is_some_and(RelayStandby::is_connected)
+    }
+
+    /// 启用或更新中继待命（需先 [`Agent::start`]）。地址为空时关闭中继待命。
+    pub fn sync_relay(
+        &mut self,
+        identity: Arc<Identity>,
+        waker: Option<Waker>,
+        service: RelayService,
+        relay_addr: Option<String>,
+        relay_token: Option<String>,
+    ) {
+        let desired = relay_addr
+            .map(|a| a.trim().to_owned())
+            .filter(|a| !a.is_empty())
+            .map(|a| (a, relay_token, service));
+        if desired == self.relay_spec {
+            return;
+        }
+        self.relay = None;
+        self.relay_spec = desired.clone();
+        let (Some((addr, token, svc)), Some(tx)) = (desired, self.incoming_tx.clone()) else {
+            return;
+        };
+        if let Ok(standby) = RelayStandby::start(addr, svc, token, identity, tx, waker) {
+            self.relay = Some(standby);
+        }
+    }
+
     /// 开始监听。
     pub fn start(&mut self, identity: &Identity, waker: Option<Waker>, port: u16) {
         if self.listener.is_some() {
@@ -219,6 +267,7 @@ impl Agent {
         };
         let stop = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::channel();
+        let accept_tx = tx.clone();
         let flag = stop.clone();
         let thread = thread::Builder::new()
             .name(self.options.thread_name.to_owned())
@@ -226,7 +275,7 @@ impl Agent {
                 while !flag.load(Ordering::SeqCst) {
                     // 握手失败（端口扫描、指纹不符等）只影响这一个连接。
                     if let Ok(link) = listener.accept(waker.clone()) {
-                        if flag.load(Ordering::SeqCst) || tx.send(link).is_err() {
+                        if flag.load(Ordering::SeqCst) || accept_tx.send(link).is_err() {
                             break;
                         }
                         if let Some(w) = &waker {
@@ -242,6 +291,7 @@ impl Agent {
                     addr,
                     thread: Some(t),
                 });
+                self.incoming_tx = Some(tx);
                 self.incoming = Some(rx);
                 self.message = None;
             }
@@ -252,7 +302,10 @@ impl Agent {
     /// 停止监听并断开当前连接。
     pub fn stop(&mut self) {
         self.disconnect();
+        self.relay = None;
+        self.relay_spec = None;
         self.listener = None;
+        self.incoming_tx = None;
         self.incoming = None;
     }
 
@@ -277,12 +330,12 @@ impl Agent {
             .intersection(self.options.grantable);
         // 剪贴板与文件按本机偏好授予；没有配置时不授予。
         let prefs = self.prefs_path.as_deref().map(Prefs::load);
-        if !prefs.is_some_and(|p| p.clipboard) {
+        if !prefs.as_ref().is_some_and(|p| p.clipboard) {
             granted = granted
                 .without(Capability::ClipboardIn)
                 .without(Capability::ClipboardOut);
         }
-        if !prefs.is_some_and(|p| p.receive_files) || self.files_dir.is_none() {
+        if !prefs.as_ref().is_some_and(|p| p.receive_files) || self.files_dir.is_none() {
             granted = granted.without(Capability::FileIn);
         }
         granted = granted.without(Capability::FileOut);

@@ -11,10 +11,15 @@
 
 mod identity;
 mod link;
+mod relay;
 mod verify;
 
 pub use identity::{Fingerprint, Identity};
-pub use link::{Link, LinkEvent, Listener, Waker, connect};
+pub use link::{Link, LinkEvent, Listener, PathKind, Waker, connect, connect_with_timeout};
+pub use relay::{
+    DEFAULT_RELAY_PORT, RelayConfig, RelayServer, RelayService, RelayStandby, RelayStats,
+    connect_via_relay,
+};
 pub use rf_proto::ChannelKind;
 
 /// 连接错误。
@@ -43,6 +48,9 @@ pub enum LinkError {
     /// 发送队列已满。
     #[error("发送队列已满")]
     Busy,
+    /// 中继错误。
+    #[error("中继错误：{0}")]
+    Relay(String),
     /// 连接已关闭。
     #[error("连接已关闭")]
     Closed,

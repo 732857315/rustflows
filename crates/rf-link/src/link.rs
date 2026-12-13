@@ -90,6 +90,25 @@ impl Shared {
     }
 }
 
+/// 连接经过的网络路径。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PathKind {
+    /// 局域网或公网 IP 直连。
+    Direct,
+    /// 经零信任密文中继转发。
+    Relay,
+}
+
+impl PathKind {
+    /// 界面显示标签。
+    pub const fn label(self) -> &'static str {
+        match self {
+            PathKind::Direct => "直连",
+            PathKind::Relay => "中继",
+        }
+    }
+}
+
 /// 一条已认证的加密连接。
 pub struct Link {
     shared: Arc<Shared>,
@@ -98,6 +117,7 @@ pub struct Link {
     tcp: TcpStream,
     peer: Fingerprint,
     remote: SocketAddr,
+    path: PathKind,
     code: u32,
 }
 
@@ -106,6 +126,7 @@ impl std::fmt::Debug for Link {
         f.debug_struct("Link")
             .field("peer", &self.peer)
             .field("remote", &self.remote)
+            .field("path", &self.path)
             .finish_non_exhaustive()
     }
 }
@@ -142,6 +163,33 @@ fn peer_fingerprint(
     Fingerprint::of_certificate(cert)
 }
 
+/// 连接到被控端（可指定 TCP 建连超时）。
+pub fn connect_with_timeout(
+    addr: &str,
+    timeout: Duration,
+    identity: &Identity,
+    expected: Option<Fingerprint>,
+    waker: Option<Waker>,
+) -> Result<Link, LinkError> {
+    let mut last = None;
+    let mut tcp = None;
+    for a in addr.to_socket_addrs()? {
+        match TcpStream::connect_timeout(&a, timeout) {
+            Ok(s) => {
+                tcp = Some(s);
+                break;
+            }
+            Err(e) => last = Some(e),
+        }
+    }
+    let tcp = match (tcp, last) {
+        (Some(t), _) => t,
+        (None, Some(e)) => return Err(e.into()),
+        (None, None) => return Err(LinkError::Tls("地址无法解析".to_owned())),
+    };
+    client_on_stream(tcp, identity, expected, PathKind::Direct, waker)
+}
+
 /// 连接到被控端。
 ///
 /// 给定 `expected` 时只接受该公钥指纹的设备（已知设备）；为 `None` 时用于首次连接：
@@ -153,22 +201,16 @@ pub fn connect(
     expected: Option<Fingerprint>,
     waker: Option<Waker>,
 ) -> Result<Link, LinkError> {
-    let mut last = None;
-    let mut tcp = None;
-    for a in addr.to_socket_addrs()? {
-        match TcpStream::connect_timeout(&a, CONNECT_TIMEOUT) {
-            Ok(s) => {
-                tcp = Some(s);
-                break;
-            }
-            Err(e) => last = Some(e),
-        }
-    }
-    let mut tcp = match (tcp, last) {
-        (Some(t), _) => t,
-        (None, Some(e)) => return Err(e.into()),
-        (None, None) => return Err(LinkError::Tls("地址无法解析".to_owned())),
-    };
+    connect_with_timeout(addr, CONNECT_TIMEOUT, identity, expected, waker)
+}
+
+pub(crate) fn client_on_stream(
+    mut tcp: TcpStream,
+    identity: &Identity,
+    expected: Option<Fingerprint>,
+    path: PathKind,
+    waker: Option<Waker>,
+) -> Result<Link, LinkError> {
     tcp.set_nodelay(true)?;
     let provider = provider();
     let algorithms = provider.signature_verification_algorithms;
@@ -197,7 +239,39 @@ pub fn connect(
         return Err(LinkError::FingerprintMismatch);
     }
     let code = exchange_code(&mut conn, &mut tcp, Role::Initiator)?;
-    Link::start(conn, tcp, peer, code, waker)
+    Link::start(conn, tcp, peer, path, code, waker)
+}
+
+pub(crate) fn server_config(identity: &Identity) -> Result<Arc<ServerConfig>, LinkError> {
+    let provider = provider();
+    let algorithms = provider.signature_verification_algorithms;
+    let mut config = ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|e| LinkError::Tls(e.to_string()))?
+        .with_client_cert_verifier(Arc::new(AnyClient { algorithms }))
+        .with_single_cert(vec![identity.cert.clone()], identity.key_der())
+        .map_err(|e| LinkError::Tls(e.to_string()))?;
+    config.session_storage = Arc::new(NoServerSessionStorage {});
+    config.send_tls13_tickets = 0;
+    config.max_early_data_size = 0;
+    Ok(Arc::new(config))
+}
+
+pub(crate) fn server_on_stream(
+    mut tcp: TcpStream,
+    config: Arc<ServerConfig>,
+    path: PathKind,
+    waker: Option<Waker>,
+) -> Result<Link, LinkError> {
+    tcp.set_nodelay(true)?;
+    let mut server =
+        ServerConnection::new(config).map_err(|e| LinkError::Tls(e.to_string()))?;
+    server.set_buffer_limit(None);
+    let mut conn = Connection::Server(server);
+    handshake(&mut conn, &mut tcp)?;
+    let peer = peer_fingerprint(conn.peer_certificates())?;
+    let code = exchange_code(&mut conn, &mut tcp, Role::Responder)?;
+    Link::start(conn, tcp, peer, path, code, waker)
 }
 
 /// 被控端监听器。
@@ -217,20 +291,10 @@ impl std::fmt::Debug for Listener {
 impl Listener {
     /// 在 `addr` 上监听。
     pub fn bind(addr: SocketAddr, identity: &Identity) -> Result<Self, LinkError> {
-        let provider = provider();
-        let algorithms = provider.signature_verification_algorithms;
-        let mut config = ServerConfig::builder_with_provider(provider)
-            .with_protocol_versions(&[&rustls::version::TLS13])
-            .map_err(|e| LinkError::Tls(e.to_string()))?
-            .with_client_cert_verifier(Arc::new(AnyClient { algorithms }))
-            .with_single_cert(vec![identity.cert.clone()], identity.key_der())
-            .map_err(|e| LinkError::Tls(e.to_string()))?;
-        config.session_storage = Arc::new(NoServerSessionStorage {});
-        config.send_tls13_tickets = 0;
-        config.max_early_data_size = 0;
+        let config = server_config(identity)?;
         Ok(Self {
             tcp: TcpListener::bind(addr)?,
-            config: Arc::new(config),
+            config,
         })
     }
 
@@ -241,16 +305,8 @@ impl Listener {
 
     /// 接受一个连接并完成握手。对方指纹见 [`Link::peer_fingerprint`]，是否信任由调用方决定。
     pub fn accept(&self, waker: Option<Waker>) -> Result<Link, LinkError> {
-        let (mut tcp, _) = self.tcp.accept()?;
-        tcp.set_nodelay(true)?;
-        let mut server = ServerConnection::new(self.config.clone())
-            .map_err(|e| LinkError::Tls(e.to_string()))?;
-        server.set_buffer_limit(None);
-        let mut conn = Connection::Server(server);
-        handshake(&mut conn, &mut tcp)?;
-        let peer = peer_fingerprint(conn.peer_certificates())?;
-        let code = exchange_code(&mut conn, &mut tcp, Role::Responder)?;
-        Link::start(conn, tcp, peer, code, waker)
+        let (tcp, _) = self.tcp.accept()?;
+        server_on_stream(tcp, self.config.clone(), PathKind::Direct, waker)
     }
 }
 
@@ -549,6 +605,7 @@ impl Link {
         conn: Connection,
         tcp: TcpStream,
         peer: Fingerprint,
+        path: PathKind,
         code: u32,
         waker: Option<Waker>,
     ) -> Result<Self, LinkError> {
@@ -577,8 +634,14 @@ impl Link {
             tcp,
             peer,
             remote,
+            path,
             code,
         })
+    }
+
+    /// 连接经过的路径（直连或中继）。
+    pub fn path_kind(&self) -> PathKind {
+        self.path
     }
 
     /// 本连接的 6 位验证码，形如 `482 913`。双方显示的验证码相同说明中间没有其他人。

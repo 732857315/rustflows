@@ -23,6 +23,7 @@ required-features = ["cli"]
 default = [
     "controller",
     "agent",
+    "server",
     "cli",
     "plugin-diagnostics",
     "plugin-desktop",
@@ -35,7 +36,7 @@ controller = ["dep:rf-ui-core", "dep:rf-ui"]
 # 被控端。以独立进程运行（`rustflows agent`），只含本角色的构建不链接任何 UI。
 agent = []
 # Rendezvous 与 Relay 服务器。
-server = []
+server = ["dep:rf-link"]
 # 命令行入口与管理子命令（仅桌面）。
 cli = []
 
@@ -57,6 +58,7 @@ rf-plugin.workspace = true
 thiserror.workspace = true
 rf-ui-core = { workspace = true, optional = true }
 rf-ui = { workspace = true, optional = true }
+rf-link = { workspace = true, optional = true }
 rf-plugin-desktop = { workspace = true, optional = true }
 rf-plugin-diagnostics = { workspace = true, optional = true }
 rf-plugin-kvm = { workspace = true, optional = true }

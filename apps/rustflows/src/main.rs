@@ -13,7 +13,8 @@ const USAGE: &str = "\
 内置命令：
   controller   打开控制端界面
   agent        启动被控端（独立进程）
-  server       启动 Rendezvous / Relay 服务器
+  server [--listen 地址] [--token 口令] [--max-waiting N] [--max-sessions N]
+               启动零信任密文中继与会合服务器（默认 0.0.0.0:47800）
   info         显示本构建的平台、角色和插件
   snapshot <输出.png> [--page 页面] [--set 输入框=值]... [--invoke 操作]...
            [--wait 毫秒] [--size 宽x高] [--scale 倍数] [--dark]
@@ -53,7 +54,7 @@ fn main() -> ExitCode {
     };
     let command = args.first().map(String::as_str);
     let rest = args.get(1..).unwrap_or_default();
-    let takes_args = command == Some("snapshot")
+    let takes_args = matches!(command, Some("snapshot" | "server" | "agent"))
         || command.is_some_and(|c| host.commands().iter().any(|s| s.name == c));
     if !takes_args && let Some(extra) = rest.first() {
         return usage_error(Some(&host), &format!("多余的参数：{extra}"));
@@ -71,6 +72,7 @@ fn main() -> ExitCode {
             }
             ExitCode::SUCCESS
         }
+        Some("server") => start_server(&host, rest),
         Some("snapshot") => snapshot(&host, rest),
         Some("--version" | "-V") => {
             println!("rustflows {}", env!("CARGO_PKG_VERSION"));
@@ -106,6 +108,26 @@ fn main() -> ExitCode {
 
 fn start(role: Role) -> ExitCode {
     match run(role) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("rustflows: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(not(feature = "server"))]
+fn start_server(host: &Host, _args: &[String]) -> ExitCode {
+    usage_error(Some(host), "此构建未包含 server 角色")
+}
+
+#[cfg(feature = "server")]
+fn start_server(host: &Host, args: &[String]) -> ExitCode {
+    let opts = match rustflows::ServerOptions::parse(args) {
+        Ok(o) => o,
+        Err(e) => return usage_error(Some(host), &e),
+    };
+    match rustflows::run_server(opts) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("rustflows: {e}");
