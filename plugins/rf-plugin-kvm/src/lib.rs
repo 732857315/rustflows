@@ -33,7 +33,7 @@ use rf_session::{
     local_screens, normalize_addr,
 };
 
-const SUPPORTED: bool = cfg!(target_os = "macos");
+const SUPPORTED: bool = cfg!(any(target_os = "macos", target_os = "windows"));
 
 const MANIFEST: Manifest = Manifest {
     id: "rustflows.kvm",

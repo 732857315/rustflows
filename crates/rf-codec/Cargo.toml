@@ -1,6 +1,6 @@
 [package]
 name = "rf-codec"
-description = "H.264/HEVC/AV1 和硬件/软件编解码"
+description = "桌面画面增量图块编码与解码（LZ4 无损）"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,8 +8,6 @@ publish.workspace = true
 
 [dependencies]
 lz4_flex.workspace = true
-rf-capture.workspace = true
-thiserror.workspace = true
 
 [lints]
 workspace = true

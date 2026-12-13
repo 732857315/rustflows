@@ -76,13 +76,13 @@ impl KvmPlugin {
             return view.notice(Tone::Neutral, "这台设备不能共享键鼠", detail, None, vec![]);
         }
         if p.permission(Permission::Accessibility) != PermissionState::Granted {
-            return view.notice(
-                Tone::Negative,
-                "需要“辅助功能”权限",
-                "在 系统设置 → 隐私与安全性 → 辅助功能 中允许 RustFlows（或启动它的终端），然后重新打开。",
-                None,
-                vec![],
-            );
+            let detail = match rf_platform::Os::current() {
+                rf_platform::Os::MacOs => {
+                    "在 系统设置 → 隐私与安全性 → 辅助功能 中允许 RustFlows（或启动它的终端），然后重新打开。"
+                }
+                _ => "当前系统尚未授予全局键鼠控制权限，请检查系统权限设置后重试。",
+            };
+            return view.notice(Tone::Negative, "需要“辅助功能”权限", detail, None, vec![]);
         }
         view
     }
@@ -215,10 +215,15 @@ impl KvmPlugin {
                 } else {
                     "鼠标在这台电脑上"
                 };
+                let escape_hint = if rf_platform::Os::current().is_apple() {
+                    "Control+Option+Esc"
+                } else {
+                    "Ctrl+Alt+Esc"
+                };
                 view = view.notice(
                     Tone::Positive,
                     format!("已连接 {name} · {now}"),
-                    "把鼠标移出与对方屏幕相邻的边缘即可控制对方；按 Control+Option+Esc 立即回到这台电脑。",
+                    format!("把鼠标移出与对方屏幕相邻的边缘即可控制对方；按 {escape_hint} 立即回到这台电脑。"),
                     None,
                     vec![("断开".to_owned(), DISCONNECT, false)],
                 );

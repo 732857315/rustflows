@@ -61,7 +61,6 @@ const DESKTOP: &[&str] = &[
     "plugin-kvm",
     "plugin-terminal",
     "plugin-transfer",
-    "plugin-audio",
 ];
 
 /// 各平台的编译预设。
@@ -99,7 +98,6 @@ const PLATFORMS: &[Platform] = &[
             "plugin-kvm",
             "plugin-terminal",
             "plugin-transfer",
-            "plugin-audio",
         ],
         artifact: Artifact::Bin,
     },
@@ -122,7 +120,6 @@ const PLATFORMS: &[Platform] = &[
             "plugin-kvm",
             "plugin-terminal",
             "plugin-transfer",
-            "plugin-audio",
         ],
         artifact: Artifact::Bin,
     },
@@ -142,7 +139,6 @@ const PLATFORMS: &[Platform] = &[
             "plugin-kvm",
             "plugin-terminal",
             "plugin-transfer",
-            "plugin-audio",
         ],
         artifact: Artifact::Cdylib,
     },
@@ -158,7 +154,6 @@ const PLATFORMS: &[Platform] = &[
             "plugin-kvm",
             "plugin-terminal",
             "plugin-transfer",
-            "plugin-audio",
         ],
         artifact: Artifact::Cdylib,
     },
@@ -177,7 +172,6 @@ const PLATFORMS: &[Platform] = &[
             "plugin-desktop",
             "plugin-terminal",
             "plugin-transfer",
-            "plugin-audio",
         ],
         artifact: Artifact::Staticlib,
     },
@@ -656,7 +650,7 @@ fn invariants() -> ExitCode {
         "rf-ui",
         "winit",
         "wgpu",
-        "rf-net",
+        "rf-link",
         "rf-platform",
         "rf-sys-",
     ];
@@ -665,15 +659,8 @@ fn invariants() -> ExitCode {
         "rf-input",
         "rf-core",
         "rf-platform-api",
-        "rf-account",
-        "rf-git-control",
-        "rf-crypto-policy",
-        "rf-route",
         "rf-kvm",
-        "rf-capture",
         "rf-codec",
-        "rf-media",
-        "rf-render",
         "rf-terminal",
         "rf-ssh",
         "rf-transfer",
@@ -685,20 +672,7 @@ fn invariants() -> ExitCode {
         );
     }
 
-    for (lower, higher, dependency) in [
-        ("rf-account", "rf-git-control", "rf-git-control"),
-        ("rf-terminal", "rf-ssh", "rf-ssh"),
-        ("rf-route", "rf-net", "rf-net"),
-        ("rf-capture", "rf-codec", "rf-codec"),
-        ("rf-capture", "rf-media", "rf-media"),
-        ("rf-capture", "rf-render", "rf-render"),
-    ] {
-        ok &= forbid(
-            &format!("{lower} 不反向依赖 {higher}"),
-            &["-p", lower],
-            &[dependency],
-        );
-    }
+    ok &= forbid("rf-terminal 不反向依赖 rf-ssh", &["-p", "rf-terminal"], &["rf-ssh"]);
 
     // 不变量 2：不含控制端的编译配置不链接任何 UI。
     for p in PLATFORMS
@@ -754,7 +728,6 @@ mod tests {
                 "plugin-desktop",
                 "plugin-terminal",
                 "plugin-transfer",
-                "plugin-audio",
             ] {
                 assert!(
                     platform.features.contains(&feature),

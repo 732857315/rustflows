@@ -1969,28 +1969,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "19b30a45b0cd0bcca8037f3d0dc3421eaf95327a17cad11964fb8179b4fc4832"
 
 [[package]]
-name = "rf-account"
-version = "0.0.0"
-dependencies = [
- "rf-proto",
- "sha2",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "rf-capture"
-version = "0.0.0"
-dependencies = [
- "thiserror 2.0.21",
-]
-
-[[package]]
 name = "rf-codec"
 version = "0.0.0"
 dependencies = [
  "lz4_flex",
- "rf-capture",
- "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -2000,23 +1982,6 @@ dependencies = [
  "rf-input",
  "rf-proto",
  "rf-testkit",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "rf-crypto-policy"
-version = "0.0.0"
-dependencies = [
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "rf-git-control"
-version = "0.0.0"
-dependencies = [
- "rf-account",
- "rf-proto",
- "sha2",
  "thiserror 2.0.21",
 ]
 
@@ -2059,23 +2024,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "rf-media"
-version = "0.0.0"
-dependencies = [
- "rf-capture",
- "rf-codec",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "rf-net"
-version = "0.0.0"
-dependencies = [
- "rf-proto",
- "thiserror 2.0.21",
-]
-
-[[package]]
 name = "rf-personal"
 version = "0.0.0"
 dependencies = [
@@ -2112,13 +2060,6 @@ dependencies = [
  "rf-proto",
  "rf-ui-core",
  "thiserror 2.0.21",
-]
-
-[[package]]
-name = "rf-plugin-audio"
-version = "0.0.0"
-dependencies = [
- "rf-plugin",
 ]
 
 [[package]]
@@ -2187,23 +2128,6 @@ version = "0.0.0"
 dependencies = [
  "bytes",
  "prost",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "rf-render"
-version = "0.0.0"
-dependencies = [
- "rf-capture",
- "rf-codec",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "rf-route"
-version = "0.0.0"
-dependencies = [
- "rf-proto",
  "thiserror 2.0.21",
 ]
 
@@ -2358,7 +2282,6 @@ dependencies = [
  "rf-personal",
  "rf-platform",
  "rf-plugin",
- "rf-plugin-audio",
  "rf-plugin-desktop",
  "rf-plugin-diagnostics",
  "rf-plugin-kvm",

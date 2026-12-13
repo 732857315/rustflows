@@ -28,16 +28,8 @@ unicode-width = "0.2.3"
 rf-proto = { path = "crates/rf-proto" }
 rf-core = { path = "crates/rf-core" }
 rf-input = { path = "crates/rf-input" }
-rf-account = { path = "crates/rf-account" }
-rf-git-control = { path = "crates/rf-git-control" }
-rf-crypto-policy = { path = "crates/rf-crypto-policy" }
-rf-net = { path = "crates/rf-net" }
-rf-route = { path = "crates/rf-route" }
 rf-kvm = { path = "crates/rf-kvm" }
-rf-capture = { path = "crates/rf-capture" }
 rf-codec = { path = "crates/rf-codec" }
-rf-media = { path = "crates/rf-media" }
-rf-render = { path = "crates/rf-render" }
 rf-terminal = { path = "crates/rf-terminal" }
 rf-ssh = { path = "crates/rf-ssh" }
 rf-transfer = { path = "crates/rf-transfer" }
@@ -58,7 +50,6 @@ rf-git-provider = { path = "crates/rf-git-provider" }
 rf-personal = { path = "crates/rf-personal" }
 
 # 插件：由 rustflows 的 plugin-* feature 选择。
-rf-plugin-audio = { path = "plugins/rf-plugin-audio" }
 rf-plugin-desktop = { path = "plugins/rf-plugin-desktop" }
 rf-plugin-diagnostics = { path = "plugins/rf-plugin-diagnostics" }
 rf-plugin-kvm = { path = "plugins/rf-plugin-kvm" }
