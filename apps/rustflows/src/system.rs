@@ -33,6 +33,7 @@ const MANIFEST: Manifest = Manifest {
 const TOGGLE_AUTOSTART: ActionId = ActionId("sys-autostart");
 const TOGGLE_AUTOSTART_AGENT: ActionId = ActionId("sys-autostart-agent");
 const RELAUNCH_ADMIN: ActionId = ActionId("sys-relaunch-admin");
+const OPEN_MAC_SCREEN_PERM: ActionId = ActionId("sys-mac-screen-perm");
 const TOGGLE_AUTO_CHECK: ActionId = ActionId("sys-update-auto");
 const TOGGLE_AUTO_INSTALL: ActionId = ActionId("sys-update-auto-install");
 const CHECK_UPDATE: ActionId = ActionId("sys-update-check");
@@ -694,6 +695,20 @@ impl Plugin for SystemPlugin {
             if let Some(e) = &self.autostart_error {
                 general = general.notice(Tone::Negative, "开机启动设置失败", e.clone(), None, vec![]);
             }
+            if cfg!(target_os = "macos") {
+                let backend = rf_platform::platform_backend();
+                let screen_denied = backend.permission(rf_platform::Permission::ScreenCapture)
+                    != rf_platform::PermissionState::Granted;
+                if screen_denied {
+                    general = general.notice(
+                        Tone::Warning,
+                        "macOS 尚未授予「录屏与系统录音」权限",
+                        "其他设备连接本机时将只能移动鼠标而看不到画面。请在系统设置勾选 RustFlows 并重启应用（更新新版后若失效请取消勾选再重新勾选）。",
+                        None,
+                        vec![("打开系统录屏权限设置".to_owned(), OPEN_MAC_SCREEN_PERM, true)],
+                    );
+                }
+            }
             if cfg!(target_os = "windows") {
                 general = general.toolbar(
                     vec![Badge::new(
@@ -756,6 +771,12 @@ impl Plugin for SystemPlugin {
                 Ok(()) => std::process::exit(0),
                 Err(e) => self.bus.toast(e),
             },
+            OPEN_MAC_SCREEN_PERM => {
+                let url = "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture";
+                if let Err(e) = updater::open_target(url) {
+                    self.bus.toast(format!("无法打开系统设置：{e}"));
+                }
+            }
             TOGGLE_AUTO_CHECK => {
                 self.prefs.auto_check = !self.prefs.auto_check;
                 let _ = self.prefs.save(&self.data_dir);

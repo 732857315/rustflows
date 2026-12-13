@@ -6,8 +6,8 @@ use rf_link::Link;
 use rf_session::{Screen, ViewStream};
 
 pub(crate) use rf_session::video::{
-    CAP_H264, CAP_TILES, CAP_TILES_V2, DecoderFactory, Media, QualityMode, decode_h264,
-    decode_pong, decode_privacy_state, decode_sleep_on_disconnect_state, encode_caps,
+    CAP_H264, CAP_TILES, CAP_TILES_V2, DecoderFactory, Media, QualityMode, decode_capture_error,
+    decode_h264, decode_pong, decode_privacy_state, decode_sleep_on_disconnect_state, encode_caps,
     encode_keyframe_request, encode_ping, encode_privacy_set, encode_quality, encode_select,
     encode_sleep_on_disconnect_set,
 };

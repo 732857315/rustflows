@@ -23,9 +23,9 @@ use rf_proto::msg::{CloseReason, control_message::Body as Control};
 use rf_proto::{Capability, CapabilitySet};
 
 use rf_session::video::{
-    CAP_H264, CAP_TILES, CAP_TILES_V2, DecoderFactory, QualityMode, decode_h264,
-    decode_privacy_state, decode_sleep_on_disconnect_state, encode_caps, encode_keyframe_request,
-    encode_pause, encode_privacy_set, encode_quality, encode_select,
+    CAP_H264, CAP_TILES, CAP_TILES_V2, DecoderFactory, QualityMode, decode_capture_error,
+    decode_h264, decode_privacy_state, decode_sleep_on_disconnect_state, encode_caps,
+    encode_keyframe_request, encode_pause, encode_privacy_set, encode_quality, encode_select,
     encode_sleep_on_disconnect_set, local_media,
 };
 use rf_session::{
@@ -329,6 +329,9 @@ pub(crate) struct ControllerCore {
     pub(crate) peer_privacy_supported: bool,
     pub(crate) peer_privacy_active: bool,
     pub(crate) peer_sleep_on_disconnect: bool,
+    /// 被控端画面采集错误（例如 macOS 尚未授予「屏幕录制」权限）。
+    pub(crate) peer_capture_error: Option<String>,
+    pending_capture_toast: Option<String>,
     waker: Option<Waker>,
 }
 
@@ -411,6 +414,8 @@ impl ControllerCore {
             peer_privacy_supported: false,
             peer_privacy_active: false,
             peer_sleep_on_disconnect: false,
+            peer_capture_error: None,
+            pending_capture_toast: None,
             waker: None,
         };
         core.pump();
@@ -584,6 +589,10 @@ impl ControllerCore {
             "Ctrl+Alt+Esc"
         };
         format!("无缝切屏 · 正在控制 {peer_name} · {edge_hint}或按 {escape_hint} 返回本机")
+    }
+
+    pub(crate) fn take_capture_error_toast(&mut self) -> Option<String> {
+        self.pending_capture_toast.take()
     }
 
     /// 切换远端「隐私黑屏防窥」（使被控端物理屏幕变黑并防旁人攻击）。
@@ -841,6 +850,22 @@ impl ControllerCore {
             } if decode_sleep_on_disconnect_state(&payload).is_some() => {
                 if let Some(enabled) = decode_sleep_on_disconnect_state(&payload) {
                     self.peer_sleep_on_disconnect = enabled;
+                }
+            }
+            LinkEvent::Frame {
+                kind: ChannelKind::Data,
+                payload,
+            } if decode_capture_error(&payload).is_some() => {
+                if let Some(err) = decode_capture_error(&payload) {
+                    if err.is_empty() {
+                        self.peer_capture_error = None;
+                        self.pending_capture_toast = None;
+                    } else {
+                        if self.peer_capture_error.as_deref() != Some(err.as_str()) {
+                            self.pending_capture_toast = Some(err.clone());
+                        }
+                        self.peer_capture_error = Some(err);
+                    }
                 }
             }
             LinkEvent::Frame {

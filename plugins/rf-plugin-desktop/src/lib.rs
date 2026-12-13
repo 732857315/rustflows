@@ -2001,6 +2001,11 @@ impl DesktopPlugin {
                 if v.settings_open {
                     view = self.remote_settings_panel(view, v);
                 }
+                if let Some(err) = &v.capture_error
+                    && w_px == 0
+                {
+                    view = view.notice(Tone::Warning, "暂未收到远端画面", err.clone(), None, vec![]);
+                }
                 if self.grid_mode && self.viewers.len() > 1 {
                     let tiles = self
                         .viewers

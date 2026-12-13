@@ -7,8 +7,8 @@
 
 use rf_ui_core::{
     Action, ActionId, ArrangeView, Badge, Block, DeviceKind, FieldId, Item, ListRow, MetricCard,
-    PageIcon, PageId, PageSpec, RemoteOverlay, TabItem, TerminalView, Tile, Tone, ToolbarAction,
-    ToolbarTone, VideoGridTile, VideoSurface, VideoView, View,
+    PageIcon, PageId, PageSpec, RemoteOverlay, TOGGLE_FULLSCREEN, TabItem, TerminalView, Tile,
+    Tone, ToolbarAction, ToolbarTone, VideoGridTile, VideoSurface, VideoView, View,
 };
 
 use crate::text::{Laid, Style, TextEngine};
@@ -198,6 +198,8 @@ pub(crate) struct Frame<'a> {
     /// 当前焦点输入框是否处于全选高亮状态。
     pub(crate) field_select_all: bool,
     pub(crate) fullscreen: bool,
+    /// 纯净全屏远程桌面下，鼠标移到顶部居中边缘时是否展开悬浮控制胶囊。
+    pub(crate) fullscreen_drawer: bool,
 }
 
 /// 缓存解码后的透明双样条品牌图标纹理（BGRA），用于在侧栏绘制高清晰真图标。
@@ -373,6 +375,27 @@ pub(crate) fn build(f: &Frame<'_>, text: &mut TextEngine) -> Scene {
         .blocks
         .iter()
         .any(|b| matches!(b, Block::Video(_) | Block::VideoGrid(_)));
+    let has_single_video = f.view.blocks.iter().any(|b| matches!(b, Block::Video(_)));
+    let extra_toolbars = f
+        .view
+        .blocks
+        .iter()
+        .filter(|b| matches!(b, Block::Toolbar { .. }))
+        .count()
+        > 1;
+    let has_blocking_panel = extra_toolbars
+        || f.view.blocks.iter().any(|b| {
+            matches!(
+                b,
+                Block::Card { .. }
+                    | Block::ListRows(_)
+                    | Block::Field { .. }
+                    | Block::Notice { .. }
+                    | Block::VideoGrid(_)
+            )
+        });
+    // 纯净专业全屏：隐藏侧栏、隐藏常驻顶栏与边框，视频 100% 满屏铺满，仅鼠标触及顶部居中时浮现半透明控制胶囊。
+    let pure_fullscreen = f.fullscreen && has_single_video && !has_blocking_panel;
     let compact_nav = wide && immersive && !f.fullscreen;
     let nav_w = if !wide || (immersive && f.fullscreen) {
         0.0
@@ -422,16 +445,20 @@ pub(crate) fn build(f: &Frame<'_>, text: &mut TextEngine) -> Scene {
         content_bottom: 0.0,
     };
 
-    // 沉浸式远程桌面铺满整个内容区，去掉大留白与 1160px 宽度上限。
-    let pad_x = if immersive {
-        (10.0 * s).round()
+    // 纯净全屏下零留白满屏显示；普通沉浸式远程桌面仅保留极窄边距，最大化画面面积。
+    let pad_x = if pure_fullscreen {
+        0.0
+    } else if immersive {
+        (8.0 * s).round()
     } else if wide {
         28.0 * s
     } else {
         16.0 * s
     };
-    let pad_y = if immersive {
-        (8.0 * s).round()
+    let pad_y = if pure_fullscreen {
+        0.0
+    } else if immersive {
+        (6.0 * s).round()
     } else if wide {
         22.0 * s
     } else {
@@ -446,7 +473,14 @@ pub(crate) fn build(f: &Frame<'_>, text: &mut TextEngine) -> Scene {
     let start = (b.quads.len(), b.texts.len(), b.hits.len());
     let y0 = content.y + pad_y;
     b.content_bottom = content.bottom() - pad_y;
-    let end_y = render_view(&mut b, f, col_x, y0, col_w, wide, immersive);
+    let mode = if pure_fullscreen {
+        ViewMode::PureFullscreen
+    } else if immersive {
+        ViewMode::Immersive
+    } else {
+        ViewMode::Standard
+    };
+    let end_y = render_view(&mut b, f, col_x, y0, col_w, wide, mode);
     let total = end_y + pad_y - content.y;
     let max_scroll = (total - content.h).max(0.0);
     let scroll = f.scroll.clamp(0.0, max_scroll);
@@ -568,9 +602,19 @@ pub(crate) fn build(f: &Frame<'_>, text: &mut TextEngine) -> Scene {
         }
     }
 
-    // 右下角浮动提示（Toast），记录为独立浮层批次绘制在页面文字之上。
+    // 浮层批次（全屏悬浮控制胶囊与 Toast），绘制在视频画面和页面文字之上。
     let overlay_quad_start = b.quads.len();
     let overlay_text_start = b.texts.len();
+    if pure_fullscreen
+        && f.fullscreen_drawer
+        && let Some(page) = f.current
+        && let Some((badges, actions)) = f.view.blocks.iter().find_map(|blk| match blk {
+            Block::Toolbar { badges, actions } => Some((badges.as_slice(), actions.as_slice())),
+            _ => None,
+        })
+    {
+        floating_fullscreen_bar(&mut b, f, page.id, badges, actions, w, px);
+    }
     if let Some(msg) = f.toast {
         let laid = b.layout(msg, Style::Strong, Some((w - 80.0 * s).max(120.0 * s)), false);
         let (tw, tht) = (laid.width, laid.height);
@@ -622,7 +666,11 @@ pub(crate) fn build(f: &Frame<'_>, text: &mut TextEngine) -> Scene {
         })
         .collect();
     Scene {
-        clear: th.bg,
+        clear: if pure_fullscreen {
+            [0.0, 0.0, 0.0, 1.0]
+        } else {
+            th.bg
+        },
         quads: b.quads,
         texts: b.texts,
         overlay_quad_start,
@@ -922,13 +970,12 @@ fn theme_icon(b: &mut Builder<'_>, mode: ThemeMode, x: f32, y: f32, size: f32, c
     }
 }
 
-/// 构建软件 KVM「远程无缝切屏」全屏叠加层场景：满屏等比渲染远端桌面，并在切入初期短暂显示顶部半透明状态胶囊。
+/// 构建软件 KVM「远程无缝切屏」全屏叠加层场景：纯黑底色、100% 满屏无框渲染远端桌面，零顶部悬浮框遮挡。
 pub(crate) fn build_overlay(
     overlay: &RemoteOverlay,
     width: f32,
     height: f32,
     scale: f32,
-    show_banner: bool,
     text: &mut TextEngine,
 ) -> Scene {
     let full = Rect::new(0.0, 0.0, width, height);
@@ -961,44 +1008,8 @@ pub(crate) fn build_overlay(
     }
     let overlay_quad_start = b.quads.len();
     let overlay_text_start = b.texts.len();
-    let px = (1.0 * scale).max(1.0);
-    if show_banner && !overlay.banner.is_empty() {
-        let max_w = (width - 48.0 * scale).max(120.0 * scale);
-        let laid = b.layout(&overlay.banner, Style::Caption, Some(max_w), false);
-        let (lw, lh) = (laid.width, laid.height);
-        let pad_x = 16.0 * scale;
-        let pad_y = 7.0 * scale;
-        let dot = 7.0 * scale;
-        let pw = (lw + pad_x * 2.0 + dot + 8.0 * scale).min(width - 16.0 * scale);
-        let ph = lh + pad_y * 2.0;
-        let pill = Rect::new((width - pw) / 2.0, 12.0 * scale, pw, ph);
-        outline(
-            &mut b,
-            pill,
-            ph / 2.0,
-            px,
-            [0.23, 0.51, 0.96, 0.52],
-            [0.05, 0.07, 0.11, 0.80],
-        );
-        b.rect(
-            Rect::new(
-                pill.x + pad_x,
-                pill.y + (ph - dot) / 2.0,
-                dot,
-                dot,
-            ),
-            [0.13, 0.77, 0.37, 1.0],
-            dot / 2.0,
-        );
-        b.place(
-            laid,
-            pill.x + pad_x + dot + 8.0 * scale,
-            pill.y + (ph - lh) / 2.0,
-            [0.93, 0.95, 0.99, 0.96],
-        );
-    }
     Scene {
-        clear: [0.024, 0.035, 0.059, 1.0],
+        clear: [0.0, 0.0, 0.0, 1.0],
         quads: b.quads,
         texts: b.texts,
         overlay_quad_start,
@@ -1011,6 +1022,147 @@ pub(crate) fn build_overlay(
         terminal_size: None,
         scroll: 0.0,
         max_scroll: 0.0,
+    }
+}
+
+/// 纯净全屏下鼠标滑到顶部居中边缘时临时浮现的深色磨砂胶囊控制栏（浮于视频上方，零布局抖动）。
+fn floating_fullscreen_bar(
+    b: &mut Builder<'_>,
+    f: &Frame<'_>,
+    page: PageId,
+    badges: &[Badge],
+    actions: &[ToolbarAction],
+    width: f32,
+    px: f32,
+) {
+    let s = b.s;
+    let th = f.theme;
+    let pad_x = 12.0 * s;
+    let pad_y = 6.0 * s;
+    let btn_h = 28.0 * s;
+    let gap = 6.0 * s;
+    let dot_sz = 7.0 * s;
+    let status_text = badges.first().map(|t| t.text.as_str()).unwrap_or("");
+    let status_laid = (!status_text.is_empty()).then(|| b.layout(status_text, Style::Small, None, false));
+    let status_w = status_laid
+        .as_ref()
+        .map(|l| dot_sz + 7.0 * s + l.width + 10.0 * s)
+        .unwrap_or(0.0);
+
+    let mut items: Vec<(&str, &ToolbarAction, f32)> = Vec::with_capacity(actions.len());
+    for act in actions {
+        let label = if act.action == TOGGLE_FULLSCREEN {
+            "退出全屏"
+        } else {
+            act.label.as_str()
+        };
+        let bw = b.layout(label, Style::Small, None, false).width + 18.0 * s;
+        items.push((label, act, bw));
+    }
+    let actions_w: f32 =
+        items.iter().map(|(_, _, bw)| *bw).sum::<f32>() + gap * items.len().saturating_sub(1) as f32;
+    let max_bar_w = (width - 24.0 * s).max(160.0 * s);
+    let show_status = status_w > 0.0 && (pad_x * 2.0 + status_w + actions_w) <= max_bar_w;
+    let content_w = if show_status {
+        status_w + actions_w
+    } else {
+        actions_w
+    };
+    let bar_w = (content_w + pad_x * 2.0).min(max_bar_w);
+    let bar_h = btn_h + pad_y * 2.0;
+    let bx = ((width - bar_w) / 2.0).round();
+    let by = (10.0 * s).round();
+    let bar_rect = Rect::new(bx, by, bar_w, bar_h);
+
+    // 投影 + 深色半透明胶囊边框
+    b.rect(
+        Rect::new(bx, by + 3.0 * s, bar_w, bar_h),
+        [0.0, 0.0, 0.0, 0.42],
+        bar_h / 2.0,
+    );
+    outline(
+        b,
+        bar_rect,
+        bar_h / 2.0,
+        px,
+        [1.0, 1.0, 1.0, 0.16],
+        [0.06, 0.08, 0.13, 0.90],
+    );
+
+    let mut cx = bx + pad_x;
+    let cy = by + pad_y;
+    if show_status && let Some(laid) = status_laid {
+        let lh = laid.height;
+        b.rect(
+            Rect::new(cx, cy + (btn_h - dot_sz) / 2.0, dot_sz, dot_sz),
+            [0.13, 0.77, 0.37, 1.0],
+            dot_sz / 2.0,
+        );
+        b.place(
+            laid,
+            cx + dot_sz + 7.0 * s,
+            cy + (btn_h - lh) / 2.0,
+            [0.88, 0.92, 0.98, 0.92],
+        );
+        cx += status_w;
+    }
+
+    for (label, act, bw) in items {
+        if cx + bw > bx + bar_w - pad_x + 1.0 {
+            break;
+        }
+        let rect = Rect::new(cx, cy, bw, btn_h);
+        let a = Action::Invoke(page, act.action);
+        let hovered = f.hover == Some(a);
+        let pressed = f.pressed == Some(a);
+        let (bg, fg) = match act.tone {
+            ToolbarTone::Primary => (
+                if pressed {
+                    th.accent_pressed
+                } else if hovered {
+                    th.accent_hover
+                } else {
+                    th.accent
+                },
+                th.on_accent,
+            ),
+            ToolbarTone::Danger => (
+                if hovered || pressed {
+                    th.danger
+                } else {
+                    [0.90, 0.22, 0.25, 0.24]
+                },
+                if hovered || pressed {
+                    [1.0, 1.0, 1.0, 1.0]
+                } else {
+                    [1.0, 0.52, 0.54, 1.0]
+                },
+            ),
+            ToolbarTone::Default if act.active => (
+                if hovered || pressed {
+                    th.accent_hover
+                } else {
+                    th.accent
+                },
+                th.on_accent,
+            ),
+            ToolbarTone::Default => (
+                if pressed {
+                    [1.0, 1.0, 1.0, 0.20]
+                } else if hovered {
+                    [1.0, 1.0, 1.0, 0.14]
+                } else {
+                    [1.0, 1.0, 1.0, 0.08]
+                },
+                [0.95, 0.97, 1.0, 0.96],
+            ),
+        };
+        b.rect(rect, bg, btn_h / 2.0);
+        let laid = b.layout(label, Style::Small, None, false);
+        let (lw, lh) = (laid.width, laid.height);
+        b.place(laid, rect.x + (bw - lw) / 2.0, rect.y + (btn_h - lh) / 2.0, fg);
+        b.hit(rect, a);
+        cx += bw + gap;
     }
 }
 
@@ -2010,6 +2162,13 @@ fn notice(
 }
 
 /// 渲染当前页面：标题加声明式内容块。返回内容底部的 y。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ViewMode {
+    Standard,
+    Immersive,
+    PureFullscreen,
+}
+
 fn render_view(
     b: &mut Builder<'_>,
     f: &Frame<'_>,
@@ -2017,8 +2176,10 @@ fn render_view(
     y: f32,
     w: f32,
     wide: bool,
-    immersive: bool,
+    mode: ViewMode,
 ) -> f32 {
+    let immersive = mode != ViewMode::Standard;
+    let pure_fullscreen = mode == ViewMode::PureFullscreen;
     let s = b.s;
     let th = f.theme;
     let Some(page) = f.current else {
@@ -2157,16 +2318,21 @@ fn render_view(
                 y += arrange(b, f, page.id, view, x, y, w) + gap;
             }
             Block::Video(view) => {
-                y += video(b, f, page.id, view, x, y, w) + gap;
+                y += video(b, f, page.id, view, Rect::new(x, y, w, 0.0), pure_fullscreen)
+                    + if pure_fullscreen { 0.0 } else { gap };
             }
             Block::VideoGrid(tiles) => {
                 y += video_grid(b, f, page.id, tiles, x, y, w) + gap;
             }
             Block::Tabs(items) => {
-                y += tabs(b, f, page.id, items, x, y, w) + gap;
+                if !pure_fullscreen {
+                    y += tabs(b, f, page.id, items, x, y, w) + gap;
+                }
             }
             Block::Toolbar { badges, actions } => {
-                y += toolbar(b, f, page.id, badges, actions, x, y, w) + gap;
+                if !pure_fullscreen {
+                    y += toolbar(b, f, page.id, badges, actions, x, y, w) + gap;
+                }
             }
             Block::Metrics(cards) => {
                 y += metrics(b, f, page.id, cards, x, y, w) + gap;
@@ -2353,10 +2519,10 @@ fn video(
     f: &Frame<'_>,
     page: PageId,
     view: &VideoView,
-    x: f32,
-    y: f32,
-    w: f32,
+    area: Rect,
+    pure_fullscreen: bool,
 ) -> f32 {
+    let (x, y, w) = (area.x, area.y, area.w);
     let s = b.s;
     let th = f.theme;
     let aspect = if view.width > 0 && view.height > 0 {
@@ -2375,21 +2541,20 @@ fn video(
         vh = avail_h;
         vw = vh / aspect;
     }
+    let stage = Rect::new(x.round(), y.round(), w.round(), avail_h.max(vh).round());
     let rect = Rect::new(
-        (x + (w - vw) / 2.0).round(),
-        y.round(),
+        (stage.x + (stage.w - vw) / 2.0).round(),
+        (stage.y + (stage.h - vh).max(0.0) / 2.0).round(),
         vw.round(),
         vh.round(),
     );
-    let focused = f.focus == Some(Focus::Video(page));
-    let t = if focused { 2.0 * s } else { s.max(1.0).round() };
-    let border = if focused { th.accent } else { th.border };
-    b.rect(
-        Rect::new(rect.x - t, rect.y - t, rect.w + 2.0 * t, rect.h + 2.0 * t),
-        border,
-        4.0 * s,
-    );
-    b.rect(rect, th.term_bg, 2.0 * s);
+    if pure_fullscreen {
+        b.rect(stage, [0.0, 0.0, 0.0, 1.0], 0.0);
+    } else {
+        // 窗口模式：纯暗影院画布居中呈现远端画面，用克制 1px 细边取代厚重蓝色焦点框。
+        let t = s.max(1.0).round();
+        outline(b, stage, 8.0 * s, t, th.border, [0.04, 0.05, 0.08, 1.0]);
+    }
     if view.width == 0 {
         let laid = b.layout("正在等待画面…", Style::Muted, None, false);
         let (lw, lh) = (laid.width, laid.height);
@@ -2411,7 +2576,7 @@ fn video(
     let clip = b.clip;
     let hide_local_cursor = view.width > 0 && view.height > 0 && view.interactive;
     b.videos.push((rect, page, clip, hide_local_cursor));
-    vh + t
+    stage.h
 }
 
 /// 多设备视频宫格：桌面宽屏 2 列，窄屏 1 列；只有活动图块绑定视频输入，非活动图块只读且点击切换焦点。
@@ -2916,7 +3081,48 @@ mod tests {
             field_caret: None,
             field_select_all: false,
             fullscreen: false,
+            fullscreen_drawer: false,
         }
+    }
+
+    #[test]
+    fn pure_fullscreen_hides_chrome_and_shows_drawer_only_on_hover() {
+        let mut text = TextEngine::new();
+        let pages = pages();
+        let surface = VideoSurface::new();
+        {
+            let mut g = surface.lock();
+            g.width = 1920;
+            g.height = 1080;
+            g.pixels = vec![255; 1920 * 1080 * 4];
+            g.seq = 1;
+        }
+        let view = View::new()
+            .toolbar(
+                vec![Badge::new("MSI2024 · 直连", Tone::Positive)],
+                vec![ToolbarAction::primary("全屏", TOGGLE_FULLSCREEN)],
+            )
+            .video_with_options(surface, true, true);
+
+        let mut f = frame(&pages, 0, &view, 1920.0, 1080.0, 0.0);
+        f.fullscreen = true;
+        f.fullscreen_drawer = false;
+        let clean = build(&f, &mut text);
+        assert_eq!(clean.clear, [0.0, 0.0, 0.0, 1.0]);
+        assert!(clean.hits.is_empty(), "纯净全屏未触顶时不应存在顶部工具栏控件");
+        assert_eq!(clean.images.len(), 1);
+        assert_eq!(clean.images[0].rect, Rect::new(0.0, 0.0, 1920.0, 1080.0));
+
+        f.fullscreen_drawer = true;
+        let with_drawer = build(&f, &mut text);
+        assert!(
+            with_drawer
+                .hits
+                .iter()
+                .any(|h| h.action == Action::Invoke(pages[0].id, TOGGLE_FULLSCREEN)),
+            "触顶悬浮胶囊应提供退出全屏按钮"
+        );
+        assert!(with_drawer.quads.len() > with_drawer.overlay_quad_start);
     }
 
     #[test]

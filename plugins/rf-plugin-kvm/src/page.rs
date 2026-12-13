@@ -851,6 +851,7 @@ impl KvmPlugin {
             remote_relay: String,
             peer_privacy_active: bool,
             peer_sleep_on_disconnect: bool,
+            peer_capture_error: Option<String>,
         }
         let state = self.core.as_ref().and_then(|c| {
             c.lock().ok().map(|c| OutgoingSnap {
@@ -870,6 +871,7 @@ impl KvmPlugin {
                 remote_relay: c.remote_settings_relay.clone(),
                 peer_privacy_active: c.peer_privacy_active,
                 peer_sleep_on_disconnect: c.peer_sleep_on_disconnect,
+                peer_capture_error: c.peer_capture_error.clone(),
             })
         });
         let mut connected = false;
@@ -889,6 +891,7 @@ impl KvmPlugin {
                 remote_relay,
                 peer_privacy_active,
                 peer_sleep_on_disconnect,
+                peer_capture_error,
                 ..
             }) => {
                 connected = true;
@@ -999,6 +1002,10 @@ impl KvmPlugin {
                         None,
                         vec![],
                     );
+                } else if let Some(err) = peer_capture_error
+                    && remote_screen_mode
+                {
+                    view = view.notice(Tone::Warning, "无缝切屏暂未收到画面", err, None, vec![]);
                 } else if remote_screen_mode {
                     view = view.summary(
                         Badge::new("无缝切屏就绪", Tone::Accent),

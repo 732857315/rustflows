@@ -229,7 +229,7 @@ fn properties(fps: f64) -> CFTypeRef {
 
 /// 开始采集。输出尺寸为显示器的逻辑尺寸（不超过 `max_width`，保持比例）。
 pub(crate) fn start(display: u32, max_width: u32) -> Result<MacScreenStream, PlatformError> {
-    if !ffi::screen_capture_allowed() {
+    if !ffi::screen_capture_allowed() && !ffi::request_screen_capture_access_once() {
         return Err(PlatformError::PermissionDenied(
             rf_platform_api::Permission::ScreenCapture,
         ));

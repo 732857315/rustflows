@@ -1254,6 +1254,9 @@ impl KvmPlugin {
             if let Some((_, msg)) = c.remote_settings_feedback.take() {
                 self.bus.toast(msg);
             }
+            if let Some(err) = c.take_capture_error_toast() {
+                self.bus.toast(err);
+            }
             let clip_work = c.take_clipboard_work();
             let video_dir = c.take_video_directive();
             (

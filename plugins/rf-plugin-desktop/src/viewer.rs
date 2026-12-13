@@ -26,9 +26,10 @@ use rf_session::{
 };
 
 use crate::stream::{
-    CAP_H264, CAP_TILES, CAP_TILES_V2, DecoderFactory, QualityMode, decode_h264, decode_pong,
-    decode_privacy_state, decode_sleep_on_disconnect_state, encode_caps, encode_keyframe_request,
-    encode_ping, encode_privacy_set, encode_quality, encode_select, encode_sleep_on_disconnect_set,
+    CAP_H264, CAP_TILES, CAP_TILES_V2, DecoderFactory, QualityMode, decode_capture_error,
+    decode_h264, decode_pong, decode_privacy_state, decode_sleep_on_disconnect_state, encode_caps,
+    encode_keyframe_request, encode_ping, encode_privacy_set, encode_quality, encode_select,
+    encode_sleep_on_disconnect_set,
 };
 use rf_platform::VideoDecoder;
 
@@ -100,6 +101,8 @@ pub(crate) struct Viewer {
     pub(crate) peer_privacy_active: bool,
     /// 当前会话解除控制后是否自动熄灭被控端屏幕。
     pub(crate) peer_sleep_on_disconnect: bool,
+    /// 被控端屏幕采集失败提示（如 macOS 缺少「屏幕录制」权限）。
+    pub(crate) capture_error: Option<String>,
 }
 
 impl Viewer {
@@ -171,6 +174,7 @@ impl Viewer {
             peer_privacy_supported: false,
             peer_privacy_active: false,
             peer_sleep_on_disconnect: false,
+            capture_error: None,
         };
         v.pump();
         v
@@ -344,6 +348,14 @@ impl Viewer {
             LinkEvent::Frame {
                 kind: ChannelKind::Data,
                 payload,
+            } if decode_capture_error(&payload).is_some() => {
+                if let Some(err) = decode_capture_error(&payload) {
+                    self.capture_error = (!err.is_empty()).then_some(err);
+                }
+            }
+            LinkEvent::Frame {
+                kind: ChannelKind::Data,
+                payload,
             } => {
                 if let Some(screens) = wire::decode_displays(&payload) {
                     if self
@@ -370,6 +382,7 @@ impl Viewer {
 
     /// H.264 画面：解码后整幅更新共享画面。解码器不可用时退回图块编码，解码出错时请求关键帧。
     fn on_h264(&mut self, width: u32, height: u32, annex_b: &[u8]) {
+        self.capture_error = None;
         if self.h264.is_none() {
             match self.h264_factory.as_ref().map(|make| make()) {
                 Some(Ok(d)) => self.h264 = Some(d),
@@ -446,6 +459,7 @@ impl Viewer {
         });
         buf.seq += 1;
         self.frames += 1;
+        self.capture_error = None;
     }
 
     /// 心跳与超时；同步本机剪贴板。

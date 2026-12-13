@@ -16,7 +16,8 @@ use std::time::{Duration, Instant};
 use rf_codec::tiles::{BgraRef, TileEncoder, TileMode};
 use rf_link::{ChannelKind, Link, PathKind};
 use rf_platform::{
-    PlatformBackend, PlatformError, ScreenFrame, ScreenStream, VideoDecoder, VideoEncoder,
+    Permission, PlatformBackend, PlatformError, ScreenFrame, ScreenStream, VideoDecoder,
+    VideoEncoder,
 };
 
 use crate::{Screen, ViewStream};
@@ -158,6 +159,7 @@ const PRIVACY_SET_MAGIC: &[u8; 6] = b"RFDPRV";
 const PRIVACY_STATE_MAGIC: &[u8; 6] = b"RFDPVS";
 const SLEEP_END_SET_MAGIC: &[u8; 6] = b"RFDSLP";
 const SLEEP_END_STATE_MAGIC: &[u8; 6] = b"RFDSLS";
+const CAPTURE_ERR_MAGIC: &[u8; 6] = b"RFDERR";
 /// H.264 视频包：`"RFH1"`、宽 u32、高 u32、标志 u8（位 0 为关键帧），然后是 Annex B 字节流。
 pub const H264_MAGIC: &[u8; 4] = b"RFH1";
 
@@ -273,6 +275,20 @@ pub fn decode_sleep_on_disconnect_state(bytes: &[u8]) -> Option<bool> {
         return None;
     };
     Some(*flag != 0)
+}
+
+/// 被控端向控制端同步采集状态错误（空字符串表示采集恢复正常）。
+pub fn encode_capture_error(message: &str) -> Vec<u8> {
+    let mut out = CAPTURE_ERR_MAGIC.to_vec();
+    let trimmed: String = message.chars().take(240).collect();
+    out.extend_from_slice(trimmed.as_bytes());
+    out
+}
+
+/// 解析被控端回传的屏幕采集错误（空字符串表示清除错误）。
+pub fn decode_capture_error(bytes: &[u8]) -> Option<String> {
+    let rest = bytes.strip_prefix(CAPTURE_ERR_MAGIC.as_slice())?;
+    std::str::from_utf8(rest).ok().map(str::to_owned)
 }
 
 /// 轻量延迟探测请求。
@@ -471,6 +487,7 @@ fn run(link: &Link, controls: &Controls, media: &Media) {
         .unwrap_or_else(Instant::now);
     let mut last_heavy_motion = Instant::now();
     let mut retry_at = Instant::now();
+    let mut last_capture_err: Option<String> = None;
     let mut pending = false;
     let mut need_key = true;
     while !controls.stop.load(Ordering::SeqCst) && !link.is_closed() {
@@ -508,8 +525,24 @@ fn run(link: &Link, controls: &Controls, media: &Media) {
                     current = Some((want, s));
                     tiles.reset();
                     need_key = true;
+                    if last_capture_err.take().is_some() {
+                        let _ = link.send(ChannelKind::Data, encode_capture_error(""));
+                    }
                 }
-                Err(_) => retry_at = Instant::now() + Duration::from_secs(1),
+                Err(e) => {
+                    let msg = match e {
+                        PlatformError::PermissionDenied(Permission::ScreenCapture) => {
+                            "被控端缺少「屏幕录制」权限：请在被控端「系统设置 → 隐私与安全性 → 录屏与系统录音」中勾选 RustFlows 并重启"
+                                .to_owned()
+                        }
+                        other => format!("被控端屏幕采集失败：{other}"),
+                    };
+                    if last_capture_err.as_deref() != Some(msg.as_str()) {
+                        let _ = link.send(ChannelKind::Data, encode_capture_error(&msg));
+                        last_capture_err = Some(msg);
+                    }
+                    retry_at = Instant::now() + Duration::from_secs(1);
+                }
             }
         }
         if let Some((_, s)) = &mut current

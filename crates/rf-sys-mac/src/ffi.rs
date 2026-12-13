@@ -131,6 +131,7 @@ unsafe extern "C" {
     ) -> CFMachPortRef;
     fn CGEventTapEnable(tap: CFMachPortRef, enable: bool);
     fn CGPreflightScreenCaptureAccess() -> bool;
+    fn CGRequestScreenCaptureAccess() -> bool;
     fn CGPreflightListenEventAccess() -> bool;
 
     fn CFRelease(cf: CFTypeRef);
@@ -382,6 +383,20 @@ pub(crate) fn accessibility_trusted() -> bool {
 pub(crate) fn screen_capture_allowed() -> bool {
     // SAFETY: 只读查询，不弹窗。
     unsafe { CGPreflightScreenCaptureAccess() }
+}
+
+/// 首次缺少录屏权限时向系统发起一次权限登记与弹窗（每进程仅触发一次，避免刷屏）。
+pub(crate) fn request_screen_capture_access_once() -> bool {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static REQUESTED: AtomicBool = AtomicBool::new(false);
+    if screen_capture_allowed() {
+        return true;
+    }
+    if REQUESTED.swap(true, Ordering::AcqRel) {
+        return false;
+    }
+    // SAFETY: 公开 CoreGraphics API，将当前应用登记到「录屏与系统录音」列表并触发系统授权提示。
+    unsafe { CGRequestScreenCaptureAccess() }
 }
 
 pub(crate) fn input_monitoring_allowed() -> bool {
