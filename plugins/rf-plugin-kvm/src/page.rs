@@ -9,18 +9,19 @@
 use rf_personal::lan_addresses;
 use rf_platform::{FormFactor, Permission, PermissionState, PlatformBackend};
 use rf_plugin::{
-    ActionId, Badge, DeviceKind, FieldId, ListRow, MetricCard, TabItem, Tile, Tone, ToolbarAction,
-    View,
+    ActionId, ArrangeScreen, ArrangeView, Badge, DeviceKind, FieldId, ListRow, TabItem, Tile, Tone,
+    ToolbarAction, View,
 };
 
 use crate::{
     ADDR, ALLOW, CANCEL_STOP_SHARE, CONFIRM_STOP_SHARE, CONNECT, CONNECT_DEVICE, COPY_LOCAL_FP,
-    COPY_LOCAL_IP, DEFAULT_PORT, DENY, DISCONNECT, DROP_PEER, DeviceFilter, FILTER_ALL, FILTER_OWN,
-    FILTER_SHARED, KvmPlugin, LAUNCH_DESKTOP_ADDR, LAUNCH_DESKTOP_DEVICE, LAUNCH_SSH_ADDR,
-    LAUNCH_SSH_DEVICE, REVERIFY, RS_CYCLE_DWELL, RS_REFRESH, RS_RELAY_FIELD, RS_SAVE_RELAY,
-    RS_TOGGLE_AUTO_ACCEPT, RS_TOGGLE_AUTOSTART, RS_TOGGLE_AUTOSTART_AGENT, RS_TOGGLE_CLIPBOARD,
-    RS_TOGGLE_FILES, RS_TOGGLE_SWAP, RS_TOGGLE_VIEW_ONLY, SNAP_BOTTOM, SNAP_LEFT, SNAP_RIGHT,
-    SNAP_TOP, SYNC_DEVICES, TOGGLE_KVM_LOCK, TOGGLE_REMOTE_SETTINGS, TOGGLE_SHARE_QUICK, platform,
+    COPY_LOCAL_IP, CYCLE_SCALE, DEFAULT_PORT, DENY, DISCONNECT, DROP_PEER, DeviceFilter,
+    FILTER_ALL, FILTER_OWN, FILTER_SHARED, KvmPlugin, LAUNCH_DESKTOP_ADDR, LAUNCH_DESKTOP_DEVICE,
+    LAUNCH_SSH_ADDR, LAUNCH_SSH_DEVICE, OPEN_KVM_PAGE, REVERIFY, RS_CYCLE_DWELL, RS_REFRESH,
+    RS_RELAY_FIELD, RS_SAVE_RELAY, RS_TOGGLE_AUTO_ACCEPT, RS_TOGGLE_AUTOSTART,
+    RS_TOGGLE_AUTOSTART_AGENT, RS_TOGGLE_CLIPBOARD, RS_TOGGLE_FILES, RS_TOGGLE_SWAP,
+    RS_TOGGLE_VIEW_ONLY, SNAP_BOTTOM, SNAP_LEFT, SNAP_RIGHT, SNAP_TOP, SYNC_DEVICES,
+    TOGGLE_KVM_LOCK, TOGGLE_REMOTE_SETTINGS, TOGGLE_SHARE_QUICK, platform,
 };
 
 /// 设置：允许其他设备连接本机。
@@ -87,130 +88,290 @@ fn short_fp_display(hex: &str) -> String {
     }
 }
 
+fn format_scale_label(pct: u16) -> String {
+    let mult = f64::from(pct.clamp(50, 200)) / 100.0;
+    if pct.is_multiple_of(10) {
+        format!("{mult:.1}×")
+    } else {
+        format!("{mult:.2}×")
+    }
+}
+
 impl KvmPlugin {
-    /// 工作台主页。
+    /// 设备主页（统一入口：精简本机状态条 + 快速直连 + 我的设备卡片）。
     pub(crate) fn home(&self) -> View {
         let mut view = View::new();
         if let (None, Some(e)) = (&self.identity, &self.identity_error) {
             return view.notice(Tone::Negative, "无法读取本机身份", e.clone(), None, vec![]);
         }
         view = self.incoming_notice(view);
-        let (mut view, connected) = self.outgoing(view);
+        view = self.active_kvm_banner(view);
         view = self.permission_notice(view);
-        view = self.overview_metrics(view);
-        if !connected && self.core.is_none() && self.connecting.is_none() {
-            view = self.quick_connect(view);
-        }
+        view = self.local_identity_bar(view);
+        view = self.quick_connect(view);
         view = self.devices(view);
         view
     }
 
-    fn overview_metrics(&self, view: View) -> View {
-        let ip = lan_addresses().into_iter().next().unwrap_or_default();
-        let fp_hex = self
+    /// 独立的一级「键鼠共享」多屏协同工作台。
+    pub(crate) fn kvm_studio(&self) -> View {
+        let mut view = View::new();
+        if let (None, Some(e)) = (&self.identity, &self.identity_error) {
+            return view.notice(Tone::Negative, "无法读取本机身份", e.clone(), None, vec![]);
+        }
+        view = self.incoming_notice(view);
+        view = self.permission_notice(view);
+        let (mut view, connected) = self.outgoing(view);
+        if !connected && self.core.is_none() && self.connecting.is_none() {
+            let prefs = rf_session::Prefs::load(&rf_session::prefs_path(&self.data_dir));
+            let sharing = self.agent.listening().is_some();
+            let dwell_short = match prefs.kvm_edge_dwell_ms {
+                0 => "即时 (0ms)",
+                1..=160 => "120ms 防误触",
+                _ => "250ms 防误触",
+            };
+            let scale_label = format_scale_label(prefs.kvm_pointer_scale);
+            let badges = vec![
+                Badge::new(
+                    if sharing {
+                        "本机可被键鼠控制"
+                    } else {
+                        "本机键鼠被控已暂停"
+                    },
+                    if sharing { Tone::Positive } else { Tone::Warning },
+                ),
+                Badge::new(format!("越边：{dwell_short}"), Tone::Neutral),
+                Badge::new(format!("灵敏度：{scale_label}"), Tone::Accent),
+            ];
+            let mut actions = vec![
+                ToolbarAction::new(format!("灵敏度 {scale_label}"), CYCLE_SCALE),
+                ToolbarAction::new("越边延时", CYCLE_DWELL),
+            ];
+            if can_share() {
+                actions.push(ToolbarAction::new(
+                    if sharing { "暂停被控" } else { "开启被控" },
+                    TOGGLE_SHARE_QUICK,
+                ));
+            }
+            view = view.toolbar(badges, actions);
+
+            if let Some(preview) = self.local_preview_arrange() {
+                view = view
+                    .section("多屏拓扑工作台（连接设备后可拖动摆放屏幕，或一键对齐左右上下）")
+                    .arrange(preview);
+            }
+
+            if can_control() {
+                view = view
+                    .section("快速连接键鼠共享")
+                    .field_button(
+                        ADDR,
+                        "",
+                        self.addr.clone(),
+                        "输入对方 IP（192.168.1.20）、设备短码或 64 位指纹",
+                        "开启键鼠共享",
+                        CONNECT,
+                    );
+            }
+            view = self.kvm_devices(view);
+        }
+        view
+    }
+
+    /// 设备页顶部单行 KVM 活动提示条（避免把屏幕排列塞进设备列表页）。
+    fn active_kvm_banner(&self, view: View) -> View {
+        let Some(core) = &self.core else {
+            return view;
+        };
+        let Ok(c) = core.lock() else {
+            return view;
+        };
+        if !c.active {
+            return view;
+        }
+        let peer = c.link().peer_fingerprint();
+        let ip = c.link().remote_addr().ip().to_string();
+        let name = self
+            .personal
+            .as_ref()
+            .and_then(|p| p.same_account(peer))
+            .map_or(ip, |d| d.name);
+        let state = if c.is_locked() {
+            "已锁定本机"
+        } else if c.remote_active() {
+            "正在控制对方"
+        } else {
+            "鼠标在本机"
+        };
+        view.toolbar(
+            vec![
+                Badge::new(format!("键鼠共享中 · {name}"), Tone::Positive),
+                Badge::new(state, Tone::Accent),
+            ],
+            vec![
+                ToolbarAction::primary("打开屏幕排布", OPEN_KVM_PAGE),
+                ToolbarAction::new(
+                    if c.is_locked() { "恢复越边" } else { "锁定本机" },
+                    TOGGLE_KVM_LOCK,
+                )
+                .with_active(c.is_locked()),
+                ToolbarAction::danger(
+                    if self.is_armed(DISCONNECT) {
+                        "确认断开?"
+                    } else {
+                        "断开"
+                    },
+                    DISCONNECT,
+                ),
+            ],
+        )
+    }
+
+    /// 空闲状态下在「键鼠共享」页展示本机屏幕预览，避免空白大黑框。
+    fn local_preview_arrange(&self) -> Option<ArrangeView> {
+        let local = rf_session::local_screens(&platform());
+        if local.is_empty() {
+            return None;
+        }
+        let (mut x0, mut y0, mut x1, mut y1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
+        for s in &local {
+            x0 = x0.min(s.x);
+            y0 = y0.min(s.y);
+            x1 = x1.max(s.right());
+            y1 = y1.max(s.bottom());
+        }
+        let bw = (x1 - x0).max(1.0);
+        let bh = (y1 - y0).max(1.0);
+        let me_name = self
+            .personal
+            .as_ref()
+            .map(|p| p.me().name)
+            .unwrap_or_else(|| "本机屏幕".to_owned());
+        let screens = local
+            .iter()
+            .enumerate()
+            .map(|(i, s)| ArrangeScreen {
+                label: if local.len() == 1 {
+                    format!("{me_name}（本机）")
+                } else {
+                    format!("{me_name} {}", i + 1)
+                },
+                x: s.x,
+                y: s.y,
+                width: s.w,
+                height: s.h,
+                group: 0,
+                movable: false,
+            })
+            .collect();
+        Some(ArrangeView {
+            screens,
+            bounds: (x0 - bw * 0.65, y0 - bh * 0.25, bw * 2.3, bh * 1.5),
+            active_group: Some(0),
+            cursor: None,
+        })
+    }
+
+    /// 键鼠共享页的简洁设备列表（每台设备一键启动 KVM）。
+    fn kvm_devices(&self, mut view: View) -> View {
+        let peers: Vec<_> = self
+            .my_devices()
+            .into_iter()
+            .enumerate()
+            .filter(|(_, d)| d.services.contains_key("kvm"))
+            .collect();
+        if peers.is_empty() {
+            return view.section("可共享键鼠的设备").empty(
+                "暂未发现支持键鼠共享的在线设备",
+                "在另一台电脑运行 RustFlows 并登录同一 Git 账号后自动出现在这里；也可在上方直接输入 IP 连接。",
+                None,
+            );
+        }
+        let tiles: Vec<Tile> = peers
+            .into_iter()
+            .map(|(i, d)| {
+                let is_shared = self.is_shared_device(&d.fingerprint);
+                let online = self.prober.online(&d.fingerprint);
+                let addr = rf_personal::preferred_peer_addr(&d.addrs).unwrap_or_default();
+                Tile {
+                    kind: DeviceKind::guess(&d.os),
+                    title: d.name,
+                    detail: if addr.is_empty() {
+                        format!("{} · {}", d.os, short_fp_display(&d.fingerprint))
+                    } else {
+                        format!("{} · {addr}", d.os)
+                    },
+                    online,
+                    badge: is_shared.then(|| Badge::new("共享设备", Tone::Warning)),
+                    chips: Vec::new(),
+                    action: can_control().then(|| ("开启键鼠共享".to_owned(), CONNECT_DEVICE[i])),
+                    secondary_actions: Vec::new(),
+                    highlight: false,
+                }
+            })
+            .collect();
+        view = view.section("选择要跨屏共享的设备").tiles(tiles);
+        view
+    }
+
+    /// 单行紧凑本机身份与服务状态栏（取代 4 个笨重 KPI 大卡片，信息密度高且不占篇幅）。
+    fn local_identity_bar(&self, view: View) -> View {
+        let ip = lan_addresses()
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| "仅本地".to_owned());
+        let fp_short = self
             .identity
             .as_ref()
-            .map(|id| rf_personal::fingerprint_hex(id.fingerprint()));
-        let fp_short = fp_hex
-            .as_deref()
-            .map(short_fp_display)
-            .unwrap_or_else(|| "初始化中".to_owned());
-
+            .map(|id| short_fp_display(&rf_personal::fingerprint_hex(id.fingerprint())))
+            .unwrap_or_else(|| "—".to_owned());
         let sharing = self.agent.listening().is_some();
-        let share_card = if !can_share() {
-            MetricCard {
-                label: "共享状态".to_owned(),
-                value: "仅控制".to_owned(),
-                detail: "本机系统不支持被控注入".to_owned(),
-                tone: Tone::Neutral,
-                action: None,
-            }
-        } else if sharing {
-            MetricCard {
-                label: "本机键鼠共享".to_owned(),
-                value: "已开启".to_owned(),
-                detail: if self.agent.relay_connected() {
-                    "中继就绪 · 点击暂停".to_owned()
+        let mut badges = vec![
+            Badge::new(
+                if !can_share() {
+                    "仅控制端"
+                } else if sharing {
+                    "本机在线 · 可被控"
                 } else {
-                    "P2P / Git 兜底 · 点击暂停".to_owned()
+                    "被控已暂停"
                 },
-                tone: Tone::Positive,
-                action: Some(TOGGLE_SHARE_QUICK),
-            }
-        } else {
-            MetricCard {
-                label: "本机键鼠共享".to_owned(),
-                value: "已暂停".to_owned(),
-                detail: "点击开启允许其他设备连接".to_owned(),
-                tone: Tone::Warning,
-                action: Some(TOGGLE_SHARE_QUICK),
-            }
-        };
-
-        let peers = self.my_devices();
-        let account_view = self.personal.as_ref().map(|p| p.view());
-        let net_card = match account_view {
-            Some(ref a) if !a.accounts.is_empty() => {
-                let first = &a.accounts[0];
-                let repo_hint = if a.shared_repos.is_empty() {
-                    format!("{} · 点击同步", first.login)
+                if !can_share() {
+                    Tone::Neutral
+                } else if sharing {
+                    Tone::Positive
                 } else {
-                    format!("{} · {} 个共享库 · 同步", first.login, a.shared_repos.len())
-                };
-                MetricCard {
-                    label: format!("{} 互联", first.provider.label()),
-                    value: if peers.is_empty() {
-                        "已登录".to_owned()
-                    } else {
-                        format!("{} 台设备", peers.len())
-                    },
-                    detail: repo_hint,
-                    tone: if peers.is_empty() {
-                        Tone::Accent
-                    } else {
-                        Tone::Positive
-                    },
-                    action: Some(SYNC_DEVICES),
-                }
-            }
-            Some(ref a) if a.enabled && !a.synced => MetricCard {
-                label: "互联网络".to_owned(),
-                value: "同步中…".to_owned(),
-                detail: "正在读取 Git 账号设备目录".to_owned(),
-                tone: Tone::Accent,
-                action: None,
-            },
-            _ => MetricCard {
-                label: "互联网络".to_owned(),
-                value: "局域网直连".to_owned(),
-                detail: "设置 → 账号与协作 可启用跨公网互联".to_owned(),
-                tone: Tone::Neutral,
-                action: None,
-            },
-        };
-
-        view.metrics(vec![
-            MetricCard {
-                label: "本机地址".to_owned(),
-                value: if ip.is_empty() {
-                    "仅本地".to_owned()
-                } else {
-                    ip
+                    Tone::Warning
                 },
-                detail: "点击复制本机局域网 IP".to_owned(),
-                tone: Tone::Accent,
-                action: Some(COPY_LOCAL_IP),
-            },
-            MetricCard {
-                label: "本机设备码".to_owned(),
-                value: fp_short,
-                detail: "点击复制完整 64 位设备指纹".to_owned(),
-                tone: Tone::Accent,
-                action: Some(COPY_LOCAL_FP),
-            },
-            share_card,
-            net_card,
-        ])
+            ),
+            Badge::new(format!("{ip} · {fp_short}"), Tone::Neutral),
+        ];
+        if let Some(p) = &self.personal {
+            let a = p.view();
+            if let Some(first) = a.accounts.first() {
+                badges.push(Badge::new(
+                    format!("{} · {}", first.provider.label(), first.login),
+                    Tone::Accent,
+                ));
+            }
+        }
+        let mut actions = vec![
+            ToolbarAction::new("复制 IP", COPY_LOCAL_IP),
+            ToolbarAction::new("复制码", COPY_LOCAL_FP),
+        ];
+        if can_share() {
+            actions.push(ToolbarAction::new(
+                if sharing { "暂停被控" } else { "开启被控" },
+                TOGGLE_SHARE_QUICK,
+            ));
+        }
+        if self
+            .personal
+            .as_ref()
+            .is_some_and(|p| !p.view().accounts.is_empty())
+        {
+            actions.push(ToolbarAction::new("同步", SYNC_DEVICES));
+        }
+        view.toolbar(badges, actions)
     }
 
     /// 统一快速直连栏：支持 IP、设备短码/64 位指纹或 `user@host`，一键直达远程桌面 / KVM / SSH。
@@ -224,13 +385,6 @@ impl KvmPlugin {
             actions.push(ToolbarAction::new("键鼠共享 (KVM)", CONNECT));
         }
         actions.push(ToolbarAction::new("SSH 终端", LAUNCH_SSH_ADDR));
-        if self
-            .personal
-            .as_ref()
-            .is_some_and(|p| !p.view().accounts.is_empty())
-        {
-            actions.push(ToolbarAction::new("同步设备", SYNC_DEVICES));
-        }
 
         view.section("快速直连")
             .field_button(
@@ -450,6 +604,8 @@ impl KvmPlugin {
                 } else {
                     "Ctrl+Alt+Esc"
                 };
+                let prefs = rf_session::Prefs::load(&rf_session::prefs_path(&self.data_dir));
+                let scale_label = format_scale_label(prefs.kvm_pointer_scale);
                 view = view.toolbar(
                     vec![
                         Badge::new(
@@ -463,6 +619,7 @@ impl KvmPlugin {
                         ToolbarAction::new("放右侧", SNAP_RIGHT),
                         ToolbarAction::new("放上方", SNAP_TOP),
                         ToolbarAction::new("放下方", SNAP_BOTTOM),
+                        ToolbarAction::new(format!("灵敏度 {scale_label}"), CYCLE_SCALE),
                         ToolbarAction::new(
                             if locked { "恢复越边" } else { "锁定本机" },
                             TOGGLE_KVM_LOCK,
@@ -790,8 +947,6 @@ impl KvmPlugin {
             }
             let has_desktop = d.services.contains_key("desktop");
             let has_kvm = d.services.contains_key("kvm");
-            let has_ssh =
-                d.services.contains_key("terminal") || d.services.contains_key("ssh");
             let online = if has_kvm {
                 self.prober.online(&d.fingerprint)
             } else {
@@ -800,21 +955,8 @@ impl KvmPlugin {
             let addr = rf_personal::preferred_peer_addr(&d.addrs).unwrap_or_default();
             let this = connected_to.as_deref() == Some(d.fingerprint.as_str());
 
-            let mut chips = Vec::new();
-            if has_desktop {
-                chips.push(Badge::new("远程桌面", Tone::Accent));
-            }
-            if has_kvm {
-                chips.push(Badge::new("键鼠", Tone::Positive));
-            }
-            if has_ssh {
-                chips.push(Badge::new("SSH", Tone::Neutral));
-            }
-            if d.relay.is_some() {
-                chips.push(Badge::new("中继", Tone::Neutral));
-            } else {
-                chips.push(Badge::new("P2P/Git", Tone::Neutral));
-            }
+            // 精简卡片：不再在按钮上方堆叠重复标签墙；在线绿点位于顶部横幅，底部按钮直观清晰。
+            let chips = Vec::new();
 
             let can_kvm_now =
                 has_kvm && can_control() && self.core.is_none() && self.connecting.is_none();
@@ -823,6 +965,7 @@ impl KvmPlugin {
                 if has_desktop {
                     sec.push(("远程桌面".to_owned(), LAUNCH_DESKTOP_DEVICE[i]));
                 }
+                sec.push(("屏幕排布".to_owned(), OPEN_KVM_PAGE));
                 (Some(("断开 KVM".to_owned(), DISCONNECT)), sec)
             } else if has_desktop {
                 let mut sec = Vec::new();
@@ -844,11 +987,11 @@ impl KvmPlugin {
             };
 
             let badge = if this {
-                Some(Badge::new("KVM 已连接", Tone::Positive))
+                Some(Badge::new("KVM 中", Tone::Positive))
             } else if is_shared {
-                Some(Badge::new("共享设备", Tone::Warning))
+                Some(Badge::new("共享", Tone::Warning))
             } else {
-                Some(Badge::new("本人设备", Tone::Accent))
+                None
             };
             tiles.push(Tile {
                 kind: DeviceKind::guess(&d.os),
@@ -926,6 +1069,7 @@ impl KvmPlugin {
             1..=160 => "推荐防误触（120ms）",
             _ => "强防误触（250ms）",
         };
+        let scale_label = format_scale_label(prefs.kvm_pointer_scale);
         general = general
             .toggle(
                 "在 Mac 与 Windows、Linux 之间互换 ⌘ 和 Ctrl",
@@ -934,11 +1078,14 @@ impl KvmPlugin {
                 TOGGLE_SWAP,
             )
             .toolbar(
-                vec![Badge::new(
-                    format!("键鼠越边防误触延时：{dwell_label}"),
-                    Tone::Accent,
-                )],
-                vec![ToolbarAction::new("切换防误触档位", CYCLE_DWELL)],
+                vec![
+                    Badge::new(format!("越边防误触：{dwell_label}"), Tone::Accent),
+                    Badge::new(format!("远端鼠标灵敏度：{scale_label}"), Tone::Neutral),
+                ],
+                vec![
+                    ToolbarAction::new("切换越边延时", CYCLE_DWELL),
+                    ToolbarAction::new("切换灵敏度", CYCLE_SCALE),
+                ],
             );
         sections.push(("常规与共享".to_owned(), general));
 

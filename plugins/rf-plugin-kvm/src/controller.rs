@@ -122,6 +122,10 @@ pub(crate) struct ControllerCore {
     pub(crate) swap_keys: bool,
     /// 越边防误触延时（毫秒；0 为即时，120/250 为防误触）。
     dwell_ms: u64,
+    /// 远端鼠标速度倍率（0.5..=2.0，默认 1.0），适配不同 DPI 鼠标与跨系统屏幕尺寸。
+    pointer_scale: f64,
+    /// 应用速度倍率后的亚像素累加余数，确保低倍率移动丝滑无抖动。
+    scale_rest: (f64, f64),
     /// 远端设置管理状态。
     pub(crate) remote_settings: Option<RemoteSettingsSnapshot>,
     pub(crate) remote_settings_relay: String,
@@ -177,6 +181,8 @@ impl ControllerCore {
             keys_for_peer: PeerKeys::default(),
             swap_keys: true,
             dwell_ms: 0,
+            pointer_scale: 1.0,
+            scale_rest: (0.0, 0.0),
             remote_settings: None,
             remote_settings_relay: String::new(),
             remote_settings_feedback: None,
@@ -211,6 +217,12 @@ impl ControllerCore {
     pub(crate) fn set_dwell_ms(&mut self, dwell_ms: u64) {
         self.dwell_ms = dwell_ms;
         self.rebuild();
+    }
+
+    /// 配置远端鼠标灵敏度百分比（50..=200）。
+    pub(crate) fn set_pointer_scale_pct(&mut self, pct: u16) {
+        self.pointer_scale = f64::from(pct.clamp(50, 200)) / 100.0;
+        self.scale_rest = (0.0, 0.0);
     }
 
     /// 请求读取远端设备设置快照。
@@ -299,9 +311,12 @@ impl ControllerCore {
         self.arrangement.as_ref()
     }
 
-    /// 排列视图。
+    /// 排列视图（包含当前鼠标所在屏幕高亮与实时光标位置）。
     pub(crate) fn arrange_view(&self) -> Option<ArrangeView> {
-        self.arrangement.as_ref().map(Arrangement::view)
+        let mut view = self.arrangement.as_ref().map(Arrangement::view)?;
+        view.active_group = Some(if self.remote_active() { 1 } else { 0 });
+        view.cursor = self.engine.pointer().map(|p| (p.x as f64, p.y as f64));
+        Some(view)
     }
 
     /// 拖动对方屏幕组（不吸附，不改变越边拓扑）。
@@ -498,9 +513,21 @@ impl ControllerCore {
                     };
                 }
                 if was_remote {
-                    self.engine.pointer_input(dx, dy, now)
+                    let mut fx = f64::from(dx) * self.pointer_scale + self.scale_rest.0;
+                    let mut fy = f64::from(dy) * self.pointer_scale + self.scale_rest.1;
+                    let sdx = fx.trunc() as i32;
+                    let sdy = fy.trunc() as i32;
+                    fx -= f64::from(sdx);
+                    fy -= f64::from(sdy);
+                    self.scale_rest = (fx, fy);
+                    if sdx == 0 && sdy == 0 {
+                        KvmOutput::default()
+                    } else {
+                        self.engine.pointer_input(sdx, sdy, now)
+                    }
                 } else {
-                    // 跟随系统光标；只有光标顶在没有本机邻居的边缘时，才补上被挡住的位移判断越边。
+                    // 跟随系统光标；当目标点 (x + dx, y) 或 (x, y + dy) 越出本机屏幕时，补上外推位移判断越边，
+                    // 修复 macOS 快速甩边时系统坐标被提前钳位在距边缘 1–2px 处导致越边被吞的问题。
                     let point = LogicalPoint::new(x.floor() as i64, y.floor() as i64);
                     self.engine.sync_local_pointer(point);
                     // 刚回到本机的 120ms 内仅抑制 1~2px 微抖动造成的回弹越边，不阻挡用户主动外推。
@@ -511,7 +538,8 @@ impl ControllerCore {
                         && dy.abs() <= 2;
                     let bx = if !micro_jitter
                         && dx != 0
-                        && !self.on_local(x + f64::from(dx.signum()), y)
+                        && (!self.on_local(x + f64::from(dx.signum()), y)
+                            || !self.on_local(x + f64::from(dx), y))
                     {
                         dx
                     } else {
@@ -519,7 +547,8 @@ impl ControllerCore {
                     };
                     let by = if !micro_jitter
                         && dy != 0
-                        && !self.on_local(x, y + f64::from(dy.signum()))
+                        && (!self.on_local(x, y + f64::from(dy.signum()))
+                            || !self.on_local(x, y + f64::from(dy)))
                     {
                         dy
                     } else {

@@ -33,6 +33,7 @@ pub struct AppBus {
     desktop_launches: Arc<Mutex<VecDeque<DesktopLaunch>>>,
     terminal_launches: Arc<Mutex<VecDeque<String>>>,
     toasts: Arc<Mutex<VecDeque<String>>>,
+    page_focus: Arc<Mutex<Option<PageId>>>,
 }
 
 impl AppBus {
@@ -88,6 +89,22 @@ impl AppBus {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .pop_front()
+    }
+
+    /// 请求界面切换到指定页面。
+    pub fn select_page(&self, page: PageId) {
+        *self
+            .page_focus
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(page);
+    }
+
+    /// 取出待切换的目标页面。
+    pub fn take_page_focus(&self) -> Option<PageId> {
+        self.page_focus
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
     }
 
     /// 复制文本到系统剪贴板并自动弹出浮动提示。
@@ -814,6 +831,9 @@ impl UiHost for Host {
     }
 
     fn attention(&mut self) -> Option<PageId> {
+        if let Some(page) = self.bus.take_page_focus() {
+            return Some(page);
+        }
         self.plugins.iter_mut().find_map(|p| {
             if p.wants_attention() {
                 p.pages().first().map(|s| s.id)

@@ -57,8 +57,10 @@ const MANIFEST: Manifest = Manifest {
     platforms: &[Os::MacOs, Os::Windows, Os::Linux, Os::Android],
 };
 
-/// 页面。
+/// 设备主页（统一工作台）。
 pub const PAGE: PageId = PageId("kvm");
+/// 独立的键鼠共享多屏工作台页面。
+pub const KVM_PAGE: PageId = PageId("kvm-share");
 /// 对方地址。
 pub const ADDR: FieldId = FieldId("addr");
 /// 开启被控。
@@ -120,6 +122,8 @@ pub(crate) const SNAP_LEFT: ActionId = ActionId("kvm-snap-left");
 pub(crate) const SNAP_RIGHT: ActionId = ActionId("kvm-snap-right");
 pub(crate) const SNAP_TOP: ActionId = ActionId("kvm-snap-top");
 pub(crate) const SNAP_BOTTOM: ActionId = ActionId("kvm-snap-bottom");
+pub(crate) const CYCLE_SCALE: ActionId = ActionId("kvm-cycle-scale");
+pub(crate) const OPEN_KVM_PAGE: ActionId = ActionId("kvm-open-studio");
 pub(crate) const TOGGLE_REMOTE_SETTINGS: ActionId = ActionId("kvm-remote-settings");
 pub(crate) const RS_REFRESH: ActionId = ActionId("kvm-rs-refresh");
 pub(crate) const RS_TOGGLE_CLIPBOARD: ActionId = ActionId("kvm-rs-clipboard");
@@ -746,6 +750,7 @@ impl KvmPlugin {
                                         rf_session::Prefs::load(&rf_session::prefs_path(&self.data_dir));
                                     core.swap_keys = prefs.swap_shortcut_keys;
                                     core.set_dwell_ms(u64::from(prefs.kvm_edge_dwell_ms));
+                                    core.set_pointer_scale_pct(prefs.kvm_pointer_scale);
                                     self.core = Some(Arc::new(Mutex::new(core)));
                                 }
                                 None => self.ctl_message = Some("无法建立屏幕拓扑".to_owned()),
@@ -822,6 +827,51 @@ impl KvmPlugin {
             }
         }
     }
+
+    fn cycle_edge_dwell(&mut self) {
+        let path = prefs_path(&self.data_dir);
+        let mut prefs = Prefs::load(&path);
+        prefs.kvm_edge_dwell_ms = match prefs.kvm_edge_dwell_ms {
+            0 => 120,
+            1..=160 => 250,
+            _ => 0,
+        };
+        if prefs.save(&path).is_ok() {
+            if let Some(core) = &self.core
+                && let Ok(mut c) = core.lock()
+            {
+                c.set_dwell_ms(u64::from(prefs.kvm_edge_dwell_ms));
+            }
+            let label = match prefs.kvm_edge_dwell_ms {
+                0 => "即时切换（0ms）",
+                1..=160 => "推荐防误触（120ms）",
+                _ => "强防误触（250ms）",
+            };
+            self.bus.toast(format!("键鼠越边防误触已设为：{label}"));
+        }
+    }
+
+    fn cycle_pointer_scale(&mut self) {
+        let path = prefs_path(&self.data_dir);
+        let mut prefs = Prefs::load(&path);
+        prefs.kvm_pointer_scale = match prefs.kvm_pointer_scale {
+            0..=70 => 80,
+            71..=90 => 100,
+            91..=115 => 125,
+            116..=140 => 150,
+            _ => 60,
+        };
+        if prefs.save(&path).is_ok() {
+            if let Some(core) = &self.core
+                && let Ok(mut c) = core.lock()
+            {
+                c.set_pointer_scale_pct(prefs.kvm_pointer_scale);
+            }
+            let mult = f64::from(prefs.kvm_pointer_scale) / 100.0;
+            self.bus
+                .toast(format!("远端鼠标灵敏度已设为：{mult:.2}×"));
+        }
+    }
 }
 
 impl Plugin for KvmPlugin {
@@ -830,12 +880,20 @@ impl Plugin for KvmPlugin {
     }
 
     fn pages(&self) -> Vec<PageSpec> {
-        vec![PageSpec {
-            id: PAGE,
-            title: "工作台".to_owned(),
-            order: 0,
-            icon: rf_plugin::PageIcon::Devices,
-        }]
+        vec![
+            PageSpec {
+                id: PAGE,
+                title: "设备".to_owned(),
+                order: 0,
+                icon: rf_plugin::PageIcon::Devices,
+            },
+            PageSpec {
+                id: KVM_PAGE,
+                title: "键鼠共享".to_owned(),
+                order: 15,
+                icon: rf_plugin::PageIcon::Kvm,
+            },
+        ]
     }
 
     fn start(&mut self) -> std::io::Result<()> {
@@ -843,8 +901,12 @@ impl Plugin for KvmPlugin {
         Ok(())
     }
 
-    fn view(&mut self, _page: PageId) -> View {
-        self.home()
+    fn view(&mut self, page: PageId) -> View {
+        if page == KVM_PAGE {
+            self.kvm_studio()
+        } else {
+            self.home()
+        }
     }
 
     fn act(&mut self, _page: PageId, action: ActionId) {
@@ -867,8 +929,16 @@ impl Plugin for KvmPlugin {
                     self.agent.disconnect();
                 }
             }
-            CONNECT => self.connect(false),
+            CONNECT => {
+                self.connect(false);
+                if self.connecting.is_some() || self.core.is_some() {
+                    self.bus.select_page(KVM_PAGE);
+                }
+            }
             REVERIFY => self.connect(true),
+            OPEN_KVM_PAGE => self.bus.select_page(KVM_PAGE),
+            CYCLE_SCALE => self.cycle_pointer_scale(),
+            crate::page::CYCLE_DWELL => self.cycle_edge_dwell(),
             DISCONNECT => {
                 let is_active = self
                     .core
@@ -1076,6 +1146,9 @@ impl Plugin for KvmPlugin {
             other => {
                 if let Some(i) = CONNECT_DEVICE.iter().position(|a| *a == other) {
                     self.connect_device(i);
+                    if self.connecting.is_some() || self.core.is_some() {
+                        self.bus.select_page(KVM_PAGE);
+                    }
                 } else if let Some(i) = LAUNCH_DESKTOP_DEVICE.iter().position(|a| *a == other) {
                     self.launch_desktop_device(i);
                 } else if let Some(i) = LAUNCH_SSH_DEVICE.iter().position(|a| *a == other) {
@@ -1243,28 +1316,8 @@ impl Plugin for KvmPlugin {
                     self.ctl_message = Some(format!("无法保存设置：{e}"));
                 }
             }
-            CYCLE_DWELL => {
-                let path = prefs_path(&self.data_dir);
-                let mut prefs = Prefs::load(&path);
-                prefs.kvm_edge_dwell_ms = match prefs.kvm_edge_dwell_ms {
-                    0 => 120,
-                    1..=160 => 250,
-                    _ => 0,
-                };
-                if prefs.save(&path).is_ok() {
-                    if let Some(core) = &self.core
-                        && let Ok(mut c) = core.lock()
-                    {
-                        c.set_dwell_ms(u64::from(prefs.kvm_edge_dwell_ms));
-                    }
-                    let label = match prefs.kvm_edge_dwell_ms {
-                        0 => "即时切换（0ms）",
-                        1..=160 => "推荐防误触（120ms）",
-                        _ => "强防误触（250ms）",
-                    };
-                    self.bus.toast(format!("键鼠越边防误触已设为：{label}"));
-                }
-            }
+            CYCLE_DWELL => self.cycle_edge_dwell(),
+            CYCLE_SCALE => self.cycle_pointer_scale(),
             SAVE_RELAY => {
                 let path = prefs_path(&self.data_dir);
                 let mut prefs = Prefs::load(&path);

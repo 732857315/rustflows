@@ -1013,6 +1013,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "jpeg-encoder"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a0370574b86f7eca156b9f298392b5e69a23f8c86f3f865add60bbc2e79467a6"
+
+[[package]]
 name = "js-sys"
 version = "0.3.107"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1970,14 +1976,16 @@ checksum = "19b30a45b0cd0bcca8037f3d0dc3421eaf95327a17cad11964fb8179b4fc4832"
 
 [[package]]
 name = "rf-codec"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
+ "jpeg-encoder",
  "lz4_flex",
+ "zune-jpeg",
 ]
 
 [[package]]
 name = "rf-core"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "rf-input",
  "rf-proto",
@@ -1987,7 +1995,7 @@ dependencies = [
 
 [[package]]
 name = "rf-git-provider"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "base64",
  "serde_json",
@@ -1997,14 +2005,14 @@ dependencies = [
 
 [[package]]
 name = "rf-input"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "rf-kvm"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "rf-input",
  "rf-proto",
@@ -2013,7 +2021,7 @@ dependencies = [
 
 [[package]]
 name = "rf-link"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "rcgen",
  "rf-proto",
@@ -2025,7 +2033,7 @@ dependencies = [
 
 [[package]]
 name = "rf-personal"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "base64",
  "gethostname",
@@ -2038,7 +2046,7 @@ dependencies = [
 
 [[package]]
 name = "rf-platform"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "rf-platform-api",
  "rf-proto",
@@ -2051,11 +2059,11 @@ dependencies = [
 
 [[package]]
 name = "rf-platform-api"
-version = "0.1.3"
+version = "0.2.0"
 
 [[package]]
 name = "rf-plugin"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "rf-platform",
  "rf-proto",
@@ -2065,7 +2073,7 @@ dependencies = [
 
 [[package]]
 name = "rf-plugin-desktop"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "png",
  "rf-codec",
@@ -2081,7 +2089,7 @@ dependencies = [
 
 [[package]]
 name = "rf-plugin-diagnostics"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "prost",
@@ -2093,7 +2101,7 @@ dependencies = [
 
 [[package]]
 name = "rf-plugin-kvm"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "rf-core",
  "rf-input",
@@ -2108,7 +2116,7 @@ dependencies = [
 
 [[package]]
 name = "rf-plugin-terminal"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "portable-pty",
  "rf-link",
@@ -2121,7 +2129,7 @@ dependencies = [
 
 [[package]]
 name = "rf-plugin-transfer"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "rf-plugin",
  "rf-session",
@@ -2129,7 +2137,7 @@ dependencies = [
 
 [[package]]
 name = "rf-proto"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "prost",
@@ -2138,7 +2146,7 @@ dependencies = [
 
 [[package]]
 name = "rf-session"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "prost",
  "rf-core",
@@ -2152,7 +2160,7 @@ dependencies = [
 
 [[package]]
 name = "rf-ssh"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "rf-terminal",
  "thiserror 2.0.21",
@@ -2160,35 +2168,35 @@ dependencies = [
 
 [[package]]
 name = "rf-sys-android"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "rf-platform-api",
 ]
 
 [[package]]
 name = "rf-sys-ios"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "rf-platform-api",
 ]
 
 [[package]]
 name = "rf-sys-linux"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "rf-platform-api",
 ]
 
 [[package]]
 name = "rf-sys-mac"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "rf-platform-api",
 ]
 
 [[package]]
 name = "rf-sys-win"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "rf-platform-api",
  "windows-sys 0.61.2",
@@ -2196,7 +2204,7 @@ dependencies = [
 
 [[package]]
 name = "rf-terminal"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "thiserror 2.0.21",
  "unicode-segmentation",
@@ -2205,7 +2213,7 @@ dependencies = [
 
 [[package]]
 name = "rf-testkit"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "prost",
@@ -2215,7 +2223,7 @@ dependencies = [
 
 [[package]]
 name = "rf-transfer"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "rf-proto",
  "sha2",
@@ -2224,7 +2232,7 @@ dependencies = [
 
 [[package]]
 name = "rf-ui"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "glyphon",
  "png",
@@ -2237,7 +2245,7 @@ dependencies = [
 
 [[package]]
 name = "rf-ui-core"
-version = "0.1.3"
+version = "0.2.0"
 
 [[package]]
 name = "ring"
@@ -2282,7 +2290,7 @@ dependencies = [
 
 [[package]]
 name = "rustflows"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "gethostname",
  "rf-link",
@@ -3740,7 +3748,7 @@ checksum = "e450f9b2ed1dff33c94c12589a87338689467b9c4f5d8a5710bd09a847d2c8a7"
 
 [[package]]
 name = "xtask"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "sha2",
 ]
@@ -3804,3 +3812,18 @@ name = "zmij"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
+
+[[package]]
+name = "zune-core"
+version = "0.4.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3f423a2c17029964870cfaabb1f13dfab7d092a62a29a89264f4d36990ca414a"
+
+[[package]]
+name = "zune-jpeg"
+version = "0.4.21"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "29ce2c8a9384ad323cf564b67da86e21d3cfdff87908bc1223ed5c99bc792713"
+dependencies = [
+ "zune-core",
+]

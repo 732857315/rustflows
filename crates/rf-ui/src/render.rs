@@ -197,7 +197,7 @@ impl Renderer {
             entries: &[
                 wgpu::BindGroupLayoutEntry {
                     binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: false,
@@ -374,7 +374,7 @@ impl Renderer {
                 img.rect.h,
                 target.0 as f32,
                 target.1 as f32,
-                0.0,
+                if img.opaque { 1.0 } else { 0.0 },
                 0.0,
             ] {
                 params.extend_from_slice(&v.to_le_bytes());

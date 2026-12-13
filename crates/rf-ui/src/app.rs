@@ -19,7 +19,7 @@ use winit::event::{ElementState, MouseButton, MouseScrollDelta, Touch, TouchPhas
 use winit::event::{Ime, KeyEvent, StartCause};
 use winit::event_loop::{ActiveEventLoop, ControlFlow};
 use winit::keyboard::{Key as WinitKey, KeyCode, ModifiersState, NamedKey, PhysicalKey};
-use winit::window::{Fullscreen, Icon, Theme as WindowTheme, Window, WindowId};
+use winit::window::{CursorIcon, Fullscreen, Icon, Window, WindowId};
 
 use crate::UiError;
 use crate::render::{RenderTarget, Renderer};
@@ -193,6 +193,13 @@ pub(crate) struct App {
     /// 正在拖动的分组与上一次指针位置。
     dragging: Option<(DragArea, PhysicalPosition<f64>, Option<u64>)>,
     focus: Option<Focus>,
+    /// 当前焦点输入框的光标字符位置与全选状态。
+    field_caret: usize,
+    field_select_all: bool,
+    /// 当前窗口是否处于系统前台焦点（失焦时释放远端按键，悬停不抢占远端指针）。
+    window_focused: bool,
+    /// 上一次提交给系统的鼠标手型（避免重复调用系统 API）。
+    cursor_icon: CursorIcon,
     /// 用户主动取消了焦点：在切换页面之前不再自动聚焦。
     blurred: bool,
     modifiers: ModifiersState,
@@ -221,7 +228,7 @@ impl App {
             state,
             text: TextEngine::new(),
             gfx: None,
-            dark: false,
+            dark: true,
             toast: None,
             scroll: 0.0,
             max_scroll: 0.0,
@@ -237,6 +244,10 @@ impl App {
             video_touch: None,
             dragging: None,
             focus: None,
+            field_caret: 0,
+            field_select_all: false,
+            window_focused: true,
+            cursor_icon: CursorIcon::Default,
             blurred: false,
             modifiers: ModifiersState::empty(),
             last_view: View::new(),
@@ -313,6 +324,30 @@ impl App {
             .map(|(_, f)| *f)
     }
 
+    fn update_cursor_icon(&mut self) {
+        let next = if self.dragging.is_some() {
+            CursorIcon::Grabbing
+        } else if let Some(p) = self.cursor {
+            if self.drag_at(p).is_some() {
+                CursorIcon::Grab
+            } else if matches!(self.focus_at(p), Some(Focus::Field(..))) {
+                CursorIcon::Text
+            } else if self.hit_at(p).is_some() {
+                CursorIcon::Pointer
+            } else {
+                CursorIcon::Default
+            }
+        } else {
+            CursorIcon::Default
+        };
+        if next != self.cursor_icon {
+            self.cursor_icon = next;
+            if let Some(g) = &self.gfx {
+                g.window.set_cursor(next);
+            }
+        }
+    }
+
     fn set_focus(&mut self, focus: Option<Focus>) {
         if self.focus != focus {
             if let Some(Focus::Video(page)) = self.focus {
@@ -321,6 +356,12 @@ impl App {
                 self.host.video_input(page, VideoInput::FocusLost);
             }
             self.focus = focus;
+            self.field_select_all = false;
+            self.field_caret = match focus {
+                Some(Focus::Field(_, field)) => field_value(&self.last_view, field)
+                    .map_or(0, |v| v.chars().count()),
+                _ => 0,
+            };
             if let Some(g) = &self.gfx {
                 // 有文字输入目标时才允许输入法（中文等）；视频画面直接发送物理键。
                 let text = matches!(focus, Some(Focus::Field(..) | Focus::Terminal(_)));
@@ -338,8 +379,11 @@ impl App {
             .copied()
     }
 
-    /// 指针在视频画面上移动（或按住按钮拖出画面）时告知插件。
+    /// 指针在视频画面上移动（或按住按钮拖出画面）时告知插件；后台未聚焦窗口不抢占远端指针。
     fn video_pointer(&mut self, p: PhysicalPosition<f64>) -> bool {
+        if !self.window_focused && self.video_buttons == 0 {
+            return false;
+        }
         let area = match (self.video_at(p), self.focus) {
             (Some(a), _) => a,
             (None, Some(Focus::Video(page))) if self.video_buttons != 0 => {
@@ -491,9 +535,20 @@ impl App {
             Some(Focus::Field(page, field)) => {
                 let clean: String = text.chars().filter(|c| !c.is_control()).collect();
                 if !clean.is_empty() {
-                    let mut value = field_value(&self.last_view, field).unwrap_or_default();
-                    value.push_str(&clean);
-                    self.host.field_changed(page, field, value);
+                    let inserted = clean.chars().count();
+                    let next = if self.field_select_all {
+                        self.field_select_all = false;
+                        self.field_caret = inserted;
+                        clean
+                    } else {
+                        let cur = field_value(&self.last_view, field).unwrap_or_default();
+                        let len = cur.chars().count();
+                        let pos = self.field_caret.min(len);
+                        let (a, b) = split_at_char(&cur, pos);
+                        self.field_caret = pos + inserted;
+                        format!("{a}{clean}{b}")
+                    };
+                    self.host.field_changed(page, field, next);
                     self.request_redraw();
                 }
             }
@@ -533,10 +588,9 @@ impl App {
                 return;
             }
         }
-        // 视频画面获得焦点时按物理键发送按下与松开（包括 Command 组合键），由对方系统解释。
+        // 视频画面获得焦点时按物理键发送按下与松开（支持长按连发，包括退格与方向键）。
         if let Some(Focus::Video(page)) = self.focus {
-            if !event.repeat
-                && let PhysicalKey::Code(code) = event.physical_key
+            if let PhysicalKey::Code(code) = event.physical_key
                 && let Some(usage) = crate::hid::hid_usage(code)
             {
                 let pressed = event.state == ElementState::Pressed;
@@ -570,21 +624,55 @@ impl App {
         // 剪贴板粘贴（Cmd+V / Ctrl+V in Field；Cmd+V / Ctrl+Shift+V in Terminal）与复制/清空。
         // Windows 下按住 Ctrl 或开启中文输入法时 logical_key 可能变成控制字符，因此同时兼容物理键。
         if cmd {
+            let is_a = matches!(&event.logical_key, WinitKey::Character(s) if s.eq_ignore_ascii_case("a"))
+                || matches!(event.physical_key, PhysicalKey::Code(KeyCode::KeyA));
+            let is_x = matches!(&event.logical_key, WinitKey::Character(s) if s.eq_ignore_ascii_case("x"))
+                || matches!(event.physical_key, PhysicalKey::Code(KeyCode::KeyX));
             let is_v = matches!(&event.logical_key, WinitKey::Character(s) if s.eq_ignore_ascii_case("v"))
                 || matches!(event.physical_key, PhysicalKey::Code(KeyCode::KeyV));
             let is_c = matches!(&event.logical_key, WinitKey::Character(s) if s.eq_ignore_ascii_case("c"))
                 || matches!(event.physical_key, PhysicalKey::Code(KeyCode::KeyC));
-            if is_v {
+            if is_a && let Some(Focus::Field(_, field)) = self.focus {
+                let len = field_value(&self.last_view, field)
+                    .map_or(0, |v| v.chars().count());
+                self.field_caret = len;
+                self.field_select_all = len > 0;
+                self.request_redraw();
+                return;
+            } else if is_x && let Some(Focus::Field(page, field)) = self.focus {
+                if let Some((val, secret)) = field_value_and_secret(&self.last_view, field)
+                    && !secret
+                    && !val.is_empty()
+                {
+                    let _ = self.host.clipboard_write(&val);
+                    self.field_caret = 0;
+                    self.field_select_all = false;
+                    self.host.field_changed(page, field, String::new());
+                    self.request_redraw();
+                }
+                return;
+            } else if is_v {
                 match self.focus {
                     Some(Focus::Field(page, field)) => {
                         if let Some(clip) = self.host.clipboard_read() {
                             let clean: String =
                                 clip.chars().filter(|c| !c.is_control()).collect();
                             if !clean.is_empty() {
-                                let mut value =
-                                    field_value(&self.last_view, field).unwrap_or_default();
-                                value.push_str(&clean);
-                                self.host.field_changed(page, field, value);
+                                let inserted = clean.chars().count();
+                                let next = if self.field_select_all {
+                                    self.field_select_all = false;
+                                    self.field_caret = inserted;
+                                    clean
+                                } else {
+                                    let cur =
+                                        field_value(&self.last_view, field).unwrap_or_default();
+                                    let len = cur.chars().count();
+                                    let pos = self.field_caret.min(len);
+                                    let (a, b) = split_at_char(&cur, pos);
+                                    self.field_caret = pos + inserted;
+                                    format!("{a}{clean}{b}")
+                                };
+                                self.host.field_changed(page, field, next);
                                 self.request_redraw();
                             }
                         }
@@ -625,6 +713,8 @@ impl App {
                 && matches!(&event.logical_key, WinitKey::Named(NamedKey::Backspace)))
                 || (mods.ctrl && is_u);
             if clear {
+                self.field_caret = 0;
+                self.field_select_all = false;
                 self.host.field_changed(page, field, String::new());
                 self.request_redraw();
                 return;
@@ -641,14 +731,85 @@ impl App {
                         self.dispatch(Action::Invoke(page, action));
                     }
                 }
+                WinitKey::Named(NamedKey::ArrowLeft) => {
+                    let len = field_value(&self.last_view, field).map_or(0, |v| v.chars().count());
+                    if self.field_select_all {
+                        self.field_select_all = false;
+                        self.field_caret = 0;
+                    } else {
+                        self.field_caret = self.field_caret.min(len).saturating_sub(1);
+                    }
+                    self.request_redraw();
+                }
+                WinitKey::Named(NamedKey::ArrowRight) => {
+                    let len = field_value(&self.last_view, field).map_or(0, |v| v.chars().count());
+                    if self.field_select_all {
+                        self.field_select_all = false;
+                        self.field_caret = len;
+                    } else {
+                        self.field_caret = (self.field_caret + 1).min(len);
+                    }
+                    self.request_redraw();
+                }
+                WinitKey::Named(NamedKey::Home) => {
+                    self.field_select_all = false;
+                    self.field_caret = 0;
+                    self.request_redraw();
+                }
+                WinitKey::Named(NamedKey::End) => {
+                    self.field_select_all = false;
+                    self.field_caret =
+                        field_value(&self.last_view, field).map_or(0, |v| v.chars().count());
+                    self.request_redraw();
+                }
                 WinitKey::Named(NamedKey::Backspace) => {
-                    let mut value = field_value(&self.last_view, field).unwrap_or_default();
-                    if value.pop().is_some() {
-                        self.host.field_changed(page, field, value);
+                    let cur = field_value(&self.last_view, field).unwrap_or_default();
+                    if self.field_select_all {
+                        self.field_select_all = false;
+                        self.field_caret = 0;
+                        self.host.field_changed(page, field, String::new());
                         self.request_redraw();
+                    } else {
+                        let chars: Vec<char> = cur.chars().collect();
+                        let pos = self.field_caret.min(chars.len());
+                        if pos > 0 {
+                            let del_from = if mods.alt || mods.ctrl {
+                                word_start_before(&chars, pos)
+                            } else {
+                                pos - 1
+                            };
+                            let next: String = chars[..del_from]
+                                .iter()
+                                .chain(&chars[pos..])
+                                .collect();
+                            self.field_caret = del_from;
+                            self.host.field_changed(page, field, next);
+                            self.request_redraw();
+                        }
+                    }
+                }
+                WinitKey::Named(NamedKey::Delete) => {
+                    let cur = field_value(&self.last_view, field).unwrap_or_default();
+                    if self.field_select_all {
+                        self.field_select_all = false;
+                        self.field_caret = 0;
+                        self.host.field_changed(page, field, String::new());
+                        self.request_redraw();
+                    } else {
+                        let chars: Vec<char> = cur.chars().collect();
+                        let pos = self.field_caret.min(chars.len());
+                        if pos < chars.len() {
+                            let next: String = chars[..pos]
+                                .iter()
+                                .chain(&chars[pos + 1..])
+                                .collect();
+                            self.host.field_changed(page, field, next);
+                            self.request_redraw();
+                        }
                     }
                 }
                 WinitKey::Named(NamedKey::Escape) => {
+                    self.field_select_all = false;
                     self.blurred = true;
                     self.set_focus(None);
                 }
@@ -722,6 +883,8 @@ impl App {
             hover: self.hover,
             pressed: self.pressed,
             focus: self.focus,
+            field_caret: matches!(self.focus, Some(Focus::Field(..))).then_some(self.field_caret),
+            field_select_all: self.field_select_all,
             fullscreen: g.window.fullscreen().is_some(),
         };
         let scene = scene::build(&frame, &mut self.text);
@@ -953,18 +1116,25 @@ impl ApplicationHandler<Wake> for App {
                     }
                 }
             }
-            WindowEvent::ScaleFactorChanged { .. }
-            | WindowEvent::Occluded(false)
-            | WindowEvent::Focused(true) => self.request_redraw(),
-            WindowEvent::ThemeChanged(theme) => {
-                self.dark = theme == WindowTheme::Dark;
+            WindowEvent::ScaleFactorChanged { .. } | WindowEvent::Occluded(false) => {
+                self.request_redraw()
+            }
+            WindowEvent::Focused(focused) => {
+                self.window_focused = focused;
+                if !focused && matches!(self.focus, Some(Focus::Video(_))) {
+                    self.set_focus(None);
+                }
                 self.request_redraw();
+            }
+            WindowEvent::ThemeChanged(_) => {
+                // 保持用户或默认的专业深色工作台主题，防止 Windows 浅色系统启动时把界面重置为浅色。
             }
             WindowEvent::RedrawRequested => self.redraw(event_loop),
             WindowEvent::CursorMoved { position, .. } => {
                 self.cursor = Some(position);
                 if self.dragging.is_some() {
                     self.drag_move(position);
+                    self.update_cursor_icon();
                     return;
                 }
                 self.video_pointer(position);
@@ -973,11 +1143,13 @@ impl ApplicationHandler<Wake> for App {
                     self.hover = hover;
                     self.request_redraw();
                 }
+                self.update_cursor_icon();
             }
             WindowEvent::CursorLeft { .. } => {
                 self.cursor = None;
                 self.hover = None;
                 self.pressed = None;
+                self.update_cursor_icon();
                 self.request_redraw();
             }
             WindowEvent::MouseInput { state, button, .. }
@@ -1009,6 +1181,7 @@ impl ApplicationHandler<Wake> for App {
                         }
                     }
                 }
+                self.update_cursor_icon();
                 self.request_redraw();
             }
             WindowEvent::MouseWheel { delta, .. }
@@ -1165,6 +1338,25 @@ fn field_value_and_secret(view: &View, field: rf_ui_core::FieldId) -> Option<(St
         } if *id == field => Some((value.clone(), *secret)),
         _ => None,
     })
+}
+
+fn split_at_char(s: &str, char_idx: usize) -> (&str, &str) {
+    let byte_idx = s
+        .char_indices()
+        .nth(char_idx)
+        .map_or(s.len(), |(i, _)| i);
+    (&s[..byte_idx], &s[byte_idx..])
+}
+
+fn word_start_before(chars: &[char], pos: usize) -> usize {
+    let mut i = pos;
+    while i > 0 && chars[i - 1].is_whitespace() {
+        i -= 1;
+    }
+    while i > 0 && !chars[i - 1].is_whitespace() {
+        i -= 1;
+    }
+    i
 }
 
 fn field_submit(view: &View, field: rf_ui_core::FieldId) -> Option<rf_ui_core::ActionId> {

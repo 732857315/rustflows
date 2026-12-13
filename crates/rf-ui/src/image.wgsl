@@ -1,7 +1,7 @@
-// 视频画面：一个矩形贴图。坐标为物理像素。
+// 视频与图标贴图：rect=(x,y,w,h)，viewport=(宽,高,opaque_flag,0)。坐标为物理像素。
 struct Params {
-    rect: vec4<f32>,      // x, y, w, h
-    viewport: vec4<f32>,  // 宽, 高
+    rect: vec4<f32>,
+    viewport: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> p: Params;
@@ -29,5 +29,7 @@ fn vs_main(@builtin(vertex_index) i: u32) -> VOut {
 
 @fragment
 fn fs_main(v: VOut) -> @location(0) vec4<f32> {
-    return textureSample(tex, samp, v.uv);
+    let c = textureSample(tex, samp, v.uv);
+    let a = select(c.a, 1.0, p.viewport.z > 0.5);
+    return vec4<f32>(c.rgb, a);
 }

@@ -177,6 +177,10 @@ pub struct ArrangeView {
     pub screens: Vec<ArrangeScreen>,
     /// 画面需要容纳的区域（逻辑点）：在拖动过程中保持不变，避免缩放比例跳动。
     pub bounds: (f64, f64, f64, f64),
+    /// 当前鼠标所在的分组（0 = 本机，1 = 对方），用于高亮当前活动屏幕。
+    pub active_group: Option<u32>,
+    /// 当前指针在统一桌面坐标中的实时位置（逻辑点），用于在拓扑图上渲染实时光标点。
+    pub cursor: Option<(f64, f64)>,
 }
 
 /// 键盘修饰键。
@@ -265,6 +269,8 @@ pub enum PageIcon {
     Terminal,
     /// 远程桌面。
     Desktop,
+    /// 键鼠共享（多屏协同）。
+    Kvm,
     /// 文件。
     Files,
     /// 设置。

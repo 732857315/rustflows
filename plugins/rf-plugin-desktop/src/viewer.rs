@@ -26,8 +26,8 @@ use rf_session::{
 };
 
 use crate::stream::{
-    CAP_H264, CAP_TILES, DecoderFactory, decode_h264, encode_caps, encode_keyframe_request,
-    encode_select,
+    CAP_H264, CAP_TILES, CAP_TILES_V2, DecoderFactory, QualityMode, decode_h264, decode_pong,
+    encode_caps, encode_keyframe_request, encode_ping, encode_quality, encode_select,
 };
 use rf_platform::VideoDecoder;
 
@@ -43,6 +43,13 @@ pub(crate) struct Viewer {
     key_requested: Option<Instant>,
     /// 收到的 H.264 帧数。
     pub(crate) h264_frames: u64,
+    /// 收到的 RFT2 智能混合帧数。
+    pub(crate) rft2_frames: u64,
+    /// 当前画质模式（智能 / 无损 / 流畅）。
+    pub(crate) quality: QualityMode,
+    /// 实时往返延迟（毫秒）。
+    pub(crate) rtt_ms: Option<u32>,
+    last_ping: Option<Instant>,
     pub(crate) surface: VideoSurface,
     pub(crate) displays: Vec<Screen>,
     pub(crate) display: Option<u32>,
@@ -113,6 +120,10 @@ impl Viewer {
             h264: None,
             key_requested: None,
             h264_frames: 0,
+            rft2_frames: 0,
+            quality: QualityMode::Smart,
+            rtt_ms: None,
+            last_ping: None,
             surface: VideoSurface::new(),
             displays: Vec::new(),
             display: None,
@@ -169,13 +180,17 @@ impl Viewer {
                     self.granted = granted;
                     self.active = granted.contains(Capability::View);
                     if self.active {
-                        // 告诉对方本机能解码的格式。
+                        // 告诉对方本机能解码的格式（兼容 RFT1、支持 RFT2 智能混合，有硬件解码器时优先 H.264）。
                         let caps = if self.h264_factory.is_some() {
-                            CAP_TILES | CAP_H264
+                            CAP_TILES | CAP_TILES_V2 | CAP_H264
                         } else {
-                            CAP_TILES
+                            CAP_TILES | CAP_TILES_V2
                         };
                         let _ = self.link.send(ChannelKind::Data, encode_caps(caps));
+                        let _ = self
+                            .link
+                            .send(ChannelKind::Data, encode_quality(self.quality));
+                        self.send_ping();
                     } else {
                         self.closed = Some("对方没有允许查看屏幕".to_owned());
                     }
@@ -217,6 +232,9 @@ impl Viewer {
                 } else if let Some((w, h, _, annex_b)) = decode_h264(&payload) {
                     self.on_h264(w, h, annex_b);
                 } else if self.decoder.apply(&payload).is_ok() {
+                    if payload.starts_with(b"RFT2") {
+                        self.rft2_frames += 1;
+                    }
                     self.present();
                 }
             }
@@ -277,6 +295,15 @@ impl Viewer {
             LinkEvent::Frame {
                 kind: ChannelKind::Data,
                 payload,
+            } if decode_pong(&payload).is_some() => {
+                if let Some(sent) = decode_pong(&payload) {
+                    let rtt = now.saturating_sub(sent).min(u64::from(u32::MAX)) as u32;
+                    self.rtt_ms = Some(rtt);
+                }
+            }
+            LinkEvent::Frame {
+                kind: ChannelKind::Data,
+                payload,
             } => {
                 if let Some(screens) = wire::decode_displays(&payload) {
                     if self
@@ -308,7 +335,9 @@ impl Viewer {
                 Some(Ok(d)) => self.h264 = Some(d),
                 _ => {
                     self.h264_factory = None;
-                    let _ = self.link.send(ChannelKind::Data, encode_caps(CAP_TILES));
+                    let _ = self
+                        .link
+                        .send(ChannelKind::Data, encode_caps(CAP_TILES | CAP_TILES_V2));
                     return;
                 }
             }
@@ -394,6 +423,12 @@ impl Viewer {
             self.fps_window_frames = self.frames;
             self.fps_window_start = Instant::now();
         }
+        if self
+            .last_ping
+            .is_none_or(|t| t.elapsed() >= Duration::from_secs(2))
+        {
+            self.send_ping();
+        }
         let clip = self.granted.contains(Capability::ClipboardIn)
             || self.granted.contains(Capability::ClipboardOut);
         if clip && self.clipboard.is_none() {
@@ -432,6 +467,24 @@ impl Viewer {
         self.link
             .send(ChannelKind::Data, encode_download_req(full_path))
             .is_ok()
+    }
+
+    /// 切换画质档位（智能混合 → 极清无损 → 流畅省流）并实时通知被控端。
+    pub(crate) fn cycle_quality(&mut self) -> QualityMode {
+        self.quality = self.quality.next();
+        if self.active {
+            let _ = self
+                .link
+                .send(ChannelKind::Data, encode_quality(self.quality));
+        }
+        self.quality
+    }
+
+    fn send_ping(&mut self) {
+        if self.active {
+            self.last_ping = Some(Instant::now());
+            let _ = self.link.send(ChannelKind::Data, encode_ping(self.now()));
+        }
     }
 
     /// 切换本地只读锁；切入只读时立刻释放所有按住的按键与鼠标按钮。

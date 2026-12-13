@@ -60,6 +60,8 @@ const TOGGLE_DEFAULT_VIEW_ONLY: ActionId = ActionId("desktop-default-view-only")
 const TOGGLE_ALLOW_REMOTE_SETTINGS: ActionId = ActionId("desktop-allow-remote-settings");
 const TOGGLE_FIT: ActionId = ActionId("desktop-fit");
 const TOGGLE_READONLY: ActionId = ActionId("desktop-readonly");
+const CYCLE_QUALITY: ActionId = ActionId("desktop-quality");
+const TOGGLE_MORE: ActionId = ActionId("desktop-more");
 const SEND_CAD: ActionId = ActionId("desktop-send-cad");
 const SEND_LOCK: ActionId = ActionId("desktop-send-lock");
 const SCREENSHOT: ActionId = ActionId("desktop-screenshot");
@@ -198,6 +200,8 @@ struct DesktopPlugin {
     grid_mode: bool,
     /// 已在观看时是否展开“添加设备”面板。
     adding_peer: bool,
+    /// 工具栏折叠的扩展操作抽屉（缩放/只读/组合键/截图/远程设置）是否展开。
+    more_open: bool,
     message: Option<String>,
     decoder: Option<DecoderFactory>,
     /// 本机收到的文件（最新的在后）。
@@ -350,6 +354,7 @@ impl DesktopPlugin {
             active_viewer: 0,
             grid_mode: false,
             adding_peer: false,
+            more_open: false,
             message: None,
             decoder,
             received: Vec::new(),
@@ -997,8 +1002,10 @@ impl DesktopPlugin {
         );
         let codec = if v.h264_frames > 0 {
             "H.264"
+        } else if v.rft2_frames > 0 {
+            v.quality.label()
         } else {
-            "图块编码"
+            "无损"
         };
         let path = v.link().path_kind().label();
         (name, path, codec)
@@ -1093,14 +1100,13 @@ impl DesktopPlugin {
                             .and_then(|fp| p.shared_peer(fp))
                             .is_some()
                     });
-                    let mut chips = vec![Badge::new("远程桌面", Tone::Accent)];
-                    if d.services.contains_key("kvm") {
-                        chips.push(Badge::new("KVM", Tone::Neutral));
-                    }
+                    let mut chips = Vec::new();
                     if d.relay.is_some() {
-                        chips.push(Badge::new("中继", Tone::Positive));
+                        chips.push(Badge::new("中继加速", Tone::Positive));
+                    } else if rf_personal::preferred_peer_addr(&d.addrs).is_some() {
+                        chips.push(Badge::new("局域网直连", Tone::Positive));
                     } else {
-                        chips.push(Badge::new("P2P/Git", Tone::Positive));
+                        chips.push(Badge::new("P2P / Git 跨网", Tone::Accent));
                     }
                     Tile {
                         kind: DeviceKind::guess(&d.os),
@@ -1110,11 +1116,11 @@ impl DesktopPlugin {
                         } else {
                             format!("{} · 跨网可达", d.os)
                         },
-                        online: None,
+                        online: Some(true),
                         badge: if is_shared {
                             Some(Badge::new("共享设备", Tone::Warning))
                         } else {
-                            Some(Badge::new("本人设备", Tone::Positive))
+                            None
                         },
                         chips,
                         action: Some(("连接桌面".to_owned(), VIEW_DEVICE[i])),
@@ -1351,30 +1357,30 @@ impl DesktopPlugin {
         if let Some(v) = self.current_viewer() {
             let (name, path, codec) = self.viewer_meta(v);
             if v.active {
-                // 顶部多会话标签栏（支持随时切换、关闭单个会话、2×2 宫格和添加新设备）。
-                let mut tab_items: Vec<TabItem> = self
-                    .viewers
-                    .iter()
-                    .enumerate()
-                    .map(|(i, peer)| {
-                        let (pname, ppath, _) = self.viewer_meta(peer);
-                        TabItem {
-                            label: pname,
-                            active: i == self.active_viewer && !self.grid_mode,
-                            action: SELECT_VIEWER[i],
-                            badge: Some(Badge::new(
-                                ppath,
-                                if peer.link().path_kind() == PathKind::Git {
-                                    Tone::Warning
-                                } else {
-                                    Tone::Positive
-                                },
-                            )),
-                            close: Some(CLOSE_VIEWER[i]),
-                        }
-                    })
-                    .collect();
+                // 仅在多会话并发时显示标签切换栏；单会话保持极简单行顶栏，把超过 93% 空间留给远程画面。
                 if self.viewers.len() > 1 {
+                    let mut tab_items: Vec<TabItem> = self
+                        .viewers
+                        .iter()
+                        .enumerate()
+                        .map(|(i, peer)| {
+                            let (pname, ppath, _) = self.viewer_meta(peer);
+                            TabItem {
+                                label: pname,
+                                active: i == self.active_viewer && !self.grid_mode,
+                                action: SELECT_VIEWER[i],
+                                badge: Some(Badge::new(
+                                    ppath,
+                                    if peer.link().path_kind() == PathKind::Git {
+                                        Tone::Warning
+                                    } else {
+                                        Tone::Positive
+                                    },
+                                )),
+                                close: Some(CLOSE_VIEWER[i]),
+                            }
+                        })
+                        .collect();
                     tab_items.push(TabItem {
                         label: "2×2 宫格".to_owned(),
                         active: self.grid_mode,
@@ -1382,19 +1388,19 @@ impl DesktopPlugin {
                         badge: Some(Badge::new(format!("{}", self.viewers.len()), Tone::Accent)),
                         close: None,
                     });
+                    if self.can_add_viewer() {
+                        tab_items.push(TabItem {
+                            label: if self.adding_peer { "收起" } else { "+" }.to_owned(),
+                            active: self.adding_peer,
+                            action: TOGGLE_ADD,
+                            badge: None,
+                            close: None,
+                        });
+                    }
+                    view = view.tabs(tab_items);
                 }
-                if self.can_add_viewer() {
-                    tab_items.push(TabItem {
-                        label: if self.adding_peer { "收起添加" } else { "+ 添加设备" }.to_owned(),
-                        active: self.adding_peer,
-                        action: TOGGLE_ADD,
-                        badge: None,
-                        close: None,
-                    });
-                }
-                view = view.tabs(tab_items);
 
-                // 专业远程桌面控制工具栏：实时指标 + 显示器切换 + 缩放/只读/组合键/截图/文件管理/断开。
+                // 极简单行远程桌面控制条：设备名 + 实时帧率/延迟 + 核心 5 键，其余低频工具收纳进「更多」抽屉。
                 let (w_px, h_px) = {
                     let b = v.surface.lock();
                     (b.width, b.height)
@@ -1403,17 +1409,30 @@ impl DesktopPlugin {
                     PathKind::Git => Tone::Warning,
                     PathKind::Direct | PathKind::P2p | PathKind::Relay => Tone::Positive,
                 };
-                let mut badges = vec![
-                    Badge::new(format!("{path} · {codec}"), path_tone),
-                ];
+                let mut badges = Vec::new();
+                if self.viewers.len() == 1 {
+                    badges.push(Badge::new(format!("{name} · {path}"), path_tone));
+                } else {
+                    badges.push(Badge::new(format!("{path} · {codec}"), path_tone));
+                }
+                let mut stat_parts = Vec::new();
+                if self.viewers.len() == 1 {
+                    stat_parts.push(codec.to_owned());
+                }
                 if w_px > 0 && h_px > 0 {
-                    badges.push(Badge::new(format!("{w_px}×{h_px}"), Tone::Neutral));
+                    stat_parts.push(format!("{w_px}×{h_px}"));
                 }
                 if v.fps > 0 {
-                    badges.push(Badge::new(format!("{} FPS", v.fps), Tone::Accent));
+                    stat_parts.push(format!("{} FPS", v.fps));
+                }
+                if let Some(rtt) = v.rtt_ms {
+                    stat_parts.push(format!("{rtt}ms"));
+                }
+                if !stat_parts.is_empty() {
+                    badges.push(Badge::new(stat_parts.join(" · "), Tone::Neutral));
                 }
                 if v.read_only || !v.granted.contains(Capability::Input) {
-                    badges.push(Badge::new("仅观看", Tone::Warning));
+                    badges.push(Badge::new("只读", Tone::Warning));
                 }
 
                 let mut actions = Vec::new();
@@ -1430,40 +1449,20 @@ impl DesktopPlugin {
                         );
                     }
                 }
-                actions.push(ToolbarAction::primary("全屏", TOGGLE_FULLSCREEN));
-                actions.push(
-                    ToolbarAction::new(if v.fit { "适应窗口" } else { "原始 1:1" }, TOGGLE_FIT)
-                        .with_active(!v.fit),
-                );
-                if v.granted.contains(Capability::Input) {
-                    actions.push(
-                        ToolbarAction::new(
-                            if v.read_only { "解锁操作" } else { "锁定只读" },
-                            TOGGLE_READONLY,
-                        )
-                        .with_active(v.read_only),
-                    );
-                    actions.push(if self.is_armed(SEND_CAD) {
-                        ToolbarAction::danger("确认 Ctrl+Alt+Del?", SEND_CAD)
-                    } else {
-                        ToolbarAction::new("Ctrl+Alt+Del", SEND_CAD)
-                    });
-                    actions.push(if self.is_armed(SEND_LOCK) {
-                        ToolbarAction::danger("确认锁屏?", SEND_LOCK)
-                    } else {
-                        ToolbarAction::new("锁屏", SEND_LOCK)
-                    });
-                }
-                actions.push(ToolbarAction::new("截图", SCREENSHOT));
+                actions.push(ToolbarAction::new(
+                    format!("画质:{}", v.quality.label()),
+                    CYCLE_QUALITY,
+                ));
                 if v.can_browse_files() {
                     actions.push(
-                        ToolbarAction::new("文件管理", TOGGLE_FILES).with_active(v.files_open),
+                        ToolbarAction::new("文件", TOGGLE_FILES).with_active(v.files_open),
                     );
                 }
                 actions.push(
-                    ToolbarAction::new("远程设置", TOGGLE_REMOTE_SETTINGS)
-                        .with_active(v.settings_open),
+                    ToolbarAction::new(if self.more_open { "收起" } else { "更多" }, TOGGLE_MORE)
+                        .with_active(self.more_open),
                 );
+                actions.push(ToolbarAction::primary("全屏", TOGGLE_FULLSCREEN));
                 actions.push(ToolbarAction::danger(
                     if self.is_armed(DISCONNECT) {
                         "确认断开?"
@@ -1472,17 +1471,55 @@ impl DesktopPlugin {
                     },
                     DISCONNECT,
                 ));
-                if self.viewers.len() > 1 {
-                    actions.push(ToolbarAction::danger(
-                        if self.is_armed(DISCONNECT_ALL) {
-                            "确认全部断开?"
-                        } else {
-                            "全部断开"
-                        },
-                        DISCONNECT_ALL,
-                    ));
-                }
                 view = view.toolbar(badges, actions);
+
+                if self.more_open {
+                    let mut extra = vec![
+                        ToolbarAction::new(if v.fit { "适应窗口" } else { "原始 1:1" }, TOGGLE_FIT)
+                            .with_active(!v.fit),
+                    ];
+                    if v.granted.contains(Capability::Input) {
+                        extra.push(
+                            ToolbarAction::new(
+                                if v.read_only { "解锁操作" } else { "锁定只读" },
+                                TOGGLE_READONLY,
+                            )
+                            .with_active(v.read_only),
+                        );
+                        extra.push(if self.is_armed(SEND_CAD) {
+                            ToolbarAction::danger("确认 Ctrl+Alt+Del?", SEND_CAD)
+                        } else {
+                            ToolbarAction::new("Ctrl+Alt+Del", SEND_CAD)
+                        });
+                        extra.push(if self.is_armed(SEND_LOCK) {
+                            ToolbarAction::danger("确认锁屏?", SEND_LOCK)
+                        } else {
+                            ToolbarAction::new("锁屏", SEND_LOCK)
+                        });
+                    }
+                    extra.push(ToolbarAction::new("截图", SCREENSHOT));
+                    extra.push(
+                        ToolbarAction::new("远程设置", TOGGLE_REMOTE_SETTINGS)
+                            .with_active(v.settings_open),
+                    );
+                    if self.can_add_viewer() {
+                        extra.push(
+                            ToolbarAction::new("+ 添加设备", TOGGLE_ADD)
+                                .with_active(self.adding_peer),
+                        );
+                    }
+                    if self.viewers.len() > 1 {
+                        extra.push(ToolbarAction::danger(
+                            if self.is_armed(DISCONNECT_ALL) {
+                                "确认全部断开?"
+                            } else {
+                                "全部断开"
+                            },
+                            DISCONNECT_ALL,
+                        ));
+                    }
+                    view = view.toolbar(vec![Badge::new("更多工具", Tone::Accent)], extra);
+                }
 
                 if self.adding_peer {
                     view = self.connect_panel(view);
@@ -1625,6 +1662,15 @@ impl Plugin for DesktopPlugin {
                 if let Some(v) = self.current_viewer_mut() {
                     v.fit = !v.fit;
                 }
+            }
+            CYCLE_QUALITY => {
+                if let Some(v) = self.current_viewer_mut() {
+                    let q = v.cycle_quality();
+                    self.bus.toast(format!("已切换远程画质：{}", q.label()));
+                }
+            }
+            TOGGLE_MORE => {
+                self.more_open = !self.more_open;
             }
             TOGGLE_READONLY => {
                 if let Some(v) = self.current_viewer_mut() {

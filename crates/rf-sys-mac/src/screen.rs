@@ -38,6 +38,8 @@ unsafe extern "C" {
     ) -> *mut c_void;
     fn CGDisplayStreamStart(stream: *mut c_void) -> i32;
     fn CGDisplayStreamStop(stream: *mut c_void) -> i32;
+    fn CGDisplayPixelsWide(display: u32) -> usize;
+    fn CGDisplayPixelsHigh(display: u32) -> usize;
     static kCGDisplayStreamMinimumFrameTime: CFTypeRef;
     static kCGDisplayStreamShowCursor: CFTypeRef;
 }
@@ -222,7 +224,15 @@ pub(crate) fn start(display: u32, max_width: u32) -> Result<MacScreenStream, Pla
         .find(|(id, _, _)| *id == display)
         .map(|(_, r, _)| r)
         .ok_or_else(|| PlatformError::Failed(format!("显示器 {display} 不存在")))?;
-    let (w, h) = (rect.size.width.max(1.0), rect.size.height.max(1.0));
+    // SAFETY: display 来自当前活动显示器列表；优先取物理像素分辨率以在 Retina 屏上获得锐利画面。
+    let phys_w = unsafe { CGDisplayPixelsWide(display) } as f64;
+    // SAFETY: 同上。
+    let phys_h = unsafe { CGDisplayPixelsHigh(display) } as f64;
+    let (w, h) = if phys_w >= rect.size.width && phys_h >= rect.size.height {
+        (phys_w.max(1.0), phys_h.max(1.0))
+    } else {
+        (rect.size.width.max(1.0), rect.size.height.max(1.0))
+    };
     let scale = (f64::from(max_width.max(64)) / w).min(1.0);
     // 宽高取偶数：H.264 编码要求。
     let even = |v: f64| ((v.round() as usize) & !1).max(2);
@@ -241,7 +251,7 @@ pub(crate) fn start(display: u32, max_width: u32) -> Result<MacScreenStream, Pla
     }));
     // SAFETY: 标签为以 NUL 结尾的静态字符串，attr 为空表示串行队列。
     let queue = unsafe { dispatch_queue_create(c"rustflows.screen".as_ptr(), std::ptr::null()) };
-    let props = properties(30.0);
+    let props = properties(60.0);
     // SAFETY: 参数均有效；block 在流停止前一直有效（见 Drop）。
     let stream = unsafe {
         CGDisplayStreamCreateWithDispatchQueue(display, out_w, out_h, BGRA, props, queue, block)

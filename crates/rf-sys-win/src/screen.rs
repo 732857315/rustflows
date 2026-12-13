@@ -37,6 +37,8 @@ struct Grabber {
     source: Monitor,
     width: i32,
     height: i32,
+    /// 缓存最近一次指针句柄对应的热点偏移，避免每帧重复 GetIconInfo + DeleteObject 分配 GDI 位图。
+    cursor_hotspot: Option<(isize, i32, i32)>,
 }
 
 impl Grabber {
@@ -98,6 +100,7 @@ impl Grabber {
             source,
             width,
             height,
+            cursor_hotspot: None,
         })
     }
 
@@ -150,7 +153,7 @@ impl Grabber {
         true
     }
 
-    fn draw_cursor(&self) {
+    fn draw_cursor(&mut self) {
         let mut ci = CURSORINFO {
             cbSize: std::mem::size_of::<CURSORINFO>() as u32,
             ..CURSORINFO::default()
@@ -162,22 +165,32 @@ impl Grabber {
         {
             return;
         }
-        let mut icon = ICONINFO::default();
-        // SAFETY: hCursor 是系统返回的当前指针；成功时 icon 中的两个位图归调用方所有。
-        if unsafe { GetIconInfo(ci.hCursor, &mut icon) } == 0 {
-            return;
-        }
-        for b in [icon.hbmMask, icon.hbmColor] {
-            if !b.is_null() {
-                // SAFETY: GetIconInfo 创建的位图由调用方删除。
-                unsafe { DeleteObject(b) };
+        let cursor_key = ci.hCursor as isize;
+        let (raw_hot_x, raw_hot_y) = match self.cursor_hotspot {
+            Some((key, hx, hy)) if key == cursor_key => (hx, hy),
+            _ => {
+                let mut icon = ICONINFO::default();
+                // SAFETY: hCursor 是系统返回的当前指针；成功时 icon 中的两个位图归调用方所有。
+                if unsafe { GetIconInfo(ci.hCursor, &mut icon) } == 0 {
+                    return;
+                }
+                for b in [icon.hbmMask, icon.hbmColor] {
+                    if !b.is_null() {
+                        // SAFETY: GetIconInfo 创建的位图由调用方删除。
+                        unsafe { DeleteObject(b) };
+                    }
+                }
+                let hx = icon.xHotspot as i32;
+                let hy = icon.yHotspot as i32;
+                self.cursor_hotspot = Some((cursor_key, hx, hy));
+                (hx, hy)
             }
-        }
+        };
         let m = self.source;
         let sx = f64::from(self.width) / f64::from(m.width);
         let sy = f64::from(self.height) / f64::from(m.height);
-        let hot_x = (f64::from(icon.xHotspot) * sx).round() as i32;
-        let hot_y = (f64::from(icon.yHotspot) * sy).round() as i32;
+        let hot_x = (f64::from(raw_hot_x) * sx).round() as i32;
+        let hot_y = (f64::from(raw_hot_y) * sy).round() as i32;
         let x = (f64::from(ci.ptScreenPos.x - m.x) * sx).round() as i32 - hot_x;
         let y = (f64::from(ci.ptScreenPos.y - m.y) * sy).round() as i32 - hot_y;
         if x < -64 || y < -64 || x > self.width || y > self.height {
@@ -220,7 +233,7 @@ impl Grabber {
         unsafe { std::slice::from_raw_parts(self.bits, len) }
     }
 
-    /// 仅当画面变化时复制到新帧缓冲区并统一 alpha 为不透明。
+    /// 仅当画面变化时复制到新帧缓冲区（GPU 渲染与截图均强制不透明 alpha，省去每帧 200 万像素逐点循环）。
     fn copy_opaque_frame(&self, previous: &mut Vec<u8>) -> Option<ScreenFrame> {
         let src = self.raw_slice();
         if src == previous.as_slice() {
@@ -228,15 +241,11 @@ impl Grabber {
         }
         previous.resize(src.len(), 0);
         previous.copy_from_slice(src);
-        let mut data = src.to_vec();
-        for px in data.chunks_exact_mut(4) {
-            px[3] = 0xFF;
-        }
         Some(ScreenFrame {
             width: self.width as u32,
             height: self.height as u32,
             stride: self.width as usize * 4,
-            data,
+            data: src.to_vec(),
         })
     }
 }

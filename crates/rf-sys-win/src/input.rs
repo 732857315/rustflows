@@ -335,8 +335,10 @@ impl Drop for WinInjector {
 /// 捕获线程中的状态（钩子回调没有用户数据参数，只能放在线程局部变量里）。
 struct HookState {
     handler: CaptureHandler,
-    /// 换算成逻辑点后不足一点的位移，留到下次累加。
-    rest: (f64, f64),
+    /// `WH_MOUSE_LL` 换算成逻辑点后不足一点的位移，留到下次累加。
+    hook_rest: (f64, f64),
+    /// `WM_INPUT` Raw Input 独立的亚像素累加器，避免与 `WH_MOUSE_LL` 相互污染。
+    raw_rest: (f64, f64),
 }
 
 thread_local! {
@@ -369,9 +371,9 @@ fn pointer_move(x: i32, y: i32) -> CapturedInput {
         if let Ok(mut s) = s.try_borrow_mut()
             && let Some(st) = s.as_mut()
         {
-            fx += st.rest.0;
-            fy += st.rest.1;
-            st.rest = (fx - fx.trunc(), fy - fy.trunc());
+            fx += st.hook_rest.0;
+            fy += st.hook_rest.1;
+            st.hook_rest = (fx - fx.trunc(), fy - fy.trunc());
         }
     });
     CapturedInput::PointerMove {
@@ -424,7 +426,8 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
                         if let Ok(mut s) = s.try_borrow_mut()
                             && let Some(st) = s.as_mut()
                         {
-                            st.rest = (0.0, 0.0);
+                            st.hook_rest = (0.0, 0.0);
+                            st.raw_rest = (0.0, 0.0);
                         }
                     });
                     if FROZEN.load(Ordering::Acquire) {
@@ -552,9 +555,9 @@ fn handle_raw_mouse_input(lparam: LPARAM) {
         if let Ok(mut s) = s.try_borrow_mut()
             && let Some(st) = s.as_mut()
         {
-            fx += st.rest.0;
-            fy += st.rest.1;
-            st.rest = (fx - fx.trunc(), fy - fy.trunc());
+            fx += st.raw_rest.0;
+            fy += st.raw_rest.1;
+            st.raw_rest = (fx - fx.trunc(), fy - fy.trunc());
         }
     });
     let dx = fx.trunc() as i32;
@@ -640,7 +643,8 @@ fn hook_thread(handler: CaptureHandler, ready: &mpsc::Sender<Result<u32, Platfor
     STATE.with(|s| {
         *s.borrow_mut() = Some(HookState {
             handler,
-            rest: (0.0, 0.0),
+            hook_rest: (0.0, 0.0),
+            raw_rest: (0.0, 0.0),
         });
     });
     // SAFETY: 取本进程模块句柄，不增加引用计数。
@@ -713,16 +717,24 @@ pub(crate) fn start_capture(handler: CaptureHandler) -> Result<WinCapture, Platf
 }
 
 /// 冻结/解冻指针：
-/// - 正常情况下 Raw Input（`WM_INPUT`）已接管冻结态相对位移，无需移动本机光标（根除居中闪跳与假位移）；
+/// - 正常情况下 Raw Input（`WM_INPUT`）接管冻结态相对位移，并将本机指针安全停泊到主屏右下不可见 1px 角落，
+///   避免屏幕边缘残留可见光标或误触任务栏悬停，且绝不修改全局系统光标资源；
 /// - 若系统环境未收到 Raw Input（极少数虚拟指针设备），回退为停泊到主屏中心并短暂屏蔽合成位移。
 pub(crate) fn set_frozen(frozen: bool) -> Result<(), PlatformError> {
     FROZEN.store(frozen, Ordering::SeqCst);
-    if frozen && !RAW_INPUT_SEEN.load(Ordering::Acquire)
-        && let Some((cx, cy)) = layout().primary_center()
-    {
-        suppress_warp_window(60);
-        // SAFETY: 坐标为主显示器中心。
-        let _ = unsafe { SetCursorPos(cx, cy) };
+    if frozen {
+        let target = if RAW_INPUT_SEEN.load(Ordering::Acquire) {
+            layout()
+                .primary()
+                .map(|m| (m.x + m.width - 1, m.y + m.height - 1))
+        } else {
+            layout().primary_center()
+        };
+        if let Some((px, py)) = target {
+            suppress_warp_window(80);
+            // SAFETY: 坐标位于主显示器物理范围内。
+            let _ = unsafe { SetCursorPos(px, py) };
+        }
     }
     Ok(())
 }

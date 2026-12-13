@@ -32,7 +32,7 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const GIT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(60);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_HIGH_FRAMES: usize = 4096;
-const MAX_BULK_FRAMES: usize = 4;
+const MAX_BULK_FRAMES: usize = 16;
 
 /// 底层传输控制句柄（用于并发关闭与写出 TLS `close_notify`）。
 pub trait StreamControl: Send + Sync {

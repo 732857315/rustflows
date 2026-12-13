@@ -121,12 +121,14 @@ enum Target {
     Drag(PageId, u32, f32),
 }
 
-/// 要绘制的视频画面。
+/// 要绘制的视频或透明图标画面。
 #[derive(Debug, Clone)]
 pub(crate) struct ImageQuad {
     pub(crate) rect: Rect,
     pub(crate) clip: Rect,
     pub(crate) surface: VideoSurface,
+    /// `true` 表示远端视频帧（GPU 强制不透明 alpha=1.0）；`false` 保留源 PNG 透明通道。
+    pub(crate) opaque: bool,
 }
 
 /// 视频画面在屏幕上的区域（已裁剪到可见部分），用于把指针位置换算成画面坐标。
@@ -189,6 +191,10 @@ pub(crate) struct Frame<'a> {
     pub(crate) hover: Option<Action>,
     pub(crate) pressed: Option<Action>,
     pub(crate) focus: Option<Focus>,
+    /// 当前焦点输入框的光标字符位置（None 表示置于末尾）。
+    pub(crate) field_caret: Option<usize>,
+    /// 当前焦点输入框是否处于全选高亮状态。
+    pub(crate) field_select_all: bool,
     pub(crate) fullscreen: bool,
 }
 
@@ -563,6 +569,7 @@ fn compact_sidebar(b: &mut Builder<'_>, f: &Frame<'_>, nav_w: f32, h: f32, px: f
             rect: Rect::new(lx, ly, logo_sz, logo_sz),
             clip: b.clip,
             surface,
+            opaque: false,
         });
     }
     let mut y = ly + logo_sz + 18.0 * s;
@@ -596,15 +603,21 @@ fn compact_sidebar(b: &mut Builder<'_>, f: &Frame<'_>, nav_w: f32, h: f32, px: f
         b.hit(item, action);
         y += item_sz + 8.0 * s;
     }
-    // 底部主题切换图标按钮。
+    // 底部主题切换图标按钮（自定义矢量太阳/月亮，彻底杜绝系统字体缺字显示成 *）。
     let btn = Rect::new(ix, h - item_sz - 14.0 * s, item_sz, item_sz);
     let hover = f.hover == Some(Action::ToggleTheme);
     let bg = if hover { th.hover } else { th.neutral_soft };
     outline(b, btn, 10.0 * s, px, th.border, bg);
-    let glyph = if f.dark { "☀" } else { "☾" };
-    let gl = b.layout(glyph, Style::Strong, None, false);
-    let (gw, gh) = (gl.width, gl.height);
-    b.place(gl, btn.x + (btn.w - gw) / 2.0, btn.y + (btn.h - gh) / 2.0, th.text);
+    let icon_sz = 15.0 * s;
+    theme_icon(
+        b,
+        f.dark,
+        btn.x + (btn.w - icon_sz) / 2.0,
+        btn.y + (btn.h - icon_sz) / 2.0,
+        icon_sz,
+        if f.dark { th.warning } else { th.accent },
+        bg,
+    );
     b.hit(btn, Action::ToggleTheme);
 }
 
@@ -621,6 +634,7 @@ fn sidebar(b: &mut Builder<'_>, f: &Frame<'_>, nav_w: f32, h: f32, px: f32) {
             rect: Rect::new(mx.round(), my.round(), logo_sz.round(), logo_sz.round()),
             clip: b.clip,
             surface,
+            opaque: false,
         });
     }
     let brand = b.layout(f.product, Style::Brand, None, false);
@@ -673,14 +687,15 @@ fn sidebar(b: &mut Builder<'_>, f: &Frame<'_>, nav_w: f32, h: f32, px: f32) {
         y += 42.0 * s;
     }
 
-    // 底部：简洁单行版本 + 主题切换小胶囊。
+    // 底部：简洁单行版本 + 矢量图标主题切换胶囊。
     let footer_h = 30.0 * s;
     let footer_y = h - 14.0 * s - footer_h;
     b.line(14.0 * s, footer_y - 10.0 * s, nav_w - 28.0 * s, th.border);
-    let theme_label = if f.dark { "☀ 浅色" } else { "☾ 深色" };
+    let theme_label = if f.dark { "浅色" } else { "深色" };
     let tl = b.layout(theme_label, Style::Caption, None, false);
     let (tlw, tlh) = (tl.width, tl.height);
-    let pill_w = tlw + 16.0 * s;
+    let ico_sz = 12.0 * s;
+    let pill_w = ico_sz + 5.0 * s + tlw + 18.0 * s;
     let theme_btn = Rect::new(nav_w - 14.0 * s - pill_w, footer_y, pill_w, footer_h);
     let theme_bg = if f.hover == Some(Action::ToggleTheme) {
         th.hover
@@ -688,9 +703,19 @@ fn sidebar(b: &mut Builder<'_>, f: &Frame<'_>, nav_w: f32, h: f32, px: f32) {
         th.neutral_soft
     };
     outline(b, theme_btn, 8.0 * s, px, th.border, theme_bg);
+    let ix = theme_btn.x + 9.0 * s;
+    theme_icon(
+        b,
+        f.dark,
+        ix,
+        theme_btn.y + (theme_btn.h - ico_sz) / 2.0,
+        ico_sz,
+        if f.dark { th.warning } else { th.accent },
+        theme_bg,
+    );
     b.place(
         tl,
-        theme_btn.x + (theme_btn.w - tlw) / 2.0,
+        ix + ico_sz + 5.0 * s,
         theme_btn.y + (theme_btn.h - tlh) / 2.0,
         th.text,
     );
@@ -751,35 +776,72 @@ fn outline(b: &mut Builder<'_>, r: Rect, radius: f32, t: f32, color: Rgba, bg: R
     );
 }
 
-/// 导航图标：用圆角矩形组合的简单图形，`bg` 为图标所在的底色。
+/// 矢量绘制太阳（深色下提示切浅色）或弯月（浅色下提示切深色），全平台零字体缺字。
+fn theme_icon(b: &mut Builder<'_>, dark: bool, x: f32, y: f32, size: f32, color: Rgba, bg: Rgba) {
+    let s = b.s;
+    if dark {
+        // 太阳：中心圆 + 四向短射线。
+        let core = size * 0.44;
+        let cx = x + size / 2.0;
+        let cy = y + size / 2.0;
+        b.rect(
+            Rect::new(cx - core / 2.0, cy - core / 2.0, core, core),
+            color,
+            core / 2.0,
+        );
+        let ray_len = (size * 0.18).max(1.5 * s);
+        let ray_t = (1.5 * s).max(1.0);
+        let off = core / 2.0 + 1.5 * s;
+        b.rect(Rect::new(cx - ray_t / 2.0, cy - off - ray_len, ray_t, ray_len), color, ray_t / 2.0);
+        b.rect(Rect::new(cx - ray_t / 2.0, cy + off, ray_t, ray_len), color, ray_t / 2.0);
+        b.rect(Rect::new(cx - off - ray_len, cy - ray_t / 2.0, ray_len, ray_t), color, ray_t / 2.0);
+        b.rect(Rect::new(cx + off, cy - ray_t / 2.0, ray_len, ray_t), color, ray_t / 2.0);
+    } else {
+        // 弯月：实心圆叠加偏移底色圆。
+        let d = size * 0.78;
+        let ox = x + (size - d) / 2.0;
+        let oy = y + (size - d) / 2.0;
+        b.rect(Rect::new(ox, oy, d, d), color, d / 2.0);
+        let cut = d * 0.78;
+        b.rect(
+            Rect::new(ox + d * 0.34, oy - d * 0.12, cut, cut),
+            bg,
+            cut / 2.0,
+        );
+    }
+}
+
+/// 导航图标：用圆角矩形组合的清晰矢量图形，`bg` 为图标所在的底色。
 fn icon(b: &mut Builder<'_>, kind: PageIcon, x: f32, y: f32, size: f32, color: Rgba, bg: Rgba) {
     let s = b.s;
-    let t = (1.7 * s).max(1.0);
+    let t = (1.6 * s).max(1.0);
     match kind {
         PageIcon::Devices => {
-            let screen = Rect::new(x, y + 1.5 * s, size, size * 0.68);
-            outline(b, screen, 3.0 * s, t, color, bg);
-            b.rect(
-                Rect::new(x + size / 2.0 - t / 2.0, screen.bottom(), t, size * 0.14),
-                color,
-                0.0,
-            );
-            b.rect(
-                Rect::new(x + size * 0.28, y + size - t - s, size * 0.44, t),
-                color,
-                t / 2.0,
-            );
+            // 2×2 圆角设备中心网格图标，与远程桌面屏幕图标清晰区分。
+            let gap = 2.6 * s;
+            let cell = ((size - gap) / 2.0).max(3.0 * s);
+            for row in 0..2 {
+                for col in 0..2 {
+                    let rx = x + col as f32 * (cell + gap);
+                    let ry = y + row as f32 * (cell + gap);
+                    if row == 0 && col == 0 {
+                        b.rect(Rect::new(rx, ry, cell, cell), color, 2.2 * s);
+                    } else {
+                        outline(b, Rect::new(rx, ry, cell, cell), 2.2 * s, t, color, bg);
+                    }
+                }
+            }
         }
         PageIcon::Terminal => {
             let r = Rect::new(x, y + 1.5 * s, size, size - 3.0 * s);
             outline(b, r, 3.5 * s, t, color, bg);
             b.rect(
-                Rect::new(x + 4.0 * s, r.y + r.h * 0.38, 4.5 * s, t),
+                Rect::new(x + 4.0 * s, r.y + r.h * 0.36, 4.5 * s, t),
                 color,
                 t / 2.0,
             );
             b.rect(
-                Rect::new(x + 8.0 * s, r.y + r.h * 0.62, 6.0 * s, t),
+                Rect::new(x + 8.5 * s, r.y + r.h * 0.62, 5.5 * s, t),
                 color,
                 t / 2.0,
             );
@@ -788,17 +850,26 @@ fn icon(b: &mut Builder<'_>, kind: PageIcon, x: f32, y: f32, size: f32, color: R
             let screen = Rect::new(x, y + 1.5 * s, size, size * 0.68);
             outline(b, screen, 3.0 * s, t, color, bg);
             b.rect(
-                Rect::new(
-                    screen.x + 3.5 * s,
-                    screen.y + 3.5 * s,
-                    screen.w - 7.0 * s,
-                    screen.h - 7.0 * s,
-                ),
+                Rect::new(x + size / 2.0 - t / 2.0, screen.bottom(), t, size * 0.14),
                 color,
-                1.5 * s,
+                0.0,
             );
             b.rect(
-                Rect::new(x + size * 0.28, y + size - t - s, size * 0.44, t),
+                Rect::new(x + size * 0.26, y + size - t - s, size * 0.48, t),
+                color,
+                t / 2.0,
+            );
+        }
+        PageIcon::Kvm => {
+            // 双屏协同图标：左右两块屏幕 + 中间跨屏流转连接桥。
+            let gap = 3.0 * s;
+            let sw = ((size - gap) / 2.0).max(4.0 * s);
+            let sh = size * 0.66;
+            let sy = y + (size - sh) / 2.0;
+            outline(b, Rect::new(x, sy, sw, sh), 2.5 * s, t, color, bg);
+            outline(b, Rect::new(x + sw + gap, sy, sw, sh), 2.5 * s, t, color, bg);
+            b.rect(
+                Rect::new(x + sw * 0.55, sy + sh / 2.0 - t / 2.0, sw * 0.9 + gap, t),
                 color,
                 t / 2.0,
             );
@@ -1058,7 +1129,7 @@ fn tiles(
             let has_actions = t.action.is_some() || !t.secondary_actions.is_empty();
             let action_h = if has_actions { 14.0 * s + 34.0 * s } else { 0.0 };
             row_h =
-                row_h.max(pad + 32.0 * s + 12.0 * s + title_h + detail_h + chips_h + action_h + pad);
+                row_h.max(54.0 * s + 14.0 * s + title_h + detail_h + chips_h + action_h + pad);
         }
         for (i, t) in row.iter().enumerate() {
             let tx = x + i as f32 * (tw + gap);
@@ -1073,27 +1144,69 @@ fn tiles(
             outline(b, r, 14.0 * s, bt, border, th.surface);
             let online = t.online.unwrap_or(true);
             let gc = if online { th.accent } else { th.muted };
-            device_glyph(b, t.kind, tx + pad, cy + pad, gc, th.surface);
-            // 右上角：标记或在线状态。
-            let top = cy + pad + 2.0 * s;
+            // 顶部质感横幅条：上圆角、下直角与分割线严丝合缝，展示设备外形 + 在线绿点 + 可选角色角标。
+            let banner_h = 54.0 * s;
+            let inset = bt;
+            b.rect(
+                Rect::new(r.x + inset, r.y + inset, r.w - 2.0 * inset, banner_h),
+                th.elevated,
+                12.0 * s,
+            );
+            b.rect(
+                Rect::new(
+                    r.x + inset,
+                    r.y + banner_h - 12.0 * s,
+                    r.w - 2.0 * inset,
+                    12.0 * s,
+                ),
+                th.elevated,
+                0.0,
+            );
+            b.line(r.x + inset, r.y + banner_h, r.w - 2.0 * inset, th.border);
+            device_glyph(
+                b,
+                t.kind,
+                tx + pad,
+                cy + (banner_h - 32.0 * s) / 2.0,
+                gc,
+                th.elevated,
+            );
+            let mut right_edge = tx + tw - pad;
             if let Some(tag) = &t.badge {
                 let bw = badge_width(b, tag);
-                badge(b, &th, tag, tx + tw - pad - bw, top);
-            } else if let Some(on) = t.online {
+                let bh = b.layout(&tag.text, Style::Small, None, false).height + 4.0 * s;
+                badge(
+                    b,
+                    &th,
+                    tag,
+                    right_edge - bw,
+                    cy + (banner_h - bh) / 2.0,
+                );
+                right_edge -= bw + 8.0 * s;
+            }
+            if let Some(on) = t.online {
                 let label = if on { "在线" } else { "离线" };
-                let laid = b.layout(label, Style::Caption, None, false);
+                let laid = b.layout(label, Style::Small, None, false);
                 let (lw, lh) = (laid.width, laid.height);
-                let lx = tx + tw - pad - lw;
-                b.place(laid, lx, top, th.muted);
                 let d = 8.0 * s;
-                let dot = if on { th.success } else { th.switch_off };
+                let pill_w = d + 6.0 * s + lw + 14.0 * s;
+                let pill_h = lh + 6.0 * s;
+                let px0 = right_edge - pill_w;
+                let py0 = cy + (banner_h - pill_h) / 2.0;
+                let (dot_col, pill_bg, txt_col) = if on {
+                    (th.success, th.success_soft, th.success)
+                } else {
+                    (th.switch_off, th.neutral_soft, th.muted)
+                };
+                b.rect(Rect::new(px0, py0, pill_w, pill_h), pill_bg, pill_h / 2.0);
                 b.rect(
-                    Rect::new(lx - d - 6.0 * s, top + (lh - d) / 2.0, d, d),
-                    dot,
+                    Rect::new(px0 + 7.0 * s, py0 + (pill_h - d) / 2.0, d, d),
+                    dot_col,
                     d / 2.0,
                 );
+                b.place(laid, px0 + 7.0 * s + d + 5.0 * s, py0 + 3.0 * s, txt_col);
             }
-            let mut ty = cy + pad + 32.0 * s + 12.0 * s;
+            let mut ty = cy + banner_h + 14.0 * s;
             ty += b.label(&t.title, Style::Title, tx + pad, ty, Some(inner), th.text);
             if !t.detail.is_empty() {
                 ty += 4.0 * s;
@@ -1238,14 +1351,14 @@ fn toolbar(
     let th = f.theme;
     let px = s.max(1.0).round();
     let pad_x = 12.0 * s;
-    let pad_y = 8.0 * s;
-    let btn_h = 30.0 * s;
-    let gap = 8.0 * s;
-    let border_idx = b.rect(Rect::new(x, y, w, 0.0), th.border, 12.0 * s);
+    let pad_y = 6.0 * s;
+    let btn_h = 28.0 * s;
+    let gap = 7.0 * s;
+    let border_idx = b.rect(Rect::new(x, y, w, 0.0), th.border, 10.0 * s);
     let fill_idx = b.rect(
         Rect::new(x + px, y + px, w - 2.0 * px, 0.0),
         th.surface,
-        12.0 * s - px,
+        10.0 * s - px,
     );
     let mut cx = x + pad_x;
     let mut cy = y + pad_y;
@@ -1255,17 +1368,26 @@ fn toolbar(
             cx = x + pad_x;
             cy += btn_h + gap;
         }
-        let (_, bh) = badge(b, &th, tag, cx, cy + (btn_h - 20.0 * s).max(0.0) / 2.0);
-        let _ = bh;
+        let bh = b.layout(&tag.text, Style::Small, None, false).height + 4.0 * s;
+        badge(b, &th, tag, cx, cy + (btn_h - bh).max(0.0) / 2.0);
         cx += bw + 6.0 * s;
     }
-    if !badges.is_empty() && !actions.is_empty() {
+    // 若右侧操作按钮与左侧徽章能放进同一行，则右对齐贴靠工具栏右侧，呈现专业原生桌面顶栏观感。
+    let action_widths: Vec<f32> = actions
+        .iter()
+        .map(|a| b.layout(&a.label, Style::Small, None, false).width + 20.0 * s)
+        .collect();
+    let total_actions_w: f32 = action_widths.iter().sum::<f32>()
+        + gap * actions.len().saturating_sub(1) as f32;
+    let right_start = x + w - pad_x - total_actions_w;
+    if !actions.is_empty() && right_start >= cx + 8.0 * s {
+        cx = right_start;
+    } else if !badges.is_empty() && !actions.is_empty() {
         cx += 6.0 * s;
     }
-    for act in actions {
+    for (act, bw) in actions.iter().zip(action_widths) {
         let laid = b.layout(&act.label, Style::Small, None, false);
         let (lw, lh) = (laid.width, laid.height);
-        let bw = lw + 22.0 * s;
         if cx > x + pad_x && cx + bw > x + w - pad_x {
             cx = x + pad_x;
             cy += btn_h + gap;
@@ -1886,8 +2008,24 @@ fn field(
     let laid = b.layout(shown, Style::Body, None, false);
     let (tw, tht) = (laid.width, laid.height);
     let typed_w = if value.is_empty() { 0.0 } else { tw };
-    // 内容超出时显示末尾。
-    let shift = (typed_w + 2.0 * s - inner.w).max(0.0);
+    let caret_x_rel = if !focused || value.is_empty() {
+        0.0
+    } else if let Some(ci) = f.field_caret {
+        let prefix: String = value.chars().take(ci).collect();
+        if prefix.is_empty() {
+            0.0
+        } else {
+            b.layout(&prefix, Style::Body, None, false).width
+        }
+    } else {
+        typed_w
+    };
+    // 内容超出时跟随光标位置平滑滚动。
+    let shift = if caret_x_rel + 2.0 * s > inner.w {
+        caret_x_rel + 2.0 * s - inner.w
+    } else {
+        0.0
+    };
     let saved = b.clip;
     b.clip = saved.intersect(&inner);
     let placeholder_pad = if focused && value.is_empty() {
@@ -1895,18 +2033,31 @@ fn field(
     } else {
         0.0
     };
+    if focused && f.field_select_all && !value.is_empty() {
+        let sel_h = (Style::Body.size_px(s) * 1.3).round();
+        b.rect(
+            Rect::new(
+                inner.x - shift,
+                bx.y + (bx.h - sel_h) / 2.0,
+                typed_w.min(inner.w),
+                sel_h,
+            ),
+            th.selection,
+            4.0 * s,
+        );
+    }
     b.place(
         laid,
         inner.x - shift + placeholder_pad,
         bx.y + (bx.h - tht) / 2.0,
         color,
     );
-    if focused {
+    if focused && !f.field_select_all {
         let caret_h = (Style::Body.size_px(s) * 1.2).round();
         let caret_x = if value.is_empty() {
             inner.x
         } else {
-            inner.x - shift + typed_w + s
+            inner.x - shift + caret_x_rel + s
         };
         b.rect(
             Rect::new(
@@ -1982,6 +2133,7 @@ fn video(
             rect,
             clip: b.clip,
             surface: view.surface.clone(),
+            opaque: true,
         });
     }
     b.focus_area(rect, Focus::Video(page));
@@ -2096,6 +2248,7 @@ fn video_grid(
                 rect: img_rect,
                 clip,
                 surface: tile.surface.clone(),
+                opaque: true,
             });
         }
 
@@ -2111,7 +2264,7 @@ fn video_grid(
     rows as f32 * cell_h + (rows.saturating_sub(1)) as f32 * gutter + 2.0 * s
 }
 
-/// 屏幕排列：按比例画出全部屏幕，可拖动的组注册拖动区域。返回高度。
+/// 屏幕排列工作台：按比例画出全部屏幕，支持当前活动屏高亮、实时光标点与拖拽吸附。返回高度。
 fn arrange(
     b: &mut Builder<'_>,
     f: &Frame<'_>,
@@ -2127,13 +2280,26 @@ fn arrange(
     if bw <= 0.0 || bh <= 0.0 || view.screens.is_empty() {
         return 0.0;
     }
-    let pad = 14.0 * s;
-    let max_h = 300.0 * s;
+    let pad = 16.0 * s;
+    let max_h = 248.0 * s;
     let scale = ((w - 2.0 * pad) / bw as f32).min((max_h - 2.0 * pad) / bh as f32);
-    let area_h = bh as f32 * scale + 2.0 * pad;
-    b.rect(Rect::new(x, y, w, area_h), th.neutral_soft, 10.0 * s);
+    let area_h = (bh as f32 * scale + 2.0 * pad).max(176.0 * s);
+    let px = s.max(1.0).round();
+    outline(b, Rect::new(x, y, w, area_h), 14.0 * s, px, th.border, th.term_bg);
+    // 绘制微妙的对齐点阵背景，强化空间感。
+    let grid_step = 28.0 * s;
+    let dot_sz = (2.0 * s).max(1.5);
+    let mut gx = x + grid_step;
+    while gx < x + w - 12.0 * s {
+        let mut gy = y + grid_step;
+        while gy < y + area_h - 12.0 * s {
+            b.rect(Rect::new(gx, gy, dot_sz, dot_sz), th.border, dot_sz / 2.0);
+            gy += grid_step;
+        }
+        gx += grid_step;
+    }
     let ox = x + pad + ((w - 2.0 * pad) - bw as f32 * scale) / 2.0;
-    let oy = y + pad;
+    let oy = y + (area_h - bh as f32 * scale) / 2.0;
     let t = s.max(1.0).round();
     for screen in &view.screens {
         let r = Rect::new(
@@ -2142,41 +2308,85 @@ fn arrange(
             screen.width as f32 * scale,
             screen.height as f32 * scale,
         );
-        let (fill, border, color) = if screen.movable {
-            (th.accent_soft, th.accent, th.accent)
+        let is_active = view.active_group == Some(screen.group);
+        let (fill, border, color) = if is_active {
+            (th.accent_soft, th.accent, th.text)
+        } else if screen.movable {
+            (th.elevated, th.accent, th.text)
         } else {
             (th.surface, th.border, th.text)
         };
-        // 相邻屏幕之间留一条细缝，便于分辨。
+        let stroke = if is_active { 2.5 * t } else { 1.5 * t };
         let inner = Rect::new(
             r.x + t,
             r.y + t,
             (r.w - 2.0 * t).max(1.0),
             (r.h - 2.0 * t).max(1.0),
         );
-        b.rect(inner, border, 5.0 * s);
+        b.rect(inner, border, 8.0 * s);
         b.rect(
             Rect::new(
-                inner.x + 2.0 * t,
-                inner.y + 2.0 * t,
-                (inner.w - 4.0 * t).max(1.0),
-                (inner.h - 4.0 * t).max(1.0),
+                inner.x + stroke,
+                inner.y + stroke,
+                (inner.w - 2.0 * stroke).max(1.0),
+                (inner.h - 2.0 * stroke).max(1.0),
             ),
             fill,
-            4.0 * s,
+            6.0 * s,
         );
+        // 活动屏左上角发光绿色状态点。
+        if is_active && inner.w > 32.0 * s && inner.h > 24.0 * s {
+            let d = 7.0 * s;
+            b.rect(
+                Rect::new(inner.x + 8.0 * s, inner.y + 8.0 * s, d, d),
+                th.success,
+                d / 2.0,
+            );
+        }
         let laid = b.layout(
             &screen.label,
-            Style::Small,
-            Some(inner.w.max(20.0 * s)),
+            Style::Strong,
+            Some((inner.w - 10.0 * s).max(20.0 * s)),
             true,
         );
-        let lh = laid.height;
-        if lh < inner.h {
-            b.place(laid, inner.x, inner.y + (inner.h - lh) / 2.0, color);
+        let res = format!("{}×{}", screen.width.round() as u32, screen.height.round() as u32);
+        let res_laid = b.layout(
+            &res,
+            Style::Small,
+            Some((inner.w - 10.0 * s).max(20.0 * s)),
+            true,
+        );
+        let total_text_h = laid.height + 2.0 * s + res_laid.height;
+        if total_text_h + 12.0 * s < inner.h {
+            let top_y = inner.y + (inner.h - total_text_h) / 2.0;
+            let lh = laid.height;
+            b.place(laid, inner.x + 5.0 * s, top_y, color);
+            b.place(res_laid, inner.x + 5.0 * s, top_y + lh + 2.0 * s, th.muted);
+        } else if laid.height < inner.h {
+            let lh = laid.height;
+            b.place(laid, inner.x + 5.0 * s, inner.y + (inner.h - lh) / 2.0, color);
         }
         if screen.movable {
             b.drag_area(r, page, screen.group, scale);
+        }
+    }
+    // 绘制实时跨屏光标位置指示点。
+    if let Some((cx, cy)) = view.cursor {
+        let px_c = ox + (cx - bx) as f32 * scale;
+        let py_c = oy + (cy - by) as f32 * scale;
+        if px_c >= x && px_c <= x + w && py_c >= y && py_c <= y + area_h {
+            let halo = 12.0 * s;
+            let dot = 6.0 * s;
+            b.rect(
+                Rect::new(px_c - halo / 2.0, py_c - halo / 2.0, halo, halo),
+                th.selection,
+                halo / 2.0,
+            );
+            b.rect(
+                Rect::new(px_c - dot / 2.0, py_c - dot / 2.0, dot, dot),
+                th.success,
+                dot / 2.0,
+            );
         }
     }
     area_h
@@ -2426,6 +2636,8 @@ mod tests {
             hover: None,
             pressed: None,
             focus: None,
+            field_caret: None,
+            field_select_all: false,
             fullscreen: false,
         }
     }

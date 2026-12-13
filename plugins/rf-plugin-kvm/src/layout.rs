@@ -128,6 +128,8 @@ impl Arrangement {
         ArrangeView {
             screens: local.chain(remote).collect(),
             bounds: self.bounds(),
+            active_group: None,
+            cursor: None,
         }
     }
 

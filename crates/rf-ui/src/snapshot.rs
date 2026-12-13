@@ -155,6 +155,8 @@ pub fn snapshot_png(host: &mut dyn UiHost, opts: &SnapshotOptions) -> Result<Sna
             hover: None,
             pressed: None,
             focus,
+            field_caret: None,
+            field_select_all: false,
             fullscreen: false,
         };
         scene::build(&frame, text)
