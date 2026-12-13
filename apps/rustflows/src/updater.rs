@@ -513,16 +513,18 @@ impl UpdatePrefs {
 
 /// 更新包下载目录：`下载/RustFlows/updates`（无系统下载目录时回退到 `data_dir/updates`）。
 pub(crate) fn updates_dir(data_dir: &Path) -> PathBuf {
-    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
-        let dl = home.join("Downloads");
-        if dl.is_dir() {
-            return dl.join("RustFlows").join("updates");
-        }
-    }
-    if let Some(profile) = std::env::var_os("USERPROFILE").map(PathBuf::from) {
-        let dl = profile.join("Downloads");
-        if dl.is_dir() {
-            return dl.join("RustFlows").join("updates");
+    // Windows 上部分软件（如 EDA/MSYS2）会设置非用户主目录的 `HOME`，优先使用 `USERPROFILE`。
+    #[cfg(target_os = "windows")]
+    let home_vars: &[&str] = &["USERPROFILE", "HOME"];
+    #[cfg(not(target_os = "windows"))]
+    let home_vars: &[&str] = &["HOME", "USERPROFILE"];
+
+    for var in home_vars {
+        if let Some(home) = std::env::var_os(var).map(PathBuf::from) {
+            let dl = home.join("Downloads");
+            if dl.is_dir() {
+                return dl.join("RustFlows").join("updates");
+            }
         }
     }
     data_dir.join("updates")

@@ -31,6 +31,10 @@ jobs:
       tag: ${{ steps.meta.outputs.tag }}
     steps:
       - uses: actions/checkout@v4
+      - name: Cache Cargo registry & build
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-prepare
       - name: Resolve release tag
         id: meta
         shell: bash
@@ -103,11 +107,7 @@ jobs:
       - name: Build release binary
         env:
           CC_x86_64_unknown_linux_musl: musl-gcc
-        run: |
-          cargo build --release -p rustflows \
-            --target ${{ matrix.target }} \
-            --no-default-features \
-            --features ${{ matrix.features }}
+        run: cargo build --release -p rustflows --target ${{ matrix.target }} --no-default-features --features ${{ matrix.features }}
       - name: Package tar.gz
         if: matrix.archive == 'tar.gz'
         shell: bash
