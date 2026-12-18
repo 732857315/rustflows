@@ -1115,6 +1115,10 @@ pub trait UiHost {
     fn attention(&mut self) -> Option<PageId> {
         None
     }
+    /// 请求把已有主窗口从最小化/后台恢复到前台（例如用户重复启动桌面端单例时触发）。
+    fn take_focus_request(&mut self) -> bool {
+        false
+    }
     /// 宿主请求优雅退出主循环（例如原地自动更新已就绪，需先完整停机释放端口、落盘状态再拉起新版）。
     fn should_exit(&self) -> bool {
         false

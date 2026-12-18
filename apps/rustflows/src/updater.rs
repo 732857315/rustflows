@@ -98,6 +98,9 @@ pub(crate) struct ReleaseInfo {
     pub(crate) html_url: String,
     pub(crate) published_at: String,
     pub(crate) asset: Option<ReleaseAsset>,
+    /// 由 GitHub 官方接口（资产 `digest` 字段）或官方 `SHA256SUMS` 给出的可信 SHA-256，
+    /// 有它时才允许经镜像加速下载（下载后强制比对，镜像无法篡改内容）。
+    pub(crate) asset_sha256: Option<String>,
     pub(crate) checksums_url: Option<String>,
 }
 
@@ -266,12 +269,14 @@ fn check_latest_via_web_redirect(repo: &str, current: &str) -> Result<CheckOutco
     let sums_url = format!("https://github.com/{repo}/releases/download/{tag}/SHA256SUMS");
     let mut raw_assets = Vec::new();
     let mut checksums_url = None;
+    let mut sums_text = String::new();
     if let Ok(mut r) = http_get_with_retry(&sums_url, 20, false)
         && r.status().as_u16() == 200
         && let Ok(text) = r.body_mut().read_to_string()
     {
         checksums_url = Some(sums_url);
         raw_assets = assets_from_sha256sums(&text, repo, &tag);
+        sums_text = text;
     }
     let is_headset = rf_platform::device_profile().form == rf_platform::FormFactor::Headset;
     let asset = pick_platform_asset_for(
@@ -280,6 +285,9 @@ fn check_latest_via_web_redirect(repo: &str, current: &str) -> Result<CheckOutco
         std::env::consts::ARCH,
         is_headset,
     );
+    let asset_sha256 = asset
+        .as_ref()
+        .and_then(|a| find_expected_sha256(&sums_text, &a.name));
     Ok(CheckOutcome::Available(Box::new(ReleaseInfo {
         title: format!("RustFlows {tag}"),
         notes: String::new(),
@@ -288,6 +296,7 @@ fn check_latest_via_web_redirect(repo: &str, current: &str) -> Result<CheckOutco
         tag,
         version: latest_ver,
         asset,
+        asset_sha256,
         checksums_url,
     })))
 }
@@ -410,6 +419,7 @@ pub(crate) fn parse_release_response(
         .to_owned();
 
     let mut raw_assets = Vec::new();
+    let mut digests = std::collections::HashMap::new();
     let mut checksums_url = None;
     if let Some(arr) = val.get("assets").and_then(Value::as_array) {
         for item in arr {
@@ -428,6 +438,13 @@ pub(crate) fn parse_release_response(
                 checksums_url = Some(dl.to_owned());
                 continue;
             }
+            if let Some(hex) = item
+                .get("digest")
+                .and_then(Value::as_str)
+                .and_then(parse_sha256_digest)
+            {
+                digests.insert(name.to_owned(), hex);
+            }
             raw_assets.push(ReleaseAsset {
                 name: name.to_owned(),
                 download_url: dl.to_owned(),
@@ -443,6 +460,7 @@ pub(crate) fn parse_release_response(
         std::env::consts::ARCH,
         is_headset,
     );
+    let asset_sha256 = asset.as_ref().and_then(|a| digests.get(&a.name).cloned());
     Ok(CheckOutcome::Available(Box::new(ReleaseInfo {
         tag,
         version: latest_ver,
@@ -451,8 +469,16 @@ pub(crate) fn parse_release_response(
         html_url,
         published_at,
         asset,
+        asset_sha256,
         checksums_url,
     })))
+}
+
+/// 解析 GitHub 资产 `digest` 字段（形如 `sha256:<64 位十六进制>`）。
+fn parse_sha256_digest(raw: &str) -> Option<String> {
+    let hex = raw.strip_prefix("sha256:")?;
+    (hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| hex.to_ascii_lowercase())
 }
 
 /// 按当前操作系统、CPU 架构与设备外形（手机 vs Meta Quest / XR 头显）挑选最匹配的 Release 安装包。
@@ -581,7 +607,65 @@ fn sanitize_filename(name: &str) -> Option<String> {
     }
 }
 
-/// 下载匹配当前平台的更新资产，并在存在 `SHA256SUMS` 时强制校验完整性。
+/// 官方下载地址不可达时依次尝试的 GitHub 发布资产加速镜像（前缀 + 官方完整 URL）。
+/// 镜像只负责搬运字节，内容必须与官方接口给出的 SHA-256 完全一致才会被采用。
+const DOWNLOAD_MIRRORS: &[&str] = &[
+    "https://gh-proxy.com/",
+    "https://ghfast.top/",
+    "https://ghproxy.net/",
+];
+
+/// 下载专用连接：连接与首包超时短（快速识别被阻断的 CDN 并切换镜像），整体时长宽松（容忍慢速网络）。
+fn download_agent() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .timeout_connect(Some(Duration::from_secs(8)))
+        .timeout_recv_response(Some(Duration::from_secs(15)))
+        .timeout_per_read(Some(Duration::from_secs(25)))
+        .timeout_global(Some(Duration::from_secs(600)))
+        .proxy(ureq::Proxy::try_from_env())
+        .http_status_as_error(false)
+        .max_redirects(10)
+        .user_agent(format!("RustFlows/{CURRENT_VERSION}"))
+        .build()
+        .into()
+}
+
+/// 把一个下载源的内容流式写入 `part_path`，返回实际 SHA-256（十六进制）。
+fn fetch_to_file(url: &str, part_path: &Path) -> Result<String, String> {
+    let resp = download_agent()
+        .get(url)
+        .call()
+        .map_err(|e| e.to_string())?;
+    let status = resp.status().as_u16();
+    if status != 200 {
+        return Err(format!("HTTP {status}"));
+    }
+    let mut file =
+        std::fs::File::create(part_path).map_err(|e| format!("无法创建临时文件：{e}"))?;
+    let mut reader = resp.into_body().into_reader();
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut written = 0u64;
+    loop {
+        let n = reader.read(&mut buf).map_err(|e| format!("读取下载流失败：{e}"))?;
+        if n == 0 {
+            break;
+        }
+        written += n as u64;
+        if written > MAX_DOWNLOAD_BYTES {
+            return Err("下载体积超过 256 MiB 安全限制，已中止".to_owned());
+        }
+        file.write_all(&buf[..n])
+            .map_err(|e| format!("写入文件失败：{e}"))?;
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// 下载匹配当前平台的更新资产，并强制校验 SHA-256。
+///
+/// 可信哈希优先取自 GitHub 官方接口（资产 `digest`），其次取自官方 `SHA256SUMS`；
+/// 先试官方地址，官方 CDN 被阻断或超时且已有可信哈希时，再依次尝试加速镜像。
 pub(crate) fn download_release(info: &ReleaseInfo, dest_dir: &Path) -> Result<DownloadResult, String> {
     let asset = info
         .asset
@@ -597,81 +681,61 @@ pub(crate) fn download_release(info: &ReleaseInfo, dest_dir: &Path) -> Result<Do
         sanitize_filename(&asset.name).ok_or_else(|| "更新包文件名非法".to_owned())?;
     std::fs::create_dir_all(dest_dir).map_err(|e| format!("无法创建下载目录：{e}"))?;
 
-    let expected_hash = if let Some(sums_url) = &info.checksums_url
-        && is_allowed_github_url(sums_url)
-    {
-        if let Ok(mut r) = http_get_with_retry(sums_url, 20, false)
-            && r.status().as_u16() == 200
-            && let Ok(text) = r.body_mut().read_to_string()
-        {
-            find_expected_sha256(&text, &filename)
-        } else {
-            None
+    let expected_hash = info.asset_sha256.clone().or_else(|| {
+        let sums_url = info.checksums_url.as_deref()?;
+        if !is_allowed_github_url(sums_url) {
+            return None;
         }
-    } else {
-        None
-    };
+        let mut r = http_get_with_retry(sums_url, 15, false).ok()?;
+        if r.status().as_u16() != 200 {
+            return None;
+        }
+        let text = r.body_mut().read_to_string().ok()?;
+        find_expected_sha256(&text, &filename)
+    });
+
+    let mut sources = vec![asset.download_url.clone()];
+    if expected_hash.is_some() {
+        sources.extend(
+            DOWNLOAD_MIRRORS
+                .iter()
+                .map(|m| format!("{m}{}", asset.download_url)),
+        );
+    }
 
     let part_path = dest_dir.join(format!("{filename}.part"));
     let final_path = dest_dir.join(&filename);
-    let resp = http_get_with_retry(&asset.download_url, 120, false)
-        .map_err(|e| format!("下载更新包失败：{e}"))?;
-    if resp.status().as_u16() != 200 {
-        return Err(format!("下载失败：HTTP {}", resp.status().as_u16()));
-    }
-
-    let mut file =
-        std::fs::File::create(&part_path).map_err(|e| format!("无法创建临时文件：{e}"))?;
-    let mut reader = resp.into_body().into_reader();
-    let mut hasher = Sha256::new();
-    let mut buf = [0u8; 64 * 1024];
-    let mut written = 0u64;
-    loop {
-        let n = reader.read(&mut buf).map_err(|e| {
+    let mut errors = Vec::new();
+    for (idx, url) in sources.iter().enumerate() {
+        let label = if idx == 0 { "GitHub" } else { "镜像" };
+        let actual_hex = match fetch_to_file(url, &part_path) {
+            Ok(hex) => hex,
+            Err(e) => {
+                let _ = std::fs::remove_file(&part_path);
+                errors.push(format!("{label}：{e}"));
+                continue;
+            }
+        };
+        let verified = match &expected_hash {
+            Some(exp) if *exp != actual_hex => {
+                let _ = std::fs::remove_file(&part_path);
+                errors.push(format!("{label}：SHA-256 不一致，已丢弃"));
+                continue;
+            }
+            Some(_) => true,
+            None => false,
+        };
+        std::fs::rename(&part_path, &final_path).map_err(|e| {
             let _ = std::fs::remove_file(&part_path);
-            format!("读取下载流失败：{e}")
+            format!("保存更新包失败：{e}")
         })?;
-        if n == 0 {
-            break;
-        }
-        written += n as u64;
-        if written > MAX_DOWNLOAD_BYTES {
-            let _ = std::fs::remove_file(&part_path);
-            return Err("下载体积超过 256 MiB 安全限制，已中止".to_owned());
-        }
-        file.write_all(&buf[..n]).map_err(|e| {
-            let _ = std::fs::remove_file(&part_path);
-            format!("写入文件失败：{e}")
-        })?;
-        hasher.update(&buf[..n]);
+        return Ok(DownloadResult {
+            path: final_path,
+            sha256: actual_hex,
+            verified_against_checksums: verified,
+        });
     }
-    drop(file);
-
-    let actual_hex: String = hasher
-        .finalize()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
-    let verified = if let Some(exp) = expected_hash {
-        if exp != actual_hex {
-            let _ = std::fs::remove_file(&part_path);
-            return Err("更新包 SHA-256 校验失败，已自动删除以防篡改".to_owned());
-        }
-        true
-    } else {
-        false
-    };
-
-    std::fs::rename(&part_path, &final_path).map_err(|e| {
-        let _ = std::fs::remove_file(&part_path);
-        format!("保存更新包失败：{e}")
-    })?;
-
-    Ok(DownloadResult {
-        path: final_path,
-        sha256: actual_hex,
-        verified_against_checksums: verified,
-    })
+    Err(format!("下载更新包失败（{}）", errors.join("；")))
 }
 
 /// 当前平台是否支持应用内自动原地替换与重启（桌面平台支持，移动平台由系统商店/侧载管理）。
@@ -1270,5 +1334,34 @@ mod tests {
                 latest: "v0.2.0".to_owned(),
             }
         );
+    }
+
+    #[test]
+    fn captures_trusted_asset_digest_for_mirror_verification() {
+        let hash = "39b4f61fef0ca8a0aee2181cc118ec4902c6ac0ff7c615ad348cdde32e8a5a3d";
+        let mut assets = Vec::new();
+        for suffix in [
+            "macos-x86_64.tar.gz",
+            "macos-arm64.tar.gz",
+            "windows-x86_64.zip",
+            "linux-x86_64.tar.gz",
+        ] {
+            assets.push(format!(
+                r#"{{"name":"rustflows-v9.9.9-{suffix}","size":10,"digest":"sha256:{hash}","browser_download_url":"https://github.com/a/b/releases/download/v9.9.9/rustflows-v9.9.9-{suffix}"}}"#
+            ));
+        }
+        let json = format!(r#"{{"tag_name":"v9.9.9","assets":[{}]}}"#, assets.join(","));
+        let CheckOutcome::Available(info) = parse_release_response(&json, "a/b", "0.1.0").unwrap()
+        else {
+            unreachable!("expected Available");
+        };
+        assert!(info.asset.is_some());
+        assert_eq!(info.asset_sha256.as_deref(), Some(hash));
+        assert_eq!(
+            parse_sha256_digest(&format!("sha256:{}", hash.to_ascii_uppercase())).as_deref(),
+            Some(hash)
+        );
+        assert_eq!(parse_sha256_digest("sha1:abc"), None);
+        assert_eq!(parse_sha256_digest("sha256:zz"), None);
     }
 }

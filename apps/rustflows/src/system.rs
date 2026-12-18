@@ -253,7 +253,7 @@ impl SystemPlugin {
                             let should_auto = self.prefs.auto_install
                                 && updater::can_self_update()
                                 && info.asset.is_some()
-                                && info.checksums_url.is_some()
+                                && (info.asset_sha256.is_some() || info.checksums_url.is_some())
                                 && self.auto_failed_tag.as_deref() != Some(tag.as_str());
                             self.update_state = UpdateState::Available(info);
                             if should_auto {
@@ -663,6 +663,8 @@ impl Plugin for SystemPlugin {
             && self.download_rx.is_none()
         {
             self.last_check_ms = now_ms;
+            // 每轮周期检查都重新允许自动安装：网络恢复或镜像可用后自动补装，绝不永久放弃某个版本。
+            self.auto_failed_tag = None;
             self.start_check(true);
         }
         self.poll_jobs();

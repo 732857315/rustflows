@@ -30,7 +30,7 @@ pub use rf_ui_core::{
 type DesktopLaunch = (Option<String>, Option<String>);
 
 /// 跨插件启动总线与浮动提示（Toast）通道，在宿主与各插件之间共享。
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct AppBus {
     desktop_launches: Arc<Mutex<VecDeque<DesktopLaunch>>>,
     terminal_launches: Arc<Mutex<VecDeque<String>>>,
@@ -39,6 +39,17 @@ pub struct AppBus {
     active_page: Arc<Mutex<Option<&'static str>>>,
     restart_requested: Arc<AtomicBool>,
     restart_exe: Arc<Mutex<Option<PathBuf>>>,
+    focus_requested: Arc<AtomicBool>,
+    waker: Arc<Mutex<Option<Waker>>>,
+}
+
+impl std::fmt::Debug for AppBus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AppBus")
+            .field("restart_requested", &self.restart_requested.load(Ordering::Relaxed))
+            .field("focus_requested", &self.focus_requested.load(Ordering::Relaxed))
+            .finish_non_exhaustive()
+    }
 }
 
 impl AppBus {
@@ -148,6 +159,25 @@ impl AppBus {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take()
+    }
+
+    /// 绑定界面唤醒器（由宿主在 `set_waker` 时注入），便于跨线程请求立刻唤醒事件循环。
+    pub fn set_waker(&self, waker: Waker) {
+        *self.waker.lock().unwrap_or_else(PoisonError::into_inner) = Some(waker);
+    }
+
+    /// 请求将当前主窗口恢复并置前（用于桌面端单实例防重复启动）。
+    pub fn request_window_focus(&self) {
+        self.focus_requested.store(true, Ordering::SeqCst);
+        let w = self.waker.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        if let Some(waker) = w {
+            waker();
+        }
+    }
+
+    /// 取出并清除“恢复并置前窗口”请求。
+    pub fn take_window_focus(&self) -> bool {
+        self.focus_requested.swap(false, Ordering::SeqCst)
     }
 
     /// 复制文本到系统剪贴板并自动弹出浮动提示。
@@ -871,6 +901,7 @@ impl UiHost for Host {
     }
 
     fn set_waker(&mut self, waker: Waker) {
+        self.bus.set_waker(waker.clone());
         for p in &mut self.plugins {
             p.set_waker(waker.clone());
         }
@@ -933,6 +964,10 @@ impl UiHost for Host {
                 None
             }
         })
+    }
+
+    fn take_focus_request(&mut self) -> bool {
+        self.bus.take_window_focus()
     }
 
     fn should_exit(&self) -> bool {

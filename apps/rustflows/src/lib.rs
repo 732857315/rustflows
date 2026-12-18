@@ -30,6 +30,8 @@ compile_error!("至少需要启用一个角色：controller、agent 或 server")
 mod agent;
 #[cfg(any(target_os = "android", target_os = "ios"))]
 pub mod ffi;
+#[cfg(all(feature = "controller", not(any(target_os = "android", target_os = "ios"))))]
+mod instance;
 #[cfg(feature = "server")]
 mod server;
 mod system;

@@ -6,10 +6,27 @@ use crate::{RunError, host, host_readonly};
 
 /// 打开控制端窗口，直到关闭；若因自动更新优雅退出，在全部监听端口与插件完全停机后再拉起新版本。
 pub(crate) fn launch() -> Result<(), RunError> {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    let mut guard = if std::env::var_os("RUSTFLOWS_DATA_DIR").is_none() {
+        match crate::instance::acquire(&crate::data_dir(), rf_session::restore::is_update_restart())
+        {
+            crate::instance::Acquire::Primary(g) => Some(g),
+            crate::instance::Acquire::AlreadyRunning => return Ok(()),
+        }
+    } else {
+        None
+    };
+
     rf_platform::set_app_icon_png(include_bytes!("../../../assets/icon.png"));
     let host = host()?;
     let bus = host.bus();
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    if let Some(g) = guard.as_mut() {
+        g.attach_wake(bus.clone());
+    }
     let res = rf_ui::run(Box::new(host)).map_err(|e| RunError::Ui(e.to_string()));
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    drop(guard);
     if let Some(exe) = bus.take_restart_exe()
         && let Err(e) = crate::updater::spawn_restarted_self(&exe)
     {

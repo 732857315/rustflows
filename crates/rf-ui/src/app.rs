@@ -864,6 +864,13 @@ impl App {
             self.toast = None;
             self.request_redraw();
         }
+        if self.host.take_focus_request()
+            && let Some(g) = &self.gfx
+        {
+            g.window.set_minimized(false);
+            g.window.set_visible(true);
+            g.window.focus_window();
+        }
         if let Some(wanted) = self.host.attention() {
             self.dispatch(Action::Select(wanted));
             if let Some(g) = &self.gfx {
