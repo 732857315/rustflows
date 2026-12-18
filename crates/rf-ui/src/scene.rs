@@ -91,17 +91,12 @@ pub(crate) enum Focus {
 
 /// 页面默认焦点：优先终端，其次第一个输入框。
 pub(crate) fn default_focus(page: PageId, view: &View) -> Option<Focus> {
-    let mut first_field = None;
     for b in &view.blocks {
-        match b {
-            Block::Terminal(_) => return Some(Focus::Terminal(page)),
-            Block::Field { id, .. } if first_field.is_none() => {
-                first_field = Some(Focus::Field(page, *id));
-            }
-            _ => {}
+        if matches!(b, Block::Terminal(_)) {
+            return Some(Focus::Terminal(page));
         }
     }
-    first_field
+    None
 }
 
 /// 可拖动的区域：页面、分组，以及每个逻辑点对应的物理像素数。
@@ -1469,7 +1464,7 @@ fn tiles(
     let s = b.s;
     let th = f.theme;
     let gap = 14.0 * s;
-    let pad = 18.0 * s;
+    let pad = 16.0 * s;
     let cols = (((w + gap) / (280.0 * s + gap)).floor() as usize).clamp(1, 3);
     let tw = (w - gap * (cols - 1) as f32) / cols as f32;
     let inner = (tw - 2.0 * pad).max(40.0 * s);
@@ -1484,43 +1479,45 @@ fn tiles(
             } else {
                 b.layout(&t.detail, Style::Caption, Some(inner), false)
                     .height
-                    + 4.0 * s
+                    + 3.0 * s
             };
-            let chips_h = if t.chips.is_empty() { 0.0 } else { 26.0 * s };
+            let chips_h = if t.chips.is_empty() { 0.0 } else { 24.0 * s };
             let has_actions = t.action.is_some() || !t.secondary_actions.is_empty();
-            let action_h = if has_actions { 14.0 * s + 34.0 * s } else { 0.0 };
+            let action_h = if has_actions { 12.0 * s + 34.0 * s } else { 0.0 };
             row_h =
-                row_h.max(54.0 * s + 14.0 * s + title_h + detail_h + chips_h + action_h + pad);
+                row_h.max(46.0 * s + 12.0 * s + title_h + detail_h + chips_h + action_h + pad);
         }
+        let is_dark = th.bg[0] < 0.5;
+        let banner_bg = if is_dark { th.elevated } else { th.bg };
         for (i, t) in row.iter().enumerate() {
             let tx = x + i as f32 * (tw + gap);
             let r = Rect::new(tx, cy, tw, row_h);
-            b.rect(Rect::new(r.x, r.y + 2.0 * s, r.w, r.h), th.shadow, 14.0 * s);
+            b.rect(Rect::new(r.x, r.y + 2.0 * s, r.w, r.h), th.shadow, 12.0 * s);
             let border = if t.highlight { th.accent } else { th.border };
             let bt = if t.highlight {
                 2.0 * s
             } else {
                 s.max(1.0).round()
             };
-            outline(b, r, 14.0 * s, bt, border, th.surface);
+            outline(b, r, 12.0 * s, bt, border, th.surface);
             let online = t.online.unwrap_or(true);
             let gc = if online { th.accent } else { th.muted };
-            // 顶部质感横幅条：上圆角、下直角与分割线严丝合缝，展示设备外形 + 在线绿点 + 可选角色角标。
-            let banner_h = 54.0 * s;
+            // 顶部质感横幅条：上圆角、下直角与分割线严丝合缝，展示设备外形 + 在线状态 + 可选角色角标。
+            let banner_h = 46.0 * s;
             let inset = bt;
             b.rect(
                 Rect::new(r.x + inset, r.y + inset, r.w - 2.0 * inset, banner_h),
-                th.elevated,
-                12.0 * s,
+                banner_bg,
+                11.0 * s,
             );
             b.rect(
                 Rect::new(
                     r.x + inset,
-                    r.y + banner_h - 12.0 * s,
+                    r.y + banner_h - 11.0 * s,
                     r.w - 2.0 * inset,
-                    12.0 * s,
+                    11.0 * s,
                 ),
-                th.elevated,
+                banner_bg,
                 0.0,
             );
             b.line(r.x + inset, r.y + banner_h, r.w - 2.0 * inset, th.border);
@@ -1528,9 +1525,9 @@ fn tiles(
                 b,
                 t.kind,
                 tx + pad,
-                cy + (banner_h - 32.0 * s) / 2.0,
+                cy + (banner_h - 30.0 * s) / 2.0,
                 gc,
-                th.elevated,
+                banner_bg,
             );
             let mut right_edge = tx + tw - pad;
             if let Some(tag) = &t.badge {
@@ -1567,10 +1564,10 @@ fn tiles(
                 );
                 b.place(laid, px0 + 7.0 * s + d + 5.0 * s, py0 + 3.0 * s, txt_col);
             }
-            let mut ty = cy + banner_h + 14.0 * s;
+            let mut ty = cy + banner_h + 12.0 * s;
             ty += b.label(&t.title, Style::Title, tx + pad, ty, Some(inner), th.text);
             if !t.detail.is_empty() {
-                ty += 4.0 * s;
+                ty += 3.0 * s;
                 ty += b.label(
                     &t.detail,
                     Style::Caption,
@@ -2723,15 +2720,22 @@ fn arrange(
     let scale = ((w - 2.0 * pad) / bw as f32).min((max_h - 2.0 * pad) / bh as f32);
     let area_h = (bh as f32 * scale + 2.0 * pad).max(176.0 * s);
     let px = s.max(1.0).round();
-    outline(b, Rect::new(x, y, w, area_h), 14.0 * s, px, th.border, th.term_bg);
+    let is_dark = th.bg[0] < 0.5;
+    let canvas_bg = if is_dark { th.term_bg } else { th.sidebar };
+    let dot_color = if is_dark {
+        th.border
+    } else {
+        [0.64, 0.70, 0.79, 0.60]
+    };
+    outline(b, Rect::new(x, y, w, area_h), 12.0 * s, px, th.border, canvas_bg);
     // 绘制微妙的对齐点阵背景，强化空间感。
-    let grid_step = 28.0 * s;
+    let grid_step = 24.0 * s;
     let dot_sz = (2.0 * s).max(1.5);
     let mut gx = x + grid_step;
     while gx < x + w - 12.0 * s {
         let mut gy = y + grid_step;
         while gy < y + area_h - 12.0 * s {
-            b.rect(Rect::new(gx, gy, dot_sz, dot_sz), th.border, dot_sz / 2.0);
+            b.rect(Rect::new(gx, gy, dot_sz, dot_sz), dot_color, dot_sz / 2.0);
             gy += grid_step;
         }
         gx += grid_step;
@@ -2750,16 +2754,21 @@ fn arrange(
         let (fill, border, color) = if is_active {
             (th.accent_soft, th.accent, th.text)
         } else if screen.movable {
-            (th.elevated, th.accent, th.text)
+            (th.surface, th.muted, th.text)
         } else {
             (th.surface, th.border, th.text)
         };
-        let stroke = if is_active { 2.5 * t } else { 1.5 * t };
+        let stroke = if is_active { 2.0 * t } else { 1.25 * t };
         let inner = Rect::new(
             r.x + t,
             r.y + t,
             (r.w - 2.0 * t).max(1.0),
             (r.h - 2.0 * t).max(1.0),
+        );
+        b.rect(
+            Rect::new(inner.x, inner.y + 2.0 * s, inner.w, inner.h),
+            th.shadow,
+            8.0 * s,
         );
         b.rect(inner, border, 8.0 * s);
         b.rect(
@@ -2774,12 +2783,31 @@ fn arrange(
         );
         // 活动屏左上角发光绿色状态点。
         if is_active && inner.w > 32.0 * s && inner.h > 24.0 * s {
-            let d = 7.0 * s;
+            let d = 6.5 * s;
             b.rect(
                 Rect::new(inner.x + 8.0 * s, inner.y + 8.0 * s, d, d),
                 th.success,
                 d / 2.0,
             );
+        }
+        // 在文字下方绘制柔和的实时光标指示点，避免遮挡屏幕名称。
+        if let Some((cx, cy)) = view.cursor {
+            let px_c = ox + (cx - bx) as f32 * scale;
+            let py_c = oy + (cy - by) as f32 * scale;
+            if inner.contains(px_c, py_c) {
+                let halo = 12.0 * s;
+                let dot = 5.0 * s;
+                b.rect(
+                    Rect::new(px_c - halo / 2.0, py_c - halo / 2.0, halo, halo),
+                    [th.success[0], th.success[1], th.success[2], 0.22],
+                    halo / 2.0,
+                );
+                b.rect(
+                    Rect::new(px_c - dot / 2.0, py_c - dot / 2.0, dot, dot),
+                    [th.success[0], th.success[1], th.success[2], 0.72],
+                    dot / 2.0,
+                );
+            }
         }
         let laid = b.layout(
             &screen.label,
@@ -2806,25 +2834,6 @@ fn arrange(
         }
         if screen.movable {
             b.drag_area(r, page, screen.group, scale);
-        }
-    }
-    // 绘制实时跨屏光标位置指示点。
-    if let Some((cx, cy)) = view.cursor {
-        let px_c = ox + (cx - bx) as f32 * scale;
-        let py_c = oy + (cy - by) as f32 * scale;
-        if px_c >= x && px_c <= x + w && py_c >= y && py_c <= y + area_h {
-            let halo = 12.0 * s;
-            let dot = 6.0 * s;
-            b.rect(
-                Rect::new(px_c - halo / 2.0, py_c - halo / 2.0, halo, halo),
-                th.selection,
-                halo / 2.0,
-            );
-            b.rect(
-                Rect::new(px_c - dot / 2.0, py_c - dot / 2.0, dot, dot),
-                th.success,
-                dot / 2.0,
-            );
         }
     }
     area_h

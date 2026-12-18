@@ -479,7 +479,7 @@ fn run(link: &Link, controls: &Controls, media: &Media) {
     let mut tiles = TileEncoder::new();
     let mut h264: Option<H264State> = None;
     let mut h264_failed = false;
-    let mut current: Option<(u32, Box<dyn ScreenStream>)> = None;
+    let mut current: Option<(u32, u32, Box<dyn ScreenStream>)> = None;
     let mut last_frame: Option<ScreenFrame> = None;
     let mut paused_since: Option<Instant> = None;
     let mut last_git_send = Instant::now()
@@ -517,12 +517,22 @@ fn run(link: &Link, controls: &Controls, media: &Media) {
             pending = last_frame.is_some();
         }
         let want = controls.selected.load(Ordering::SeqCst);
-        if current.as_ref().is_none_or(|(d, _)| *d != want) && Instant::now() >= retry_at {
+        let quality = QualityMode::from_wire(controls.quality.load(Ordering::SeqCst));
+        let want_width = if quality == QualityMode::Fast {
+            max_width.min(MAX_WIDTH_RELAY)
+        } else {
+            max_width
+        };
+        if current
+            .as_ref()
+            .is_none_or(|(d, w, _)| *d != want || *w != want_width)
+            && Instant::now() >= retry_at
+        {
             current = None;
             last_frame = None;
-            match (media.capture)(want, max_width) {
+            match (media.capture)(want, want_width) {
                 Ok(s) => {
-                    current = Some((want, s));
+                    current = Some((want, want_width, s));
                     tiles.reset();
                     need_key = true;
                     if last_capture_err.take().is_some() {
@@ -545,7 +555,7 @@ fn run(link: &Link, controls: &Controls, media: &Media) {
                 }
             }
         }
-        if let Some((_, s)) = &mut current
+        if let Some((_, _, s)) = &mut current
             && let Some(f) = s.latest()
         {
             last_frame = Some(f);
@@ -557,7 +567,6 @@ fn run(link: &Link, controls: &Controls, media: &Media) {
             tiles.reset();
         }
         let caps = controls.caps.load(Ordering::SeqCst);
-        let quality = QualityMode::from_wire(controls.quality.load(Ordering::SeqCst));
         let want_h264 = !git_mode
             && quality != QualityMode::Lossless
             && (caps & CAP_H264 != 0)

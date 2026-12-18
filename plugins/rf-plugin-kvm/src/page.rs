@@ -4,10 +4,9 @@
 //! - 状态总览：4 格可交互 KPI（本机 IP 一键复制、设备指纹一键复制、键鼠共享开关、互联网络状态）；
 //! - 统一快速直连：输入 IP / 64 位指纹 / `user@host`，一键发起远程桌面、键鼠共享或 SSH；
 //! - 设备中心：支持按「全部 / 本人设备 / 共享设备」筛选，每台设备卡片内置服务标签与一键多操作；
-//! - 分类设置：拆分为「常规与共享」「账号与协作」「跨网中继」三组，与宿主设置标签栏自动合并。
+//! - 分类设置：拆分为「常规」「账号」「网络」三组，与宿主设置标签栏自动合并。
 
-use rf_personal::lan_addresses;
-use rf_platform::{FormFactor, Permission, PermissionState, PlatformBackend};
+use rf_platform::{FormFactor, PlatformBackend};
 use rf_plugin::{
     ActionId, ArrangeScreen, ArrangeView, Badge, DeviceKind, FieldId, ListRow, TabItem, Tile, Tone,
     ToolbarAction, View,
@@ -238,48 +237,24 @@ impl KvmPlugin {
         if !connected && self.core.is_none() && self.connecting.is_none() {
             let sharing = self.agent.listening().is_some();
             let dwell_short = match self.cached_dwell_ms {
-                0 => "即时 (0ms)",
-                1..=160 => "120ms 防误触",
-                _ => "250ms 防误触",
+                0 => "0ms",
+                1..=160 => "120ms",
+                _ => "250ms",
             };
             let scale_label = format_scale_label(self.cached_pointer_scale);
-            let mode_label = if self.cached_remote_screen {
-                "模式：无缝切屏"
-            } else {
-                "模式：本地直控"
-            };
-            let badges = vec![
-                Badge::new(
-                    if sharing {
-                        "本机可被键鼠控制"
-                    } else {
-                        "本机键鼠被控已暂停"
-                    },
-                    if sharing { Tone::Positive } else { Tone::Warning },
-                ),
-                Badge::new(
-                    mode_label,
-                    if self.cached_remote_screen {
-                        Tone::Accent
-                    } else {
-                        Tone::Neutral
-                    },
-                ),
-                Badge::new(format!("越边：{dwell_short}"), Tone::Neutral),
-                Badge::new(format!("灵敏度：{scale_label}"), Tone::Neutral),
-            ];
+            let badges = vec![Badge::new(
+                if sharing {
+                    "可被键鼠控制"
+                } else {
+                    "键鼠被控已暂停"
+                },
+                if sharing { Tone::Positive } else { Tone::Warning },
+            )];
             let mut actions = vec![
-                ToolbarAction::new(
-                    if self.cached_remote_screen {
-                        "切回本地直控"
-                    } else {
-                        "开启无缝切屏"
-                    },
-                    TOGGLE_REMOTE_SCREEN,
-                )
-                .with_active(self.cached_remote_screen),
+                ToolbarAction::new("无缝切屏", TOGGLE_REMOTE_SCREEN)
+                    .with_active(self.cached_remote_screen),
                 ToolbarAction::new(format!("灵敏度 {scale_label}"), CYCLE_SCALE),
-                ToolbarAction::new("越边延时", CYCLE_DWELL),
+                ToolbarAction::new(format!("越边 {dwell_short}"), CYCLE_DWELL),
             ];
             if can_share() {
                 actions.push(ToolbarAction::new(
@@ -287,29 +262,27 @@ impl KvmPlugin {
                     TOGGLE_SHARE_QUICK,
                 ));
             }
-            view = view.toolbar(badges, actions).text(if self.cached_remote_screen {
-                "当前为「远程无缝切屏模式」：适合对方电脑不在身边，鼠标穿过排列边缘（如顶部）时自动全屏弹出对方画面并正常键鼠控制，穿回边缘或按退出热键瞬间回到本机。"
-            } else {
-                "当前为「本地多屏直控模式」：适合两台电脑放在一起，鼠标越边直接控制对方；若对方电脑不在身边，可点上方「开启无缝切屏」。"
-            });
+            view = view.toolbar(badges, actions);
 
             if let Some(preview) = self.local_preview_arrange() {
                 view = view
-                    .section("多屏拓扑工作台（连接设备后可拖动摆放屏幕，或一键对齐左右上下）")
+                    .section(if self.cached_remote_screen {
+                        "屏幕排布 · 无缝切屏模式（越边自动全屏显示对方画面）"
+                    } else {
+                        "屏幕排布 · 本地直控模式（连接后可拖动调整位置）"
+                    })
                     .arrange(preview);
             }
 
             if can_control() {
-                view = view
-                    .section("快速连接键鼠共享")
-                    .field_button(
-                        ADDR,
-                        "",
-                        self.addr.clone(),
-                        "输入对方 IP（192.168.1.20）、设备短码或 64 位指纹",
-                        "开启键鼠共享",
-                        CONNECT,
-                    );
+                view = view.section("快速连接").field_button(
+                    ADDR,
+                    "",
+                    self.addr.clone(),
+                    "输入 IP（192.168.1.20）、设备短码或 64 位指纹",
+                    "开启键鼠共享",
+                    CONNECT,
+                );
             }
             view = self.kvm_devices(view);
         }
@@ -382,12 +355,12 @@ impl KvmPlugin {
 
     /// 空闲状态下在「键鼠共享」页展示本机屏幕预览，避免空白大黑框。
     fn local_preview_arrange(&self) -> Option<ArrangeView> {
-        let local = rf_session::local_screens(&platform());
+        let local = &self.cached_local_screens;
         if local.is_empty() {
             return None;
         }
         let (mut x0, mut y0, mut x1, mut y1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
-        for s in &local {
+        for s in local {
             x0 = x0.min(s.x);
             y0 = y0.min(s.y);
             x1 = x1.max(s.right());
@@ -568,9 +541,10 @@ impl KvmPlugin {
 
     /// 单行紧凑本机身份与服务状态栏（展示多账号/多平台热备健康状态）。
     fn local_identity_bar(&self, view: View) -> View {
-        let ip = lan_addresses()
-            .into_iter()
-            .next()
+        let ip = self
+            .cached_lan_addrs
+            .first()
+            .cloned()
             .unwrap_or_else(|| "仅本地".to_owned());
         let fp_short = self
             .identity
@@ -597,6 +571,14 @@ impl KvmPlugin {
             ),
             Badge::new(format!("{ip} · {fp_short}"), Tone::Neutral),
         ];
+        if let Some(port) = self
+            .agent
+            .listening()
+            .map(|a| a.port())
+            .filter(|&p| p != DEFAULT_PORT)
+        {
+            badges.push(Badge::new(format!("KVM :{port}"), Tone::Neutral));
+        }
         if let Some(p) = &self.personal {
             let a = p.view();
             let total = a.accounts.len();
@@ -646,37 +628,29 @@ impl KvmPlugin {
 
     /// 统一快速直连栏：支持 IP、设备短码/64 位指纹或 `user@host`，一键直达远程桌面 / KVM / SSH。
     fn quick_connect(&self, view: View) -> View {
-        let port_hint = match self.agent.listening().map(|a| a.port()) {
-            Some(p) if p != DEFAULT_PORT => format!("本机 KVM 端口 {p}"),
-            _ => "直连 · P2P 打洞 · Git 兜底".to_owned(),
+        let placeholder = if can_ssh() {
+            "输入 IP（192.168.1.20）、设备短码、64 位指纹或 user@host"
+        } else {
+            "输入 IP（192.168.1.20）、设备短码或 64 位指纹"
         };
-        let mut actions = Vec::new();
+        let mut view = view.section("快速直连").field_button(
+            ADDR,
+            "",
+            self.addr.clone(),
+            placeholder,
+            "远程桌面",
+            LAUNCH_DESKTOP_ADDR,
+        );
         if can_control() {
-            actions.push(ToolbarAction::new("键鼠共享 (KVM)", CONNECT));
+            view = view.button("键鼠共享", CONNECT, false);
         }
         if can_ssh() {
-            actions.push(ToolbarAction::new("SSH 终端", LAUNCH_SSH_ADDR));
+            view = view.button("SSH 终端", LAUNCH_SSH_ADDR, false);
         }
-
-        let placeholder = if can_ssh() {
-            "输入对方 IP（192.168.1.20）、设备短码 / 64 位指纹，或 user@host"
-        } else {
-            "输入电脑 IP（192.168.1.20）、设备短码或 64 位指纹"
-        };
-        view.section("快速直连")
-            .field_button(
-                ADDR,
-                "",
-                self.addr.clone(),
-                placeholder,
-                "远程桌面",
-                LAUNCH_DESKTOP_ADDR,
-            )
-            .toolbar(vec![Badge::new(port_hint, Tone::Neutral)], actions)
+        view
     }
 
     fn permission_notice(&self, view: View) -> View {
-        let p = platform();
         if !can_control() && !can_share() {
             // 手机、平板与 XR 头显作为控制端使用远程桌面，无需每次启动都在首页弹出灰色受限提示；
             // 仅在桌面计算机（如 Linux Wayland 缺少 X11/libXtst）时给出明确提示。
@@ -691,7 +665,7 @@ impl KvmPlugin {
             }
             return view;
         }
-        if p.permission(Permission::Accessibility) != PermissionState::Granted {
+        if !self.cached_ax_granted {
             let detail = match rf_platform::Os::current() {
                 rf_platform::Os::MacOs => {
                     "在 系统设置 → 隐私与安全性 → 辅助功能 中允许 RustFlows（或启动它的终端），然后重新打开。"
@@ -794,9 +768,8 @@ impl KvmPlugin {
 
     /// 连接中发给对方的文件（最近 3 个）与提示。
     fn transfers(&self, mut view: View) -> View {
-        let Some((can_send, rows)) = self.core.as_ref().and_then(|core| {
+        let Some(rows) = self.core.as_ref().and_then(|core| {
             let c = core.lock().ok()?;
-            let can_send = c.can_send_files();
             let mut rows = Vec::with_capacity(3);
             let items: Vec<_> = c.outbox.items.iter().rev().take(3).collect();
             for o in items.into_iter().rev() {
@@ -819,13 +792,10 @@ impl KvmPlugin {
                 };
                 rows.push(row);
             }
-            Some((can_send, rows))
+            Some(rows)
         }) else {
             return view;
         };
-        if can_send {
-            view = view.text("把文件拖到窗口中即可发送给对方；两台电脑之间可以直接复制粘贴。");
-        }
         for (badge, text) in rows {
             view = view.summary(badge, text);
         }
@@ -901,15 +871,15 @@ impl KvmPlugin {
                     .and_then(|p| p.same_account(peer))
                     .map_or(ip, |d| d.name);
                 let now = if locked {
-                    "已锁定在本机（暂停越边）"
+                    "已锁定本机"
                 } else if remote {
                     if remote_screen_mode && peer_supports_view {
-                        "无缝切屏控制对方中"
+                        "无缝切屏中"
                     } else {
-                        "正在控制对方"
+                        "当前：远端"
                     }
                 } else {
-                    "鼠标在这台电脑上"
+                    "当前：本机"
                 };
                 let escape_hint = if rf_platform::Os::current().is_apple() {
                     "Control+Option+Esc"
@@ -923,72 +893,27 @@ impl KvmPlugin {
                         if locked { Tone::Warning } else { Tone::Positive },
                     ),
                     Badge::new(now, if remote { Tone::Accent } else { Tone::Neutral }),
-                    Badge::new(
-                        if remote_screen_mode {
-                            "无缝切屏"
-                        } else {
-                            "本地直控"
-                        },
-                        if remote_screen_mode {
-                            Tone::Accent
-                        } else {
-                            Tone::Neutral
-                        },
-                    ),
                 ];
                 if peer_privacy_active {
-                    badges.push(Badge::new("远端黑屏防窥中", Tone::Accent));
-                }
-                if peer_sleep_on_disconnect {
-                    badges.push(Badge::new("断开自动熄屏", Tone::Neutral));
+                    badges.push(Badge::new("防窥中", Tone::Accent));
                 }
                 view = view.toolbar(
                     badges,
                     vec![
+                        ToolbarAction::new("无缝切屏", TOGGLE_REMOTE_SCREEN)
+                            .with_active(remote_screen_mode),
+                        ToolbarAction::new("黑屏防窥", TOGGLE_PRIVACY_SCREEN)
+                            .with_active(peer_privacy_active),
                         ToolbarAction::new(
-                            if remote_screen_mode {
-                                "切回本地直控"
-                            } else {
-                                "开启无缝切屏"
-                            },
-                            TOGGLE_REMOTE_SCREEN,
-                        )
-                        .with_active(remote_screen_mode),
-                        ToolbarAction::new(
-                            if peer_privacy_active {
-                                "解除远端黑屏"
-                            } else {
-                                "远端黑屏防窥"
-                            },
-                            TOGGLE_PRIVACY_SCREEN,
-                        )
-                        .with_active(peer_privacy_active),
-                        ToolbarAction::new(
-                            if peer_sleep_on_disconnect {
-                                "断开熄屏:开"
-                            } else {
-                                "断开熄屏:关"
-                            },
-                            TOGGLE_SLEEP_ON_DISCONNECT,
-                        )
-                        .with_active(peer_sleep_on_disconnect),
-                        ToolbarAction::new("放左侧", SNAP_LEFT),
-                        ToolbarAction::new("放右侧", SNAP_RIGHT),
-                        ToolbarAction::new("放上方", SNAP_TOP),
-                        ToolbarAction::new("放下方", SNAP_BOTTOM),
-                        ToolbarAction::new(format!("灵敏度 {scale_label}"), CYCLE_SCALE),
-                        ToolbarAction::new(
-                            if locked { "恢复越边" } else { "锁定本机" },
+                            if locked { "解锁" } else { "锁定" },
                             TOGGLE_KVM_LOCK,
                         )
                         .with_active(locked),
-                        ToolbarAction::new("远程设置", TOGGLE_REMOTE_SETTINGS)
-                            .with_active(self.remote_settings_open),
                         ToolbarAction::danger(
                             if self.is_armed(DISCONNECT) {
                                 "确认断开?"
                             } else {
-                                "断开 KVM"
+                                "断开"
                             },
                             DISCONNECT,
                         ),
@@ -998,7 +923,7 @@ impl KvmPlugin {
                     view = view.notice(
                         Tone::Warning,
                         "对方暂不支持无缝切屏画面流",
-                        "请将对方升级到 v0.3.3 及以上并开启录屏权限；当前键鼠越边控制仍可正常使用。",
+                        "请将对方升级到 v0.3.3 及以上并开启录屏权限；键鼠越边控制仍可正常使用。",
                         None,
                         vec![],
                     );
@@ -1006,20 +931,6 @@ impl KvmPlugin {
                     && remote_screen_mode
                 {
                     view = view.notice(Tone::Warning, "无缝切屏暂未收到画面", err, None, vec![]);
-                } else if remote_screen_mode {
-                    view = view.summary(
-                        Badge::new("无缝切屏就绪", Tone::Accent),
-                        format!(
-                            "鼠标越过对应边缘进入「{name}」时将自动全屏弹出对方画面，移回边缘或按 {escape_hint} 瞬间回到本机"
-                        ),
-                    );
-                }
-                if self.remote_settings_open {
-                    view = self.remote_settings_panel(
-                        view,
-                        remote_settings.as_ref(),
-                        &remote_relay,
-                    );
                 }
                 view = self.transfers(view);
                 match arrangement {
@@ -1030,10 +941,33 @@ impl KvmPlugin {
                             }
                         }
                         view = view
-                            .section(format!("屏幕位置（按 {escape_hint} 随时回到本机）"))
+                            .section(format!(
+                                "屏幕排布 · 拖动调整位置 · 按 {escape_hint} 返回本机 · 支持拖入发文件"
+                            ))
                             .arrange(a);
                     }
                     None => view = view.text("正在获取对方的屏幕…"),
+                }
+                view = view.toolbar(
+                    vec![Badge::new("快速对齐", Tone::Neutral)],
+                    vec![
+                        ToolbarAction::new("左", SNAP_LEFT),
+                        ToolbarAction::new("右", SNAP_RIGHT),
+                        ToolbarAction::new("上", SNAP_TOP),
+                        ToolbarAction::new("下", SNAP_BOTTOM),
+                        ToolbarAction::new(format!("灵敏度 {scale_label}"), CYCLE_SCALE),
+                        ToolbarAction::new("断开熄屏", TOGGLE_SLEEP_ON_DISCONNECT)
+                            .with_active(peer_sleep_on_disconnect),
+                        ToolbarAction::new("远程设置", TOGGLE_REMOTE_SETTINGS)
+                            .with_active(self.remote_settings_open),
+                    ],
+                );
+                if self.remote_settings_open {
+                    view = self.remote_settings_panel(
+                        view,
+                        remote_settings.as_ref(),
+                        &remote_relay,
+                    );
                 }
                 if let Some(e) = layout_error {
                     view = view.notice(Tone::Negative, e, "", None, vec![]);
@@ -1322,7 +1256,7 @@ impl KvmPlugin {
             );
         }
 
-        let ip = lan_addresses().into_iter().next().unwrap_or_default();
+        let ip = self.cached_lan_addrs.first().cloned().unwrap_or_default();
         let sharing = self.agent.listening().is_some();
         let me = self.personal.as_ref().map(|p| p.me());
         let profile = rf_platform::device_profile();
@@ -1429,7 +1363,7 @@ impl KvmPlugin {
                 } else {
                     view = view.empty(
                         "暂无跨账号共享设备",
-                        "在「设置 → 账号与协作」添加任意私有 Git 共享仓库（如 alice/rustflows-team），协作者设备将自动出现在这里。",
+                        "在「设置 → 账号」添加私有 Git 共享仓库（如 alice/rustflows-team），协作者设备会自动出现在这里。",
                         None,
                     );
                 }
@@ -1598,7 +1532,7 @@ impl KvmPlugin {
                 view = view.notice(
                     Tone::Accent,
                     "登录 Git 平台，即可免服务器跨公网自动互联",
-                    "选择常用 Git 平台一键打开浏览器完成授权，同账号设备自动发现，支持局域网直连、P2P 打洞与多平台热备兜底；更多平台（Codeberg / 自建 Gitea / 备用账号）可在「设置 → 账号与协作」添加。",
+                    "选择常用 Git 平台一键打开浏览器完成授权，同账号设备自动发现；更多平台（Codeberg / 自建 Gitea / 备用账号）可在「设置 → 账号」添加。",
                     None,
                     vec![
                         ("登录 GitHub".to_owned(), LOGIN_GITHUB, true),
@@ -1612,7 +1546,7 @@ impl KvmPlugin {
                 view = view.notice(
                     Tone::Neutral,
                     "还没有发现其他在线设备",
-                    "在另一台电脑登录同一个 Git 账号（或在「设置 → 账号与协作」加入共享仓库）后自动显示，支持直连 / P2P 打洞 / Git 多平台热备兜底。",
+                    "在另一台电脑登录同一个 Git 账号（或在「设置 → 账号」加入共享仓库）后自动显示。",
                     None,
                     vec![],
                 );
@@ -1625,59 +1559,58 @@ impl KvmPlugin {
         view
     }
 
-    /// 分类设置页：拆分为「常规与共享」「账号与协作」「跨网中继」三组，供宿主顶部标签栏展示。
+    /// 分类设置页：拆分为「常规」「账号」「网络」三组，供宿主顶部标签栏展示。
     pub(crate) fn settings_sections_view(&self) -> Vec<(String, View)> {
         let mut sections = Vec::new();
 
-        // 1. 常规与共享（与远程桌面的「常规与共享」自动合并）
+        // 1. 常规（与远程桌面、剪贴板、系统插件的「常规」自动合并）
         let sharing = self.agent.listening().is_some();
-        let prefs = rf_session::Prefs::load(&rf_session::prefs_path(&self.data_dir));
-        let mut general = View::new();
+        let mut general = View::new().section("键鼠共享");
         if can_share() {
             general = general.toggle(
-                "允许其他设备用键鼠控制这台电脑",
-                "你的设备直接连接；其他设备需要你在这里同意",
+                "允许用键鼠控制这台电脑",
+                "本人设备直连；其他设备需本机同意",
                 sharing,
                 TOGGLE_SHARE,
             );
         }
-        let dwell_label = match prefs.kvm_edge_dwell_ms {
-            0 => "即时切换（0ms）",
-            1..=160 => "推荐防误触（120ms）",
+        let dwell_label = match self.cached_dwell_ms {
+            0 => "即时（0ms）",
+            1..=160 => "推荐（120ms）",
             _ => "强防误触（250ms）",
         };
-        let scale_label = format_scale_label(prefs.kvm_pointer_scale);
+        let scale_label = format_scale_label(self.cached_pointer_scale);
         general = general
             .toggle(
-                "键鼠共享远程无缝切屏模式（电脑不在身边时使用）",
-                "开启后，鼠标穿过设定的屏幕边缘进入对方电脑时，自动在本机全屏显示对方实时画面并正常键鼠操作；穿回边缘或按退出热键无缝返回本机",
-                prefs.kvm_remote_screen,
+                "默认开启远程无缝切屏",
+                "电脑不在身边时，鼠标越边自动全屏显示对方画面并继续操作",
+                self.cached_remote_screen,
                 TOGGLE_REMOTE_SCREEN,
             )
             .toggle(
-                "在 Mac 与 Windows、Linux 之间互换 ⌘ 和 Ctrl",
-                "控制另一种系统时，按 ⌘C 就是对方的 Ctrl+C，反之亦然",
-                prefs.swap_shortcut_keys,
+                "互换 ⌘ 和 Ctrl",
+                "Mac 与 Windows / Linux 之间自动映射常用快捷键",
+                self.cached_swap_keys,
                 TOGGLE_SWAP,
             )
             .toolbar(
                 vec![
                     Badge::new(format!("越边防误触：{dwell_label}"), Tone::Accent),
-                    Badge::new(format!("远端鼠标灵敏度：{scale_label}"), Tone::Neutral),
+                    Badge::new(format!("鼠标灵敏度：{scale_label}"), Tone::Neutral),
                 ],
                 vec![
                     ToolbarAction::new("切换越边延时", CYCLE_DWELL),
                     ToolbarAction::new("切换灵敏度", CYCLE_SCALE),
                 ],
             );
-        sections.push(("常规与共享".to_owned(), general));
+        sections.push(("常规".to_owned(), general));
 
-        // 2. 账号与协作（多账号 / 多平台热备故障切换 + 跨账号共享仓库）
+        // 2. 账号（多账号 / 多平台热备故障切换 + 跨账号共享仓库）
         if let Some(personal) = &self.personal {
             let v = personal.view();
             let mut account = View::new().toggle(
-                "用 Git 账号识别我的设备（支持多账号与多平台热备防挂）",
-                "设备目录并行备份到全部已绑定的 GitHub / Gitee / GitLab / Codeberg / 自建 Gitea 仓库，支持 P2P 打洞与故障自动切换",
+                "用 Git 账号同步我的设备",
+                "设备目录并行备份到已绑定的 GitHub / Gitee / GitLab / Codeberg / Gitea 仓库",
                 v.enabled,
                 TOGGLE_ACCOUNT,
             );
@@ -1940,20 +1873,20 @@ impl KvmPlugin {
                     );
                 }
             }
-            sections.push(("账号与协作".to_owned(), account));
+            sections.push(("账号".to_owned(), account));
         }
 
-        // 3. 跨网中继（可选）
+        // 3. 网络（可选自建中继）
         let mut relay = View::new();
         if self.agent.relay_connected() {
             relay = relay.summary(
                 Badge::new("中继已就绪", Tone::Positive),
-                "局域网 / IPv6 与 P2P 打洞不可用时自动走端到端加密中继",
+                "直连与 P2P 不可用时自动走端到端加密中继",
             );
         } else {
             relay = relay.summary(
                 Badge::new("零服务器模式", Tone::Accent),
-                "留空即可自动走 局域网/IPv6 直连 → STUN UDP P2P 打洞 → Git Issue 密文通道兜底",
+                "自动按 局域网/IPv6 直连 → P2P 打洞 → Git 密文通道 连接",
             );
         }
         relay = relay
@@ -1962,7 +1895,7 @@ impl KvmPlugin {
                 RELAY_ADDR,
                 "中继服务器地址",
                 self.relay_addr.clone(),
-                "例如 relay.example.com:47800（留空则仅使用 P2P / Git 兜底）",
+                "例如 relay.example.com:47800（留空则仅使用 P2P / Git）",
                 Some(SAVE_RELAY),
             )
             .secret_field(
@@ -1973,7 +1906,7 @@ impl KvmPlugin {
                 Some(SAVE_RELAY),
             )
             .button("保存中继设置", SAVE_RELAY, true);
-        sections.push(("跨网中继".to_owned(), relay));
+        sections.push(("网络".to_owned(), relay));
 
         sections
     }

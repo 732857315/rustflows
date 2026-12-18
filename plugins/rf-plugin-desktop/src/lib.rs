@@ -260,6 +260,10 @@ struct DesktopPlugin {
     mobile_text: String,
     /// 上次同步中继偏好的时间戳（毫秒），避免每次视频帧唤醒都读磁盘。
     relay_synced_ms: Option<u64>,
+    /// 上次刷新本机网卡 IP 的时间戳（毫秒），避免 `view()` 内触发系统调用。
+    env_synced_ms: Option<u64>,
+    cached_local_ip: Option<String>,
+    cached_prefs: Prefs,
     message: Option<String>,
     decoder: Option<DecoderFactory>,
     /// 本机收到的文件（最新的在后）。
@@ -389,6 +393,8 @@ impl DesktopPlugin {
         bus: AppBus,
     ) -> Self {
         let share_off = share_off_path(&data_dir).exists();
+        let cached_prefs = Prefs::load(&prefs_path(&data_dir));
+        let cached_local_ip = lan_addresses().into_iter().next();
         let decoder = media.decoder.clone();
         let agent = Agent::new(AGENT)
             .with_view(Box::new(move |link, displays| {
@@ -426,6 +432,9 @@ impl DesktopPlugin {
             mobile_kbd_open: false,
             mobile_text: String::new(),
             relay_synced_ms: None,
+            env_synced_ms: None,
+            cached_local_ip,
+            cached_prefs,
             message: None,
             decoder,
             received: Vec::new(),
@@ -482,6 +491,7 @@ impl DesktopPlugin {
 
     fn sync_relay(&mut self, id: &Arc<Identity>) {
         let prefs = Prefs::load(&prefs_path(&self.data_dir));
+        self.cached_prefs = prefs.clone();
         let relay = prefs.relay_addr();
         let token = prefs.relay_secret();
         if let Some(p) = &self.personal {
@@ -1270,54 +1280,36 @@ impl DesktopPlugin {
         let all_devices = self.my_devices();
         let personal_view = self.personal.as_ref().map(|p| p.view());
         let (devices, page, total_pages, filtered_total) = self.paged_devices();
-        let local_ip = lan_addresses()
-            .into_iter()
-            .next()
+        let local_ip = self
+            .cached_local_ip
+            .clone()
             .unwrap_or_else(|| "无局域网 IP".to_owned());
-        let short_id = self
-            .identity
-            .as_ref()
-            .map(|id| {
-                let hex = rf_personal::fingerprint_hex(id.fingerprint());
-                format!("{}-{}", &hex[..4], &hex[4..8]).to_uppercase()
-            })
-            .unwrap_or_else(|| "—".to_owned());
         let sharing = self.agent.listening().is_some();
-        if self.viewers.is_empty() {
-            let status_badge = if !can_share() {
-                Badge::new("仅观看模式", Tone::Neutral)
-            } else if sharing {
-                Badge::new(format!("本机可被远程 · {local_ip} · {short_id}"), Tone::Positive)
+        if self.viewers.is_empty() && can_share() {
+            let status_badge = if sharing {
+                Badge::new(format!("可被远程 · {local_ip}"), Tone::Positive)
             } else {
-                Badge::new("本机远程共享已暂停", Tone::Warning)
+                Badge::new("远程共享已暂停", Tone::Warning)
             };
-            let mut bar = vec![
-                ToolbarAction::new("复制 IP", COPY_LOCAL_IP),
-                ToolbarAction::new("复制设备码", COPY_LOCAL_FP),
-            ];
-            if can_share() {
-                bar.push(ToolbarAction::new(
-                    if sharing { "暂停被控" } else { "开启被控" },
-                    TOGGLE_SHARE_QUICK,
-                ));
-            }
-            if self
-                .personal
-                .as_ref()
-                .is_some_and(|p| !p.view().accounts.is_empty())
-            {
-                bar.push(ToolbarAction::new("同步设备", SYNC_DEVICES));
-            }
-            view = view.toolbar(vec![status_badge], bar);
+            view = view.toolbar(
+                vec![status_badge],
+                vec![
+                    ToolbarAction::new("复制 IP", COPY_LOCAL_IP),
+                    ToolbarAction::new(
+                        if sharing { "暂停被控" } else { "开启被控" },
+                        TOGGLE_SHARE_QUICK,
+                    ),
+                ],
+            );
         }
 
         view = view
-            .section("快速连接（IP / 设备短码 / 64 位设备指纹）")
+            .section("快速连接")
             .field_button(
                 ADDR,
                 "",
                 self.addr.clone(),
-                "输入对方 IP（192.168.1.20）、设备短码或 64 位设备指纹",
+                "输入 IP（192.168.1.20）、设备短码或 64 位指纹",
                 "连接桌面",
                 CONNECT,
             );
@@ -1332,9 +1324,9 @@ impl DesktopPlugin {
         }
 
         let title = if all_devices.is_empty() {
-            "我的设备与协作设备".to_owned()
+            "我的设备".to_owned()
         } else {
-            format!("我的设备与协作设备（共 {} 台）", all_devices.len())
+            format!("我的设备（{} 台）", all_devices.len())
         };
         view = view.section(title);
         if all_devices.len() >= 5 || !self.device_search.is_empty() {
@@ -1421,12 +1413,15 @@ impl DesktopPlugin {
                         if is_shared {
                             detail.push_str(" · 共享");
                         }
-                        let badge = if is_shared {
+                        let online = self.bus.device_online(&d.fingerprint);
+                        let badge = if online == Some(true) {
+                            Some(Badge::new("在线", Tone::Positive))
+                        } else if online == Some(false) {
+                            Some(Badge::new("离线", Tone::Neutral))
+                        } else if is_shared {
                             Some(Badge::new("共享", Tone::Warning))
                         } else if d.relay.is_some() {
                             Some(Badge::new("中继", Tone::Positive))
-                        } else if rf_personal::preferred_peer_addr(&d.addrs).is_some() {
-                            Some(Badge::new("局域网", Tone::Positive))
                         } else {
                             Some(Badge::new("跨网", Tone::Accent))
                         };
@@ -1466,7 +1461,7 @@ impl DesktopPlugin {
                             kind: DeviceKind::guess(&d.os),
                             title: d.name.clone(),
                             detail,
-                            online: Some(true),
+                            online: self.bus.device_online(&d.fingerprint),
                             badge: if is_shared {
                                 Some(Badge::new("共享设备", Tone::Warning))
                             } else {
@@ -2607,6 +2602,13 @@ impl Plugin for DesktopPlugin {
             self.load_update_restore_state();
         }
         if self
+            .env_synced_ms
+            .is_none_or(|t| now_ms.saturating_sub(t) >= 4_000)
+        {
+            self.env_synced_ms = Some(now_ms);
+            self.cached_local_ip = lan_addresses().into_iter().next();
+        }
+        if self
             .relay_synced_ms
             .is_none_or(|t| now_ms.saturating_sub(t) >= 2_000)
             && let Some(id) = self.identity.clone()
@@ -2705,15 +2707,15 @@ impl Plugin for DesktopPlugin {
     }
 
     fn settings(&mut self) -> Option<(String, View)> {
-        let prefs = Prefs::load(&prefs_path(&self.data_dir));
-        let mut view = View::new();
+        let prefs = &self.cached_prefs;
+        let mut view = View::new().section("远程桌面与隐私");
         if can_share() {
             let detail = match rf_platform::device_profile().form {
-                FormFactor::Computer => "你的设备直接连接；其他设备需要你在这里同意",
+                FormFactor::Computer => "本人设备直连；其他设备需本机同意",
                 _ => "",
             };
             view = view.toggle(
-                "允许其他设备查看这台电脑的屏幕",
+                "允许查看这台电脑的屏幕",
                 detail,
                 self.agent.listening().is_some(),
                 TOGGLE_SHARE,
@@ -2721,14 +2723,14 @@ impl Plugin for DesktopPlugin {
             if platform().info().capabilities.privacy_screen {
                 view = view
                     .toggle(
-                        "被远程控制时默认开启黑屏防窥",
-                        "有人远程连入时自动将本机物理屏幕变黑并屏蔽旁人本机键鼠，远端画面仍清晰可控；断开或按 Ctrl+Alt+Esc / ⌃⌥Esc 立即恢复",
+                        "被控时默认黑屏防窥",
+                        "隐藏物理屏幕并屏蔽旁人键鼠；断开或按 Ctrl+Alt+Esc / ⌃⌥Esc 恢复",
                         prefs.privacy_screen_on_remote,
                         TOGGLE_LOCAL_PRIVACY_DEFAULT,
                     )
                     .toggle(
-                        "解除远程控制后自动熄灭屏幕",
-                        "远端断开连接或结束控制后自动关闭本机显示器，防止离开后桌面内容暴露",
+                        "断开控制后自动熄屏",
+                        "远端结束连接后关闭本机显示器",
                         prefs.sleep_display_on_disconnect,
                         TOGGLE_LOCAL_SLEEP_ON_END,
                     );
@@ -2736,18 +2738,18 @@ impl Plugin for DesktopPlugin {
         }
         view = view
             .toggle(
-                "允许同账号设备远程修改本机设置",
-                "仅同一 Git 账号下的本人设备在已连接后可修改本机共享、开机自启、中继等设置；跨账号共享设备不可修改",
+                "允许同账号设备远程修改设置",
+                "仅本人设备可修改共享、自启与中继；跨账号共享设备不可修改",
                 prefs.allow_remote_settings,
                 TOGGLE_ALLOW_REMOTE_SETTINGS,
             )
             .toggle(
-                "远程桌面新连接默认开启只读保护",
-                "连上远端画面后先只观看防误点，需要操作时再点击工具栏「解锁操作」",
+                "新连接默认只读保护",
+                "连入后先观看防误触，需要操作时再点击「解锁操作」",
                 prefs.default_view_only,
                 TOGGLE_DEFAULT_VIEW_ONLY,
             );
-        Some(("常规与共享".to_owned(), view))
+        Some(("常规".to_owned(), view))
     }
 
     fn settings_act(&mut self, action: ActionId) {
@@ -2766,7 +2768,8 @@ impl Plugin for DesktopPlugin {
                 let mut prefs = Prefs::load(&path);
                 prefs.allow_remote_settings = !prefs.allow_remote_settings;
                 if prefs.save(&path).is_ok() {
-                    self.bus.toast(if prefs.allow_remote_settings {
+                    self.cached_prefs = prefs;
+                    self.bus.toast(if self.cached_prefs.allow_remote_settings {
                         "已允许同账号本人设备远程修改本机设置"
                     } else {
                         "已关闭远程修改本机设置权限"
@@ -2778,7 +2781,8 @@ impl Plugin for DesktopPlugin {
                 let mut prefs = Prefs::load(&path);
                 prefs.default_view_only = !prefs.default_view_only;
                 if prefs.save(&path).is_ok() {
-                    self.bus.toast(if prefs.default_view_only {
+                    self.cached_prefs = prefs;
+                    self.bus.toast(if self.cached_prefs.default_view_only {
                         "新远程桌面连接将默认开启只读保护"
                     } else {
                         "新远程桌面连接默认允许操作"
@@ -2790,7 +2794,8 @@ impl Plugin for DesktopPlugin {
                 let mut prefs = Prefs::load(&path);
                 prefs.privacy_screen_on_remote = !prefs.privacy_screen_on_remote;
                 if prefs.save(&path).is_ok() {
-                    self.bus.toast(if prefs.privacy_screen_on_remote {
+                    self.cached_prefs = prefs;
+                    self.bus.toast(if self.cached_prefs.privacy_screen_on_remote {
                         "已开启：本机被远程控制时将默认黑屏防窥"
                     } else {
                         "已关闭：本机被远程控制时保持屏幕正常显示"
@@ -2802,7 +2807,8 @@ impl Plugin for DesktopPlugin {
                 let mut prefs = Prefs::load(&path);
                 prefs.sleep_display_on_disconnect = !prefs.sleep_display_on_disconnect;
                 if prefs.save(&path).is_ok() {
-                    self.bus.toast(if prefs.sleep_display_on_disconnect {
+                    self.cached_prefs = prefs;
+                    self.bus.toast(if self.cached_prefs.sleep_display_on_disconnect {
                         "已开启：解除远程控制后将自动熄灭本机屏幕"
                     } else {
                         "已关闭：解除远程控制后不自动熄屏"

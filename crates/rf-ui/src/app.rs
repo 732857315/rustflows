@@ -257,7 +257,7 @@ impl Gfx {
                 .copied()
                 .unwrap_or(wgpu::CompositeAlphaMode::Auto),
             view_formats: Vec::new(),
-            desired_maximum_frame_latency: 2,
+            desired_maximum_frame_latency: 1,
             color_space: wgpu::SurfaceColorSpace::Auto,
         };
         let minimized = size.width == 0 || size.height == 0;
@@ -358,6 +358,8 @@ pub(crate) struct App {
     blurred: bool,
     modifiers: ModifiersState,
     last_view: View,
+    /// `tick_host()` 刚构建且尚未被 `redraw()` 消费的页面视图，避免同一帧内重复调用两次 `host.view()`。
+    pending_view: Option<(PageId, View)>,
     /// 上一个按键事件已输入的文字。同一次按键的输入法提交与之相同时跳过，避免重复输入。
     last_key_text: Option<String>,
     /// 上一个输入法提交的文字。紧随其后的按键事件文字与之相同时跳过。
@@ -412,6 +414,7 @@ impl App {
             blurred: false,
             modifiers: ModifiersState::empty(),
             last_view: View::new(),
+            pending_view: None,
             last_key_text: None,
             last_commit: None,
             terminal_size_sent: None,
@@ -424,7 +427,8 @@ impl App {
         }
     }
 
-    fn request_redraw(&self) {
+    fn request_redraw(&mut self) {
+        self.pending_view = None;
         if let Some(g) = &self.gfx {
             g.window.request_redraw();
         }
@@ -851,6 +855,7 @@ impl App {
             let after = self.host.view(page);
             if after != self.last_view {
                 self.request_redraw();
+                self.pending_view = Some((page, after));
             }
         }
         if let Some(msg) = self.host.take_toast() {
@@ -1247,7 +1252,7 @@ impl App {
         }
     }
 
-    /// 校验焦点仍然存在；没有焦点且用户未主动取消时，自动聚焦终端或第一个输入框。
+    /// 校验焦点仍然存在；没有焦点且用户未主动取消时，仅自动聚焦终端或远端视频（避免普通页面输入框刚打开就出现刺眼蓝框）。
     fn ensure_focus(&mut self, page: Option<PageId>, view: &View) {
         let Some(page) = page else {
             self.set_focus(None);
@@ -1260,7 +1265,7 @@ impl App {
         let preferred = targets
             .iter()
             .find(|f| matches!(f, Focus::Terminal(_)))
-            .or_else(|| targets.first())
+            .or_else(|| targets.iter().find(|f| matches!(f, Focus::Video(_))))
             .copied();
         self.set_focus(if self.blurred { None } else { preferred });
     }
@@ -1276,7 +1281,10 @@ impl App {
         }
         let page = self.state.current().map(|p| p.id);
         let page_view = match page {
-            Some(id) => self.host.view(id),
+            Some(id) => match self.pending_view.take() {
+                Some((cached_id, view)) if cached_id == id => view,
+                _ => self.host.view(id),
+            },
             None => View::new(),
         };
         self.ensure_focus(page, &page_view);

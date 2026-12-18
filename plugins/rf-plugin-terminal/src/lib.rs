@@ -23,7 +23,7 @@ use rf_plugin::{
     PageSpec, Plugin, View, Waker,
 };
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-use rf_plugin::{Badge, ListRow, MetricCard, TabItem, Tone, ToolbarAction};
+use rf_plugin::{Badge, ListRow, TabItem, Tone, ToolbarAction};
 use rf_ssh::SshEndpoint;
 
 const DESKTOP: bool = cfg!(any(
@@ -824,69 +824,62 @@ impl TerminalPlugin {
             return view.terminal(screen::snapshot_scrolled(&s.term, s.scroll_offset));
         }
 
-        // 主机簿 / 新建连接视图。
+        // 主机簿 / 新建连接视图。仅在有会话或主机时展示单行紧凑摘要，避免空页堆叠 4 个 0 指标卡。
         let rf_devs = self.rf_terminal_devices();
-        view = view.metrics(vec![
-            MetricCard {
-                label: "后台会话".to_owned(),
-                value: format!("{} / {MAX_TABS}", self.sessions.len()),
-                detail: "支持多标签并发切换与滚轮回看".to_owned(),
-                tone: if self.sessions.is_empty() {
-                    Tone::Neutral
-                } else {
-                    Tone::Positive
-                },
-                action: None,
-            },
-            MetricCard {
-                label: "已保存主机".to_owned(),
-                value: format!("{} 台", self.saved_hosts.len()),
-                detail: "持久化保存在本机主机簿".to_owned(),
-                tone: Tone::Accent,
-                action: None,
-            },
-            MetricCard {
-                label: "~/.ssh/config".to_owned(),
-                value: format!("{} 项", self.ssh_config_hosts.len()),
-                detail: "点击刷新重新扫描配置".to_owned(),
-                tone: if self.ssh_config_hosts.is_empty() {
-                    Tone::Neutral
-                } else {
-                    Tone::Positive
-                },
-                action: Some(REFRESH_CONFIG),
-            },
-            MetricCard {
-                label: "加密隧道节点".to_owned(),
-                value: format!("{} 台", rf_devs.len()),
-                detail: "支持 P2P 打洞 / Git 兜底 SSH".to_owned(),
-                tone: if rf_devs.is_empty() {
-                    Tone::Neutral
-                } else {
-                    Tone::Positive
-                },
-                action: None,
-            },
-        ]);
+        let has_any = !self.sessions.is_empty()
+            || !self.saved_hosts.is_empty()
+            || !self.ssh_config_hosts.is_empty()
+            || !rf_devs.is_empty();
+        if has_any {
+            let mut badges = Vec::new();
+            if !self.sessions.is_empty() {
+                badges.push(Badge::new(
+                    format!("会话 {}/{MAX_TABS}", self.sessions.len()),
+                    Tone::Positive,
+                ));
+            }
+            if !self.saved_hosts.is_empty() {
+                badges.push(Badge::new(
+                    format!("已保存 {}", self.saved_hosts.len()),
+                    Tone::Neutral,
+                ));
+            }
+            if !self.ssh_config_hosts.is_empty() {
+                badges.push(Badge::new(
+                    format!("ssh/config {}", self.ssh_config_hosts.len()),
+                    Tone::Neutral,
+                ));
+            }
+            if !rf_devs.is_empty() {
+                badges.push(Badge::new(
+                    format!("隧道节点 {}", rf_devs.len()),
+                    Tone::Accent,
+                ));
+            }
+            view = view.toolbar(
+                badges,
+                vec![ToolbarAction::new("刷新 SSH 配置", REFRESH_CONFIG)],
+            );
+        }
 
-        view = view
-            .section("快速连接（支持标准 SSH、~/.ssh/config 别名与 user@rf:// 加密隧道）")
-            .field_button(
-                TARGET,
-                "",
-                self.target.clone(),
-                "user@host[:端口] · ~/.ssh/config 别名 · user@rf://地址或指纹",
-                "连接",
-                CONNECT,
-            )
-            .field_button_secondary(
+        view = view.section("快速连接").field_button(
+            TARGET,
+            "",
+            self.target.clone(),
+            "user@host[:端口] · ~/.ssh/config 别名 · user@rf://地址或指纹",
+            "连接",
+            CONNECT,
+        );
+        if !self.target.trim().is_empty() || !self.host_alias.is_empty() {
+            view = view.field_button_secondary(
                 HOST_ALIAS,
                 "",
                 self.host_alias.clone(),
-                "可选：给上方地址起一个别名并存入主机簿（例如 生产网关）",
+                "可选别名（例如 生产网关）",
                 "保存主机",
                 SAVE_HOST,
             );
+        }
         if let Some(e) = &self.error {
             view = view.notice(Tone::Negative, "无法连接", e.clone(), None, vec![]);
         }

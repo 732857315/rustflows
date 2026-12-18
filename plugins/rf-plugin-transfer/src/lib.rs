@@ -27,13 +27,18 @@ const TOGGLE_FILES: ActionId = ActionId("transfer-files");
 
 struct Transfer {
     data_dir: PathBuf,
+    prefs: Prefs,
+    prefs_synced_ms: Option<u64>,
     message: Option<String>,
 }
 
 /// 创建插件。偏好保存在 `data_dir/devices/prefs.txt`。
 pub fn plugin(data_dir: PathBuf) -> Box<dyn Plugin> {
+    let prefs = Prefs::load(&prefs_path(&data_dir));
     Box::new(Transfer {
         data_dir,
+        prefs,
+        prefs_synced_ms: None,
         message: None,
     })
 }
@@ -43,26 +48,36 @@ impl Plugin for Transfer {
         &MANIFEST
     }
 
+    fn tick(&mut self, now_ms: u64) {
+        if self
+            .prefs_synced_ms
+            .is_none_or(|t| now_ms.saturating_sub(t) >= 2_000)
+        {
+            self.prefs_synced_ms = Some(now_ms);
+            self.prefs = Prefs::load(&prefs_path(&self.data_dir));
+        }
+    }
+
     fn settings(&mut self) -> Option<(String, View)> {
-        let prefs = Prefs::load(&prefs_path(&self.data_dir));
         let dir = downloads_dir(&self.data_dir);
         let mut view = View::new()
+            .section("剪贴板与文件")
             .toggle(
-                "连接时同步剪贴板",
-                "在一台设备上复制，另一台可以直接粘贴",
-                prefs.clipboard,
+                "同步剪贴板",
+                "连接期间两台设备直接复制粘贴",
+                self.prefs.clipboard,
                 TOGGLE_CLIPBOARD,
             )
             .toggle(
                 "允许接收文件",
-                format!("对方拖入窗口的文件保存到 {}", dir.display()),
-                prefs.receive_files,
+                format!("保存位置：{}", dir.display()),
+                self.prefs.receive_files,
                 TOGGLE_FILES,
             );
         if let Some(m) = &self.message {
             view = view.text(m.clone());
         }
-        Some(("剪贴板与文件".to_owned(), view))
+        Some(("常规".to_owned(), view))
     }
 
     fn settings_act(&mut self, action: ActionId) {
@@ -73,10 +88,13 @@ impl Plugin for Transfer {
             TOGGLE_FILES => prefs.receive_files = !prefs.receive_files,
             _ => return,
         }
-        self.message = prefs
-            .save(&path)
-            .err()
-            .map(|e| format!("无法保存设置：{e}"));
+        match prefs.save(&path) {
+            Ok(()) => {
+                self.prefs = prefs;
+                self.message = None;
+            }
+            Err(e) => self.message = Some(format!("无法保存设置：{e}")),
+        }
     }
 }
 

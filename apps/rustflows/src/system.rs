@@ -96,8 +96,24 @@ struct SystemPlugin {
     last_check_ms: u64,
     auto_failed_tag: Option<String>,
     silent_check: bool,
+    /// macOS 权限缓存 `(ScreenCapture, Accessibility)`，避免每次 `settings_sections()` 都做 XPC 查询。
+    cached_mac_perms: (bool, bool),
+    perms_checked_ms: Option<u64>,
     check_rx: Option<mpsc::Receiver<Result<CheckOutcome, String>>>,
     download_rx: Option<mpsc::Receiver<DownloadOutcome>>,
+}
+
+fn read_mac_perms() -> (bool, bool) {
+    if !cfg!(target_os = "macos") {
+        return (true, true);
+    }
+    let backend = rf_platform::platform_backend();
+    (
+        backend.permission(rf_platform::Permission::ScreenCapture)
+            == rf_platform::PermissionState::Granted,
+        backend.permission(rf_platform::Permission::Accessibility)
+            == rf_platform::PermissionState::Granted,
+    )
 }
 
 pub(crate) fn plugin(data_dir: PathBuf, bus: AppBus) -> Box<dyn Plugin> {
@@ -115,6 +131,8 @@ pub(crate) fn plugin(data_dir: PathBuf, bus: AppBus) -> Box<dyn Plugin> {
         last_check_ms: 0,
         auto_failed_tag: None,
         silent_check: false,
+        cached_mac_perms: read_mac_perms(),
+        perms_checked_ms: None,
         check_rx: None,
         download_rx: None,
     })
@@ -608,6 +626,14 @@ impl Plugin for SystemPlugin {
     }
 
     fn tick(&mut self, now_ms: u64) {
+        if cfg!(target_os = "macos")
+            && self
+                .perms_checked_ms
+                .is_none_or(|t| now_ms.saturating_sub(t) >= 2_500)
+        {
+            self.perms_checked_ms = Some(now_ms);
+            self.cached_mac_perms = read_mac_perms();
+        }
         // 首次真实启动应用时清理上次更新残留并默认开启开机自动启动；
         // 注意：单元测试与离屏 snapshot 不设置 waker，不会改动本机注册表/LaunchAgents 或自动重启。
         if !self.auto_checked && self.waker.is_some() {
@@ -677,20 +703,20 @@ impl Plugin for SystemPlugin {
     fn settings_sections(&mut self) -> Vec<(String, View)> {
         let mut sections = Vec::new();
         if self.autostart.supported {
-            let mut general = View::new().toggle(
-                "开机自动启动 RustFlows",
+            let mut general = View::new().section("启动与权限").toggle(
+                "开机自动启动",
                 if self.autostart.enabled {
-                    format!("已写入 {}，重启后自动恢复后台服务", self.autostart.location)
+                    format!("已启用（{}）", self.autostart.location)
                 } else {
-                    "登录系统后自动启动，确保重启后依然可以随时远程连接本机".to_owned()
+                    "登录系统后自动启动，重启后仍可随时连接".to_owned()
                 },
                 self.autostart.enabled,
                 TOGGLE_AUTOSTART,
             );
             if self.autostart.enabled {
                 general = general.toggle(
-                    "开机仅静默启动后台被控端（不打开主窗口）",
-                    "以 rustflows agent 模式常驻后台，适合无人值守电脑",
+                    "静默启动后台被控端",
+                    "开机不弹出主窗口，适合无人值守设备",
                     self.autostart.mode == LaunchMode::Agent,
                     TOGGLE_AUTOSTART_AGENT,
                 );
@@ -699,18 +725,14 @@ impl Plugin for SystemPlugin {
                 general = general.notice(Tone::Negative, "开机启动设置失败", e.clone(), None, vec![]);
             }
             if cfg!(target_os = "macos") {
-                let backend = rf_platform::platform_backend();
-                let screen_ok = backend.permission(rf_platform::Permission::ScreenCapture)
-                    == rf_platform::PermissionState::Granted;
-                let ax_ok = backend.permission(rf_platform::Permission::Accessibility)
-                    == rf_platform::PermissionState::Granted;
+                let (screen_ok, ax_ok) = self.cached_mac_perms;
                 if !screen_ok || !ax_ok {
                     let s_lbl = if screen_ok { "已授权" } else { "未授权" };
                     let a_lbl = if ax_ok { "已授权" } else { "未授权" };
                     general = general.notice(
                         Tone::Warning,
-                        format!("macOS 权限：录屏（{s_lbl}）· 辅助功能（{a_lbl}）"),
-                        "点击「一键请求权限」由系统弹出授权并直达设置页；若之前装过旧版导致开关点不开，先点「清理旧权限缓存」再勾选即可，后续更新将永久保留权限。",
+                        format!("系统权限：录屏（{s_lbl}）· 辅助功能（{a_lbl}）"),
+                        "点击请求授权并直达系统设置；若旧版残留导致无法勾选，先清理旧缓存再重启即可。",
                         None,
                         vec![
                             ("一键请求权限".to_owned(), OPEN_MAC_SCREEN_PERM, true),
@@ -721,17 +743,11 @@ impl Plugin for SystemPlugin {
             }
             if cfg!(target_os = "windows") {
                 general = general.toolbar(
-                    vec![Badge::new(
-                        "Windows 权限",
-                        Tone::Neutral,
-                    )],
-                    vec![ToolbarAction::new(
-                        "以管理员权限重启（解决高权限窗口拦截）",
-                        RELAUNCH_ADMIN,
-                    )],
+                    vec![Badge::new("Windows 权限", Tone::Neutral)],
+                    vec![ToolbarAction::new("以管理员重启", RELAUNCH_ADMIN)],
                 );
             }
-            sections.push(("常规与共享".to_owned(), general));
+            sections.push(("常规".to_owned(), general));
         }
         sections.push(("关于".to_owned(), self.about_update_view()));
         sections
@@ -782,6 +798,7 @@ impl Plugin for SystemPlugin {
                 Err(e) => self.bus.toast(e),
             },
             OPEN_MAC_SCREEN_PERM => {
+                self.perms_checked_ms = None;
                 let backend = rf_platform::platform_backend();
                 let screen_ok = backend.permission(rf_platform::Permission::ScreenCapture)
                     == rf_platform::PermissionState::Granted;
@@ -811,6 +828,7 @@ impl Plugin for SystemPlugin {
                 }
             }
             RESET_MAC_TCC => {
+                self.perms_checked_ms = None;
                 #[cfg(target_os = "macos")]
                 {
                     let _ = std::process::Command::new("/usr/bin/tccutil")

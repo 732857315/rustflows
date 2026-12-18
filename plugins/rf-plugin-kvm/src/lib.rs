@@ -289,10 +289,18 @@ struct KvmPlugin {
     auto_share: bool,
     /// 本人其他设备的在线探测。
     prober: probe::Prober,
+    /// 已同步到 `AppBus` 的探测结果版本号（避免无变化时克隆 Map）。
+    probe_version: u64,
     /// 上次更新探测目标的时间（毫秒）。
     probe_updated: Option<u64>,
     /// 上次同步中继偏好与缓存 KVM 界面的时间（毫秒），避免每次网络唤醒都读磁盘。
     relay_synced_ms: Option<u64>,
+    /// 上次刷新网卡地址与本地屏幕列表的时间（毫秒），避免 `view()` 内触发系统调用。
+    env_synced_ms: Option<u64>,
+    pub(crate) cached_lan_addrs: Vec<String>,
+    pub(crate) cached_local_screens: Vec<rf_session::Screen>,
+    pub(crate) cached_ax_granted: bool,
+    pub(crate) cached_swap_keys: bool,
     pub(crate) cached_dwell_ms: u32,
     pub(crate) cached_pointer_scale: u16,
     pub(crate) cached_remote_screen: bool,
@@ -418,8 +426,15 @@ pub fn plugin_with_bus(
         share_off,
         auto_share: !share_off,
         prober: probe::Prober::default(),
+        probe_version: 0,
         probe_updated: None,
         relay_synced_ms: None,
+        env_synced_ms: None,
+        cached_lan_addrs: rf_personal::lan_addresses(),
+        cached_local_screens: rf_session::local_screens(&platform()),
+        cached_ax_granted: platform().permission(rf_platform::Permission::Accessibility)
+            == rf_platform::PermissionState::Granted,
+        cached_swap_keys: prefs.swap_shortcut_keys,
         cached_dwell_ms: prefs.kvm_edge_dwell_ms,
         cached_pointer_scale: prefs.kvm_pointer_scale,
         cached_remote_screen: prefs.kvm_remote_screen,
@@ -701,8 +716,17 @@ impl KvmPlugin {
         }
     }
 
+    fn refresh_env(&mut self) {
+        self.cached_lan_addrs = rf_personal::lan_addresses();
+        let p = platform();
+        self.cached_local_screens = rf_session::local_screens(&p);
+        self.cached_ax_granted =
+            p.permission(rf_platform::Permission::Accessibility) == rf_platform::PermissionState::Granted;
+    }
+
     fn sync_relay(&mut self, id: &Arc<Identity>) {
         let prefs = Prefs::load(&prefs_path(&self.data_dir));
+        self.cached_swap_keys = prefs.swap_shortcut_keys;
         self.cached_dwell_ms = prefs.kvm_edge_dwell_ms;
         self.cached_pointer_scale = prefs.kvm_pointer_scale;
         self.cached_remote_screen = prefs.kvm_remote_screen;
@@ -845,6 +869,11 @@ impl KvmPlugin {
             return;
         }
         self.probe_updated = Some(now_ms);
+        let local_ips: Vec<std::net::IpAddr> = self
+            .cached_lan_addrs
+            .iter()
+            .filter_map(|a| a.parse::<std::net::IpAddr>().ok())
+            .collect();
         let targets = self
             .all_devices()
             .into_iter()
@@ -858,6 +887,7 @@ impl KvmPlugin {
                 let addrs: Vec<std::net::SocketAddr> = rf_personal::sort_peer_addrs(&d.addrs)
                     .into_iter()
                     .filter_map(|a| a.parse::<std::net::IpAddr>().ok())
+                    .filter(|ip| probe::is_probeable_ip(*ip, &local_ips))
                     .map(|ip| std::net::SocketAddr::new(ip, port))
                     .collect();
                 (!addrs.is_empty()).then_some((d.fingerprint, addrs))
@@ -1158,6 +1188,7 @@ impl KvmPlugin {
                                 Some(mut core) => {
                                     let prefs =
                                         rf_session::Prefs::load(&rf_session::prefs_path(&self.data_dir));
+                                    self.cached_swap_keys = prefs.swap_shortcut_keys;
                                     self.cached_dwell_ms = prefs.kvm_edge_dwell_ms;
                                     self.cached_pointer_scale = prefs.kvm_pointer_scale;
                                     self.cached_remote_screen = prefs.kvm_remote_screen;
@@ -2055,7 +2086,7 @@ impl Plugin for KvmPlugin {
                     p.sync();
                     self.bus.toast("正在同步 Git 设备目录…");
                 } else {
-                    self.bus.toast("请前往「设置 → 账号与协作」登录 Git 账号");
+                    self.bus.toast("请前往「设置 → 账号」登录 Git 账号");
                 }
             }
             FILTER_ALL => {
@@ -2166,6 +2197,16 @@ impl Plugin for KvmPlugin {
         if !self.restore_checked && self.waker.is_some() {
             self.restore_checked = true;
             self.load_update_restore_state();
+        }
+        if self
+            .env_synced_ms
+            .is_none_or(|t| now_ms.saturating_sub(t) >= 4_000)
+        {
+            self.env_synced_ms = Some(now_ms);
+            self.refresh_env();
+        }
+        if let Some(snap) = self.prober.snapshot_if_changed(&mut self.probe_version) {
+            self.bus.set_device_online_map(snap);
         }
         if self
             .relay_synced_ms
@@ -2378,8 +2419,9 @@ impl Plugin for KvmPlugin {
                 let path = prefs_path(&self.data_dir);
                 let mut prefs = Prefs::load(&path);
                 prefs.swap_shortcut_keys = !prefs.swap_shortcut_keys;
-                if let Err(e) = prefs.save(&path) {
-                    self.ctl_message = Some(format!("无法保存设置：{e}"));
+                match prefs.save(&path) {
+                    Ok(()) => self.cached_swap_keys = prefs.swap_shortcut_keys,
+                    Err(e) => self.ctl_message = Some(format!("无法保存设置：{e}")),
                 }
             }
             TOGGLE_REMOTE_SCREEN => self.toggle_remote_screen(),
@@ -3067,8 +3109,14 @@ mod tests {
             share_off: true,
             auto_share: false,
             prober: probe::Prober::default(),
+            probe_version: 0,
             probe_updated: None,
             relay_synced_ms: None,
+            env_synced_ms: None,
+            cached_lan_addrs: Vec::new(),
+            cached_local_screens: Vec::new(),
+            cached_ax_granted: true,
+            cached_swap_keys: true,
             cached_dwell_ms: 0,
             cached_pointer_scale: 100,
             cached_remote_screen: false,

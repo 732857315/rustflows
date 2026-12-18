@@ -35,8 +35,12 @@ const CODEC_JPEG: u8 = 1;
 pub const MAX_DIMENSION: u32 = 8192;
 /// 智能模式下视为“精细静态操作”的变化图块数阈值（低于此值全部走无损 LZ4，打字/移动光标/小窗口永不糊字）。
 const SMART_LOSSLESS_TILE_THRESHOLD: usize = 48;
+/// 智能模式下视为“大面积剧烈运动”的变化图块数阈值（整屏滚动/拖动/视频播放时临时切 4:2:0 快速 JPEG，静止 90ms 后自动无损锐化）。
+const SMART_HEAVY_MOTION_THRESHOLD: usize = 120;
 /// 智能模式下尝试 JPEG 的 LZ4 体积阈值（字节）。代码/文字图块 LZ4 通常 < 3200 字节，直接无损发送。
 const SMART_JPEG_SIZE_THRESHOLD: usize = 3200;
+/// 智能模式大面积运动时的 LZ4 体积阈值（字节），更快切入 JPEG 以维持 50–60 FPS。
+const SMART_HEAVY_JPEG_SIZE_THRESHOLD: usize = 1800;
 /// 省流模式下尝试 JPEG 的 LZ4 体积阈值（字节）。
 const FAST_JPEG_SIZE_THRESHOLD: usize = 960;
 
@@ -236,14 +240,22 @@ impl TileEncoder {
         }
 
         let v2 = !matches!(mode, TileMode::Lossless);
-        let chroma_444 = matches!(mode, TileMode::Smart { .. });
+        let heavy_motion = changed_tiles.len() > SMART_HEAVY_MOTION_THRESHOLD;
+        let chroma_444 = matches!(mode, TileMode::Smart { .. }) && !heavy_motion;
         let (allow_jpeg, jpeg_quality, size_threshold) = match mode {
             TileMode::Lossless => (false, 80, usize::MAX),
-            TileMode::Smart { quality } => (
-                changed_tiles.len() > SMART_LOSSLESS_TILE_THRESHOLD,
-                quality.clamp(40, 95),
-                SMART_JPEG_SIZE_THRESHOLD,
-            ),
+            TileMode::Smart { quality } => {
+                let base_q = quality.clamp(40, 95);
+                if heavy_motion {
+                    (true, base_q.min(78), SMART_HEAVY_JPEG_SIZE_THRESHOLD)
+                } else {
+                    (
+                        changed_tiles.len() > SMART_LOSSLESS_TILE_THRESHOLD,
+                        base_q,
+                        SMART_JPEG_SIZE_THRESHOLD,
+                    )
+                }
+            }
             TileMode::Fast { quality } => (
                 true,
                 quality.clamp(35, 92),

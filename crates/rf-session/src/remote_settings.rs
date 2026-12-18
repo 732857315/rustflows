@@ -411,7 +411,7 @@ pub(crate) fn build_local_snapshot(
             os_label: profile.os_label,
             version,
             writable: false,
-            deny_reason: "对方尚未允许远程修改设置。请先在目标设备打开「设置 → 常规与共享 → 允许同账号设备远程修改本机设置」。"
+            deny_reason: "对方尚未允许远程修改设置。请先在目标设备打开「设置 → 常规 → 允许同账号设备远程修改设置」。"
                 .to_owned(),
             ..RemoteSettingsSnapshot::default()
         };

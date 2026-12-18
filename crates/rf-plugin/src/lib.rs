@@ -12,7 +12,7 @@
 //!
 //! 身份、配对、网络、授权与审计属于核心，不是插件；插件只能通过核心提供的接口工作。
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -41,6 +41,7 @@ pub struct AppBus {
     restart_exe: Arc<Mutex<Option<PathBuf>>>,
     focus_requested: Arc<AtomicBool>,
     waker: Arc<Mutex<Option<Waker>>>,
+    device_online: Arc<Mutex<HashMap<String, bool>>>,
 }
 
 impl std::fmt::Debug for AppBus {
@@ -178,6 +179,23 @@ impl AppBus {
     /// 取出并清除“恢复并置前窗口”请求。
     pub fn take_window_focus(&self) -> bool {
         self.focus_requested.swap(false, Ordering::SeqCst)
+    }
+
+    /// 更新局域网/直连设备在线状态表（由 KVM 后台探测器同步，供远程桌面等插件复用）。
+    pub fn set_device_online_map(&self, map: HashMap<String, bool>) {
+        *self
+            .device_online
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = map;
+    }
+
+    /// 查询某台设备的最近一次局域网探测结果；未探测或跨网设备返回 `None`。
+    pub fn device_online(&self, fingerprint: &str) -> Option<bool> {
+        self.device_online
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(fingerprint)
+            .copied()
     }
 
     /// 复制文本到系统剪贴板并自动弹出浮动提示。
