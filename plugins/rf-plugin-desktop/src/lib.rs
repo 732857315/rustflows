@@ -121,6 +121,10 @@ const COPY_LOCAL_IP: ActionId = ActionId("desktop-copy-ip");
 const COPY_LOCAL_FP: ActionId = ActionId("desktop-copy-fp");
 const TOGGLE_SHARE_QUICK: ActionId = ActionId("desktop-share-quick");
 const SYNC_DEVICES: ActionId = ActionId("desktop-sync-devices");
+#[cfg(target_os = "android")]
+const ANDROID_AUTH_SCREEN: ActionId = ActionId("desktop-android-screen");
+#[cfg(target_os = "android")]
+const ANDROID_AUTH_A11Y: ActionId = ActionId("desktop-android-a11y");
 const CONFIRM_WINDOW: Duration = Duration::from_secs(5);
 const MAX_VIEWERS: usize = 4;
 const SELECT_VIEWER: [ActionId; MAX_VIEWERS] = [
@@ -638,6 +642,7 @@ impl DesktopPlugin {
 
     fn stop_sharing(&mut self) {
         self.agent.stop();
+        platform().stop_screen_capture();
         if let Some(p) = &self.personal {
             p.unregister_issue_listener("desktop");
             p.set_service("desktop", None);
@@ -1260,6 +1265,32 @@ impl DesktopPlugin {
     }
 
     fn incoming(&self, mut view: View) -> View {
+        #[cfg(target_os = "android")]
+        {
+            let backend = platform();
+            let screen_ok = backend.permission(rf_platform::Permission::ScreenCapture)
+                == rf_platform::PermissionState::Granted;
+            let a11y_ok = backend.permission(rf_platform::Permission::Accessibility)
+                == rf_platform::PermissionState::Granted;
+            if !screen_ok || !a11y_ok {
+                let s_lbl = if screen_ok { "已开启" } else { "未授权" };
+                let a_lbl = if a11y_ok { "已开启" } else { "未开启" };
+                let mut acts = Vec::new();
+                if !screen_ok {
+                    acts.push(("授权屏幕共享".to_owned(), ANDROID_AUTH_SCREEN, true));
+                }
+                if !a11y_ok {
+                    acts.push(("开启无障碍触控".to_owned(), ANDROID_AUTH_A11Y, screen_ok));
+                }
+                view = view.notice(
+                    Tone::Accent,
+                    format!("本机被控权限：屏幕共享（{s_lbl}）· 远程触控（{a_lbl}）"),
+                    "授权屏幕共享后，Mac / Windows 即可直接查看手机或 Quest 画面；开启无障碍服务后，电脑端可直接点击、滑动、滚轮与输入文字操控本机。",
+                    None,
+                    acts,
+                );
+            }
+        }
         view = self.agent.read(|agent| {
             if let Some(conn) = &agent.conn {
                 if conn.prompt.is_some() {
@@ -2784,6 +2815,27 @@ impl Plugin for DesktopPlugin {
                 if let Some(p) = &self.personal {
                     p.sync();
                     self.bus.toast("正在同步 Git 设备目录…");
+                }
+            }
+            #[cfg(target_os = "android")]
+            ANDROID_AUTH_SCREEN => {
+                if self.agent.listening().is_none() {
+                    self.start_sharing();
+                }
+                if platform().request_permission(rf_platform::Permission::ScreenCapture) {
+                    self.bus
+                        .toast("请在系统弹窗中同意屏幕共享，同意后电脑端即可连接查看本机画面");
+                } else {
+                    self.bus.toast("当前无法调起系统屏幕共享弹窗，请重试");
+                }
+            }
+            #[cfg(target_os = "android")]
+            ANDROID_AUTH_A11Y => {
+                if platform().request_permission(rf_platform::Permission::Accessibility) {
+                    self.bus
+                        .toast("请在系统无障碍设置中启用 RustFlows，启用后即可远程触控与打字");
+                } else {
+                    self.bus.toast("无法打开系统无障碍设置，请在系统设置中手动启用 RustFlows");
                 }
             }
             ALLOW => {

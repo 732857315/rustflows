@@ -130,6 +130,8 @@ const PREFERRED_FAMILIES: &[&str] = &[
     "微软雅黑",
     "SimHei",
     "黑体",
+    "MiSans",
+    "HarmonyOS Sans SC",
     "Noto Sans CJK SC",
     "Noto Sans SC",
     "Source Han Sans SC",
@@ -137,6 +139,7 @@ const PREFERRED_FAMILIES: &[&str] = &[
     "WenQuanYi Micro Hei",
     "Droid Sans Fallback",
     "STHeiti",
+    "Roboto",
     "Segoe UI",
 ];
 
@@ -146,7 +149,11 @@ impl TextEngine {
         let mut fonts = FontSystem::new();
         // fontdb 只自动加载 Windows、macOS 和桌面 Linux 的系统字体。
         #[cfg(target_os = "android")]
-        fonts.db_mut().load_fonts_dir("/system/fonts");
+        for dir in ["/system/fonts", "/product/fonts", "/system_ext/fonts"] {
+            if std::path::Path::new(dir).is_dir() {
+                fonts.db_mut().load_fonts_dir(dir);
+            }
+        }
         #[cfg(target_os = "ios")]
         fonts.db_mut().load_fonts_dir("/System/Library/Fonts");
         let find = |names: &[&str]| {

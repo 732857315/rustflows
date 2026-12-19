@@ -652,6 +652,14 @@ pub trait PlatformBackend {
     fn audio_playback(&self) -> Result<Box<dyn AudioPlayback>, PlatformError> {
         Err(PlatformError::Unsupported)
     }
+
+    /// 停止当前屏幕共享采集服务（Android / Meta Quest 停止 `MediaProjection` 前台服务；其他平台默认无操作）。
+    fn stop_screen_capture(&self) {}
+
+    /// 调起系统安装包安装器安装已校验的本地更新包（Android / Meta Quest APK）；其他平台返回 `Unsupported`。
+    fn install_package(&self, _path: &str) -> Result<(), PlatformError> {
+        Err(PlatformError::Unsupported)
+    }
 }
 
 #[derive(Debug, Clone, Copy)]

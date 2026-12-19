@@ -1,21 +1,37 @@
-//! Android / Meta Quest 被控端桥接：`MediaProjection` 画面接收与 `AccessibilityService` 手势注入。
+//! Android / Meta Quest 被控端桥接：`MediaProjection` 画面接收、`AccessibilityService` 触控/文本/滚轮注入与 APK 系统安装器调用。
 //!
-//! - 纯 Rust RGBA8→BGRA8 像素转换与坐标/按键映射在全平台编译，便于在桌面主机运行单元测试；
+//! - 纯 Rust RGBA8→BGRA8 像素转换、坐标归一化、滚轮滑动规划与 HID→ASCII 映射在全平台编译，便于在桌面主机运行单元测试；
 //! - JNI 导出与 Java 胶水调用仅在 `target_os = "android"` 下编译。
 
 use rf_platform_api::ScreenFrame;
 
 const MAX_FRAME_DIM: usize = 4096;
+#[cfg(target_os = "android")]
+const HID_ENTER: u16 = 0x28;
 #[cfg(any(target_os = "android", test))]
 const HID_ESCAPE: u16 = 0x29;
+#[cfg(target_os = "android")]
+const HID_BACKSPACE: u16 = 0x2A;
+#[cfg(target_os = "android")]
+const HID_CAPS_LOCK: u16 = 0x39;
+#[cfg(target_os = "android")]
+const HID_KP_ENTER: u16 = 0x58;
+#[cfg(any(target_os = "android", test))]
+const HID_APPLICATION: u16 = 0x65;
+#[cfg(target_os = "android")]
+const HID_LEFT_SHIFT: u16 = 0xE1;
 #[cfg(any(target_os = "android", test))]
 const HID_LEFT_GUI: u16 = 0xE3;
+#[cfg(target_os = "android")]
+const HID_RIGHT_SHIFT: u16 = 0xE5;
 #[cfg(any(target_os = "android", test))]
 const HID_RIGHT_GUI: u16 = 0xE7;
 #[cfg(any(target_os = "android", test))]
 const GLOBAL_ACTION_BACK: i32 = 1;
 #[cfg(any(target_os = "android", test))]
 const GLOBAL_ACTION_HOME: i32 = 2;
+#[cfg(any(target_os = "android", test))]
+const GLOBAL_ACTION_RECENTS: i32 = 3;
 
 /// 将 Android `ImageReader` 输出的 `RGBA_8888`（可能带行对齐填充 `row_stride`）
 /// 转为紧凑 `BGRA8` 帧，并将 Alpha 通道强制设为 `0xFF`。
@@ -69,16 +85,91 @@ fn hid_to_global_action(usage: u16) -> Option<i32> {
     match usage {
         HID_ESCAPE => Some(GLOBAL_ACTION_BACK),
         HID_LEFT_GUI | HID_RIGHT_GUI => Some(GLOBAL_ACTION_HOME),
+        HID_APPLICATION => Some(GLOBAL_ACTION_RECENTS),
         _ => None,
     }
+}
+
+/// 将 USB HID 键码转换为可写入 Android / Quest 输入框的 ASCII 字符（支持 Shift 与 CapsLock）。
+#[cfg(any(target_os = "android", test))]
+pub(crate) fn hid_to_ascii(usage: u16, shift: bool, caps: bool) -> Option<char> {
+    match usage {
+        0x04..=0x1D => {
+            let idx = (usage - 0x04) as u8;
+            let base = if shift ^ caps { b'A' } else { b'a' };
+            Some((base + idx) as char)
+        }
+        0x1E..=0x27 => {
+            const NORMAL: &[u8; 10] = b"1234567890";
+            const SHIFTED: &[u8; 10] = b"!@#$%^&*()";
+            let i = (usage - 0x1E) as usize;
+            Some((if shift { SHIFTED[i] } else { NORMAL[i] }) as char)
+        }
+        0x2C => Some(' '),
+        0x2D => Some(if shift { '_' } else { '-' }),
+        0x2E => Some(if shift { '+' } else { '=' }),
+        0x2F => Some(if shift { '{' } else { '[' }),
+        0x30 => Some(if shift { '}' } else { ']' }),
+        0x31 | 0x32 => Some(if shift { '|' } else { '\\' }),
+        0x33 => Some(if shift { ':' } else { ';' }),
+        0x34 => Some(if shift { '"' } else { '\'' }),
+        0x35 => Some(if shift { '~' } else { '`' }),
+        0x36 => Some(if shift { '<' } else { ',' }),
+        0x37 => Some(if shift { '>' } else { '.' }),
+        0x38 => Some(if shift { '?' } else { '/' }),
+        // 小键盘数字与运算符
+        0x54 => Some('/'),
+        0x55 => Some('*'),
+        0x56 => Some('-'),
+        0x57 => Some('+'),
+        0x59..=0x62 => {
+            let d = if usage == 0x62 {
+                b'0'
+            } else {
+                b'1' + (usage - 0x59) as u8
+            };
+            Some(d as char)
+        }
+        0x63 => Some('.'),
+        _ => None,
+    }
+}
+
+/// 将桌面鼠标滚轮增量转换为 Android 触摸滑动起止点，并严格钳制在屏幕可视边界内。
+#[cfg(any(target_os = "android", test))]
+pub(crate) fn wheel_to_swipe_segment(
+    cx: f32,
+    cy: f32,
+    dx: i32,
+    dy: i32,
+    width: u32,
+    height: u32,
+) -> Option<(f32, f32, f32, f32)> {
+    if width < 16 || height < 16 || (dx == 0 && dy == 0) {
+        return None;
+    }
+    let max_x = (width.saturating_sub(4)) as f32;
+    let max_y = (height.saturating_sub(4)) as f32;
+    let x1 = cx.clamp(4.0, max_x);
+    let y1 = cy.clamp(4.0, max_y);
+    let step_x = (dx as f32 * 3.0).clamp(-320.0, 320.0);
+    let step_y = (dy as f32 * 3.0).clamp(-360.0, 360.0);
+    let x2 = (x1 + step_x).clamp(4.0, max_x);
+    let y2 = (y1 + step_y).clamp(4.0, max_y);
+    let dist_sq = (x2 - x1) * (x2 - x1) + (y2 - y1) * (y2 - y1);
+    if dist_sq < 16.0 {
+        return None;
+    }
+    Some((x1, y1, x2, y2))
 }
 
 #[cfg(target_os = "android")]
 pub use native::Java_dev_rustflows_RustFlowsCaptureService_nativeOnScreenFrame;
 #[cfg(target_os = "android")]
 pub(crate) use native::{
-    AndroidGestureInjector, AndroidScreenStream, ensure_jni_linked, is_accessibility_enabled,
-    is_capturing, open_accessibility_settings, request_screen_capture,
+    AndroidGestureInjector, AndroidScreenStream, display_size, ensure_jni_linked, install_apk,
+    is_accessibility_enabled, is_capturing, open_accessibility_settings, request_screen_capture,
+    stop_screen_capture,
 };
 
 #[cfg(target_os = "android")]
@@ -88,9 +179,13 @@ mod native {
     use std::sync::{Mutex, PoisonError};
     use std::time::Instant;
 
-    use rf_platform_api::{InputInjector, ScreenFrame, ScreenStream};
+    use rf_platform_api::{InputInjector, PlatformError, ScreenFrame, ScreenStream};
 
-    use super::{MAX_FRAME_DIM, hid_to_global_action, normalized_to_pixel, rgba_to_bgra};
+    use super::{
+        GLOBAL_ACTION_BACK, HID_BACKSPACE, HID_CAPS_LOCK, HID_ENTER, HID_KP_ENTER, HID_LEFT_SHIFT,
+        HID_RIGHT_SHIFT, MAX_FRAME_DIM, hid_to_ascii, hid_to_global_action, normalized_to_pixel,
+        rgba_to_bgra, wheel_to_swipe_segment,
+    };
     use crate::jni::{EnvGuard, JValue};
 
     const ACTIVITY_CLASS: &str = "dev.rustflows.RustFlowsActivity";
@@ -160,25 +255,45 @@ mod native {
         ok
     }
 
-    pub(crate) fn is_capturing() -> bool {
-        call_static_bool(CAPTURE_CLASS, c"isCapturing", c"()Z", &[])
+    fn call_static_bool_str(class_name: &str, method: &CStr, text: &str) -> bool {
+        let Some((env, act)) = EnvGuard::attach() else {
+            return false;
+        };
+        let Some(cls) = env.load_app_class(act, class_name) else {
+            return false;
+        };
+        let ok = if let Some(mid) = env.static_method_id(cls, method, c"(Ljava/lang/String;)Z")
+            && let Some(js) = env.new_string(text)
+        {
+            let r = env.call_static_bool(cls, mid, &[JValue::obj(js)]);
+            env.delete_local(js);
+            r
+        } else {
+            false
+        };
+        env.delete_local(cls);
+        ok
     }
 
-    pub(crate) fn is_accessibility_enabled() -> bool {
-        call_static_bool(A11Y_CLASS, c"isServiceEnabled", c"()Z", &[])
-    }
-
-    pub(crate) fn request_screen_capture() -> bool {
-        call_static_bool(ACTIVITY_CLASS, c"requestScreenCapture", c"()Z", &[])
-    }
-
-    pub(crate) fn open_accessibility_settings() -> bool {
-        call_static_bool(ACTIVITY_CLASS, c"openAccessibilitySettings", c"()Z", &[])
-    }
-
-    fn service_display_size() -> Option<(u32, u32)> {
+    fn call_static_int_str(class_name: &str, method: &CStr, text: &str) -> Option<i32> {
         let (env, act) = EnvGuard::attach()?;
-        let cls = env.load_app_class(act, CAPTURE_CLASS)?;
+        let cls = env.load_app_class(act, class_name)?;
+        let ret = if let Some(mid) = env.static_method_id(cls, method, c"(Ljava/lang/String;)I")
+            && let Some(js) = env.new_string(text)
+        {
+            let r = env.call_static_int(cls, mid, &[JValue::obj(js)]);
+            env.delete_local(js);
+            r
+        } else {
+            None
+        };
+        env.delete_local(cls);
+        ret
+    }
+
+    fn query_class_display_size(class_name: &str) -> Option<(u32, u32)> {
+        let (env, act) = EnvGuard::attach()?;
+        let cls = env.load_app_class(act, class_name)?;
         let w = env
             .static_method_id(cls, c"getDisplayWidth", c"()I")
             .and_then(|mid| env.call_static_int(cls, mid, &[]))
@@ -195,8 +310,55 @@ mod native {
         }
     }
 
-    fn display_size() -> (u32, u32) {
-        if let Some(size) = service_display_size() {
+    pub(crate) fn is_capturing() -> bool {
+        call_static_bool(CAPTURE_CLASS, c"isCapturing", c"()Z", &[])
+    }
+
+    pub(crate) fn is_accessibility_enabled() -> bool {
+        call_static_bool(A11Y_CLASS, c"isServiceEnabled", c"()Z", &[])
+    }
+
+    pub(crate) fn request_screen_capture() -> bool {
+        call_static_bool(ACTIVITY_CLASS, c"requestScreenCapture", c"()Z", &[])
+    }
+
+    pub(crate) fn stop_screen_capture() {
+        let Some((env, act)) = EnvGuard::attach() else {
+            return;
+        };
+        let Some(cls) = env.load_app_class(act, ACTIVITY_CLASS) else {
+            return;
+        };
+        if let Some(mid) = env.static_method_id(cls, c"stopScreenCapture", c"()V") {
+            let _ = env.call_static_void(cls, mid, &[]);
+        }
+        env.delete_local(cls);
+    }
+
+    pub(crate) fn open_accessibility_settings() -> bool {
+        call_static_bool(ACTIVITY_CLASS, c"openAccessibilitySettings", c"()Z", &[])
+    }
+
+    /// 调用 `RustFlowsActivity.installApk(path)` 启动系统 APK 安装器。
+    /// 返回码约定：`1` 已拉起安装器；`2` 已跳转「允许安装未知应用」系统设置；`0`/其他 失败。
+    pub(crate) fn install_apk(path: &str) -> Result<(), PlatformError> {
+        match call_static_int_str(ACTIVITY_CLASS, c"installApk", path) {
+            Some(1) => Ok(()),
+            Some(2) => Err(PlatformError::Failed(
+                "请先在弹出的系统设置中允许 RustFlows 安装未知应用，然后返回再次点击「立即安装」"
+                    .to_owned(),
+            )),
+            _ => Err(PlatformError::Failed(
+                "无法拉起 Android 系统安装器，请改用「浏览器下载」手动安装".to_owned(),
+            )),
+        }
+    }
+
+    pub(crate) fn display_size() -> (u32, u32) {
+        if let Some(size) = query_class_display_size(CAPTURE_CLASS) {
+            return size;
+        }
+        if let Some(size) = query_class_display_size(ACTIVITY_CLASS) {
             return size;
         }
         let packed = LAST_FRAME_DIM.load(Ordering::Relaxed);
@@ -211,6 +373,15 @@ mod native {
             c"injectTap",
             c"(FF)Z",
             &[JValue::float(x), JValue::float(y)],
+        )
+    }
+
+    fn inject_long_press(x: f32, y: f32, duration_ms: i32) -> bool {
+        call_static_bool(
+            A11Y_CLASS,
+            c"injectLongPress",
+            c"(FFI)Z",
+            &[JValue::float(x), JValue::float(y), JValue::int(duration_ms)],
         )
     }
 
@@ -238,6 +409,18 @@ mod native {
         )
     }
 
+    fn inject_text(text: &str) -> bool {
+        call_static_bool_str(A11Y_CLASS, c"injectText", text)
+    }
+
+    fn inject_backspace() -> bool {
+        call_static_bool(A11Y_CLASS, c"injectBackspace", c"()Z", &[])
+    }
+
+    fn inject_enter() -> bool {
+        call_static_bool(A11Y_CLASS, c"injectEnter", c"()Z", &[])
+    }
+
     #[derive(Debug, Default)]
     pub(crate) struct AndroidScreenStream;
 
@@ -254,6 +437,23 @@ mod native {
     pub(crate) struct AndroidGestureInjector {
         cursor: (u16, u16),
         pressed_at: Option<((u16, u16), Instant)>,
+        left_shift: bool,
+        right_shift: bool,
+        caps_lock: bool,
+        last_err: Option<String>,
+    }
+
+    impl AndroidGestureInjector {
+        fn record(&mut self, ok: bool) {
+            if ok {
+                self.last_err = None;
+            } else if !is_accessibility_enabled() {
+                self.last_err = Some(
+                    "本机未开启 RustFlows 无障碍服务，请在「设置 → 常规」中开启远程触控权限"
+                        .to_owned(),
+                );
+            }
+        }
     }
 
     impl InputInjector for AndroidGestureInjector {
@@ -270,39 +470,98 @@ mod native {
         }
 
         fn button(&mut self, button: u8, pressed: bool) {
-            if button != 1 {
-                return;
-            }
-            if pressed {
-                self.pressed_at = Some((self.cursor, Instant::now()));
-                return;
-            }
-            let Some((start, started_at)) = self.pressed_at.take() else {
-                return;
-            };
-            let (w, h) = display_size();
-            let x1 = normalized_to_pixel(start.0, w);
-            let y1 = normalized_to_pixel(start.1, h);
-            let x2 = normalized_to_pixel(self.cursor.0, w);
-            let y2 = normalized_to_pixel(self.cursor.1, h);
-            let dist_sq = (x2 - x1) * (x2 - x1) + (y2 - y1) * (y2 - y1);
-            if dist_sq > TAP_SLOP_PX * TAP_SLOP_PX {
-                let dur_ms = started_at.elapsed().as_millis().clamp(50, 2000) as i32;
-                let _ = inject_swipe(x1, y1, x2, y2, dur_ms);
-            } else {
-                let _ = inject_tap(x2, y2);
+            match button {
+                1 => {
+                    if pressed {
+                        self.pressed_at = Some((self.cursor, Instant::now()));
+                        return;
+                    }
+                    let Some((start, started_at)) = self.pressed_at.take() else {
+                        return;
+                    };
+                    let (w, h) = display_size();
+                    let x1 = normalized_to_pixel(start.0, w);
+                    let y1 = normalized_to_pixel(start.1, h);
+                    let x2 = normalized_to_pixel(self.cursor.0, w);
+                    let y2 = normalized_to_pixel(self.cursor.1, h);
+                    let dist_sq = (x2 - x1) * (x2 - x1) + (y2 - y1) * (y2 - y1);
+                    let ok = if dist_sq > TAP_SLOP_PX * TAP_SLOP_PX {
+                        let dur_ms = started_at.elapsed().as_millis().clamp(50, 2000) as i32;
+                        inject_swipe(x1, y1, x2, y2, dur_ms)
+                    } else {
+                        inject_tap(x2, y2)
+                    };
+                    self.record(ok);
+                }
+                2 if !pressed => {
+                    // 右键抬起映射为长按（弹出 Android / Quest 上下文菜单）。
+                    let (w, h) = display_size();
+                    let x = normalized_to_pixel(self.cursor.0, w);
+                    let y = normalized_to_pixel(self.cursor.1, h);
+                    let ok = inject_long_press(x, y, 550);
+                    self.record(ok);
+                }
+                4 if !pressed => {
+                    // 鼠标侧键后退映射为 Android 系统返回键。
+                    let ok = inject_global_action(GLOBAL_ACTION_BACK);
+                    self.record(ok);
+                }
+                _ => {}
             }
         }
 
-        fn wheel(&mut self, _dx: i32, _dy: i32) {}
+        fn wheel(&mut self, dx: i32, dy: i32) {
+            let (w, h) = display_size();
+            let cx = normalized_to_pixel(self.cursor.0, w);
+            let cy = normalized_to_pixel(self.cursor.1, h);
+            if let Some((x1, y1, x2, y2)) = wheel_to_swipe_segment(cx, cy, dx, dy, w, h) {
+                let ok = inject_swipe(x1, y1, x2, y2, 140);
+                self.record(ok);
+            }
+        }
 
         fn key(&mut self, usage: u16, pressed: bool) {
+            if usage == HID_LEFT_SHIFT {
+                self.left_shift = pressed;
+                return;
+            }
+            if usage == HID_RIGHT_SHIFT {
+                self.right_shift = pressed;
+                return;
+            }
             if !pressed {
                 return;
             }
-            if let Some(action) = hid_to_global_action(usage) {
-                let _ = inject_global_action(action);
+            if usage == HID_CAPS_LOCK {
+                self.caps_lock = !self.caps_lock;
+                return;
             }
+            if let Some(action) = hid_to_global_action(usage) {
+                let ok = inject_global_action(action);
+                self.record(ok);
+                return;
+            }
+            if usage == HID_BACKSPACE {
+                let ok = inject_backspace();
+                self.record(ok);
+                return;
+            }
+            if usage == HID_ENTER || usage == HID_KP_ENTER {
+                let ok = inject_enter();
+                self.record(ok);
+                return;
+            }
+            let shift = self.left_shift || self.right_shift;
+            if let Some(ch) = hid_to_ascii(usage, shift, self.caps_lock) {
+                let mut buf = [0u8; 4];
+                let s = ch.encode_utf8(&mut buf);
+                let ok = inject_text(s);
+                self.record(ok);
+            }
+        }
+
+        fn last_error(&self) -> Option<String> {
+            self.last_err.clone()
         }
     }
 }
@@ -350,6 +609,32 @@ mod tests {
         assert_eq!(hid_to_global_action(0x29), Some(1));
         assert_eq!(hid_to_global_action(0xE3), Some(2));
         assert_eq!(hid_to_global_action(0xE7), Some(2));
+        assert_eq!(hid_to_global_action(0x65), Some(3));
         assert_eq!(hid_to_global_action(0x04), None);
+    }
+
+    #[test]
+    fn hid_to_ascii_respects_shift_and_caps() {
+        assert_eq!(hid_to_ascii(0x04, false, false), Some('a'));
+        assert_eq!(hid_to_ascii(0x04, true, false), Some('A'));
+        assert_eq!(hid_to_ascii(0x04, false, true), Some('A'));
+        assert_eq!(hid_to_ascii(0x04, true, true), Some('a'));
+        assert_eq!(hid_to_ascii(0x1E, false, false), Some('1'));
+        assert_eq!(hid_to_ascii(0x1E, true, false), Some('!'));
+        assert_eq!(hid_to_ascii(0x2C, false, false), Some(' '));
+        assert_eq!(hid_to_ascii(0x37, false, false), Some('.'));
+        assert_eq!(hid_to_ascii(0x37, true, false), Some('>'));
+        assert_eq!(hid_to_ascii(0x62, false, false), Some('0'));
+        assert_eq!(hid_to_ascii(0x29, false, false), None);
+    }
+
+    #[test]
+    fn wheel_to_swipe_segment_clamps_within_display() {
+        let seg = wheel_to_swipe_segment(500.0, 400.0, 0, -40, 1080, 1920).unwrap();
+        assert_eq!(seg, (500.0, 400.0, 500.0, 280.0));
+        // 靠近边缘时不会越界
+        let top = wheel_to_swipe_segment(10.0, 10.0, 0, -200, 1080, 1920);
+        assert_eq!(top, Some((10.0, 10.0, 10.0, 4.0)));
+        assert_eq!(wheel_to_swipe_segment(500.0, 400.0, 0, 0, 1080, 1920), None);
     }
 }

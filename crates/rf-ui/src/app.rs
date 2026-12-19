@@ -313,7 +313,21 @@ impl Gfx {
                     Err(_) => init_backend(None)?,
                 }
             };
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(target_os = "android")]
+        let (instance, surface, adapter, device, queue) =
+            if let Some(env_backends) = wgpu::Backends::from_env() {
+                init_backend(Some(env_backends))?
+            } else {
+                // Android / Meta Quest / PICO 优先独占初始化 Vulkan，不支持或驱动异常时自动回退 OpenGL ES。
+                match init_backend(Some(wgpu::Backends::VULKAN)) {
+                    Ok(ok) => ok,
+                    Err(_) => match init_backend(Some(wgpu::Backends::GL)) {
+                        Ok(ok) => ok,
+                        Err(_) => init_backend(None)?,
+                    },
+                }
+            };
+        #[cfg(not(any(target_os = "windows", target_os = "android")))]
         let (instance, surface, adapter, device, queue) = init_backend(None)?;
         let adapter_info = adapter.get_info();
         let gpu_info = format!("{:?}:{}", adapter_info.backend, adapter_info.name);

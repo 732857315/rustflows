@@ -2,9 +2,11 @@
 //!
 //! - 设备外形与 XR 头显识别（手机、平板、Meta Quest 2/Pro/3/3S、PICO 4/Ultra、VIVE XR、Android XR）；
 //! - 硬件 H.264 视频解码（NDK `libmediandk.so` `AMediaCodec`，60 FPS 低延迟远程桌面）；
-//! - 系统剪贴板同步、系统浏览器拉起（一键 Git 登录）与虚拟软键盘控制（纯 C JNI）；
-//! - `MediaProjection` 录屏采集与 `AccessibilityService` 触摸手势注入（配套最小 Java 胶水）。
+//! - 低延迟远程音频播放（NDK `libaaudio.so` `AAudio`，48 kHz 立体声）；
+//! - 系统剪贴板同步、系统浏览器拉起（一键 Git 登录）、系统代理识别与虚拟软键盘控制（纯 C JNI）；
+//! - `MediaProjection` 录屏采集、`AccessibilityService` 触控/滚轮/文本注入与应用内 APK 安装器调起。
 
+pub mod audio;
 pub mod host;
 pub mod video;
 
@@ -21,25 +23,29 @@ pub use jni::init_android_app;
 #[cfg(target_os = "android")]
 mod backend {
     use rf_platform_api::{
-        BackendCapabilities, BackendInfo, DeviceProfile, InputInjector, Permission,
-        PermissionState, PlatformError, ScreenStream, VideoDecoder,
+        AudioPlayback, BackendCapabilities, BackendInfo, DeviceProfile, DisplayDesc, InputInjector,
+        Permission, PermissionState, PlatformError, ScreenRect, ScreenStream, VideoDecoder,
     };
 
-    use crate::{device, host, jni, video};
+    use crate::{audio, device, host, jni, video};
 
     /// 后端名称。
     pub const NAME: &str = "rf-sys-android";
 
-    /// 控制端核心能力（硬解 H.264、剪贴板、浏览器、软键盘、XR 识别）已就绪；被控端录屏尚未接入，保持 false。
-    pub const IMPLEMENTED: bool = false;
+    /// Android / Meta Quest 完整平台能力已实现（硬解 H.264、AAudio 播放、MediaProjection 录屏、无障碍触控与文本注入、剪贴板、APK 安装器）。
+    pub const IMPLEMENTED: bool = true;
 
-    /// 后端信息与已实现的能力。
+    /// 后端静态能力清单：运行时权限状态通过 `permission()` 查询，不再用能力开关隐藏被控入口。
     pub const INFO: BackendInfo = BackendInfo {
         name: NAME,
         implemented: IMPLEMENTED,
         capabilities: BackendCapabilities {
+            capture: true,
             hardware_decode: true,
+            inject_gestures: true,
+            audio_playback: true,
             terminal: true,
+            file_transfer: true,
             ..BackendCapabilities::NONE
         },
     };
@@ -57,17 +63,7 @@ mod backend {
 
     impl rf_platform_api::PlatformBackend for Backend {
         fn info(&self) -> BackendInfo {
-            BackendInfo {
-                name: NAME,
-                implemented: IMPLEMENTED,
-                capabilities: BackendCapabilities {
-                    capture: host::is_capturing(),
-                    inject_gestures: host::is_accessibility_enabled(),
-                    hardware_decode: true,
-                    terminal: true,
-                    ..BackendCapabilities::NONE
-                },
-            }
+            INFO
         }
 
         fn permission(&self, permission: Permission) -> PermissionState {
@@ -86,6 +82,20 @@ mod backend {
             }
         }
 
+        fn displays(&self) -> Vec<DisplayDesc> {
+            let (w, h) = host::display_size();
+            vec![DisplayDesc {
+                id: 0,
+                rect: ScreenRect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: f64::from(w),
+                    height: f64::from(h),
+                },
+                primary: true,
+            }]
+        }
+
         fn screen_stream(
             &self,
             _display: u32,
@@ -95,6 +105,10 @@ mod backend {
                 return Err(PlatformError::PermissionDenied(Permission::ScreenCapture));
             }
             Ok(Box::new(host::AndroidScreenStream))
+        }
+
+        fn stop_screen_capture(&self) {
+            host::stop_screen_capture();
         }
 
         fn input_injector(&self) -> Result<Box<dyn InputInjector>, PlatformError> {
@@ -110,6 +124,10 @@ mod backend {
 
         fn h264_decoder(&self) -> Result<Box<dyn VideoDecoder>, PlatformError> {
             Ok(Box::new(video::MediaCodecDecoder::new()))
+        }
+
+        fn audio_playback(&self) -> Result<Box<dyn AudioPlayback>, PlatformError> {
+            audio::open_playback()
         }
 
         fn clipboard_change_count(&self) -> Option<u64> {
@@ -134,6 +152,10 @@ mod backend {
 
         fn set_soft_keyboard(&self, visible: bool) {
             jni::set_soft_keyboard(visible);
+        }
+
+        fn install_package(&self, path: &str) -> Result<(), PlatformError> {
+            host::install_apk(path)
         }
     }
 }

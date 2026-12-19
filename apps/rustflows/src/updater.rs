@@ -1562,27 +1562,36 @@ impl UpdatePrefs {
     }
 }
 
-/// 更新包下载目录：`下载/RustFlows/updates`（无系统下载目录时回退到 `data_dir/updates`）。
+/// 更新包下载目录：Android / Quest 固定使用应用内部 `data_dir/updates`（供 `RustFlowsApkProvider` 授权给系统安装器）；
+/// 桌面端优先使用 `下载/RustFlows/updates`（不可写时回退到 `data_dir/updates`）。
 pub(crate) fn updates_dir(data_dir: &Path) -> PathBuf {
-    // Windows 上部分软件（如 EDA/MSYS2）会设置非用户主目录的 `HOME`，优先使用 `USERPROFILE`。
-    #[cfg(target_os = "windows")]
-    let home_vars: &[&str] = &["USERPROFILE", "HOME"];
-    #[cfg(not(target_os = "windows"))]
-    let home_vars: &[&str] = &["HOME", "USERPROFILE"];
+    #[cfg(target_os = "android")]
+    {
+        data_dir.join("updates")
+    }
 
-    for var in home_vars {
-        if let Some(home) = std::env::var_os(var).map(PathBuf::from) {
-            let dl = home.join("Downloads");
-            if dl.is_dir() {
-                let cand = dl.join("RustFlows").join("updates");
-                // macOS 上 `~/Downloads` 受 TCC 保护，若被拒或不可写则自动回退到应用专属 `data_dir/updates`。
-                if std::fs::create_dir_all(&cand).is_ok() {
-                    return cand;
+    #[cfg(not(target_os = "android"))]
+    {
+        // Windows 上部分软件（如 EDA/MSYS2）会设置非用户主目录的 `HOME`，优先使用 `USERPROFILE`。
+        #[cfg(target_os = "windows")]
+        let home_vars: &[&str] = &["USERPROFILE", "HOME"];
+        #[cfg(not(target_os = "windows"))]
+        let home_vars: &[&str] = &["HOME", "USERPROFILE"];
+
+        for var in home_vars {
+            if let Some(home) = std::env::var_os(var).map(PathBuf::from) {
+                let dl = home.join("Downloads");
+                if dl.is_dir() {
+                    let cand = dl.join("RustFlows").join("updates");
+                    // macOS 上 `~/Downloads` 受 TCC 保护，若被拒或不可写则自动回退到应用专属 `data_dir/updates`。
+                    if std::fs::create_dir_all(&cand).is_ok() {
+                        return cand;
+                    }
                 }
             }
         }
+        data_dir.join("updates")
     }
-    data_dir.join("updates")
 }
 
 /// 在系统浏览器或文件管理器中打开合法的 GitHub URL 或本地目录（不经过 shell）。

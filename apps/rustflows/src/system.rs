@@ -38,6 +38,9 @@ const INSTALL_SERVICE: ActionId = ActionId("sys-service-install");
 const UNINSTALL_SERVICE: ActionId = ActionId("sys-service-uninstall");
 const OPEN_MAC_SCREEN_PERM: ActionId = ActionId("sys-mac-screen-perm");
 const RESET_MAC_TCC: ActionId = ActionId("sys-mac-reset-tcc");
+const ANDROID_REQ_SCREEN: ActionId = ActionId("sys-android-screen");
+const ANDROID_STOP_SCREEN: ActionId = ActionId("sys-android-stop-screen");
+const ANDROID_REQ_A11Y: ActionId = ActionId("sys-android-a11y");
 const TOGGLE_AUTO_CHECK: ActionId = ActionId("sys-update-auto");
 const TOGGLE_AUTO_INSTALL: ActionId = ActionId("sys-update-auto-install");
 const CHECK_UPDATE: ActionId = ActionId("sys-update-check");
@@ -49,8 +52,12 @@ const OPEN_MIRROR_DOWNLOAD_URL: ActionId = ActionId("sys-update-open-mirror");
 const COPY_DOWNLOAD_URL: ActionId = ActionId("sys-update-copy-url");
 const OPEN_UPDATES_DIR: ActionId = ActionId("sys-update-open-dir");
 
-fn is_mobile_sandbox() -> bool {
-    cfg!(any(target_os = "android", target_os = "ios"))
+fn is_ios_sandbox() -> bool {
+    cfg!(target_os = "ios")
+}
+
+fn is_android_apk_updater() -> bool {
+    cfg!(target_os = "android")
 }
 
 /// 长期运行设备后台周期静默检查间隔（5 分钟；配合 ETag 304 几乎不消耗 API 限额）。
@@ -113,8 +120,8 @@ struct SystemPlugin {
     last_check_failed: bool,
     last_silent_error: Option<String>,
     silent_check: bool,
-    /// macOS 权限缓存 `(ScreenCapture, Accessibility)`，避免每次 `settings_sections()` 都做 XPC 查询。
-    cached_mac_perms: (bool, bool),
+    /// macOS / Android 权限缓存 `(ScreenCapture, Accessibility)`，避免每次 `settings_sections()` 同步查询系统。
+    cached_perms: (bool, bool),
     perms_checked_ms: Option<u64>,
     /// Windows 系统服务状态缓存，避免每次 `settings_sections()` 都同步发起 SCM RPC（OpenSCManagerW）。
     cached_win_service: rf_platform::ServiceStatus,
@@ -124,8 +131,8 @@ struct SystemPlugin {
     stage_rx: Option<mpsc::Receiver<StageOutcome>>,
 }
 
-fn read_mac_perms() -> (bool, bool) {
-    if !cfg!(target_os = "macos") {
+fn read_system_perms() -> (bool, bool) {
+    if !cfg!(any(target_os = "macos", target_os = "android")) {
         return (true, true);
     }
     let backend = rf_platform::platform_backend();
@@ -154,7 +161,7 @@ pub(crate) fn plugin(data_dir: PathBuf, bus: AppBus) -> Box<dyn Plugin> {
         last_check_failed: false,
         last_silent_error: None,
         silent_check: false,
-        cached_mac_perms: read_mac_perms(),
+        cached_perms: read_system_perms(),
         perms_checked_ms: None,
         cached_win_service: rf_platform::service_status(),
         win_service_checked_ms: None,
@@ -281,6 +288,40 @@ impl SystemPlugin {
     }
 
     fn apply_downloaded(&mut self) {
+        if is_android_apk_updater() {
+            let (path, verified, tag) = match &self.update_state {
+                UpdateState::Downloaded { info, result, .. } => (
+                    result.path.clone(),
+                    result.verified_against_checksums,
+                    info.tag.clone(),
+                ),
+                _ => return,
+            };
+            if !verified {
+                let err = "安全拦截：该 APK 未通过 SHA256SUMS 校验，拒绝自动安装".to_owned();
+                if let UpdateState::Downloaded { install_error, .. } = &mut self.update_state {
+                    *install_error = Some(err.clone());
+                }
+                self.bus.toast(err);
+                return;
+            }
+            match rf_platform::platform_backend().install_package(&path.to_string_lossy()) {
+                Ok(()) => {
+                    if let UpdateState::Downloaded { install_error, .. } = &mut self.update_state {
+                        *install_error = None;
+                    }
+                    self.bus.toast(format!("已拉起系统安装器升级 {tag}，请在弹窗中确认安装"));
+                }
+                Err(e) => {
+                    let msg = e.to_string();
+                    if let UpdateState::Downloaded { install_error, .. } = &mut self.update_state {
+                        *install_error = Some(msg.clone());
+                    }
+                    self.bus.toast(msg);
+                }
+            }
+            return;
+        }
         self.start_staging(false);
     }
 
@@ -304,7 +345,9 @@ impl SystemPlugin {
                             if should_auto {
                                 self.start_download(true, false);
                             } else {
-                                let hint = if is_mobile_sandbox() {
+                                let hint = if is_android_apk_updater() {
+                                    "点击前往「设置 → 关于」一键校验下载并调用系统安装器升级 APK。"
+                                } else if is_ios_sandbox() {
                                     "当前系统不支持应用内静默替换，请点此使用镜像加速链接下载升级。"
                                 } else {
                                     "点击前往「设置 → 关于」下载或安装更新。"
@@ -395,7 +438,30 @@ impl SystemPlugin {
                         }
                         return;
                     }
-                    let install_error = if auto_apply && !res.verified_against_checksums {
+                    let install_error = if is_android_apk_updater() {
+                        if res.verified_against_checksums {
+                            match rf_platform::platform_backend()
+                                .install_package(&res.path.to_string_lossy())
+                            {
+                                Ok(()) => {
+                                    self.bus.toast(format!(
+                                        "{tag} 已通过 SHA-256 校验，正在拉起系统安装器完成覆盖升级…"
+                                    ));
+                                    None
+                                }
+                                Err(e) => {
+                                    let msg = e.to_string();
+                                    self.bus.toast(msg.clone());
+                                    Some(msg)
+                                }
+                            }
+                        } else {
+                            let err = "安全拦截：该 APK 未通过 SHA256SUMS 校验，拒绝自动安装"
+                                .to_owned();
+                            self.bus.toast(err.clone());
+                            Some(err)
+                        }
+                    } else if auto_apply && !res.verified_against_checksums {
                         let err = "安全拦截：该更新包未通过 SHA256SUMS 校验，拒绝自动安装".to_owned();
                         if !manual {
                             self.auto_failed_tag = Some(tag.clone());
@@ -556,20 +622,30 @@ impl SystemPlugin {
                     format!(" · {}", info.published_at)
                 };
                 let mut acts = Vec::new();
-                if is_mobile_sandbox() {
+                if is_android_apk_updater() {
                     if let Some(asset) = &info.asset {
                         let size_suffix = if asset.size > 0 {
                             format!("（{}）", updater::format_bytes(asset.size))
                         } else {
                             String::new()
                         };
-                        let (mirror_label, direct_label) = if cfg!(target_os = "android") {
-                            (format!("镜像下载 APK{size_suffix}"), "GitHub 直连".to_owned())
+                        acts.push((format!("下载并安装 APK{size_suffix}"), DOWNLOAD_UPDATE, true));
+                        acts.push(("镜像浏览器下载".to_owned(), OPEN_MIRROR_DOWNLOAD_URL, false));
+                        acts.push(("复制链接".to_owned(), COPY_DOWNLOAD_URL, false));
+                    }
+                } else if is_ios_sandbox() {
+                    if let Some(asset) = &info.asset {
+                        let size_suffix = if asset.size > 0 {
+                            format!("（{}）", updater::format_bytes(asset.size))
                         } else {
-                            (format!("镜像下载 IPA{size_suffix}"), "Safari 直连".to_owned())
+                            String::new()
                         };
-                        acts.push((mirror_label, OPEN_MIRROR_DOWNLOAD_URL, true));
-                        acts.push((direct_label, OPEN_DOWNLOAD_URL, false));
+                        acts.push((
+                            format!("镜像下载 IPA{size_suffix}"),
+                            OPEN_MIRROR_DOWNLOAD_URL,
+                            true,
+                        ));
+                        acts.push(("Safari 直连".to_owned(), OPEN_DOWNLOAD_URL, false));
                         acts.push(("复制链接".to_owned(), COPY_DOWNLOAD_URL, false));
                     }
                 } else if let Some(asset) = &info.asset {
@@ -617,10 +693,14 @@ impl SystemPlugin {
             } => {
                 let staging = self.stage_rx.is_some();
                 let mut acts = Vec::new();
-                if !staging && updater::can_self_update() && result.verified_against_checksums {
+                if !staging && is_android_apk_updater() && result.verified_against_checksums {
+                    acts.push(("立即安装 APK".to_owned(), APPLY_UPDATE, true));
+                    acts.push(("镜像浏览器下载".to_owned(), OPEN_MIRROR_DOWNLOAD_URL, false));
+                } else if !staging && updater::can_self_update() && result.verified_against_checksums
+                {
                     acts.push(("立即替换并重启".to_owned(), APPLY_UPDATE, true));
                     acts.push(("更新目录".to_owned(), OPEN_UPDATES_DIR, false));
-                } else if !staging && !is_mobile_sandbox() {
+                } else if !staging && !is_ios_sandbox() && !is_android_apk_updater() {
                     acts.push(("打开更新目录".to_owned(), OPEN_UPDATES_DIR, true));
                 }
                 acts.push(("发布页".to_owned(), OPEN_RELEASE_URL, false));
@@ -701,15 +781,15 @@ impl SystemPlugin {
             );
         }
         if let UpdateState::Available(_) = &self.update_state
-            && is_mobile_sandbox()
+            && (is_android_apk_updater() || is_ios_sandbox())
         {
-            let hint = if cfg!(target_os = "android") {
+            let hint = if is_android_apk_updater() {
                 let is_headset =
                     rf_platform::device_profile().form == rf_platform::FormFactor::Headset;
                 if is_headset {
-                    "点击「下载新版 APK」将直接拉起系统浏览器获取 quest.apk，下载后点击即可覆盖升级。"
+                    "点击「下载并安装 APK」将自动下载并校验 quest.apk 的 SHA-256，校验通过后直接拉起系统安装器覆盖升级。"
                 } else {
-                    "点击「下载新版 APK」将直接拉起系统浏览器获取 android.apk，下载后点击即可覆盖升级。"
+                    "点击「下载并安装 APK」将自动下载并校验 android.apk 的 SHA-256，校验通过后直接拉起系统安装器覆盖升级。"
                 }
             } else {
                 "点击「Safari 下载 IPA」在浏览器获取安装包，通过 AltStore / SideStore / TrollStore 覆盖签名更新。"
@@ -777,13 +857,13 @@ impl Plugin for SystemPlugin {
     }
 
     fn tick(&mut self, now_ms: u64) {
-        if cfg!(target_os = "macos")
+        if cfg!(any(target_os = "macos", target_os = "android"))
             && self
                 .perms_checked_ms
-                .is_none_or(|t| now_ms.saturating_sub(t) >= 2_500)
+                .is_none_or(|t| now_ms.saturating_sub(t) >= 1_500)
         {
             self.perms_checked_ms = Some(now_ms);
-            self.cached_mac_perms = read_mac_perms();
+            self.cached_perms = read_system_perms();
         }
         if cfg!(target_os = "windows")
             && self
@@ -897,7 +977,7 @@ impl Plugin for SystemPlugin {
                 general = general.notice(Tone::Negative, "开机启动设置失败", e.clone(), None, vec![]);
             }
             if cfg!(target_os = "macos") {
-                let (screen_ok, ax_ok) = self.cached_mac_perms;
+                let (screen_ok, ax_ok) = self.cached_perms;
                 if !screen_ok || !ax_ok {
                     let s_lbl = if screen_ok { "已授权" } else { "未授权" };
                     let a_lbl = if ax_ok { "已授权" } else { "未授权" };
@@ -932,6 +1012,31 @@ impl Plugin for SystemPlugin {
                     vec![svc_btn, ToolbarAction::new("以管理员重启", RELAUNCH_ADMIN)],
                 );
             }
+            sections.push(("常规".to_owned(), general));
+        } else if cfg!(target_os = "android") {
+            let (screen_ok, a11y_ok) = self.cached_perms;
+            let screen_badge = if screen_ok {
+                Badge::new("屏幕共享：已开启", Tone::Positive)
+            } else {
+                Badge::new("屏幕共享：未授权", Tone::Warning)
+            };
+            let a11y_badge = if a11y_ok {
+                Badge::new("无障碍触控：已开启", Tone::Positive)
+            } else {
+                Badge::new("无障碍触控：未开启", Tone::Warning)
+            };
+            let mut actions = vec![if screen_ok {
+                ToolbarAction::new("停止屏幕共享", ANDROID_STOP_SCREEN)
+            } else {
+                ToolbarAction::new("授权屏幕共享", ANDROID_REQ_SCREEN).with_active(true)
+            }];
+            if !a11y_ok {
+                actions.push(ToolbarAction::new("开启无障碍触控", ANDROID_REQ_A11Y));
+            }
+            let general = View::new()
+                .section("被控权限（Android 手机 / Meta Quest / VR）")
+                .toolbar(vec![screen_badge, a11y_badge], actions)
+                .text("授权屏幕共享后，Mac / Windows 可查看本机画面；开启无障碍服务后，电脑端可点击、拖拽、右键长按、滚轮滚动及在输入框中直接打字。");
             sections.push(("常规".to_owned(), general));
         }
         sections.push(("关于".to_owned(), self.about_update_view()));
@@ -1065,6 +1170,32 @@ impl Plugin for SystemPlugin {
                         "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_ScreenCapture",
                     );
                     self.bus.toast("已清理旧签名权限缓存，请在系统设置中勾选 RustFlows 并重启");
+                }
+            }
+            ANDROID_REQ_SCREEN => {
+                self.perms_checked_ms = None;
+                if rf_platform::platform_backend()
+                    .request_permission(rf_platform::Permission::ScreenCapture)
+                {
+                    self.bus.toast("请在系统弹窗中确认允许屏幕共享");
+                } else {
+                    self.bus.toast("当前无法调起系统屏幕共享弹窗，请重试");
+                }
+            }
+            ANDROID_STOP_SCREEN => {
+                self.perms_checked_ms = None;
+                rf_platform::platform_backend().stop_screen_capture();
+                self.cached_perms = read_system_perms();
+                self.bus.toast("已停止本机屏幕采集");
+            }
+            ANDROID_REQ_A11Y => {
+                self.perms_checked_ms = None;
+                if rf_platform::platform_backend()
+                    .request_permission(rf_platform::Permission::Accessibility)
+                {
+                    self.bus.toast("请在系统无障碍设置中启用 RustFlows 远程触控服务");
+                } else {
+                    self.bus.toast("无法打开系统无障碍设置，请在系统设置中手动启用 RustFlows");
                 }
             }
             TOGGLE_AUTO_CHECK => {

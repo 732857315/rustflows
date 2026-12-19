@@ -166,7 +166,6 @@ mod native {
 
     const COLOR_FORMAT_YUV420_PLANAR: i32 = 19; // I420
     const COLOR_FORMAT_YUV420_SEMIPLANAR: i32 = 21; // NV12
-    const COLOR_FORMAT_QCOM_YUV420_SEMIPLANAR: i32 = 0x7FA3_0C00;
     const COLOR_FORMAT_YUV420_FLEXIBLE: i32 = 0x7F42_0888;
     const COLOR_FORMAT_NV21: i32 = 39;
 
@@ -471,8 +470,8 @@ mod native {
             let mut latest = None;
             for _ in 0..8 {
                 let mut info = AMediaCodecBufferInfo::default();
-                // SAFETY: codec 已启动，轮询已解码完成帧（首次最多等 4ms，后续非阻塞）。
                 let wait = if latest.is_none() { 4_000 } else { 0 };
+                // SAFETY: codec 已启动，轮询已解码完成帧（首次最多等 4ms，后续非阻塞）。
                 let out_idx = unsafe { AMediaCodec_dequeueOutputBuffer(self.codec, &mut info, wait) };
                 if out_idx == AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED {
                     self.refresh_output_format();
@@ -492,8 +491,10 @@ mod native {
                     let start = info.offset.max(0) as usize;
                     let end = start.saturating_add(info.size as usize).min(out_cap);
                     if end > start {
-                        // SAFETY: 输出缓冲在 releaseOutputBuffer 前有效且长度至少为 end。
-                        let slice = unsafe { std::slice::from_raw_parts(ptr.add(start), end - start) };
+                        // SAFETY: start < end <= out_cap，偏移位于有效输出缓冲范围内。
+                        let data_ptr = unsafe { ptr.add(start) };
+                        // SAFETY: 输出缓冲在 releaseOutputBuffer 前有效且剩余长度至少为 end - start。
+                        let slice = unsafe { std::slice::from_raw_parts(data_ptr, end - start) };
                         let s = self.spec;
                         let frame = match s.color_format {
                             COLOR_FORMAT_YUV420_PLANAR => i420_to_bgra(
@@ -515,10 +516,8 @@ mod native {
                                 s.crop_y,
                                 true,
                             ),
-                            COLOR_FORMAT_YUV420_SEMIPLANAR
-                            | COLOR_FORMAT_QCOM_YUV420_SEMIPLANAR
-                            | COLOR_FORMAT_YUV420_FLEXIBLE
-                            | _ => nv12_to_bgra(
+                            // 兼容 SEMIPLANAR / QCOM_SEMIPLANAR / YUV420_FLEXIBLE 及其他 NV12 变体。
+                            _ => nv12_to_bgra(
                                 slice,
                                 s.width,
                                 s.height,

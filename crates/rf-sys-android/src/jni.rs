@@ -149,8 +149,10 @@ impl EnvGuard {
             return None;
         }
         let mut env_void: *mut c_void = std::ptr::null_mut();
+        // SAFETY: funcs 来自非空 JavaVM 函数表。
+        let get_env = unsafe { (*funcs).get_env };
         // SAFETY: 按 JNI 规范调用 GetEnv 查询当前线程是否已附加。
-        let rc = unsafe { ((*funcs).get_env)(vm, &mut env_void, JNI_VERSION_1_6) };
+        let rc = unsafe { get_env(vm, &mut env_void, JNI_VERSION_1_6) };
         if rc == JNI_OK && !env_void.is_null() {
             return Some((
                 Self {
@@ -162,8 +164,10 @@ impl EnvGuard {
             ));
         }
         let mut env: *mut JniEnv = std::ptr::null_mut();
+        // SAFETY: funcs 来自非空 JavaVM 函数表。
+        let attach = unsafe { (*funcs).attach_current_thread };
         // SAFETY: 当前线程尚未附加到 JVM，通过 AttachCurrentThread 临时附加并在 Drop 时分离。
-        let rc = unsafe { ((*funcs).attach_current_thread)(vm, &mut env, std::ptr::null_mut()) };
+        let rc = unsafe { attach(vm, &mut env, std::ptr::null_mut()) };
         if rc == JNI_OK && !env.is_null() {
             Some((
                 Self {
@@ -182,7 +186,9 @@ impl EnvGuard {
         // SAFETY: 调用方保证 self.env 有效且 idx 对应标准 JNI 1.6 函数表槽位及正确签名。
         let table = unsafe { (*self.env).functions };
         // SAFETY: 偏移 idx 在 JNI 函数表范围内。
-        let slot = unsafe { *table.add(idx) };
+        let slot_ptr = unsafe { table.add(idx) };
+        // SAFETY: slot_ptr 指向有效的 JNI 函数表槽位。
+        let slot = unsafe { *slot_ptr };
         // SAFETY: 将标准 JNI 函数指针转换为对应 extern "C" 函数类型。
         unsafe { std::mem::transmute_copy(&slot) }
     }
@@ -266,7 +272,7 @@ impl EnvGuard {
         }
     }
 
-    fn new_string(&self, s: &str) -> Option<JString> {
+    pub(crate) fn new_string(&self, s: &str) -> Option<JString> {
         let c = CString::new(s).ok()?;
         // SAFETY: NewStringUTF 槽位签名固定。
         let f: unsafe extern "C" fn(*mut JniEnv, *const c_char) -> JString =
@@ -364,7 +370,7 @@ impl EnvGuard {
         }
     }
 
-    fn call_static_void(&self, cls: JClass, mid: JMethodID, args: &[JValue]) -> bool {
+    pub(crate) fn call_static_void(&self, cls: JClass, mid: JMethodID, args: &[JValue]) -> bool {
         // SAFETY: CallStaticVoidMethodA 槽位签名固定。
         let f: unsafe extern "C" fn(*mut JniEnv, JClass, JMethodID, *const JValue) =
             unsafe { self.fn_ptr(IDX_CALL_STATIC_VOID_METHOD_A) };
@@ -503,8 +509,10 @@ impl Drop for EnvGuard {
             // SAFETY: 与构造时的 AttachCurrentThread 成对调用。
             let funcs = unsafe { (*self.vm).functions };
             if !funcs.is_null() {
+                // SAFETY: funcs 来自有效的 JavaVM 函数表。
+                let detach = unsafe { (*funcs).detach_current_thread };
                 // SAFETY: 释放本线程的 JVM 附加状态。
-                unsafe { ((*funcs).detach_current_thread)(self.vm) };
+                unsafe { detach(self.vm) };
             }
         }
     }

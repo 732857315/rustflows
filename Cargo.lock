@@ -2819,7 +2819,7 @@ checksum = "19b30a45b0cd0bcca8037f3d0dc3421eaf95327a17cad11964fb8179b4fc4832"
 
 [[package]]
 name = "rf-account"
-version = "1.0.7"
+version = "1.0.8"
 dependencies = [
  "rf-proto",
  "sha2",
@@ -2828,7 +2828,7 @@ dependencies = [
 
 [[package]]
 name = "rf-codec"
-version = "1.0.7"
+version = "1.0.8"
 dependencies = [
  "jpeg-encoder",
  "lz4_flex",
@@ -2837,7 +2837,7 @@ dependencies = [
 
 [[package]]
 name = "rf-core"
-version = "1.0.7"
+version = "1.0.8"
 dependencies = [
  "rf-input",
  "rf-proto",
@@ -2847,14 +2847,14 @@ dependencies = [
 
 [[package]]
 name = "rf-crypto-policy"
-version = "1.0.7"
+version = "1.0.8"
 dependencies = [
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "rf-git-control"
-version = "1.0.7"
+version = "1.0.8"
 dependencies = [
  "rf-account",
  "rf-proto",
@@ -2864,7 +2864,7 @@ dependencies = [
 
 [[package]]
 name = "rf-git-provider"
-version = "1.0.7"
+version = "1.0.8"
 dependencies = [
  "base64",
  "serde_json",
@@ -2874,14 +2874,14 @@ dependencies = [
 
 [[package]]
 name = "rf-input"
-version = "1.0.7"
+version = "1.0.8"
 dependencies = [
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "rf-kvm"
-version = "1.0.7"
+version = "1.0.8"
 dependencies = [
  "rf-input",
  "rf-proto",
@@ -2890,7 +2890,7 @@ dependencies = [
 
 [[package]]
 name = "rf-link"
-version = "1.0.7"
+version = "1.0.8"
 dependencies = [
  "ctr",
  "ed25519-dalek",
@@ -2912,7 +2912,7 @@ dependencies = [
 
 [[package]]
 name = "rf-personal"
-version = "1.0.7"
+version = "1.0.8"
 dependencies = [
  "base64",
  "ed25519-dalek",
@@ -2929,7 +2929,7 @@ dependencies = [
 
 [[package]]
 name = "rf-platform"
-version = "1.0.7"
+version = "1.0.8"
 dependencies = [
  "rf-platform-api",
  "rf-proto",
@@ -2942,11 +2942,11 @@ dependencies = [
 
 [[package]]
 name = "rf-platform-api"
-version = "1.0.7"
+version = "1.0.8"
 
 [[package]]
 name = "rf-plugin"
-version = "1.0.7"
+version = "1.0.8"
 dependencies = [
  "rf-platform",
  "rf-proto",
@@ -2956,7 +2956,7 @@ dependencies = [
 
 [[package]]
 name = "rf-plugin-desktop"
-version = "1.0.7"
+version = "1.0.8"
 dependencies = [
  "png",
  "rf-codec",
@@ -2972,7 +2972,7 @@ dependencies = [
 
 [[package]]
 name = "rf-plugin-diagnostics"
-version = "1.0.7"
+version = "1.0.8"
 dependencies = [
  "bytes",
  "prost",
@@ -2984,7 +2984,7 @@ dependencies = [
 
 [[package]]
 name = "rf-plugin-kvm"
-version = "1.0.7"
+version = "1.0.8"
 dependencies = [
  "rf-codec",
  "rf-core",
@@ -3000,7 +3000,7 @@ dependencies = [
 
 [[package]]
 name = "rf-plugin-terminal"
-version = "1.0.7"
+version = "1.0.8"
 dependencies = [
  "portable-pty",
  "rf-core",
@@ -3017,7 +3017,7 @@ dependencies = [
 
 [[package]]
 name = "rf-plugin-transfer"
-version = "1.0.7"
+version = "1.0.8"
 dependencies = [
  "rf-plugin",
  "rf-session",
@@ -3025,7 +3025,7 @@ dependencies = [
 
 [[package]]
 name = "rf-proto"
-version = "1.0.7"
+version = "1.0.8"
 dependencies = [
  "bytes",
  "prost",
@@ -3034,7 +3034,7 @@ dependencies = [
 
 [[package]]
 name = "rf-route"
-version = "1.0.7"
+version = "1.0.8"
 dependencies = [
  "rf-proto",
  "thiserror 2.0.21",
@@ -3042,7 +3042,7 @@ dependencies = [
 
 [[package]]
 name = "rf-session"
-version = "1.0.7"
+version = "1.0.8"
 dependencies = [
  "portable-pty",
  "prost",
@@ -3059,7 +3059,7 @@ dependencies = [
 
 [[package]]
 name = "rf-ssh"
-version = "1.0.7"
+version = "1.0.8"
 dependencies = [
  "rf-terminal",
  "thiserror 2.0.21",
@@ -3067,35 +3067,35 @@ dependencies = [
 
 [[package]]
 name = "rf-sys-android"
-version = "1.0.7"
+version = "1.0.8"
 dependencies = [
  "rf-platform-api",
 ]
 
 [[package]]
 name = "rf-sys-ios"
-version = "1.0.7"
+version = "1.0.8"
 dependencies = [
  "rf-platform-api",
 ]
 
 [[package]]
 name = "rf-sys-linux"
-version = "1.0.7"
+version = "1.0.8"
 dependencies = [
  "rf-platform-api",
 ]
 
 [[package]]
 name = "rf-sys-mac"
-version = "1.0.7"
+version = "1.0.8"
 dependencies = [
  "rf-platform-api",
 ]
 
 [[package]]
 name = "rf-sys-win"
-version = "1.0.7"
+version = "1.0.8"
 dependencies = [
  "png",
  "rf-codec",
@@ -3105,7 +3105,7 @@ dependencies = [
 
 [[package]]
 name = "rf-terminal"
-version = "1.0.7"
+version = "1.0.8"
 dependencies = [
  "thiserror 2.0.21",
  "unicode-segmentation",
@@ -3114,7 +3114,7 @@ dependencies = [
 
 [[package]]
 name = "rf-testkit"
-version = "1.0.7"
+version = "1.0.8"
 dependencies = [
  "bytes",
  "prost",
@@ -3124,7 +3124,7 @@ dependencies = [
 
 [[package]]
 name = "rf-transfer"
-version = "1.0.7"
+version = "1.0.8"
 dependencies = [
  "rf-proto",
  "sha2",
@@ -3133,7 +3133,7 @@ dependencies = [
 
 [[package]]
 name = "rf-ui"
-version = "1.0.7"
+version = "1.0.8"
 dependencies = [
  "glyphon",
  "png",
@@ -3146,7 +3146,7 @@ dependencies = [
 
 [[package]]
 name = "rf-ui-core"
-version = "1.0.7"
+version = "1.0.8"
 
 [[package]]
 name = "rfc6979"
@@ -3307,7 +3307,7 @@ dependencies = [
 
 [[package]]
 name = "rustflows"
-version = "1.0.7"
+version = "1.0.8"
 dependencies = [
  "gethostname",
  "png",
@@ -5065,7 +5065,7 @@ checksum = "e450f9b2ed1dff33c94c12589a87338689467b9c4f5d8a5710bd09a847d2c8a7"
 
 [[package]]
 name = "xtask"
-version = "1.0.7"
+version = "1.0.8"
 dependencies = [
  "sha2",
 ]

@@ -19,7 +19,10 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
-    <!-- VR / XR 可选特性声明（required="false" 以确保同一套清单完全兼容 Android 手机与平板）。 -->
+    <!-- VR / XR 及无触控设备可选特性声明（required="false" 以确保同一套清单完全兼容手机、平板、Quest 与 Android XR）。 -->
+    <uses-feature
+        android:name="android.hardware.touchscreen"
+        android:required="false" />
     <uses-feature
         android:name="android.hardware.vr.headtracking"
         android:required="false" />
@@ -74,5 +77,10 @@
                 android:name="android.accessibilityservice"
                 android:resource="@xml/accessibility_service_config" />
         </service>
+        <provider
+            android:name=".RustFlowsApkProvider"
+            android:authorities="dev.rustflows.apkprovider"
+            android:exported="false"
+            android:grantUriPermissions="true" />
     </application>
 </manifest>
