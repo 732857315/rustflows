@@ -86,6 +86,11 @@ const REARM_COOLDOWN_MS: u64 = 1_000;
 static HAS_PENDING_CURSOR: AtomicBool = AtomicBool::new(false);
 static PENDING_CURSOR_X: AtomicI32 = AtomicI32::new(0);
 static PENDING_CURSOR_Y: AtomicI32 = AtomicI32::new(0);
+/// 冻结期间记录的物理停泊坐标：若管理员前台窗口（UIPI）或系统掉钩导致本机光标漂移，Raw Input 立即将其钉回并触发钩子自愈。
+static HAS_PARK_CURSOR: AtomicBool = AtomicBool::new(false);
+static PARK_CURSOR_X: AtomicI32 = AtomicI32::new(0);
+static PARK_CURSOR_Y: AtomicI32 = AtomicI32::new(0);
+static LAST_DRIFT_REPIN_MS: AtomicU64 = AtomicU64::new(0);
 /// 通知钩子线程无缝重挂 `WH_KEYBOARD_LL` 的私有线程消息。
 const WM_REARM_KBD_HOOK: u32 = WM_APP + 1;
 /// 通知钩子线程异步执行 `SetCursorPos`（零锁、零跨线程同步消息）。
@@ -570,6 +575,9 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
                     RAW_INPUT_SEEN.store(false, Ordering::Release);
                     // 降级回 WH_MOUSE_LL 相对位移模式：若光标此前隐身停在右下角，移到主屏中心保证四向移动空间。
                     if let Some((px, py)) = cached_layout().primary_center() {
+                        PARK_CURSOR_X.store(px, Ordering::Release);
+                        PARK_CURSOR_Y.store(py, Ordering::Release);
+                        HAS_PARK_CURSOR.store(true, Ordering::Release);
                         let _ = schedule_cursor_pos(px, py, 40);
                     }
                 }
@@ -589,11 +597,14 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
                     return unsafe { CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam) };
                 }
             }
+            let was_frozen = FROZEN.load(Ordering::Acquire);
             if let Some(input) = translate_mouse(wparam as u32, &info) {
-                if dispatch(input) == CaptureVerdict::Swallow {
+                if dispatch(input) == CaptureVerdict::Swallow
+                    || (was_frozen && FROZEN.load(Ordering::Acquire))
+                {
                     return 1;
                 }
-            } else if FROZEN.load(Ordering::Acquire) {
+            } else if was_frozen || FROZEN.load(Ordering::Acquire) {
                 // 远端控制期间同时拦截未映射的鼠标消息，防止本机窗口响应额外事件。
                 return 1;
             }
@@ -656,6 +667,7 @@ impl Drop for WinCapture {
     fn drop(&mut self) {
         // 立即解除冻结标志，避免在等待钩子线程退出（最长 400ms）期间继续吞掉本机键鼠输入。
         FROZEN.store(false, Ordering::SeqCst);
+        HAS_PARK_CURSOR.store(false, Ordering::Release);
         let Some(t) = self.thread.take() else {
             return;
         };
@@ -796,6 +808,24 @@ fn handle_raw_input(hwnd: HWND, lparam: LPARAM) {
         return;
     }
     let from = cursor();
+    if frozen
+        && HAS_PARK_CURSOR.load(Ordering::Acquire)
+        && !HAS_PENDING_CURSOR.load(Ordering::Acquire)
+    {
+        let px = PARK_CURSOR_X.load(Ordering::Acquire);
+        let py = PARK_CURSOR_Y.load(Ordering::Acquire);
+        if (from.0 - px).abs() > 2 || (from.1 - py).abs() > 2 {
+            // WH_MOUSE_LL 未能拦截本机移动（例如前台为管理员权限窗口受 UIPI 隔离或钩子被系统静默摘除）：
+            // 立即在钩子线程顶层把本机光标钉回隐藏停泊角，并请求低级钩子自愈重挂，绝不让本机光标跟着满屏移动。
+            if now.saturating_sub(LAST_DRIFT_REPIN_MS.load(Ordering::Relaxed)) >= 8 {
+                LAST_DRIFT_REPIN_MS.store(now, Ordering::Relaxed);
+                suppress_warp_window(40);
+                // SAFETY: 在钩子线程窗口过程中将漂移光标钉回已知有效物理坐标。
+                let _ = unsafe { SetCursorPos(px, py) };
+            }
+            request_rearm_all_hooks(now);
+        }
+    }
     let l = cached_layout();
     if !frozen {
         let (cx, cy) = l.clamped_edge_axes(from.0, from.1, raw_dx, raw_dy);
@@ -1094,6 +1124,7 @@ fn hook_thread(handler: CaptureHandler, ready: &mpsc::Sender<Result<u32, Platfor
         unsafe { UnregisterClassW(class_name.as_ptr(), module) };
     }
     FROZEN.store(false, Ordering::SeqCst);
+    HAS_PARK_CURSOR.store(false, Ordering::Release);
     RAW_INPUT_SEEN.store(false, Ordering::SeqCst);
     LAST_RAW_MOUSE_MS.store(0, Ordering::Release);
     HANDLER.with(|h| h.borrow_mut().take());
@@ -1157,11 +1188,17 @@ pub(crate) fn set_frozen(frozen: bool) -> Result<(), PlatformError> {
             layout.primary_center()
         };
         if let Some((px, py)) = park {
+            PARK_CURSOR_X.store(px, Ordering::Release);
+            PARK_CURSOR_Y.store(py, Ordering::Release);
+            HAS_PARK_CURSOR.store(true, Ordering::Release);
             let _ = schedule_cursor_pos(px, py, 80);
         }
-    } else if was_frozen && tid != 0 {
-        // SAFETY: tid 为当前存活的钩子线程编号，仅清理本线程键盘待定队列与定时器。
-        unsafe { PostThreadMessageW(tid, WM_CLEAR_KBD, 0, 0) };
+    } else {
+        HAS_PARK_CURSOR.store(false, Ordering::Release);
+        if was_frozen && tid != 0 {
+            // SAFETY: tid 为当前存活的钩子线程编号，仅清理本线程键盘待定队列与定时器。
+            unsafe { PostThreadMessageW(tid, WM_CLEAR_KBD, 0, 0) };
+        }
     }
     Ok(())
 }

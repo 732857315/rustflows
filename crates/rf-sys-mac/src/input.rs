@@ -29,8 +29,12 @@ static CURSOR_HIDDEN: AtomicBool = AtomicBool::new(false);
 static FROZEN: AtomicBool = AtomicBool::new(false);
 /// 当前存活的 `CGEventTap` 端口（由互斥锁保护，确保 `MacCapture::drop` 与 `run_tap` 销毁前安全清零）。
 static ACTIVE_TAP_PORT: Mutex<usize> = Mutex::new(0);
-/// 预热并缓存的最外侧停泊点，避免在 `tap_callback` 内同步调用 `CGGetActiveDisplayList` 触发 WindowServer IPC。
-static PARK_POINT_CACHE: Mutex<Option<CGPoint>> = Mutex::new(None);
+/// 预热并缓存的最外侧停泊点（无锁原子存储 f64 位表示，供 `tap_callback` 零锁检测光标漂移并立刻钉回）。
+static HAS_PARK_POINT: AtomicBool = AtomicBool::new(false);
+static PARK_X_BITS: AtomicU64 = AtomicU64::new(0);
+static PARK_Y_BITS: AtomicU64 = AtomicU64::new(0);
+/// 上一次因 WindowServer 解除解绑而把漂移光标钉回停泊点的时间戳（毫秒），防止高频 Mach IPC 阻塞回调。
+static LAST_REPIN_MS: AtomicU64 = AtomicU64::new(0);
 
 fn frozen_fallback_verdict() -> CaptureVerdict {
     if FROZEN.load(Ordering::Acquire) {
@@ -384,6 +388,35 @@ fn translate(kind: u32, event: CGEventRef) -> Option<CapturedInput> {
     }
 }
 
+fn is_pointer_motion(kind: u32) -> bool {
+    matches!(
+        kind,
+        ffi::MOUSE_MOVED | ffi::LEFT_DRAGGED | ffi::RIGHT_DRAGGED | ffi::OTHER_DRAGGED
+    )
+}
+
+fn pointer_drifted(pos: CGPoint, park: CGPoint) -> bool {
+    (pos.x - park.x).abs() > 1.5 || (pos.y - park.y).abs() > 1.5
+}
+
+fn repin_frozen_cursor_if_drifted(pos: CGPoint) {
+    let Some(park) = cached_park_point() else {
+        return;
+    };
+    if !pointer_drifted(pos, park) {
+        return;
+    }
+    let now = mono_ms();
+    if now.saturating_sub(LAST_REPIN_MS.load(Ordering::Relaxed)) < 4 {
+        return;
+    }
+    LAST_REPIN_MS.store(now, Ordering::Relaxed);
+    suppress_warp_window(40);
+    // 先把漂移光标钉回安全停泊点，再重新解绑鼠标与光标（同时清除 250ms 本地事件抑制窗口）。
+    let _ = ffi::warp(park);
+    let _ = ffi::associate_mouse(false);
+}
+
 extern "C" fn tap_callback(
     _proxy: *mut c_void,
     kind: u32,
@@ -396,9 +429,13 @@ extern "C" fn tap_callback(
     // SAFETY: user 指向 run_capture 线程栈上存活的 TapState，回调只在该线程的 run loop 中调用。
     let state = unsafe { &mut *user.cast::<TapState>() };
     if kind == ffi::TAP_DISABLED_BY_TIMEOUT || kind == ffi::TAP_DISABLED_BY_USER {
-        // 系统因回调超时等原因禁用了拦截：立即重新启用；若正处于远端控制态，同时重新解绑光标并吞掉事件。
+        // 系统因回调超时等原因禁用了拦截：立即重新启用；若正处于远端控制态，先钉回停泊点再重新解绑光标并吞掉事件。
         ffi::tap_enable(state.port, true);
         if FROZEN.load(Ordering::Acquire) {
+            if let Some(park) = cached_park_point() {
+                suppress_warp_window(40);
+                let _ = ffi::warp(park);
+            }
             let _ = ffi::associate_mouse(false);
             return std::ptr::null_mut();
         }
@@ -407,8 +444,13 @@ extern "C" fn tap_callback(
     if ffi::event_field(event, ffi::FIELD_USER_DATA) == INJECT_MARK {
         return event;
     }
+    let was_frozen = FROZEN.load(Ordering::Acquire);
+    let event_pos = is_pointer_motion(kind).then(|| ffi::event_location(event));
     let Some(input) = translate(kind, event) else {
-        return if FROZEN.load(Ordering::Acquire) {
+        return if was_frozen {
+            if let Some(pos) = event_pos {
+                repin_frozen_cursor_if_drifted(pos);
+            }
             std::ptr::null_mut()
         } else {
             event
@@ -417,9 +459,14 @@ extern "C" fn tap_callback(
     // panic 不能跨越 FFI 边界展开：冻结态吞掉以防泄漏到本机，非冻结态放行。
     let verdict = catch_unwind(AssertUnwindSafe(|| (state.handler)(input)))
         .unwrap_or_else(|_| frozen_fallback_verdict());
-    match verdict {
-        CaptureVerdict::Pass => event,
-        CaptureVerdict::Swallow => std::ptr::null_mut(),
+    let still_frozen = FROZEN.load(Ordering::Acquire);
+    if verdict == CaptureVerdict::Swallow || (was_frozen && still_frozen) {
+        if was_frozen && still_frozen && let Some(pos) = event_pos {
+            repin_frozen_cursor_if_drifted(pos);
+        }
+        std::ptr::null_mut()
+    } else {
+        event
     }
 }
 
@@ -543,14 +590,28 @@ pub(crate) fn update_park_point_from_displays(displays: &[(u32, ffi::CGRect, boo
             ar.total_cmp(&br).then_with(|| ab.total_cmp(&bb))
         })
         .unwrap_or_else(ffi::main_display_bounds);
+    // 停泊在最右侧屏幕的「右边缘垂直中点」：
+    // 1. macOS 箭头光标热点在左上角，贴最右像素即可把整个箭头主体藏到屏外；
+    // 2. 彻底避开顶部菜单栏、底部程序坞与四角触发角（尤其是 macOS Sequoia 默认的右下角「快速备忘录」触发角），
+    //    防止系统 WindowServer 因触碰 Dock/触发角而强制恢复光标关联。
     let pt = CGPoint {
         x: rect.origin.x + (rect.size.width - 1.0).max(0.0),
-        y: rect.origin.y + (rect.size.height - 1.0).max(0.0),
+        y: rect.origin.y + (rect.size.height * 0.5).floor().max(0.0),
     };
-    if let Ok(mut guard) = PARK_POINT_CACHE.try_lock() {
-        *guard = Some(pt);
-    }
+    PARK_X_BITS.store(pt.x.to_bits(), Ordering::Release);
+    PARK_Y_BITS.store(pt.y.to_bits(), Ordering::Release);
+    HAS_PARK_POINT.store(true, Ordering::Release);
     pt
+}
+
+fn cached_park_point() -> Option<CGPoint> {
+    if !HAS_PARK_POINT.load(Ordering::Acquire) {
+        return None;
+    }
+    Some(CGPoint {
+        x: f64::from_bits(PARK_X_BITS.load(Ordering::Acquire)),
+        y: f64::from_bits(PARK_Y_BITS.load(Ordering::Acquire)),
+    })
 }
 
 fn refresh_park_point() -> CGPoint {
@@ -559,12 +620,7 @@ fn refresh_park_point() -> CGPoint {
 }
 
 fn hidden_park_point() -> CGPoint {
-    if let Ok(guard) = PARK_POINT_CACHE.try_lock()
-        && let Some(pt) = *guard
-    {
-        return pt;
-    }
-    refresh_park_point()
+    cached_park_point().unwrap_or_else(refresh_park_point)
 }
 
 pub(crate) fn freeze(frozen: bool) -> Result<(), PlatformError> {
@@ -572,21 +628,28 @@ pub(crate) fn freeze(frozen: bool) -> Result<(), PlatformError> {
     suppress_warp_window(100);
     if frozen {
         ensure_tap_enabled();
-    }
-    if ffi::associate_mouse(!frozen) {
-        if frozen {
-            // macOS 后台进程调用 CGDisplayHideCursor 可能被 WindowServer 忽略；
-            // 同步将冻结光标停泊在最外侧屏幕的右下角像素外缘，确保本地直控与无缝切屏下绝不残留第二个光标。
-            let _ = ffi::warp(hidden_park_point());
+        let park = hidden_park_point();
+        // 关键顺序：必须先 warp 到安全停泊点，再调用 CGAssociateMouseAndMouseCursorPosition(false)。
+        // 反向调用会在 macOS 14/15 上干扰光标解绑状态并留下 250ms 本地事件抑制窗口。
+        let _ = ffi::warp(park);
+        if ffi::associate_mouse(false) {
             if !CURSOR_HIDDEN.swap(true, Ordering::SeqCst) {
                 ffi::set_cursor_hidden(true);
             }
-        } else if CURSOR_HIDDEN.swap(false, Ordering::SeqCst) {
+            Ok(())
+        } else {
+            Err(PlatformError::Failed("无法冻结光标".to_owned()))
+        }
+    } else {
+        let ok = ffi::associate_mouse(true);
+        if CURSOR_HIDDEN.swap(false, Ordering::SeqCst) {
             ffi::set_cursor_hidden(false);
         }
-        Ok(())
-    } else {
-        Err(PlatformError::Failed("无法冻结光标".to_owned()))
+        if ok {
+            Ok(())
+        } else {
+            Err(PlatformError::Failed("无法解冻光标".to_owned()))
+        }
     }
 }
 
@@ -660,7 +723,12 @@ mod tests {
             ),
         ];
         let pt = update_park_point_from_displays(&displays);
-        assert_eq!(pt, CGPoint { x: 4479.0, y: 1439.0 });
-        assert_eq!(hidden_park_point(), CGPoint { x: 4479.0, y: 1439.0 });
+        // 停泊在最右侧显示器的右边缘垂直中点，彻底避开顶部菜单栏、底部程序坞与四角触发角。
+        assert_eq!(pt, CGPoint { x: 4479.0, y: 720.0 });
+        assert_eq!(hidden_park_point(), CGPoint { x: 4479.0, y: 720.0 });
+        assert!(!pointer_drifted(CGPoint { x: 4479.0, y: 720.0 }, pt));
+        assert!(!pointer_drifted(CGPoint { x: 4478.0, y: 721.0 }, pt));
+        assert!(pointer_drifted(CGPoint { x: 4470.0, y: 720.0 }, pt));
+        assert!(pointer_drifted(CGPoint { x: 4479.0, y: 710.0 }, pt));
     }
 }

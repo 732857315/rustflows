@@ -339,6 +339,22 @@ pub(crate) fn set_cursor_hidden(hidden: bool) {
 }
 
 pub(crate) fn tap_create(mask: u64, callback: TapCallback, user: *mut c_void) -> CFMachPortRef {
+    // 优先在 kCGHIDEventTap（HID 驱动入口）拦截：在 WindowServer 移动屏幕光标之前即可吞掉远端控制期间的鼠标移动，
+    // 彻底解决 macOS 15 Sequoia 后台进程或触控板下本地光标仍跟着动的问题；权限不足时自动回退到 kCGSessionEventTap。
+    // SAFETY: user 由调用方保证在 run loop 运行期间有效；回调签名与文档一致。
+    let hid_port = unsafe {
+        CGEventTapCreate(
+            HID_EVENT_TAP,
+            HEAD_INSERT,
+            TAP_OPTION_DEFAULT,
+            mask,
+            callback,
+            user,
+        )
+    };
+    if !hid_port.is_null() {
+        return hid_port;
+    }
     // SAFETY: user 由调用方保证在 run loop 运行期间有效；回调签名与文档一致。
     unsafe {
         CGEventTapCreate(
