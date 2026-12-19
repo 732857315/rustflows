@@ -34,6 +34,11 @@ pub fn set_app_icon_png(png_bytes: &[u8]) {
     icon::set_dock_icon_png(png_bytes);
 }
 
+/// 将指定标题的远程无缝切屏叠加窗提升到菜单栏、Dock 与原生全屏 Space 之上（必须在主线程调用）。
+pub fn configure_overlay_window(title: &str, order_front: bool) {
+    icon::configure_overlay_window(title, order_front);
+}
+
 /// 平台层是否已完整实现（采集与编解码尚未接入，因此为 false）。
 pub const IMPLEMENTED: bool = false;
 

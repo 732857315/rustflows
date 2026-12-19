@@ -27,6 +27,12 @@ mod screen;
 #[cfg(target_os = "windows")]
 pub use backend::*;
 
+/// 将远程无缝切屏叠加窗保持在所有普通置顶窗与任务栏之上（不抢焦点）。
+#[cfg(target_os = "windows")]
+pub fn configure_overlay_window(title: &str, order_front: bool) {
+    privacy::configure_overlay_window(title, order_front);
+}
+
 /// 当 Windows GUI 子系统程序以 CLI 子命令运行时，尝试静默附着到已有的父终端（PowerShell / CMD）。
 /// 双击启动或开机自启时父进程无控制台，本调用直接返回且绝不会弹出黑色控制台窗口。
 #[cfg(target_os = "windows")]

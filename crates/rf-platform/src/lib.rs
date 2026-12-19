@@ -212,6 +212,15 @@ pub fn set_app_icon_png(png_bytes: &[u8]) {
     let _ = png_bytes;
 }
 
+/// 将远程无缝切屏叠加窗提升到系统栏与全屏应用之上（macOS 使用 `NSScreenSaverWindowLevel` +
+/// `FullScreenAuxiliary`；Windows 强化 `HWND_TOPMOST`；其他平台由 winit 默认处理）。
+pub fn configure_overlay_window(title: &str, order_front: bool) {
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    backend::configure_overlay_window(title, order_front);
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let _ = (title, order_front);
+}
+
 /// Windows 上请求以管理员身份重新启动本程序（解决 UIPI 拦截高权限窗口键鼠注入）；其他平台不支持。
 pub fn relaunch_as_admin() -> Result<(), String> {
     #[cfg(target_os = "windows")]

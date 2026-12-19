@@ -1124,7 +1124,10 @@ unsafe extern "system" fn local_keymap_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     let swallow = catch_unwind(AssertUnwindSafe(|| {
-        if code != HC_ACTION as i32 || FROZEN.load(Ordering::Acquire) {
+        if code != HC_ACTION as i32
+            || FROZEN.load(Ordering::Acquire)
+            || crate::privacy::is_active()
+        {
             return false;
         }
         // SAFETY: HC_ACTION 时 lparam 指向回调期间有效的 KBDLLHOOKSTRUCT。

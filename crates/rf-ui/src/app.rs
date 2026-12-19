@@ -48,6 +48,8 @@ const RETRY_DELAY: Duration = Duration::from_millis(250);
 const TICK_INTERVAL: Duration = Duration::from_millis(200);
 /// 远程无缝切屏叠加窗隐藏超过该时长后释放其 GPU 视频纹理，归还显存（保留 2 分钟使来回越边零黑框零延迟）。
 const OVERLAY_VRAM_TTL: Duration = Duration::from_secs(120);
+/// 远程无缝切屏叠加窗标题（供 macOS/Windows 平台后端在主线程定位窗口并提升层级）。
+const OVERLAY_TITLE: &str = "RustFlows 远程无缝切屏";
 
 fn window_is_fullscreen(window: &Window) -> bool {
     #[cfg(target_os = "macos")]
@@ -86,6 +88,7 @@ struct OverlayGfx {
     config: wgpu::SurfaceConfiguration,
     renderer: Renderer,
     visible: bool,
+    #[cfg(not(target_os = "macos"))]
     monitor_rect: Option<(i32, i32, u32, u32)>,
 }
 
@@ -101,7 +104,7 @@ impl OverlayGfx {
             (p.x, p.y, s.width.max(1), s.height.max(1))
         });
         let mut attributes = Window::default_attributes()
-            .with_title("RustFlows 远程无缝切屏")
+            .with_title(OVERLAY_TITLE)
             .with_decorations(false)
             .with_resizable(false)
             .with_window_level(WindowLevel::AlwaysOnTop)
@@ -121,7 +124,10 @@ impl OverlayGfx {
         #[cfg(target_os = "macos")]
         {
             use winit::platform::macos::WindowAttributesExtMacOS;
-            attributes = attributes.with_has_shadow(false).with_borderless_game(true);
+            // macOS 层级与跨全屏 Space 行为由 rf-sys-mac 的 configure_overlay_window 精确控制
+            // （NSScreenSaverWindowLevel + CanJoinAllSpaces | FullScreenAuxiliary），
+            // 不使用 with_borderless_game 以免 winit 改写 presentationOptions 与菜单栏抢层级。
+            attributes = attributes.with_has_shadow(false);
         }
         let window = Arc::new(event_loop.create_window(attributes)?);
         window.set_cursor_visible(false);
@@ -145,10 +151,12 @@ impl OverlayGfx {
             config,
             renderer,
             visible: false,
+            #[cfg(not(target_os = "macos"))]
             monitor_rect,
         })
     }
 
+    #[cfg(not(target_os = "macos"))]
     fn sync_monitor(&mut self, monitor: Option<&MonitorHandle>, device: &wgpu::Device) {
         let Some(m) = monitor else {
             return;
@@ -338,6 +346,7 @@ pub(crate) struct App {
     overlay_gfx: Option<OverlayGfx>,
     overlay: Option<RemoteOverlay>,
     overlay_hidden_since: Option<Instant>,
+    overlay_reordered_at: Option<Instant>,
     /// 纯净全屏远程桌面下，鼠标移到顶部居中边缘时临时浮现的控制胶囊是否展开。
     fs_drawer_open: bool,
     theme_mode: ThemeMode,
@@ -403,6 +412,7 @@ impl App {
             overlay_gfx: None,
             overlay: None,
             overlay_hidden_since: None,
+            overlay_reordered_at: None,
             fs_drawer_open: false,
             theme_mode: ThemeMode::System,
             system_dark: true,
@@ -509,6 +519,7 @@ impl App {
                     && let Ok(og) = OverlayGfx::new(event_loop, main, monitor.clone())
                 {
                     self.overlay_gfx = Some(og);
+                    self.host.configure_overlay_window(OVERLAY_TITLE, false);
                 }
                 let has_frame = ov.width > 0 && ov.height > 0;
                 self.overlay = Some(ov);
@@ -519,29 +530,31 @@ impl App {
                 let need_show = self.overlay_gfx.as_ref().is_some_and(|og| !og.visible);
                 if need_show {
                     if let (Some(main), Some(og)) = (&self.gfx, &mut self.overlay_gfx) {
-                        og.sync_monitor(monitor.as_ref(), &main.device);
-                        og.window.set_window_level(WindowLevel::AlwaysOnTop);
+                        #[cfg(not(target_os = "macos"))]
+                        {
+                            og.sync_monitor(monitor.as_ref(), &main.device);
+                            og.window.set_window_level(WindowLevel::AlwaysOnTop);
+                        }
+                        #[cfg(target_os = "macos")]
+                        let _ = main;
                         #[cfg(not(any(target_os = "windows", target_os = "macos")))]
                         {
                             og.window.set_fullscreen(Some(Fullscreen::Borderless(monitor)));
                         }
                         og.window.set_cursor_visible(false);
                     }
+                    // 显示前先在平台层升至最高层级并铺满鼠标所在屏（macOS 避免被菜单栏裁剪或留在旧 Space）。
+                    self.host.configure_overlay_window(OVERLAY_TITLE, false);
                     // 隐藏状态下先向交换链渲染并提交首帧远端画面，再把窗口置为可见，降低闪烁。
                     let _ = self.render_overlay_now(true);
                     if let Some(og) = &mut self.overlay_gfx {
                         og.window.set_visible(true);
-                        #[cfg(target_os = "macos")]
-                        {
-                            use winit::platform::macos::WindowExtMacOS;
-                            if !og.window.simple_fullscreen()
-                                && og.window.current_monitor().is_some()
-                            {
-                                og.window.set_simple_fullscreen(true);
-                            }
-                        }
                         og.window.set_cursor_visible(false);
                         og.visible = true;
+                    }
+                    self.overlay_reordered_at = Some(Instant::now());
+                    self.host.configure_overlay_window(OVERLAY_TITLE, true);
+                    if let Some(og) = &self.overlay_gfx {
                         // 显示后始终补刷一帧到可见交换链，确保 Metal / DX12 在窗口刚可见时立即出图。
                         og.window.request_redraw();
                     }
@@ -559,11 +572,6 @@ impl App {
                         // 关键：先隐藏窗口再恢复光标与全屏态，避免窗口缩小成黑框闪现。
                         og.window.set_visible(false);
                         og.window.set_cursor_visible(true);
-                        #[cfg(target_os = "macos")]
-                        {
-                            use winit::platform::macos::WindowExtMacOS;
-                            og.window.set_simple_fullscreen(false);
-                        }
                         #[cfg(not(any(target_os = "windows", target_os = "macos")))]
                         {
                             og.window.set_fullscreen(None);
@@ -1836,6 +1844,19 @@ impl ApplicationHandler<Wake> for App {
                         && og.visible
                     {
                         og.window.set_cursor_visible(false);
+                    }
+                }
+                WindowEvent::Occluded(true) => {
+                    if self.overlay_gfx.as_ref().is_some_and(|og| og.visible)
+                        && self
+                            .overlay_reordered_at
+                            .is_none_or(|t| t.elapsed() >= Duration::from_millis(100))
+                    {
+                        self.overlay_reordered_at = Some(Instant::now());
+                        self.host.configure_overlay_window(OVERLAY_TITLE, true);
+                        if let Some(og) = &self.overlay_gfx {
+                            og.window.request_redraw();
+                        }
                     }
                 }
                 WindowEvent::ScaleFactorChanged { .. } | WindowEvent::Occluded(false) => {

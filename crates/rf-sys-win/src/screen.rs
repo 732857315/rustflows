@@ -160,7 +160,7 @@ impl Grabber {
         };
         // SAFETY: ci 大小已设置。
         if unsafe { GetCursorInfo(&mut ci) } == 0
-            || ci.flags & CURSOR_SHOWING == 0
+            || (ci.flags & CURSOR_SHOWING == 0 && !crate::privacy::cursor_hidden())
             || ci.hCursor.is_null()
         {
             return;

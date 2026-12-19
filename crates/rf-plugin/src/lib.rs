@@ -1045,6 +1045,10 @@ impl UiHost for Host {
         self.plugins.iter_mut().find_map(|p| p.remote_overlay())
     }
 
+    fn configure_overlay_window(&mut self, title: &str, order_front: bool) {
+        rf_platform::configure_overlay_window(title, order_front);
+    }
+
     fn set_soft_keyboard(&mut self, visible: bool) {
         rf_platform::PlatformBackend::set_soft_keyboard(&rf_platform::platform_backend(), visible);
     }

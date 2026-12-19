@@ -1127,6 +1127,8 @@ pub trait UiHost {
     fn remote_overlay(&mut self) -> Option<RemoteOverlay> {
         None
     }
+    /// 在平台层强化远程无缝切屏叠加窗的层级与跨全屏 Space 属性（必须在 UI 主线程调用）。
+    fn configure_overlay_window(&mut self, _title: &str, _order_front: bool) {}
     /// 请求系统显示或隐藏虚拟软键盘（手机、平板与 Meta Quest / PICO 等头显）。
     fn set_soft_keyboard(&mut self, _visible: bool) {}
 }
