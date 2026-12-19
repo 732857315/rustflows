@@ -45,6 +45,8 @@ const VIDEO_TWO_FINGER_TAP: Duration = Duration::from_millis(320);
 const WHEEL_LINE: f32 = 48.0;
 /// 取不到帧时的重试间隔。
 const RETRY_DELAY: Duration = Duration::from_millis(250);
+/// 交换链过期/重建后的退避重试间隔（避免在 `Outdated`/`Suboptimal` 时紧密 `request_redraw` 饿死事件循环）。
+const RECONFIGURE_DELAY: Duration = Duration::from_millis(32);
 /// 空闲轮询间隔（所有网络包与插件变化均通过 Waker 毫秒级唤醒，空闲仅需低频驱动定时器）。
 const TICK_INTERVAL: Duration = Duration::from_millis(200);
 /// 高频网络/键鼠唤醒时，限制 `host.view(page)` 全量视图比对最高约 60Hz（`host.tick` 仍零延迟执行）。
@@ -80,6 +82,10 @@ struct Gfx {
     renderer: Renderer,
     /// Windows 最小化时会发出 `Resized(0, 0)`；此时跳过 `configure` 与渲染，避免 DX12/Vulkan 校验失败退出。
     minimized: bool,
+    /// 窗口被完全遮挡或隐藏时跳过渲染与重试。
+    occluded: bool,
+    /// 延迟到 `RedrawRequested` 再执行 `surface.configure`（绝不在 Windows `WM_SIZE` 内同步调用 `ResizeBuffers`）。
+    needs_configure: bool,
 }
 
 /// 独立的无边框顶置全屏叠加窗口（软件 KVM「远程无缝切屏模式」专用）：
@@ -91,6 +97,7 @@ struct OverlayGfx {
     config: wgpu::SurfaceConfiguration,
     renderer: Renderer,
     visible: bool,
+    needs_configure: bool,
     #[cfg(not(target_os = "macos"))]
     monitor_rect: Option<(i32, i32, u32, u32)>,
 }
@@ -154,6 +161,7 @@ impl OverlayGfx {
             config,
             renderer,
             visible: false,
+            needs_configure: false,
             #[cfg(not(target_os = "macos"))]
             monitor_rect,
         })
@@ -178,15 +186,30 @@ impl OverlayGfx {
         self.resize(device, PhysicalSize::new(rect.2, rect.3));
     }
 
+    fn note_resize(&mut self, size: PhysicalSize<u32>) {
+        if size.width == 0 || size.height == 0 {
+            return;
+        }
+        if self.config.width != size.width || self.config.height != size.height {
+            self.config.width = size.width;
+            self.config.height = size.height;
+            self.needs_configure = true;
+        }
+    }
+
     fn resize(&mut self, device: &wgpu::Device, size: PhysicalSize<u32>) {
         if size.width == 0 || size.height == 0 {
             return;
         }
-        if self.config.width == size.width && self.config.height == size.height {
+        if !self.needs_configure
+            && self.config.width == size.width
+            && self.config.height == size.height
+        {
             return;
         }
         self.config.width = size.width;
         self.config.height = size.height;
+        self.needs_configure = false;
         self.surface.configure(device, &self.config);
     }
 }
@@ -234,9 +257,13 @@ impl Gfx {
             attributes = attributes.with_taskbar_icon(icon);
         }
         let window = Arc::new(event_loop.create_window(attributes)?);
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_with_display_handle(
-            Box::new(event_loop.owned_display_handle()),
+        let mut instance_desc = wgpu::InstanceDescriptor::new_with_display_handle(Box::new(
+            event_loop.owned_display_handle(),
         ));
+        // 避免 DX12 在窗口最小化/遮挡/缩放时于 `acquire_texture` 的 FrameLatencyWaitableObject 上卡住 1 秒。
+        instance_desc.backend_options.dx12.latency_waitable_object =
+            wgpu::Dx12UseFrameLatencyWaitableObject::None;
+        let instance = wgpu::Instance::new(instance_desc);
         let surface = instance.create_surface(window.clone())?;
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::LowPower,
@@ -280,7 +307,8 @@ impl Gfx {
             desired_maximum_frame_latency: 2,
             color_space: wgpu::SurfaceColorSpace::Auto,
         };
-        let minimized = size.width == 0 || size.height == 0;
+        let minimized =
+            size.width == 0 || size.height == 0 || window.is_minimized() == Some(true);
         if !minimized {
             surface.configure(&device, &config);
         }
@@ -294,24 +322,39 @@ impl Gfx {
             queue,
             renderer,
             minimized,
+            occluded: false,
+            needs_configure: minimized,
         })
     }
 
-    fn resize(&mut self, size: PhysicalSize<u32>) -> bool {
-        if size.width == 0 || size.height == 0 {
+    fn is_drawable(&self) -> bool {
+        if self.minimized
+            || self.occluded
+            || self.window.is_minimized() == Some(true)
+            || self.window.is_visible() == Some(false)
+        {
+            return false;
+        }
+        let s = self.window.inner_size();
+        s.width > 0 && s.height > 0
+    }
+
+    /// 仅记录尺寸变化并标记延迟重配：绝不在 Windows `WM_SIZE` 回调中同步调用 `surface.configure()`
+    /// （其内部会执行 `WaitForSingleObject(INFINITE)` 与 `IDXGISwapChain::ResizeBuffers`）。
+    fn note_resize(&mut self, size: PhysicalSize<u32>) -> bool {
+        if size.width == 0 || size.height == 0 || self.window.is_minimized() == Some(true) {
             self.minimized = true;
             return false;
         }
-        let changed =
-            self.minimized || self.config.width != size.width || self.config.height != size.height;
+        let changed = self.minimized
+            || self.needs_configure
+            || self.config.width != size.width
+            || self.config.height != size.height;
         self.minimized = false;
-        if !changed {
-            return false;
+        if changed {
+            self.needs_configure = true;
         }
-        self.config.width = size.width;
-        self.config.height = size.height;
-        self.surface.configure(&self.device, &self.config);
-        true
+        changed
     }
 }
 
@@ -469,7 +512,9 @@ impl App {
         self.pending_view = None;
         self.last_view_sync = None;
         self.view_dirty = false;
-        if let Some(g) = &self.gfx {
+        if let Some(g) = &self.gfx
+            && g.is_drawable()
+        {
             g.window.request_redraw();
         }
     }
@@ -639,19 +684,13 @@ impl App {
         let surface_texture = match og.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(t) => t,
             wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Suboptimal(_) => {
-                og.surface.configure(&main.device, &og.config);
-                if og.visible {
-                    og.window.request_redraw();
-                }
+                og.needs_configure = true;
                 return false;
             }
             wgpu::CurrentSurfaceTexture::Lost => {
                 if let Ok(surface) = main.instance.create_surface(og.window.clone()) {
                     og.surface = surface;
-                    og.surface.configure(&main.device, &og.config);
-                    if og.visible {
-                        og.window.request_redraw();
-                    }
+                    og.needs_configure = true;
                 }
                 return false;
             }
@@ -890,7 +929,7 @@ impl App {
             self.host.tick(elapsed);
         }
         let overlay_covering = self.overlay_gfx.as_ref().is_some_and(|og| og.visible);
-        let visible = !overlay_covering && self.gfx.as_ref().is_some_and(|g| !g.minimized);
+        let visible = !overlay_covering && self.gfx.as_ref().is_some_and(Gfx::is_drawable);
         if visible
             && let Some(page) = self.state.current().map(|p| p.id)
         {
@@ -926,11 +965,15 @@ impl App {
             self.request_redraw();
         }
         if self.host.take_focus_request()
-            && let Some(g) = &self.gfx
+            && let Some(g) = &mut self.gfx
         {
+            g.minimized = false;
+            g.occluded = false;
+            g.needs_configure = true;
             g.window.set_minimized(false);
             g.window.set_visible(true);
             g.window.focus_window();
+            g.window.request_redraw();
         }
         if let Some(wanted) = self.host.attention() {
             self.dispatch(Action::Select(wanted));
@@ -1331,19 +1374,31 @@ impl App {
         self.request_redraw();
     }
 
-    fn redraw(&mut self, event_loop: &ActiveEventLoop) {
+    fn redraw(&mut self, event_loop: &ActiveEventLoop, allow_hidden: bool) {
         if let Some(g) = &mut self.gfx {
+            let iconic = g.window.is_minimized() == Some(true);
+            let hidden = !allow_hidden && g.window.is_visible() == Some(false);
             let actual = g.window.inner_size();
-            if actual.width > 0
-                && actual.height > 0
-                && (g.minimized
-                    || actual.width != g.config.width
-                    || actual.height != g.config.height)
-            {
-                g.resize(actual);
+            if iconic || hidden || actual.width == 0 || actual.height == 0 || (!allow_hidden && g.occluded) {
+                if iconic || actual.width == 0 || actual.height == 0 {
+                    g.minimized = true;
+                }
+                self.retry_at = None;
+                return;
             }
-        }
-        if self.gfx.as_ref().is_none_or(|g| g.minimized) {
+            if g.minimized
+                || g.needs_configure
+                || actual.width != g.config.width
+                || actual.height != g.config.height
+            {
+                g.minimized = false;
+                g.config.width = actual.width;
+                g.config.height = actual.height;
+                g.needs_configure = false;
+                let _guard = self.watchdog.enter(Phase::RedrawConfigure);
+                g.surface.configure(&g.device, &g.config);
+            }
+        } else {
             return;
         }
         let page = self.state.current().map(|p| p.id);
@@ -1399,21 +1454,39 @@ impl App {
                 // 窗口尚未显示（macOS 在窗口可见前报告 Occluded）或暂时取不到帧：
                 // 不忙等，稍后重试一次；窗口变为可见时 Occluded(false) 也会触发重画。
                 wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
-                    self.retry_at = Some(Instant::now() + RETRY_DELAY);
-                    event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + RETRY_DELAY));
+                    if g.is_drawable() {
+                        let next = Instant::now() + RETRY_DELAY;
+                        self.retry_at = Some(next);
+                        event_loop.set_control_flow(ControlFlow::WaitUntil(next));
+                    } else {
+                        self.retry_at = None;
+                    }
                     return;
                 }
                 wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Suboptimal(_) => {
-                    g.surface.configure(&g.device, &g.config);
-                    g.window.request_redraw();
+                    // 标记延迟重配并短暂退避，绝不在此紧密 `request_redraw()` 导致事件循环饥饿卡死。
+                    g.needs_configure = true;
+                    if g.is_drawable() {
+                        let next = Instant::now() + RECONFIGURE_DELAY;
+                        self.retry_at = Some(next);
+                        event_loop.set_control_flow(ControlFlow::WaitUntil(next));
+                    } else {
+                        self.retry_at = None;
+                    }
                     return;
                 }
                 wgpu::CurrentSurfaceTexture::Lost => {
                     match g.instance.create_surface(g.window.clone()) {
                         Ok(surface) => {
                             g.surface = surface;
-                            g.surface.configure(&g.device, &g.config);
-                            g.window.request_redraw();
+                            g.needs_configure = true;
+                            if g.is_drawable() {
+                                let next = Instant::now() + RECONFIGURE_DELAY;
+                                self.retry_at = Some(next);
+                                event_loop.set_control_flow(ControlFlow::WaitUntil(next));
+                            } else {
+                                self.retry_at = None;
+                            }
                         }
                         Err(e) => {
                             self.error = Some(e.into());
@@ -1806,7 +1879,7 @@ impl ApplicationHandler<Wake> for App {
                     // 先同步系统标题栏主题并预渲染首帧（预热字体与管线，并在 Windows 上直接提交首帧到交换链），
                     // 再把窗口置为可见，消除启动瞬间的白屏与底部黑条。
                     self.sync_window_theme();
-                    self.redraw(event_loop);
+                    self.redraw(event_loop, true);
                     #[cfg(target_os = "windows")]
                     if let Some(g) = &self.gfx {
                         // 有界等待 GPU 完成首帧光栅化（最多 250ms），绝不在驱动异常时永久锁死启动。
@@ -1870,7 +1943,9 @@ impl ApplicationHandler<Wake> for App {
         }
         if self.retry_at.is_some_and(|retry| now >= retry) {
             self.retry_at = None;
-            self.request_redraw();
+            if self.gfx.as_ref().is_some_and(Gfx::is_drawable) {
+                self.request_redraw();
+            }
         }
         let mut wake = self
             .retry_at
@@ -1896,8 +1971,8 @@ impl ApplicationHandler<Wake> for App {
         if self.overlay_gfx.as_ref().is_some_and(|og| og.window.id() == id) {
             match event {
                 WindowEvent::Resized(size) => {
-                    if let (Some(main), Some(og)) = (&self.gfx, &mut self.overlay_gfx) {
-                        og.resize(&main.device, size);
+                    if let Some(og) = &mut self.overlay_gfx {
+                        og.note_resize(size);
                         if og.visible {
                             og.window.request_redraw();
                         }
@@ -1940,22 +2015,45 @@ impl ApplicationHandler<Wake> for App {
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::Resized(size) => {
-                let (changed, visible) = match &mut self.gfx {
-                    Some(g) => (g.resize(size), !g.minimized),
+                let (changed, drawable) = match &mut self.gfx {
+                    Some(g) => (g.note_resize(size), g.is_drawable()),
                     None => (false, false),
                 };
-                if changed && visible {
+                if !drawable {
+                    self.retry_at = None;
+                } else if changed {
                     // 仅请求异步重绘，避免在 Windows WM_SIZE 回调内同步调用 wgpu swapchain 重入死锁。
                     self.request_redraw();
                 }
             }
-            WindowEvent::ScaleFactorChanged { .. } | WindowEvent::Occluded(false) => {
-                self.request_redraw()
+            WindowEvent::ScaleFactorChanged { .. } => {
+                if let Some(g) = &mut self.gfx {
+                    g.needs_configure = true;
+                }
+                self.request_redraw();
+            }
+            WindowEvent::Occluded(occluded) => {
+                if let Some(g) = &mut self.gfx {
+                    g.occluded = occluded;
+                }
+                if occluded {
+                    self.retry_at = None;
+                } else {
+                    self.request_redraw();
+                }
             }
             WindowEvent::Focused(focused) => {
                 self.window_focused = focused;
                 if !focused && matches!(self.focus, Some(Focus::Video(_))) {
                     self.set_focus(None);
+                }
+                if !focused
+                    && let Some(g) = &mut self.gfx
+                    && g.window.is_minimized() == Some(true)
+                {
+                    g.minimized = true;
+                    self.retry_at = None;
+                    return;
                 }
                 self.update_cursor_icon();
                 self.request_redraw();
@@ -1967,7 +2065,7 @@ impl ApplicationHandler<Wake> for App {
                     self.request_redraw();
                 }
             }
-            WindowEvent::RedrawRequested => self.redraw(event_loop),
+            WindowEvent::RedrawRequested => self.redraw(event_loop, false),
             WindowEvent::CursorMoved { position, .. } => {
                 self.cursor = Some(position);
                 if self.dragging.is_some() {

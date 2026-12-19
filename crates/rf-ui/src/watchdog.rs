@@ -28,6 +28,7 @@ pub(crate) enum Phase {
     RedrawGetTexture = 7,
     RedrawRender = 8,
     RedrawPresent = 9,
+    RedrawConfigure = 10,
 }
 
 impl Phase {
@@ -42,6 +43,7 @@ impl Phase {
             7 => Self::RedrawGetTexture,
             8 => Self::RedrawRender,
             9 => Self::RedrawPresent,
+            10 => Self::RedrawConfigure,
             _ => Self::Idle,
         }
     }
@@ -58,6 +60,7 @@ impl Phase {
             Self::RedrawGetTexture => "redraw_get_texture",
             Self::RedrawRender => "redraw_render",
             Self::RedrawPresent => "redraw_present",
+            Self::RedrawConfigure => "redraw_configure",
         }
     }
 }
