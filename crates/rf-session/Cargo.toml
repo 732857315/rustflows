@@ -14,6 +14,7 @@ rf-input.workspace = true
 rf-link.workspace = true
 rf-platform.workspace = true
 rf-proto.workspace = true
+rf-route.workspace = true
 rf-transfer.workspace = true
 sha2.workspace = true
 

@@ -26,6 +26,8 @@ mod dxgi;
 #[cfg(target_os = "windows")]
 mod input;
 #[cfg(target_os = "windows")]
+pub mod keychain;
+#[cfg(target_os = "windows")]
 mod mf_video;
 #[cfg(target_os = "windows")]
 mod privacy;

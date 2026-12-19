@@ -9,25 +9,44 @@
 //!
 //! 后续：QUIC 传输、Relay 与打洞、系统钥匙串存放私钥、SAS 配对。
 
+pub mod crypto;
 mod identity;
+pub mod keychain;
 mod link;
 pub mod p2p;
+pub mod quic;
 mod relay;
+pub mod sm;
 pub mod stun;
 mod verify;
 
+pub use crypto::{
+    CN_PROFILE_NAME, HYBRID_PROFILE_NAME, INTL_PROFILE_NAME, PROFILE_CN, PROFILE_HYBRID,
+    PROFILE_INTL, cn_only_policy, confirm_session, default_profile_registry, hybrid_policy,
+    intl_default_policy, negotiate_session, profile_name,
+};
 pub use identity::{Fingerprint, Identity};
+pub use keychain::{
+    KeyStorageKind, KeyStore, MemoryKeyStore, OsKeyStore, SasCode, pairing_uri, qr_matrix,
+    render_qr_unicode, sas_code,
+};
 pub use link::{
     ByteStream, Link, LinkEvent, Listener, PathKind, SplitStream, StreamControl, Waker,
     accept_on_stream, connect, connect_on_stream, connect_with_timeout, probe_peer, random_id,
     server_config,
 };
 pub use p2p::{PunchResult, PunchRole, UdpStream, punch_udp};
+pub use quic::{MAX_QUIC_FRAME_LEN, QUIC_ALPN, QuicConnection, QuicListener, quic_connect};
 pub use relay::{
     DEFAULT_RELAY_PORT, RelayConfig, RelayServer, RelayService, RelayStandby, RelayStats,
     connect_via_relay,
 };
 pub use rf_proto::ChannelKind;
+pub use sm::{
+    Ed25519TranscriptAuthenticator, MAX_RECORD_PAYLOAD, Sm2KeyPair, Sm2TranscriptAuthenticator,
+    SmRole, SmSessionKeys, SmStream, hmac_sm3_tag, hmac_sm3_verify, sign_ed25519_transcript,
+    sm3_digest,
+};
 pub use stun::{DEFAULT_STUN_SERVERS, discover_reflexive, discover_reflexive_with_servers};
 
 /// 连接错误。

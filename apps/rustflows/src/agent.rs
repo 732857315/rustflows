@@ -10,7 +10,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use rf_link::{Fingerprint, Identity, RelayService};
+use rf_link::{Fingerprint, RelayService};
 use rf_platform::PlatformBackend;
 use rf_proto::{Capability, CapabilitySet};
 use rf_session::{
@@ -149,7 +149,8 @@ pub fn run_agent(opts: AgentCliOptions) -> Result<(), RunError> {
     let dir = opts.data_dir.unwrap_or_else(data_dir);
     crate::updater::cleanup_previous_update();
     let identity = Arc::new(
-        Identity::load_or_create(&dir.join("identity"))
+        rf_session::load_device_identity(&dir.join("identity"))
+            .map(|(id, _)| id)
             .map_err(|e| RunError::Agent(e.to_string()))?,
     );
     let prefs = Prefs::load(&prefs_path(&dir));
@@ -399,7 +400,7 @@ mod tests {
 
     #[test]
     fn parses_agent_cli_options_and_enforces_loopback() {
-        let id = Identity::generate().unwrap();
+        let id = rf_link::Identity::generate().unwrap();
         let fp_str = id.fingerprint().to_string();
         let args: Vec<String> = [
             "--port",

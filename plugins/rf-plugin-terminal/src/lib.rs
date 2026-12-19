@@ -566,7 +566,7 @@ impl TerminalPlugin {
 
     /// 经 RustFlows 加密路径连接远端 `rustflows agent --ssh-forward` 并启动 OpenSSH（桌面）或内置 SSH（移动）。
     fn connect_over_rustflows(&mut self, user: &str, dest: &str) {
-        use rf_link::{Fingerprint, Identity, RelayService};
+        use rf_link::{Fingerprint, RelayService};
         use rf_session::{LocalSshProxy, Prefs, normalize_addr, prefs_path};
         use std::sync::Arc;
 
@@ -575,7 +575,8 @@ impl TerminalPlugin {
                 .data_dir
                 .clone()
                 .ok_or_else(|| "缺少本机数据目录，无法加载设备身份".to_owned())?;
-            let id = Identity::load_or_create(&dir.join("identity")).map_err(|e| e.to_string())?;
+            let (id, _) =
+                rf_session::load_device_identity(&dir.join("identity")).map_err(|e| e.to_string())?;
             let prefs = Prefs::load(&prefs_path(&dir));
 
             let link = if let Ok(fp) = Fingerprint::parse(dest) {
@@ -725,7 +726,7 @@ impl TerminalPlugin {
     }
 
     fn connect_rf_pty_inner(&mut self, dest: &str, auto_enable: bool) {
-        use rf_link::{Fingerprint, Identity, RelayService};
+        use rf_link::{Fingerprint, RelayService};
         use rf_session::{
             GitConnector, KnownPeers, Prefs, RelayTarget, connect_smart, format_host_port, host_of,
             normalize_addr, prefs_path,
@@ -742,7 +743,9 @@ impl TerminalPlugin {
                 .clone()
                 .ok_or_else(|| "缺少本机数据目录，无法加载设备身份".to_owned())?;
             let id = Arc::new(
-                Identity::load_or_create(&dir.join("identity")).map_err(|e| e.to_string())?,
+                rf_session::load_device_identity(&dir.join("identity"))
+                    .map(|(id, _)| id)
+                    .map_err(|e| e.to_string())?,
             );
             let prefs = Prefs::load(&prefs_path(&dir));
             let lower = q.to_ascii_lowercase();
@@ -808,7 +811,7 @@ impl TerminalPlugin {
             let git_connector: Option<GitConnector> = if use_git && expected.is_some() {
                 self.personal.clone().map(|p| {
                     Box::new(
-                        move |id: Arc<Identity>,
+                        move |id: Arc<rf_link::Identity>,
                               fp: Fingerprint,
                               waker: Option<Waker>,
                               relay_opt: Option<RelayTarget>| {

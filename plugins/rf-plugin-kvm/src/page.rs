@@ -103,6 +103,10 @@ pub(crate) const REMOVE_SHARED_REPO: [ActionId; 16] = [
     ActionId("kvm-shared-repo-rm-14"),
     ActionId("kvm-shared-repo-rm-15"),
 ];
+/// 设置：设备身份、配对二维码与密钥轮换。
+pub(crate) const TOGGLE_PAIR_QR: ActionId = ActionId("kvm-toggle-pair-qr");
+pub(crate) const COPY_PAIR_URI: ActionId = ActionId("kvm-copy-pair-uri");
+pub(crate) const ROTATE_IDENTITY: ActionId = ActionId("kvm-rotate-identity");
 /// 设置：中继服务器地址与访问口令。
 pub(crate) const RELAY_ADDR: FieldId = FieldId("kvm-relay-addr");
 pub(crate) const RELAY_TOKEN: FieldId = FieldId("kvm-relay-token");
@@ -2008,6 +2012,95 @@ impl KvmPlugin {
                         None,
                         vec![],
                     );
+                }
+            }
+            // 设备身份、配对二维码（SAS）与签名策略状态
+            let policy_text = self.personal.as_ref().map_or_else(
+                || "未启用（本地模式）".to_owned(),
+                |p| {
+                    let s = p.policy_summary();
+                    if s.active {
+                        format!(
+                            "已启用 v{} · 撤销 {} · 分组 {}",
+                            s.revision.unwrap_or(0),
+                            s.revoked_count,
+                            s.group_count
+                        )
+                    } else if let Some(err) = s.last_error {
+                        format!("告警：{err}")
+                    } else {
+                        "未启用（标准个人模式）".to_owned()
+                    }
+                },
+            );
+            let fp_opt = self
+                .identity
+                .as_ref()
+                .map(|id| id.fingerprint())
+                .or_else(|| {
+                    self.personal
+                        .as_ref()
+                        .and_then(|p| rf_link::Fingerprint::parse(&p.me().fingerprint).ok())
+                });
+            let (fp_label, sas_label, uri_opt) = match fp_opt {
+                Some(fp) => {
+                    let addrs: Vec<String> = rf_personal::lan_ipv4_addresses()
+                        .into_iter()
+                        .take(2)
+                        .map(|ip| format!("{ip}:47802"))
+                        .collect();
+                    let uri = rf_link::pairing_uri(fp, &addrs);
+                    let sas = rf_link::sas_code(fp, fp).to_string();
+                    (fp.to_string(), sas, Some(uri))
+                }
+                None => ("正在加载…".to_owned(), "—".to_owned(), None),
+            };
+            let qr_label = if self.pair_qr_open {
+                "收起配对二维码"
+            } else {
+                "显示配对二维码"
+            };
+            let rotate_label = if self.is_armed(ROTATE_IDENTITY) {
+                "确认轮换?"
+            } else {
+                "轮换设备密钥"
+            };
+            account = account
+                .section("设备身份、配对与策略")
+                .card(
+                    None,
+                    vec![
+                        Item::Field {
+                            label: "本机设备指纹".to_owned(),
+                            value: fp_label,
+                        },
+                        Item::Field {
+                            label: "自检安全码（SAS）".to_owned(),
+                            value: format!("{sas_label}（跨设备比对可用 rustflows ctl identity sas <设备>）"),
+                        },
+                        Item::Field {
+                            label: "账号签名策略".to_owned(),
+                            value: policy_text,
+                        },
+                        Item::Field {
+                            label: "加密协议套件".to_owned(),
+                            value: "默认 INTL TLS 1.3（兼容 v0.4–v0.8）· 已内置 SM2/SM3/SM4 与混合抗降级".to_owned(),
+                        },
+                    ],
+                )
+                .toolbar(
+                    vec![],
+                    vec![
+                        ToolbarAction::new(qr_label, TOGGLE_PAIR_QR),
+                        ToolbarAction::new("复制配对链接", COPY_PAIR_URI),
+                        ToolbarAction::new("复制指纹", COPY_LOCAL_FP),
+                        ToolbarAction::danger(rotate_label, ROTATE_IDENTITY),
+                    ],
+                );
+            if self.pair_qr_open {
+                account = account.video_with_fit(self.pair_qr_surface.clone(), true);
+                if let Some(uri) = uri_opt {
+                    account = account.text(format!("配对链接：{uri}"));
                 }
             }
             sections.push(("账号".to_owned(), account));

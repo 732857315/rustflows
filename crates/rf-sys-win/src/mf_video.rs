@@ -493,12 +493,18 @@ impl<'a> BufferLock<'a> {
         unsafe { std::slice::from_raw_parts(self.ptr, self.cur_len) }
     }
 
-    fn as_mut_slice(&mut self) -> &mut [u8] {
-        if self.ptr.is_null() || self.max_len == 0 {
-            return &mut [];
+    fn write_from(&mut self, src: &[u8]) -> bool {
+        if src.is_empty() {
+            return true;
         }
-        // SAFETY: `Lock` 保证在 `Unlock` 前 `ptr` 至少有 `max_len` 字节独占可写。
-        unsafe { std::slice::from_raw_parts_mut(self.ptr, self.max_len) }
+        if self.ptr.is_null() || src.len() > self.max_len {
+            return false;
+        }
+        // SAFETY: `Lock` 保证在 `Unlock` 前 `self.ptr` 指向至少 `self.max_len` 字节的独占可写缓冲区，
+        // 且已校验 `!self.ptr.is_null()` 与 `src.len() <= self.max_len`；`src` 为调用方只读切片，
+        // 与 COM 分配的 `IMFMediaBuffer` 内存不重叠。直接按字节拷贝避免将可能未初始化的缓冲构造为 `&mut [u8]`。
+        unsafe { ptr::copy_nonoverlapping(src.as_ptr(), self.ptr, src.len()) };
+        true
     }
 }
 
@@ -681,11 +687,9 @@ fn create_input_sample(
     let (sample, buffer) = create_sample_with_capacity(api, len.max(1))?;
     if !data.is_empty() {
         let mut locked = BufferLock::lock(&buffer)?;
-        let dst = locked.as_mut_slice();
-        if dst.len() < data.len() {
+        if !locked.write_from(data) {
             return Err(PlatformError::Failed("IMFMediaBuffer 容量不足".to_owned()));
         }
-        dst[..data.len()].copy_from_slice(data);
         drop(locked);
         let set_len = buffer.vtbl().set_current_length;
         // SAFETY: `buffer` 已解锁且 `len <= max_len`。

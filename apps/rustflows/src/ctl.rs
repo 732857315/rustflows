@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use rf_codec::tiles::{TILE, TileDecoder};
 use rf_core::{ControllerOutput, ControllerSession};
 use rf_input::{DisplayId, HidUsage, InputEvent, MouseButton};
-use rf_link::{ChannelKind, Fingerprint, Identity, Link, LinkEvent, RelayService};
+use rf_link::{ChannelKind, Fingerprint, Identity, KeyStorageKind, Link, LinkEvent, RelayService};
 use rf_personal::{DeviceRecord, Personal};
 use rf_platform::{AudioVolume, PlatformBackend, SystemAction};
 use rf_proto::msg::CloseReason;
@@ -86,6 +86,11 @@ const CTL_USAGE: &str = "\
   lock|sleep|reboot|shutdown|cad <设备>
                                     执行远端系统操作（重启/关机仅限同账号；cad 需 SYSTEM 服务）
 
+身份与策略：
+  identity [show|qr|sas <设备>|seal|rotate --yes]
+                                    查看本机指纹/配对二维码/SAS 短认证码、迁入密钥库或轮换密钥
+  policy [status]                   查看当前账号签名策略状态（版本、撤销数、分组数与防回滚状态）
+
 <设备> 可填设备名（如 MSI2024，不区分大小写）、公钥指纹前缀（>=6 位）或 IP[:端口]。";
 
 /// 执行 `rustflows ctl <args...>`。
@@ -132,6 +137,8 @@ fn dispatch(sub: &str, args: &[String]) -> Result<ExitCode, String> {
         "reboot" => cmd_system_action(args, SystemAction::Reboot).map(|()| ExitCode::SUCCESS),
         "shutdown" => cmd_system_action(args, SystemAction::Shutdown).map(|()| ExitCode::SUCCESS),
         "cad" => cmd_system_action(args, SystemAction::SendSas).map(|()| ExitCode::SUCCESS),
+        "identity" => cmd_identity(args).map(|()| ExitCode::SUCCESS),
+        "policy" => cmd_policy(args).map(|()| ExitCode::SUCCESS),
         other => Err(format!("未知子命令：{other}（运行 rustflows ctl --help 查看用法）")),
     }
 }
@@ -144,8 +151,8 @@ fn open_personal_readonly(dir: &Path) -> Personal {
 }
 
 fn load_identity(dir: &Path) -> Result<Arc<Identity>, String> {
-    Identity::load_or_create(&dir.join("identity"))
-        .map(Arc::new)
+    rf_session::load_device_identity(&dir.join("identity"))
+        .map(|(id, _)| Arc::new(id))
         .map_err(|e| format!("无法加载设备身份：{e}"))
 }
 
@@ -2013,4 +2020,144 @@ fn cmd_system_action(args: &[String], action: SystemAction) -> Result<(), String
     }
     ctl.close();
     Err(format!("等待远端执行「{}」响应超时", action.label()))
+}
+
+fn storage_kind_label(kind: KeyStorageKind) -> &'static str {
+    match kind {
+        KeyStorageKind::Keychain => "系统钥匙串（macOS Keychain / Linux Secret Service）",
+        KeyStorageKind::SealedFile => "平台密封文件（Windows DPAPI，device.key.sealed）",
+        KeyStorageKind::PlainFile => "本地受限文件（0600，device.key.der）",
+    }
+}
+
+fn local_pairing_addrs() -> Vec<String> {
+    rf_personal::lan_ipv4_addresses()
+        .into_iter()
+        .take(2)
+        .map(|ip| format!("{ip}:{DEFAULT_DESKTOP_PORT}"))
+        .collect()
+}
+
+fn cmd_identity(args: &[String]) -> Result<(), String> {
+    let dir = data_dir();
+    let id_dir = dir.join("identity");
+    let action = args.first().map(String::as_str).unwrap_or("show");
+    match action {
+        "show" => {
+            let (id, kind) = rf_session::load_device_identity(&id_dir)
+                .map_err(|e| format!("无法加载设备身份：{e}"))?;
+            let fp = id.fingerprint();
+            let addrs = local_pairing_addrs();
+            let uri = rf_link::pairing_uri(fp, &addrs);
+            let self_sas = rf_link::sas_code(fp, fp);
+            println!("设备指纹（分组）：{fp}");
+            println!("设备指纹（HEX） ：{}", id.fingerprint_hex());
+            println!("私钥存储方式    ：{}", storage_kind_label(kind));
+            println!("自检安全码      ：{self_sas}");
+            println!("配对 URI        ：{uri}");
+            println!("默认加密套件    ：intl-tls13-v1（兼容 v0.4–v0.8；已内置 SM2/SM3/SM4 与混合抗降级协商）");
+            Ok(())
+        }
+        "qr" => {
+            let (id, _) = rf_session::load_device_identity(&id_dir)
+                .map_err(|e| format!("无法加载设备身份：{e}"))?;
+            let addrs = local_pairing_addrs();
+            let uri = rf_link::pairing_uri(id.fingerprint(), &addrs);
+            let qr = rf_link::render_qr_unicode(&uri)
+                .map_err(|e| format!("生成配对二维码失败：{e}"))?;
+            println!("{uri}\n");
+            println!("{qr}");
+            Ok(())
+        }
+        "sas" => {
+            let peer_spec = require_arg(args, 1, "rustflows ctl identity sas <设备>")?;
+            let (id, _) = rf_session::load_device_identity(&id_dir)
+                .map_err(|e| format!("无法加载设备身份：{e}"))?;
+            let personal = open_personal_readonly(&dir);
+            let peer = resolve_peer(&dir, &personal, peer_spec)?;
+            let peer_fp = peer.expected.ok_or_else(|| {
+                format!("设备「{}」尚未记录公钥指纹，无法计算 SAS 安全码", peer.label)
+            })?;
+            let sas = rf_link::sas_code(id.fingerprint(), peer_fp);
+            println!("对端设备  ：{}", peer.label);
+            println!("对端指纹  ：{peer_fp}");
+            println!("SAS 安全码：{sas}");
+            Ok(())
+        }
+        "seal" => {
+            #[cfg(target_os = "windows")]
+            let res = Identity::load_or_create_with_seal(
+                &id_dir,
+                rf_platform::protect_local_secret,
+                rf_platform::unprotect_local_secret,
+            );
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            let res = Identity::load_or_create_with_store(
+                &id_dir,
+                "device-primary",
+                &rf_link::OsKeyStore::default(),
+            );
+            #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+            let res: Result<(Identity, KeyStorageKind), rf_link::LinkError> =
+                Err(rf_link::LinkError::Identity("当前平台不支持 CLI 密钥库迁移".to_owned()));
+            let (id, kind) = res.map_err(|e| format!("迁移私钥失败：{e}"))?;
+            println!("设备指纹    ：{}", id.fingerprint_hex());
+            println!("当前存储方式：{}", storage_kind_label(kind));
+            if kind == KeyStorageKind::Keychain {
+                println!("提示：后续启动请设置环境变量 RUSTFLOWS_KEYCHAIN=1 以从系统钥匙串加载私钥。");
+            }
+            if kind == KeyStorageKind::SealedFile {
+                println!("提示：DPAPI 绑定当前 Windows 登录用户；若与 SYSTEM 服务共享同一数据目录，请保持明文或为服务单独指定 --data-dir。");
+            }
+            Ok(())
+        }
+        "rotate" => {
+            if !args.iter().skip(1).any(|a| a == "--yes") {
+                return Err(
+                    "轮换设备密钥将生成新的公钥指纹，现有已配对/白名单设备需重新信任。\n如确认执行，请运行：rustflows ctl identity rotate --yes".to_owned(),
+                );
+            }
+            let (new_id, old_fp) = Identity::rotate(&id_dir)
+                .map_err(|e| format!("轮换设备密钥失败：{e}"))?;
+            if let Some(old) = old_fp {
+                println!("旧指纹：{old}");
+            }
+            println!("新指纹：{}", new_id.fingerprint());
+            println!("已完成轮换；请重启正在运行的 RustFlows 应用以向账号目录发布新指纹。");
+            Ok(())
+        }
+        other => Err(format!(
+            "未知 identity 操作：{other}（可选：show / qr / sas <设备> / seal / rotate --yes）"
+        )),
+    }
+}
+
+fn cmd_policy(args: &[String]) -> Result<(), String> {
+    let action = args.first().map(String::as_str).unwrap_or("status");
+    if action != "status" {
+        return Err(format!("未知 policy 操作：{action}（仅支持 status）"));
+    }
+    let dir = data_dir();
+    let personal = open_personal_readonly(&dir);
+    let summary = personal.policy_summary();
+    if summary.active {
+        println!("策略状态：已启用");
+        if let Some(rev) = summary.revision {
+            println!("策略版本：v{rev}");
+        }
+        if let Some(iat) = summary.issued_at {
+            println!("签发时间：{iat} (Unix 秒)");
+        }
+        if let Some(exp) = summary.expires_at {
+            println!("过期时间：{exp} (Unix 秒)");
+        }
+        println!("已撤销设备：{}", summary.revoked_count);
+        println!("设备分组数：{}", summary.group_count);
+    } else {
+        println!("策略状态：未启用（标准个人模式；在账号仓库添加已签名 policy.json 后自动生效）");
+    }
+    if let Some(err) = summary.last_error {
+        println!("最近告警：{err}");
+    }
+    Ok(())
 }

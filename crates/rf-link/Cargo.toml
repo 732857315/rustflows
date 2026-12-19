@@ -7,11 +7,21 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+ctr.workspace = true
+ed25519-dalek.workspace = true
+hmac.workspace = true
+qrcode.workspace = true
+quinn-proto.workspace = true
+rand_core.workspace = true
 rcgen.workspace = true
+rf-crypto-policy.workspace = true
 rf-proto.workspace = true
 rustls.workspace = true
 rustls-webpki.workspace = true
 sha2.workspace = true
+sm2.workspace = true
+sm3.workspace = true
+sm4.workspace = true
 thiserror.workspace = true
 
 [lints]

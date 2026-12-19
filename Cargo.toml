@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*", "plugins/*", "apps/*", "xtask"]
 
 [workspace.package]
-version = "0.8.0"
+version = "0.9.0"
 edition = "2024"
 rust-version = "1.96"
 publish = false
@@ -48,6 +48,10 @@ rf-link = { path = "crates/rf-link" }
 rf-session = { path = "crates/rf-session" }
 rf-git-provider = { path = "crates/rf-git-provider" }
 rf-personal = { path = "crates/rf-personal" }
+rf-route = { path = "crates/rf-route" }
+rf-account = { path = "crates/rf-account" }
+rf-crypto-policy = { path = "crates/rf-crypto-policy" }
+rf-git-control = { path = "crates/rf-git-control" }
 
 # 插件：由 rustflows 的 plugin-* feature 选择。
 rf-plugin-desktop = { path = "plugins/rf-plugin-desktop" }
@@ -70,6 +74,16 @@ portable-pty = "0.9.0"
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std"] }
 rustls-webpki = { version = "0.103.17", default-features = false, features = ["alloc", "ring"] }
 rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "ring"] }
+# 策略签名、国密套件（SM2/SM3/SM4）、无 Tokio QUIC 状态机与配对二维码。
+ed25519-dalek = { version = "2.2", default-features = false, features = ["std", "rand_core"] }
+sm2 = "0.13"
+sm3 = "0.4"
+sm4 = "0.5"
+ctr = "0.9"
+hmac = "0.12"
+rand_core = { version = "0.6.4", default-features = false, features = ["getrandom"] }
+quinn-proto = { version = "0.11", default-features = false, features = ["ring", "rustls-ring"] }
+qrcode = { version = "0.14", default-features = false }
 # 画面压缩（纯 Rust LZ4 + 纯 Rust JPEG 混合自适应图块编解码）。
 lz4_flex = { version = "0.14.2", default-features = false, features = ["std", "safe-encode", "safe-decode"] }
 jpeg-encoder = { version = "0.7.1", default-features = false, features = ["std"] }

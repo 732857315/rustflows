@@ -1,17 +1,377 @@
 //! 控制端发起连接：补全默认端口，先尝试直连地址，失败时自动经零信任密文中继回退。
 
-use std::sync::Arc;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rf_link::{Fingerprint, Identity, Link, LinkError, RelayService, Waker};
+use rf_route::{
+    AuthStrength, CandidateState, CryptoProfile, DeviceId, MigrationDecision, MigrationError,
+    MigrationGuard, PathCandidate, PathId, PathKind as RoutePathKind, PathMetrics, PathRouter,
+    PathSecurity, RouteError, RoutePolicy, RouteStatus, RouteUpdate, RouterConfig,
+    SecurityContext, SessionId, TickReport, Workload,
+};
 
 /// 有中继兜底时，每个局域网直连候选的快速尝试超时。
 const DIRECT_FAST_TIMEOUT: Duration = Duration::from_millis(1200);
 /// Happy-Eyeballs 错峰等待：首选局域网地址先拨号 150ms，避免同局域网多网卡同时向被控端发起重复竞争连接。
 const HAPPY_EYEBALLS_STAGGER: Duration = Duration::from_millis(150);
+/// 进程内失败冷却表上限，避免长驻进程无限积累条目。
+const MAX_COOLDOWN_ENTRIES: usize = 256;
+
+static FAILED_TARGETS: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+
+fn target_failure_cooldown() -> Duration {
+    Duration::from_millis(RouterConfig::default().failure_cooldown_ms)
+}
+
+fn cooldown_map() -> MutexGuard<'static, HashMap<String, Instant>> {
+    let mutex = FAILED_TARGETS.get_or_init(|| Mutex::new(HashMap::new()));
+    match mutex.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+fn prune_cooldowns(map: &mut HashMap<String, Instant>, now: Instant) {
+    let cooldown = target_failure_cooldown();
+    map.retain(|_, failed_at| now.saturating_duration_since(*failed_at) < cooldown);
+}
+
+fn record_target_failure(target: &str) {
+    let now = Instant::now();
+    let mut map = cooldown_map();
+    prune_cooldowns(&mut map, now);
+    if map.len() >= MAX_COOLDOWN_ENTRIES
+        && !map.contains_key(target)
+        && let Some(oldest) = map
+            .iter()
+            .min_by_key(|(_, failed_at)| **failed_at)
+            .map(|(k, _)| k.clone())
+    {
+        map.remove(&oldest);
+    }
+    map.insert(target.to_owned(), now);
+}
+
+fn record_target_success(target: &str) {
+    let mut map = cooldown_map();
+    map.remove(target);
+}
+
+fn demote_cooled_down(targets: &mut Vec<String>) {
+    if targets.len() <= 1 {
+        return;
+    }
+    let now = Instant::now();
+    let mut map = cooldown_map();
+    prune_cooldowns(&mut map, now);
+    if map.is_empty() {
+        return;
+    }
+    let mut healthy = Vec::with_capacity(targets.len());
+    let mut cooled = Vec::new();
+    for target in targets.drain(..) {
+        if map.contains_key(&target) {
+            cooled.push(target);
+        } else {
+            healthy.push(target);
+        }
+    }
+    healthy.extend(cooled);
+    *targets = healthy;
+}
+
+/// 经 `rf-route` 策略筛选与评分排序后的建连计划。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoutePlan {
+    /// 按优先级排序、已去重且符合路由策略的直连目标地址。
+    pub direct_targets: Vec<String>,
+    /// 策略是否允许回退到密文中继。
+    pub allow_relay: bool,
+    /// 策略是否允许回退到 Git 跨网连接器。
+    pub allow_git: bool,
+}
+
+enum PlannedEntry {
+    Direct(String),
+    Relay,
+    Git,
+}
+
+fn baseline_metrics(
+    rtt_ms: u32,
+    jitter_ms: u32,
+    loss_bp: u16,
+    bandwidth_kbps: u64,
+    cost: u32,
+) -> PathMetrics {
+    PathMetrics::new(rtt_ms, jitter_ms, loss_bp.min(10_000), bandwidth_kbps, cost)
+        .unwrap_or_else(|_| PathMetrics::zero())
+}
+
+fn classify_direct_target(target: &str) -> (RoutePathKind, PathMetrics) {
+    let ip = target
+        .parse::<SocketAddr>()
+        .map(|addr| addr.ip())
+        .ok()
+        .or_else(|| {
+            let bare = target
+                .strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']'))
+                .unwrap_or(target);
+            bare.parse::<IpAddr>().ok()
+        });
+    match ip {
+        Some(IpAddr::V4(v4)) if v4.is_loopback() => {
+            (RoutePathKind::Lan, baseline_metrics(1, 0, 0, 200_000, 1))
+        }
+        Some(IpAddr::V6(v6)) if v6.is_loopback() => {
+            (RoutePathKind::Lan, baseline_metrics(1, 0, 0, 200_000, 1))
+        }
+        Some(IpAddr::V4(v4)) if v4.is_private() || v4.is_link_local() => {
+            (RoutePathKind::Lan, baseline_metrics(5, 2, 0, 180_000, 5))
+        }
+        Some(IpAddr::V6(v6)) if v6.is_unique_local() || v6.is_unicast_link_local() => {
+            (RoutePathKind::Lan, baseline_metrics(10, 4, 0, 160_000, 10))
+        }
+        Some(IpAddr::V4(_)) => (
+            RoutePathKind::P2p,
+            baseline_metrics(40, 10, 10, 120_000, 30),
+        ),
+        Some(IpAddr::V6(_)) => (
+            RoutePathKind::P2p,
+            baseline_metrics(60, 15, 20, 100_000, 40),
+        ),
+        None => (
+            RoutePathKind::Tcp,
+            baseline_metrics(90, 20, 50, 80_000, 60),
+        ),
+    }
+}
+
+/// 基于 `rf-route` 的 [`PathRouter`] 对候选目标去重、分类、按策略过滤并按工作负载评分排序。
+pub fn plan_targets(
+    targets: &[String],
+    has_relay: bool,
+    has_git: bool,
+    policy: &RoutePolicy,
+    workload: Workload,
+) -> RoutePlan {
+    let mut seen = HashSet::with_capacity(targets.len());
+    let mut unique = Vec::with_capacity(targets.len());
+    for raw in targets {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && seen.insert(trimmed) {
+            unique.push(trimmed.to_owned());
+        }
+    }
+
+    let Ok(session_id) = SessionId::new(1) else {
+        return RoutePlan {
+            direct_targets: Vec::new(),
+            allow_relay: false,
+            allow_git: false,
+        };
+    };
+    let device = DeviceId([1; 16]);
+    let context = SecurityContext::new(device, CryptoProfile::Intl, AuthStrength::Mutual);
+    let security = PathSecurity::secure(device, CryptoProfile::Intl, AuthStrength::Mutual);
+    let mut config = RouterConfig::default();
+    config.max_candidates = config
+        .max_candidates
+        .max(unique.len().saturating_add(usize::from(has_relay) + usize::from(has_git)));
+    let mut router = PathRouter::new(session_id, context, policy.clone(), workload, config);
+
+    let mut entries = BTreeMap::new();
+    let mut next_id = 1u64;
+    let mut register = |kind: RoutePathKind, metrics: PathMetrics, entry: PlannedEntry| {
+        let Ok(id) = PathId::new(next_id) else {
+            return;
+        };
+        next_id = next_id.saturating_add(1);
+        let candidate = PathCandidate::new(id, kind, security, None).with_metrics(metrics);
+        if router.add_candidate(candidate).is_ok()
+            && router.start_probe(id).is_ok()
+            && router.report_probe(id, true, 0).is_ok()
+        {
+            entries.insert(id, entry);
+        }
+    };
+
+    for addr in unique {
+        let (kind, metrics) = classify_direct_target(&addr);
+        register(kind, metrics, PlannedEntry::Direct(addr));
+    }
+    if has_relay {
+        register(
+            RoutePathKind::Relay,
+            baseline_metrics(150, 30, 100, 40_000, 120).with_relay_load(32),
+            PlannedEntry::Relay,
+        );
+    }
+    if has_git {
+        register(
+            RoutePathKind::Relay,
+            baseline_metrics(500, 100, 200, 2_000, 400).with_relay_load(128),
+            PlannedEntry::Git,
+        );
+    }
+
+    let mut direct_targets = Vec::new();
+    let mut allow_relay = false;
+    let mut allow_git = false;
+
+    let mut update = router.select(0).ok();
+    while let Some(active_id) = update.and_then(RouteUpdate::active) {
+        if let Some(entry) = entries.remove(&active_id) {
+            match entry {
+                PlannedEntry::Direct(addr) => direct_targets.push(addr),
+                PlannedEntry::Relay => allow_relay = true,
+                PlannedEntry::Git => allow_git = true,
+            }
+        }
+        update = router.fail_path(active_id, 0).ok();
+    }
+
+    RoutePlan {
+        direct_targets,
+        allow_relay,
+        allow_git,
+    }
+}
+
+/// 跨会话的有状态多路径路由器，封装 [`PathRouter`] 的迟滞/冷却调度与 [`MigrationGuard`] 的安全降级校验。
+#[derive(Debug)]
+pub struct SessionRouter {
+    router: PathRouter,
+}
+
+impl SessionRouter {
+    /// 创建新的会话路由器。
+    pub fn new(
+        session_id: SessionId,
+        security: SecurityContext,
+        policy: RoutePolicy,
+        workload: Workload,
+        config: RouterConfig,
+    ) -> Self {
+        Self {
+            router: PathRouter::new(session_id, security, policy, workload, config),
+        }
+    }
+
+    /// 返回当前会话的安全上下文。
+    pub const fn security(&self) -> SecurityContext {
+        self.router.context()
+    }
+
+    /// 返回当前活跃路径。
+    pub const fn active(&self) -> Option<PathId> {
+        self.router.active()
+    }
+
+    /// 返回当前热备路径。
+    pub const fn standby(&self) -> Option<PathId> {
+        self.router.standby()
+    }
+
+    /// 返回当前路由状态（活跃与热备路径）。
+    pub const fn status(&self) -> RouteStatus {
+        self.router.status()
+    }
+
+    /// 注册一条候选路径（路径 ID 由 `candidate` 自身携带）。
+    pub fn register_candidate(&mut self, candidate: PathCandidate) -> Result<(), RouteError> {
+        self.router.add_candidate(candidate)
+    }
+
+    /// 启动候选路径探测。
+    pub fn start_probe(&mut self, id: PathId) -> Result<(), RouteError> {
+        self.router.start_probe(id)
+    }
+
+    /// 上报候选路径探测结果。
+    pub fn report_probe(
+        &mut self,
+        id: PathId,
+        success: bool,
+        now_ms: u64,
+    ) -> Result<(), RouteError> {
+        self.router.report_probe(id, success, now_ms)
+    }
+
+    /// 记录一次 RTT 观测；若路径刚注册、正在探测或已过冷却期复活，则同步标记其探测通过。
+    pub fn record_rtt(&mut self, id: PathId, rtt_ms: u32, now_ms: u64) -> Result<(), RouteError> {
+        self.router.tick(now_ms);
+        let (state, probe_passed, current) = {
+            let candidate = self
+                .router
+                .candidate(id)
+                .ok_or(RouteError::UnknownPath(id))?;
+            (
+                candidate.state(),
+                candidate.probe_passed(),
+                candidate.metrics(),
+            )
+        };
+        let updated = PathMetrics::new(
+            rtt_ms,
+            current.jitter_ms(),
+            current.loss_bp(),
+            current.bandwidth_kbps(),
+            current.cost(),
+        )
+        .map(|m| m.with_relay_load(current.relay_load()))
+        .unwrap_or(current);
+        self.router.update_metrics(id, updated)?;
+        match state {
+            CandidateState::Candidate if !probe_passed => {
+                self.router.start_probe(id)?;
+                self.router.report_probe(id, true, now_ms)?;
+            }
+            CandidateState::Probing => {
+                self.router.report_probe(id, true, now_ms)?;
+            }
+            CandidateState::Candidate
+            | CandidateState::Active
+            | CandidateState::Standby
+            | CandidateState::Failed
+            | CandidateState::Expired => {}
+        }
+        Ok(())
+    }
+
+    /// 记录路径故障并立即触发重选（同时使故障路径进入冷却期）。
+    pub fn record_failure(&mut self, id: PathId, now_ms: u64) -> Result<RouteUpdate, RouteError> {
+        self.router.fail_path(id, now_ms)
+    }
+
+    /// 推进候选过期与故障冷却状态机。
+    pub fn tick(&mut self, now_ms: u64) -> TickReport {
+        self.router.tick(now_ms)
+    }
+
+    /// 按当前策略、评分与迟滞参数选择活跃/热备路径。
+    pub fn select(&mut self, now_ms: u64) -> Result<RouteUpdate, RouteError> {
+        self.router.select(now_ms)
+    }
+
+    /// 校验从当前会话安全上下文迁移到目标路径安全属性是否允许，拒绝明文、未认证、
+    /// 设备身份变更、密码套件变更或认证强度降级。
+    pub fn check_migration(
+        &self,
+        target: &PathSecurity,
+    ) -> Result<MigrationDecision, MigrationError> {
+        let current = self.router.context();
+        MigrationGuard::evaluate(&current, target)?;
+        Ok(MigrationGuard::decide(&current, target))
+    }
+}
 
 /// 经中继连接的兜底目标。
 #[derive(Clone)]
@@ -121,7 +481,7 @@ fn try_direct_targets(
     }
     if targets.len() == 1 {
         let t = &targets[0];
-        return if has_fallback {
+        let res = if has_fallback {
             rf_link::connect_with_timeout(
                 t,
                 DIRECT_FAST_TIMEOUT,
@@ -132,6 +492,11 @@ fn try_direct_targets(
         } else {
             rf_link::connect(t, identity, expected, waker.clone())
         };
+        match &res {
+            Ok(_) => record_target_success(t),
+            Err(_) => record_target_failure(t),
+        }
+        return res;
     }
     // Happy-Eyeballs 错峰竞速：先拨最高优先级地址（同网段局域网 IPv4），在 150ms 内成功则不再拨次选地址，
     // 彻底消除多网卡/双栈同时完成 TLS 握手与被控端单连接槽竞争的问题；若首选失败或较慢再并发竞速其余地址。
@@ -161,6 +526,7 @@ fn try_direct_targets(
                 };
                 match res {
                     Ok(link) => {
+                        record_target_success(&target);
                         if won.swap(true, Ordering::AcqRel) {
                             // 已有其他候选地址胜出，立即关闭本条多余连接。
                             link.close();
@@ -169,6 +535,7 @@ fn try_direct_targets(
                         }
                     }
                     Err(e) => {
+                        record_target_failure(&target);
                         if !won.load(Ordering::Acquire) {
                             let _ = tx.send(Err(e));
                         }
@@ -233,13 +600,53 @@ pub fn connect_smart(
     waker: Option<Waker>,
     remember_as: String,
 ) -> std::io::Result<Connecting> {
+    connect_smart_with_policy(
+        targets,
+        relay,
+        git_connector,
+        identity,
+        expected,
+        waker,
+        remember_as,
+        RoutePolicy::default(),
+    )
+}
+
+/// 按指定 [`RoutePolicy`] 执行智能跨网建连：先由 [`plan_targets`] 排序与过滤候选，
+/// 并将近期失败的目标在冷却期内降权靠后；策略禁止中继或 Git 时直接跳过对应兜底。
+#[allow(clippy::too_many_arguments)]
+pub fn connect_smart_with_policy(
+    targets: Vec<String>,
+    relay: Option<RelayTarget>,
+    git_connector: Option<GitConnector>,
+    identity: Arc<Identity>,
+    expected: Option<Fingerprint>,
+    waker: Option<Waker>,
+    remember_as: String,
+    policy: RoutePolicy,
+) -> std::io::Result<Connecting> {
     let (tx, rx) = mpsc::channel();
     thread::Builder::new()
         .name("rf-session-connect".to_owned())
         .spawn(move || {
+            let mut plan = plan_targets(
+                &targets,
+                relay.is_some(),
+                git_connector.is_some(),
+                &policy,
+                Workload::Desktop,
+            );
+            demote_cooled_down(&mut plan.direct_targets);
+            let relay = if plan.allow_relay { relay } else { None };
+            let git_connector = if plan.allow_git { git_connector } else { None };
             let has_fallback = (relay.is_some() || git_connector.is_some()) && expected.is_some();
-            let mut result =
-                try_direct_targets(&targets, has_fallback, &identity, expected, &waker);
+            let mut result = try_direct_targets(
+                &plan.direct_targets,
+                has_fallback,
+                &identity,
+                expected,
+                &waker,
+            );
             if result.is_err()
                 && let Some(target_fp) = expected
             {
@@ -334,5 +741,265 @@ mod tests {
         assert_eq!(ctl.path_kind(), PathKind::Relay);
         assert_eq!(ctl.peer_fingerprint(), agent_id.fingerprint());
         assert_eq!(agent.peer_fingerprint(), ctl_id.fingerprint());
+    }
+
+    #[test]
+    fn plan_orders_lan_before_wan_and_deduplicates() {
+        let input = vec![
+            "mac-mini.local:47801".to_owned(),
+            "[2606:4700:4700::1111]:47801".to_owned(),
+            "203.0.113.10:47801".to_owned(),
+            "[fd00::42]:47801".to_owned(),
+            " 192.168.1.20:47801 ".to_owned(),
+            "127.0.0.1:47801".to_owned(),
+            "192.168.1.20:47801".to_owned(),
+            "203.0.113.10:47801".to_owned(),
+            "   ".to_owned(),
+        ];
+        let expected = vec![
+            "127.0.0.1:47801".to_owned(),
+            "192.168.1.20:47801".to_owned(),
+            "[fd00::42]:47801".to_owned(),
+            "203.0.113.10:47801".to_owned(),
+            "[2606:4700:4700::1111]:47801".to_owned(),
+            "mac-mini.local:47801".to_owned(),
+        ];
+        let workloads = [
+            Workload::Desktop,
+            Workload::Kvm,
+            Workload::Ssh,
+            Workload::Grid,
+            Workload::File,
+            Workload::Audio,
+        ];
+        for workload in workloads {
+            let plan = plan_targets(&input, true, true, &RoutePolicy::default(), workload);
+            assert_eq!(plan.direct_targets, expected, "workload={workload:?}");
+            assert!(plan.allow_relay);
+            assert!(plan.allow_git);
+        }
+
+        let relay_only = plan_targets(&input, true, false, &RoutePolicy::relay_only(), Workload::Ssh);
+        assert!(relay_only.direct_targets.is_empty());
+        assert!(relay_only.allow_relay);
+        assert!(!relay_only.allow_git);
+    }
+
+    #[test]
+    fn direct_only_policy_blocks_relay_and_git() {
+        let plan = plan_targets(
+            &["192.168.1.10:47801".to_owned()],
+            true,
+            true,
+            &RoutePolicy::direct_only(),
+            Workload::Desktop,
+        );
+        assert_eq!(plan.direct_targets, vec!["192.168.1.10:47801".to_owned()]);
+        assert!(!plan.allow_relay);
+        assert!(!plan.allow_git);
+
+        let ctl_id = Arc::new(Identity::generate().unwrap());
+        let peer_id = Arc::new(Identity::generate().unwrap());
+        let git_called = Arc::new(AtomicBool::new(false));
+        let git_called_flag = git_called.clone();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let relay_addr = listener.local_addr().unwrap().to_string();
+
+        let connecting = connect_smart_with_policy(
+            vec!["127.0.0.1:1".to_owned()],
+            Some(RelayTarget {
+                addr: relay_addr.clone(),
+                service: RelayService::Desktop,
+                token: None,
+            }),
+            Some(Box::new(move |_, _, _, _| {
+                git_called_flag.store(true, Ordering::SeqCst);
+                Err(LinkError::Closed)
+            })),
+            ctl_id.clone(),
+            Some(peer_id.fingerprint()),
+            None,
+            String::new(),
+            RoutePolicy::direct_only(),
+        )
+        .unwrap();
+        let res = connecting.rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(res.is_err());
+        assert!(!git_called.load(Ordering::SeqCst));
+
+        // 即使不提供 Git 连接器，也不能拨号中继监听端口。
+        let connecting = connect_smart_with_policy(
+            vec!["127.0.0.1:1".to_owned()],
+            Some(RelayTarget {
+                addr: relay_addr,
+                service: RelayService::Desktop,
+                token: None,
+            }),
+            None,
+            ctl_id,
+            Some(peer_id.fingerprint()),
+            None,
+            String::new(),
+            RoutePolicy::direct_only(),
+        )
+        .unwrap();
+        let res = connecting.rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(res.is_err());
+        assert!(matches!(
+            listener.accept(),
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock
+        ));
+    }
+
+    #[test]
+    fn session_router_hysteresis_and_failure_cooldown() {
+        use rf_route::RouteReason;
+
+        let device = DeviceId([7; 16]);
+        let security = SecurityContext::new(device, CryptoProfile::Intl, AuthStrength::Mutual);
+        let path_sec = PathSecurity::secure(device, CryptoProfile::Intl, AuthStrength::Mutual);
+        let config = RouterConfig {
+            min_dwell_ms: 1_000,
+            switch_margin: 80,
+            failure_cooldown_ms: 5_000,
+            max_candidates: 8,
+        };
+        let mut router = SessionRouter::new(
+            SessionId::new(1).unwrap(),
+            security,
+            RoutePolicy::all_paths(),
+            Workload::Desktop,
+            config,
+        );
+        let p1 = PathId::new(1).unwrap();
+        let p2 = PathId::new(2).unwrap();
+        router
+            .register_candidate(
+                PathCandidate::new(p1, RoutePathKind::Lan, path_sec, None)
+                    .with_metrics(PathMetrics::new(20, 2, 0, 100_000, 1).unwrap()),
+            )
+            .unwrap();
+        router
+            .register_candidate(
+                PathCandidate::new(p2, RoutePathKind::P2p, path_sec, None)
+                    .with_metrics(PathMetrics::new(10, 2, 0, 100_000, 1).unwrap()),
+            )
+            .unwrap();
+
+        router.record_rtt(p1, 20, 0).unwrap();
+        assert_eq!(router.select(0).unwrap().active(), Some(p1));
+
+        // 略优的候选在最短驻留期与迟滞阈值内不会触发切换。
+        router.record_rtt(p2, 10, 100).unwrap();
+        assert!(matches!(router.select(100).unwrap(), RouteUpdate::Unchanged(_)));
+        assert!(matches!(router.select(1_100).unwrap(), RouteUpdate::Unchanged(_)));
+
+        // 驻留期已过且分差超过 switch_margin，切换到 p2。
+        router.record_rtt(p1, 900, 1_200).unwrap();
+        router.record_rtt(p2, 1, 1_200).unwrap();
+        let switched = router.select(1_200).unwrap();
+        let decision = switched.decision().unwrap();
+        assert_eq!(decision.selected, p2);
+        assert_eq!(decision.reason, RouteReason::BetterScore);
+
+        // 刚切换后在 min_dwell_ms 内即使 p1 变优也不抖动切回。
+        router.record_rtt(p1, 1, 1_300).unwrap();
+        router.record_rtt(p2, 900, 1_300).unwrap();
+        assert!(matches!(router.select(1_300).unwrap(), RouteUpdate::Unchanged(_)));
+
+        // 活跃路径 p2 故障立即切回 p1，并进入 5000ms 冷却期。
+        router.record_rtt(p1, 900, 2_000).unwrap();
+        let failed = router.record_failure(p2, 2_000).unwrap();
+        assert_eq!(failed.decision().unwrap().selected, p1);
+        assert_eq!(failed.decision().unwrap().reason, RouteReason::ActiveFailed);
+
+        // 冷却期内即使收到 p2 的低 RTT 也不会复活切换。
+        router.record_rtt(p2, 1, 6_999).unwrap();
+        assert!(matches!(router.select(6_999).unwrap(), RouteUpdate::Unchanged(_)));
+        assert_eq!(router.active(), Some(p1));
+
+        // 冷却期届满后重新探测并通过，重新切回 p2。
+        router.record_rtt(p2, 1, 7_000).unwrap();
+        let recovered = router.select(7_000).unwrap();
+        assert_eq!(recovered.active(), Some(p2));
+
+        // 验证进程内冷却表在失败后降权、成功后恢复。
+        let cooled_addr = "198.51.100.201:47899".to_owned();
+        let healthy_addr = "198.51.100.202:47899".to_owned();
+        record_target_success(&cooled_addr);
+        record_target_success(&healthy_addr);
+        record_target_failure(&cooled_addr);
+        let mut ordered = vec![cooled_addr.clone(), healthy_addr.clone()];
+        demote_cooled_down(&mut ordered);
+        assert_eq!(ordered, vec![healthy_addr.clone(), cooled_addr.clone()]);
+        record_target_success(&cooled_addr);
+        let mut restored = vec![cooled_addr.clone(), healthy_addr.clone()];
+        demote_cooled_down(&mut restored);
+        assert_eq!(restored, vec![cooled_addr, healthy_addr]);
+    }
+
+    #[test]
+    fn session_router_rejects_security_downgrade_migration() {
+        let device = DeviceId([3; 16]);
+        let security =
+            SecurityContext::new(device, CryptoProfile::Intl, AuthStrength::MutualWithConsent);
+        let router = SessionRouter::new(
+            SessionId::new(2).unwrap(),
+            security,
+            RoutePolicy::default(),
+            Workload::Kvm,
+            RouterConfig::default(),
+        );
+        assert_eq!(router.security(), security);
+
+        let same = PathSecurity::secure(device, CryptoProfile::Intl, AuthStrength::MutualWithConsent);
+        assert_eq!(
+            router.check_migration(&same),
+            Ok(MigrationDecision { allowed: true })
+        );
+
+        let plaintext =
+            PathSecurity::unencrypted(device, CryptoProfile::Intl, AuthStrength::MutualWithConsent);
+        assert_eq!(router.check_migration(&plaintext), Err(MigrationError::Plaintext));
+
+        let unauth = PathSecurity::unauthenticated(
+            device,
+            CryptoProfile::Intl,
+            AuthStrength::MutualWithConsent,
+        );
+        assert_eq!(router.check_migration(&unauth), Err(MigrationError::Unauthenticated));
+
+        let other_device = PathSecurity::secure(
+            DeviceId([4; 16]),
+            CryptoProfile::Intl,
+            AuthStrength::MutualWithConsent,
+        );
+        assert_eq!(
+            router.check_migration(&other_device),
+            Err(MigrationError::IdentityChanged)
+        );
+
+        let other_profile = PathSecurity::secure(
+            device,
+            CryptoProfile::CnTls13,
+            AuthStrength::MutualWithConsent,
+        );
+        assert_eq!(
+            router.check_migration(&other_profile),
+            Err(MigrationError::ProfileChanged {
+                current: CryptoProfile::Intl,
+                target: CryptoProfile::CnTls13,
+            })
+        );
+
+        let weaker_auth = PathSecurity::secure(device, CryptoProfile::Intl, AuthStrength::Mutual);
+        assert_eq!(
+            router.check_migration(&weaker_auth),
+            Err(MigrationError::AuthWeakened {
+                current: AuthStrength::MutualWithConsent,
+                target: AuthStrength::Mutual,
+            })
+        );
     }
 }

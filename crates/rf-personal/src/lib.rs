@@ -24,6 +24,10 @@ use rf_git_provider::{HttpRepo, Provider, ProviderError, RepoApi};
 use rf_link::{Fingerprint, Identity, Link, LinkError};
 use serde::{Deserialize, Serialize};
 
+pub use control::{
+    Ed25519AdminVerifier, InvitationStore, PolicyDocument, PolicyEnforcer, PolicySignatureJson,
+    PolicySummary, sign_ed25519, validate_shared_repo_spec,
+};
 pub use rf_git_provider::{
     DeviceCode, DevicePoll, Provider as AccountProvider, detect_provider_from_token,
     github_client_id, github_device_poll, github_device_start, open_browser,
@@ -438,7 +442,8 @@ impl SharedRepo {
 
     /// 规范化解析用户输入：支持 `owner`、`owner/repo` 或 `gitee:owner/repo`。
     pub fn parse(input: &str) -> Option<Self> {
-        let trimmed = input.trim().trim_end_matches('/');
+        let validated = validate_shared_repo_spec(input).ok()?;
+        let trimmed = validated.trim_end_matches('/');
         if trimmed.is_empty() {
             return None;
         }
@@ -463,17 +468,6 @@ impl SharedRepo {
             Some((o, r)) => (o.trim(), r.trim()),
             None => (rest, REPO),
         };
-        let valid_seg = |s: &str| {
-            !s.is_empty()
-                && s.len() <= 100
-                && s != "."
-                && s != ".."
-                && s.bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-        };
-        if !valid_seg(owner) || !valid_seg(repo) {
-            return None;
-        }
         Some(Self {
             account_key,
             owner: owner.to_owned(),
@@ -641,6 +635,8 @@ struct State {
     me: DeviceRecord,
     settings: Settings,
     cache: Cache,
+    /// 可选账号签名策略与防回滚执行器（状态持久化于 `data_dir/personal/policy-state.txt`）。
+    policy: PolicyEnforcer,
     /// 当前活跃账号与共享仓库的内存访问句柄（绝不落盘）。
     endpoints: BTreeMap<String, RepoEndpoint>,
     /// 已注册的 Git Issue 跨网接入监听服务（`"desktop"` / `"kvm"` / `"terminal"`）。
@@ -792,6 +788,7 @@ impl Personal {
         let cache = read("cache.json")
             .and_then(|t| serde_json::from_str(&t).ok())
             .unwrap_or_default();
+        let policy = PolicyEnforcer::open(Some(dir.join("policy-state.txt")));
         let me = DeviceRecord {
             fingerprint,
             owner: None,
@@ -807,6 +804,7 @@ impl Personal {
             me,
             settings,
             cache,
+            policy,
             endpoints: BTreeMap::new(),
             issue_listeners: BTreeMap::new(),
             timing: TunnelTiming::default(),
@@ -1107,7 +1105,8 @@ impl Personal {
     ///
     /// 在 Git 平台给对方账号添加仓库协作者权限即可双向发现并跨网互联；移出协作者即撤销权限。
     pub fn add_shared_repo(&self, spec: &str) -> Result<(), String> {
-        let repo = SharedRepo::parse(spec).ok_or_else(|| {
+        let validated = validate_shared_repo_spec(spec)?;
+        let repo = SharedRepo::parse(&validated).ok_or_else(|| {
             "格式应为 对方账号/仓库名（例如 alice/rustflows-account 或 gitee:alice/team）"
                 .to_owned()
         })?;
@@ -1444,9 +1443,11 @@ impl Personal {
     }
 
     /// 对方是否是本人同一账号中的其他设备（不含跨账号共享仓库设备；多通道按最新时间戳合并）。
+    ///
+    /// 若该设备指纹已被当前签名账号策略撤销，则始终返回 `None`。
     pub fn same_account(&self, peer: Fingerprint) -> Option<DeviceRecord> {
         let s = self.lock();
-        if !s.settings.enabled {
+        if !s.settings.enabled || s.policy.is_revoked(peer) {
             return None;
         }
         let hex = fingerprint_hex(peer);
@@ -1497,6 +1498,16 @@ impl Personal {
             return None;
         }
         self.same_account(peer)
+    }
+
+    /// 指定设备公钥指纹是否已被当前账号签名策略撤销。
+    pub fn is_fingerprint_revoked(&self, fp: Fingerprint) -> bool {
+        self.lock().policy.is_revoked(fp)
+    }
+
+    /// 当前已加载账号签名策略的摘要快照。
+    pub fn policy_summary(&self) -> PolicySummary {
+        self.lock().policy.summary()
     }
 }
 
@@ -1739,7 +1750,7 @@ fn sync_all(
     }
 
     // 所有本人账号与备份平台并行同步：一个平台挂掉或超时绝不拖慢其他热备通道。
-    let own_results: Vec<(SyncJob, Result<String, ProviderError>)> = thread::scope(|scope| {
+    let own_results: Vec<(SyncJob, Result<SyncOutcome, ProviderError>)> = thread::scope(|scope| {
         let handles: Vec<_> = own_jobs
             .into_iter()
             .map(|job| {
@@ -1757,17 +1768,26 @@ fn sync_all(
     });
 
     let mut errors = Vec::new();
+    let mut present_policies: Vec<Vec<u8>> = Vec::new();
+    let mut any_policy_missing = false;
+    let mut any_policy_or_own_error = false;
     // 本轮健康账号凭据（account_key -> (provider, base_url, token)），供共享仓库复用。
     let mut active_creds: BTreeMap<String, (Provider, Option<String>, String)> = BTreeMap::new();
     for (job, res) in own_results {
         match res {
-            Ok(owner) => {
+            Ok(outcome) => {
+                match outcome.policy {
+                    Some(PolicyFetch::Present(bytes)) => present_policies.push(bytes),
+                    Some(PolicyFetch::Missing) => any_policy_missing = true,
+                    Some(PolicyFetch::Error) => any_policy_or_own_error = true,
+                    None => {}
+                }
                 let ep = make_endpoint(
                     make,
                     job.provider,
                     job.base_url.clone(),
                     job.token.clone(),
-                    owner,
+                    outcome.owner,
                     REPO.to_owned(),
                 );
                 state
@@ -1809,9 +1829,32 @@ fn sync_all(
                     );
                     s.save_cache();
                 }
+                any_policy_or_own_error = true;
                 errors.push(format!("{}：{msg}", job.display));
             }
         }
+    }
+
+    if !present_policies.is_empty() {
+        // 多通道同时存在 policy.json 时优先取声明版本最高的候选，避免滞后备份误报回滚。
+        present_policies.sort_by_key(|bytes| std::cmp::Reverse(control::peek_policy_revision(bytes).unwrap_or(0)));
+        if let Some(bytes) = present_policies.first() {
+            let mut s = state.lock().unwrap_or_else(PoisonError::into_inner);
+            match std::str::from_utf8(bytes) {
+                Ok(text) => {
+                    let _ = s.policy.apply_json(text, unix_now());
+                }
+                Err(_) => {
+                    let _ = s.policy.apply_json("", unix_now());
+                }
+            }
+        }
+    } else if any_policy_missing && !any_policy_or_own_error {
+        state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .policy
+            .record_missing();
     }
 
     // 并行同步跨账号共享仓库（精确匹配 account_key，未命中时按平台类型回退到健康备份槽位）。
@@ -1887,13 +1930,24 @@ fn own_path(fp: &str) -> String {
     format!("{DEVICES_DIR}/{fp}.json")
 }
 
+enum PolicyFetch {
+    Present(Vec<u8>),
+    Missing,
+    Error,
+}
+
+struct SyncOutcome {
+    owner: String,
+    policy: Option<PolicyFetch>,
+}
+
 fn sync_one(
     state: &Arc<Mutex<State>>,
     api: &dyn RepoApi,
     cache_key: &str,
     source: &str,
     shared_target: Option<(&str, &str)>,
-) -> Result<String, ProviderError> {
+) -> Result<SyncOutcome, ProviderError> {
     let lock = || state.lock().unwrap_or_else(PoisonError::into_inner);
     let is_shared = shared_target.is_some();
     let (owner, repo_name, my_login) = match shared_target {
@@ -1991,6 +2045,17 @@ fn sync_one(
         }
     }
 
+    // 仅从本人账号仓库读取可选的 policy.json（绝不从跨账号共享仓库加载账号策略）。
+    let policy = if is_shared {
+        None
+    } else {
+        Some(match api.read(&owner, &repo_name, control::POLICY_FILE) {
+            Ok((bytes, _)) => PolicyFetch::Present(bytes),
+            Err(ProviderError::NotFound) => PolicyFetch::Missing,
+            Err(_) => PolicyFetch::Error,
+        })
+    };
+
     let mut s = lock();
     s.cache.accounts.insert(
         cache_key.to_owned(),
@@ -2007,7 +2072,7 @@ fn sync_one(
         },
     );
     s.save_cache();
-    Ok(owner)
+    Ok(SyncOutcome { owner, policy })
 }
 
 /// 多平台并发 Git Issue 轮询中心：
@@ -2304,6 +2369,7 @@ fn forget_custom(state: &Arc<Mutex<State>>, make: &MakeApi) -> Option<String> {
     error
 }
 
+mod control;
 pub mod memory;
 pub mod tunnel;
 

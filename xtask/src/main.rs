@@ -678,6 +678,10 @@ fn invariants() -> ExitCode {
         "rf-terminal",
         "rf-ssh",
         "rf-transfer",
+        "rf-route",
+        "rf-account",
+        "rf-crypto-policy",
+        "rf-git-control",
     ] {
         ok &= forbid(
             &format!("{core} 不依赖 IO 运行时、UI 和平台层"),

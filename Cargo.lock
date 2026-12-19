@@ -42,7 +42,7 @@ checksum = "b169f7a6d4742236a0a00c541b845991d0ac43e546831af1249753ab4c3aa3a0"
 dependencies = [
  "cfg-if",
  "cipher",
- "cpufeatures",
+ "cpufeatures 0.2.17",
 ]
 
 [[package]]
@@ -126,7 +126,7 @@ checksum = "3c3610892ee6e0cbce8ae2700349fcf8f98adb0dbfbee85aec3c9179d29cc072"
 dependencies = [
  "base64ct",
  "blake2",
- "cpufeatures",
+ "cpufeatures 0.2.17",
  "password-hash",
 ]
 
@@ -433,7 +433,18 @@ checksum = "c3613f74bd2eac03dad61bd53dbe620703d4371614fe0bc3b9f04dd36fe4e818"
 dependencies = [
  "cfg-if",
  "cipher",
- "cpufeatures",
+ "cpufeatures 0.2.17",
+]
+
+[[package]]
+name = "chacha20"
+version = "0.10.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "65c35e4b699c7e15ccbe7ee35c005e4fc0a278d22238a2857e6ce2dadeda1b06"
+dependencies = [
+ "cfg-if",
+ "cpufeatures 0.3.2",
+ "rand_core 0.10.1",
 ]
 
 [[package]]
@@ -578,6 +589,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "cpufeatures"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "792875f53bfca91efff5671af88fdc4e2522c9f2252002f23045316c3aaaba4f"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "crc32fast"
 version = "1.5.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -605,7 +625,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0dc92fb57ca44df6db8059111ab3af99a63d5d0f8375d9972e319a379c6bab76"
 dependencies = [
  "generic-array",
- "rand_core",
+ "rand_core 0.6.4",
  "subtle",
  "zeroize",
 ]
@@ -642,7 +662,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "97fb8b7c4503de7d6ae7b42ab72a5a59857b4c937ec27a3d4539dba95b5ab2be"
 dependencies = [
  "cfg-if",
- "cpufeatures",
+ "cpufeatures 0.2.17",
  "curve25519-dalek-derive",
  "digest",
  "fiat-crypto",
@@ -811,7 +831,7 @@ checksum = "70e796c081cee67dc755e1a36a0a172b897fab85fc3f6bc48307991f64e4eca9"
 dependencies = [
  "curve25519-dalek",
  "ed25519",
- "rand_core",
+ "rand_core 0.6.4",
  "serde",
  "sha2",
  "subtle",
@@ -839,7 +859,7 @@ dependencies = [
  "hkdf",
  "pem-rfc7468",
  "pkcs8",
- "rand_core",
+ "rand_core 0.6.4",
  "sec1",
  "subtle",
  "zeroize",
@@ -906,7 +926,7 @@ version = "0.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c0b50bfb653653f9ca9095b427bed08ab8d75a137839d9ad64eb11810d5b6393"
 dependencies = [
- "rand_core",
+ "rand_core 0.6.4",
  "subtle",
 ]
 
@@ -1159,8 +1179,11 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "300e883d756b2e4ec94e02791f39b04b522276138852cfc41d9fb7e904106099"
 dependencies = [
  "cfg-if",
+ "js-sys",
  "libc",
  "r-efi 6.0.0",
+ "rand_core 0.10.1",
+ "wasm-bindgen",
 ]
 
 [[package]]
@@ -1239,7 +1262,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f0f9ef7462f7c099f518d754361858f86d8a07af53ba9af0fe635bbccb151a63"
 dependencies = [
  "ff",
- "rand_core",
+ "rand_core 0.6.4",
  "subtle",
 ]
 
@@ -1418,7 +1441,7 @@ dependencies = [
  "p256",
  "p384",
  "p521",
- "rand_core",
+ "rand_core 0.6.4",
  "rsa",
  "sec1",
  "sha1",
@@ -1636,6 +1659,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7f66e8d5d03f609abc3a39e6f08e4164ebf1447a732906d39eb9b99b7919ef39"
 
 [[package]]
+name = "lru-slab"
+version = "0.1.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4050469837a6ff301cd14c1f8f24f88549e6d548f24f64e2148eb0f72cebc51f"
+
+[[package]]
 name = "lz4_flex"
 version = "0.14.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1809,7 +1838,7 @@ checksum = "c89e69e7e0f03bea5ef08013795c25018e101932225a656383bd384495ecc367"
 dependencies = [
  "num-integer",
  "num-traits",
- "rand",
+ "rand 0.8.8",
 ]
 
 [[package]]
@@ -1823,7 +1852,7 @@ dependencies = [
  "num-integer",
  "num-iter",
  "num-traits",
- "rand",
+ "rand 0.8.8",
  "smallvec",
  "zeroize",
 ]
@@ -2251,7 +2280,7 @@ dependencies = [
  "ecdsa",
  "elliptic-curve",
  "primeorder",
- "rand_core",
+ "rand_core 0.6.4",
  "sha2",
 ]
 
@@ -2266,7 +2295,7 @@ dependencies = [
  "delegate",
  "futures",
  "log",
- "rand",
+ "rand 0.8.8",
  "thiserror 1.0.69",
  "tokio",
  "windows 0.59.0",
@@ -2302,7 +2331,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "346f04948ba92c43e8469c1ee6736c7563d71012b17d40745260fe106aac2166"
 dependencies = [
  "base64ct",
- "rand_core",
+ "rand_core 0.6.4",
  "subtle",
 ]
 
@@ -2391,7 +2420,7 @@ checksum = "f950b2377845cebe5cf8b5165cb3cc1a5e0fa5cfa3e1f7f55707d8fd82e0a7b7"
 dependencies = [
  "der",
  "pkcs5",
- "rand_core",
+ "rand_core 0.6.4",
  "spki",
 ]
 
@@ -2446,7 +2475,7 @@ version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8159bd90725d2df49889a078b54f4f79e87f1f8a8444194cdca81d38f5393abf"
 dependencies = [
- "cpufeatures",
+ "cpufeatures 0.2.17",
  "opaque-debug",
  "universal-hash",
 ]
@@ -2458,7 +2487,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9d1fe60d06143b2430aa532c94cfe9e29783047f06c0d7fd359a9a51b729fa25"
 dependencies = [
  "cfg-if",
- "cpufeatures",
+ "cpufeatures 0.2.17",
  "opaque-debug",
  "universal-hash",
 ]
@@ -2577,12 +2606,40 @@ dependencies = [
 ]
 
 [[package]]
+name = "qrcode"
+version = "0.14.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d68782463e408eb1e668cf6152704bd856c78c5b6417adaee3203d8f4c1fc9ec"
+
+[[package]]
 name = "quick-xml"
 version = "0.41.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e660451e55124f798a69a5af3f49ccfbefbd41910eefd25caf2393e1f3473ec1"
 dependencies = [
  "memchr",
+]
+
+[[package]]
+name = "quinn-proto"
+version = "0.11.19"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0e750cca55fe4f0439a15d0bb529da9651e79993e8e72c61a899a36d462befbe"
+dependencies = [
+ "bytes",
+ "getrandom 0.4.3",
+ "lru-slab",
+ "rand 0.10.5",
+ "rand_pcg",
+ "ring",
+ "rustc-hash 2.1.3",
+ "rustls",
+ "rustls-pki-types",
+ "slab",
+ "thiserror 2.0.21",
+ "tinyvec",
+ "tracing",
+ "web-time",
 ]
 
 [[package]]
@@ -2614,7 +2671,18 @@ checksum = "e058c7de0b26af77780c769414d6257830bb240f3c38477dbc2c16e5f54d6d4c"
 dependencies = [
  "libc",
  "rand_chacha",
- "rand_core",
+ "rand_core 0.6.4",
+]
+
+[[package]]
+name = "rand"
+version = "0.10.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c3c39e495a89562f371647a166266ac5e2e5e1734a9961edbf41222eab2697d7"
+dependencies = [
+ "chacha20 0.10.2",
+ "getrandom 0.4.3",
+ "rand_core 0.10.1",
 ]
 
 [[package]]
@@ -2624,7 +2692,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e6c10a63a0fa32252be49d21e7709d4d4baf8d231c2dbce1eaa8141b9b127d88"
 dependencies = [
  "ppv-lite86",
- "rand_core",
+ "rand_core 0.6.4",
 ]
 
 [[package]]
@@ -2634,6 +2702,21 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ec0be4795e2f6a28069bec0b5ff3e2ac9bafc99e6a9a7dc3547996c5c816922c"
 dependencies = [
  "getrandom 0.2.17",
+]
+
+[[package]]
+name = "rand_core"
+version = "0.10.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "63b8176103e19a2643978565ca18b50549f6101881c443590420e4dc998a3c69"
+
+[[package]]
+name = "rand_pcg"
+version = "0.10.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "eb95882a1e14462c69aea9984bb261293ccfe6022ef8de0eda18bd5afb0052df"
+dependencies = [
+ "rand_core 0.10.1",
 ]
 
 [[package]]
@@ -2735,8 +2818,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "19b30a45b0cd0bcca8037f3d0dc3421eaf95327a17cad11964fb8179b4fc4832"
 
 [[package]]
+name = "rf-account"
+version = "0.9.0"
+dependencies = [
+ "rf-proto",
+ "sha2",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "rf-codec"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "jpeg-encoder",
  "lz4_flex",
@@ -2745,7 +2837,7 @@ dependencies = [
 
 [[package]]
 name = "rf-core"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "rf-input",
  "rf-proto",
@@ -2754,8 +2846,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "rf-crypto-policy"
+version = "0.9.0"
+dependencies = [
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "rf-git-control"
+version = "0.9.0"
+dependencies = [
+ "rf-account",
+ "rf-proto",
+ "sha2",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "rf-git-provider"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "base64",
  "serde_json",
@@ -2765,14 +2874,14 @@ dependencies = [
 
 [[package]]
 name = "rf-input"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "rf-kvm"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "rf-input",
  "rf-proto",
@@ -2781,32 +2890,46 @@ dependencies = [
 
 [[package]]
 name = "rf-link"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
+ "ctr",
+ "ed25519-dalek",
+ "hmac",
+ "qrcode",
+ "quinn-proto",
+ "rand_core 0.6.4",
  "rcgen",
+ "rf-crypto-policy",
  "rf-proto",
  "rustls",
  "rustls-webpki",
  "sha2",
+ "sm2",
+ "sm3",
+ "sm4",
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "rf-personal"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "base64",
+ "ed25519-dalek",
  "gethostname",
  "if-addrs",
+ "rf-account",
+ "rf-git-control",
  "rf-git-provider",
  "rf-link",
+ "rf-proto",
  "serde",
  "serde_json",
 ]
 
 [[package]]
 name = "rf-platform"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "rf-platform-api",
  "rf-proto",
@@ -2819,11 +2942,11 @@ dependencies = [
 
 [[package]]
 name = "rf-platform-api"
-version = "0.8.0"
+version = "0.9.0"
 
 [[package]]
 name = "rf-plugin"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "rf-platform",
  "rf-proto",
@@ -2833,7 +2956,7 @@ dependencies = [
 
 [[package]]
 name = "rf-plugin-desktop"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "png",
  "rf-codec",
@@ -2849,7 +2972,7 @@ dependencies = [
 
 [[package]]
 name = "rf-plugin-diagnostics"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "bytes",
  "prost",
@@ -2861,7 +2984,7 @@ dependencies = [
 
 [[package]]
 name = "rf-plugin-kvm"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "rf-codec",
  "rf-core",
@@ -2877,7 +3000,7 @@ dependencies = [
 
 [[package]]
 name = "rf-plugin-terminal"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "portable-pty",
  "rf-core",
@@ -2894,7 +3017,7 @@ dependencies = [
 
 [[package]]
 name = "rf-plugin-transfer"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "rf-plugin",
  "rf-session",
@@ -2902,7 +3025,7 @@ dependencies = [
 
 [[package]]
 name = "rf-proto"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "bytes",
  "prost",
@@ -2910,8 +3033,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "rf-route"
+version = "0.9.0"
+dependencies = [
+ "rf-proto",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "rf-session"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "portable-pty",
  "prost",
@@ -2921,13 +3052,14 @@ dependencies = [
  "rf-link",
  "rf-platform",
  "rf-proto",
+ "rf-route",
  "rf-transfer",
  "sha2",
 ]
 
 [[package]]
 name = "rf-ssh"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "rf-terminal",
  "thiserror 2.0.21",
@@ -2935,35 +3067,35 @@ dependencies = [
 
 [[package]]
 name = "rf-sys-android"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "rf-platform-api",
 ]
 
 [[package]]
 name = "rf-sys-ios"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "rf-platform-api",
 ]
 
 [[package]]
 name = "rf-sys-linux"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "rf-platform-api",
 ]
 
 [[package]]
 name = "rf-sys-mac"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "rf-platform-api",
 ]
 
 [[package]]
 name = "rf-sys-win"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "png",
  "rf-codec",
@@ -2973,7 +3105,7 @@ dependencies = [
 
 [[package]]
 name = "rf-terminal"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "thiserror 2.0.21",
  "unicode-segmentation",
@@ -2982,7 +3114,7 @@ dependencies = [
 
 [[package]]
 name = "rf-testkit"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "bytes",
  "prost",
@@ -2992,7 +3124,7 @@ dependencies = [
 
 [[package]]
 name = "rf-transfer"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "rf-proto",
  "sha2",
@@ -3001,7 +3133,7 @@ dependencies = [
 
 [[package]]
 name = "rf-ui"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "glyphon",
  "png",
@@ -3014,7 +3146,7 @@ dependencies = [
 
 [[package]]
 name = "rf-ui-core"
-version = "0.8.0"
+version = "0.9.0"
 
 [[package]]
 name = "rfc6979"
@@ -3059,7 +3191,7 @@ dependencies = [
  "num-traits",
  "pkcs1",
  "pkcs8",
- "rand_core",
+ "rand_core 0.6.4",
  "sha2",
  "signature",
  "spki",
@@ -3109,8 +3241,8 @@ dependencies = [
  "pbkdf2",
  "pkcs5",
  "pkcs8",
- "rand",
- "rand_core",
+ "rand 0.8.8",
+ "rand_core 0.6.4",
  "ring",
  "russh-cryptovec",
  "russh-util",
@@ -3175,7 +3307,7 @@ dependencies = [
 
 [[package]]
 name = "rustflows"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "gethostname",
  "png",
@@ -3257,6 +3389,7 @@ version = "1.16.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "102f35f7de7b06d8c61f1cff6592f5253e0dea431c74867aad5dfd70f44663fb"
 dependencies = [
+ "web-time",
  "zeroize",
 ]
 
@@ -3418,7 +3551,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a978451301f4db1d02937a4ab3ccce137717b81826e79b7d49ffe3244a13c3b8"
 dependencies = [
  "cfg-if",
- "cpufeatures",
+ "cpufeatures 0.2.17",
  "digest",
 ]
 
@@ -3429,7 +3562,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a7507d819769d01a365ab707794a4084392c824f54a7a6a7862f8c3d0892b283"
 dependencies = [
  "cfg-if",
- "cpufeatures",
+ "cpufeatures 0.2.17",
  "digest",
 ]
 
@@ -3462,7 +3595,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "77549399552de45a898a580c1b41d445bf730df867cc44e6c0233bbc4b8329de"
 dependencies = [
  "digest",
- "rand_core",
+ "rand_core 0.6.4",
 ]
 
 [[package]]
@@ -3520,6 +3653,37 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bdd58c3c93c3d278ca835519292445cb4b0d4dc59ccfdf7ceadaab3f8aeb4038"
 dependencies = [
  "version_check",
+]
+
+[[package]]
+name = "sm2"
+version = "0.13.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "98b22092ef242a118f03ee41dc46b2720c0ca076f544116dbc915cacf532cfaa"
+dependencies = [
+ "elliptic-curve",
+ "primeorder",
+ "rfc6979",
+ "signature",
+ "sm3",
+]
+
+[[package]]
+name = "sm3"
+version = "0.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ebb9a3b702d0a7e33bc4d85a14456633d2b165c2ad839c5fd9a8417c1ab15860"
+dependencies = [
+ "digest",
+]
+
+[[package]]
+name = "sm4"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2d7abf5135ffd68fb4b438e1fb246923b80d25eda386d8b798bb4ad3ed00f75f"
+dependencies = [
+ "cipher",
 ]
 
 [[package]]
@@ -3612,7 +3776,7 @@ dependencies = [
  "aes",
  "aes-gcm",
  "cbc",
- "chacha20",
+ "chacha20 0.9.1",
  "cipher",
  "ctr",
  "poly1305",
@@ -3884,6 +4048,9 @@ name = "tracing-core"
 version = "0.1.36"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "db97caf9d906fbde555dd62fa95ddba9eecfd14cb388e4f491a66d74cd5fb79a"
+dependencies = [
+ "once_cell",
+]
 
 [[package]]
 name = "ttf-parser"
@@ -4898,7 +5065,7 @@ checksum = "e450f9b2ed1dff33c94c12589a87338689467b9c4f5d8a5710bd09a847d2c8a7"
 
 [[package]]
 name = "xtask"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "sha2",
 ]

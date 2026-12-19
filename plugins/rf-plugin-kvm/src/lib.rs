@@ -26,7 +26,7 @@ use rf_personal::{DeviceRecord, Personal};
 use rf_platform::{CaptureVerdict, InputCapture, PlatformBackend};
 use rf_plugin::{
     ActionId, AppBus, Capability, CapabilitySet, FieldId, Manifest, Maturity, PageId, PageSpec,
-    Plugin, View, Waker,
+    Plugin, VideoSurface, View, Waker,
 };
 
 use crate::controller::ControllerCore;
@@ -317,6 +317,10 @@ struct KvmPlugin {
     custom_git_url: String,
     /// 设置页中是否展开「添加备用账号 / 备用平台」表单。
     add_account_open: bool,
+    /// 设置页中是否展开配对二维码。
+    pair_qr_open: bool,
+    /// 缓存的配对二维码像素画面（BGRA，白底黑码，像素级清晰）。
+    pair_qr_surface: VideoSurface,
     /// 设置页中输入的跨账号共享仓库（如 `alice/rustflows-team`）。
     shared_repo: String,
     /// 设置页中编辑中的中继服务器地址与访问口令。
@@ -451,6 +455,8 @@ pub fn plugin_with_bus(
         backup_label: String::new(),
         custom_git_url: String::new(),
         add_account_open: false,
+        pair_qr_open: false,
+        pair_qr_surface: VideoSurface::new(),
         shared_repo: String::new(),
         relay_addr: prefs.relay,
         relay_token: prefs.relay_token,
@@ -555,12 +561,63 @@ fn save_layout(path: &Path, (x, y): (f64, f64)) -> std::io::Result<()> {
 impl KvmPlugin {
     fn identity(&mut self) -> Option<Arc<Identity>> {
         if self.identity.is_none() && self.identity_error.is_none() {
-            match Identity::load_or_create(&self.data_dir.join("identity")) {
-                Ok(id) => self.identity = Some(Arc::new(id)),
+            match rf_session::load_device_identity(&self.data_dir.join("identity")) {
+                Ok((id, _)) => self.identity = Some(Arc::new(id)),
                 Err(e) => self.identity_error = Some(e.to_string()),
             }
         }
         self.identity.clone()
+    }
+
+    fn current_pairing_uri(&mut self) -> Option<String> {
+        let id = self.identity()?;
+        let addrs: Vec<String> = rf_personal::lan_ipv4_addresses()
+            .into_iter()
+            .take(2)
+            .map(|ip| format!("{ip}:47802"))
+            .collect();
+        Some(rf_link::pairing_uri(id.fingerprint(), &addrs))
+    }
+
+    fn refresh_pair_qr(&mut self) {
+        let Some(uri) = self.current_pairing_uri() else {
+            return;
+        };
+        let Ok((width, modules)) = rf_link::qr_matrix(&uri) else {
+            return;
+        };
+        if width == 0 || modules.len() < width * width {
+            return;
+        }
+        let quiet = 4usize;
+        let scale = 6usize;
+        let total = (width + quiet * 2) * scale;
+        let mut pixels = vec![255u8; total * total * 4];
+        for my in 0..width {
+            for mx in 0..width {
+                if !modules[my * width + mx] {
+                    continue;
+                }
+                let base_y = (my + quiet) * scale;
+                let base_x = (mx + quiet) * scale;
+                for dy in 0..scale {
+                    let row = (base_y + dy) * total;
+                    for dx in 0..scale {
+                        let off = (row + base_x + dx) * 4;
+                        pixels[off] = 0;
+                        pixels[off + 1] = 0;
+                        pixels[off + 2] = 0;
+                        pixels[off + 3] = 255;
+                    }
+                }
+            }
+        }
+        let mut buf = self.pair_qr_surface.lock();
+        buf.width = total as u32;
+        buf.height = total as u32;
+        buf.pixels = pixels;
+        buf.dirty = None;
+        buf.seq = buf.seq.wrapping_add(1);
     }
 
     fn wake(&self) {
@@ -2422,13 +2479,14 @@ impl Plugin for KvmPlugin {
 
     fn settings_act(&mut self, action: ActionId) {
         use crate::page::{
-            ADD_SHARED_REPO, CYCLE_DWELL, FORGET_CUSTOM, FORGET_GITEE, FORGET_GITHUB,
-            FORGET_GITLAB, KM_CAPS_CTRL, KM_CAPS_ESC, KM_CAPS_NATIVE, KM_INVERT_WHEEL,
-            KM_LOCAL_EXTRAS, KM_LOCAL_MAC_ALT, KM_LOCAL_MAC_GUI, KM_LOCAL_NATIVE, KM_LOCAL_WIN,
-            KM_PROFILE_AUTO, KM_PROFILE_MAC, KM_PROFILE_NATIVE, KM_PROFILE_WIN, KM_SWAP_ALT_GUI,
-            REMOVE_ACCOUNT, REMOVE_SHARED_REPO, SAVE_RELAY, TOGGLE_ACCOUNT, TOGGLE_ADD_ACCOUNT,
-            TOGGLE_AUTO, TOGGLE_SHARE, TOGGLE_SWAP, USE_CODEBERG, USE_CUSTOM_GITEA,
-            USE_CUSTOM_GITLAB, USE_GITEE, USE_GITHUB, USE_GITLAB,
+            ADD_SHARED_REPO, COPY_PAIR_URI, CYCLE_DWELL, FORGET_CUSTOM, FORGET_GITEE,
+            FORGET_GITHUB, FORGET_GITLAB, KM_CAPS_CTRL, KM_CAPS_ESC, KM_CAPS_NATIVE,
+            KM_INVERT_WHEEL, KM_LOCAL_EXTRAS, KM_LOCAL_MAC_ALT, KM_LOCAL_MAC_GUI,
+            KM_LOCAL_NATIVE, KM_LOCAL_WIN, KM_PROFILE_AUTO, KM_PROFILE_MAC, KM_PROFILE_NATIVE,
+            KM_PROFILE_WIN, KM_SWAP_ALT_GUI, REMOVE_ACCOUNT, REMOVE_SHARED_REPO, ROTATE_IDENTITY,
+            SAVE_RELAY, TOGGLE_ACCOUNT, TOGGLE_ADD_ACCOUNT, TOGGLE_AUTO, TOGGLE_PAIR_QR,
+            TOGGLE_SHARE, TOGGLE_SWAP, USE_CODEBERG, USE_CUSTOM_GITEA, USE_CUSTOM_GITLAB,
+            USE_GITEE, USE_GITHUB, USE_GITLAB,
         };
         use rf_personal::AccountProvider;
         if let Some(idx) = REMOVE_ACCOUNT.iter().position(|a| *a == action) {
@@ -2482,6 +2540,53 @@ impl Plugin for KvmPlugin {
         match action {
             TOGGLE_ADD_ACCOUNT => {
                 self.add_account_open = !self.add_account_open;
+            }
+            TOGGLE_PAIR_QR => {
+                self.pair_qr_open = !self.pair_qr_open;
+                if self.pair_qr_open {
+                    self.refresh_pair_qr();
+                } else {
+                    self.pair_qr_surface.clear();
+                }
+            }
+            COPY_LOCAL_FP => {
+                if let Some(id) = self.identity() {
+                    let hex = rf_personal::fingerprint_hex(id.fingerprint());
+                    self.bus.copy_text(&hex, "本机 64 位设备指纹");
+                } else {
+                    self.bus.toast("尚未加载本机设备指纹");
+                }
+            }
+            COPY_PAIR_URI => {
+                if let Some(uri) = self.current_pairing_uri() {
+                    self.bus.copy_text(&uri, "配对链接");
+                } else {
+                    self.bus.toast("尚未加载本机设备指纹");
+                }
+            }
+            ROTATE_IDENTITY => {
+                if self.arm_or_confirm(
+                    ROTATE_IDENTITY,
+                    "防误触：再次点击「确认轮换?」生成全新设备密钥（需重启应用生效）",
+                ) {
+                    match Identity::rotate(&self.data_dir.join("identity")) {
+                        Ok((new_id, _)) => {
+                            let fp = new_id.fingerprint().to_string();
+                            self.identity = Some(Arc::new(new_id));
+                            self.identity_error = None;
+                            if self.pair_qr_open {
+                                self.refresh_pair_qr();
+                            } else {
+                                self.pair_qr_surface.clear();
+                            }
+                            self.bus.toast(format!(
+                                "已轮换设备密钥（新指纹 {}…），请重启应用同步账号",
+                                &fp[..fp.len().min(14)]
+                            ));
+                        }
+                        Err(e) => self.bus.toast(format!("轮换设备密钥失败：{e}")),
+                    }
+                }
             }
             SYNC_DEVICES => {
                 if let Some(p) = &self.personal {
@@ -3288,6 +3393,8 @@ mod tests {
             backup_label: String::new(),
             custom_git_url: String::new(),
             add_account_open: false,
+            pair_qr_open: false,
+            pair_qr_surface: VideoSurface::new(),
             shared_repo: String::new(),
             relay_addr: String::new(),
             relay_token: String::new(),

@@ -39,8 +39,15 @@ pub use clipboard::{
     is_clipboard_message,
 };
 pub use connect::{
-    Connecting, GitConnector, RelayTarget, connect_in_background, connect_smart,
-    connect_with_relay, format_host_port, normalize_addr,
+    Connecting, GitConnector, RelayTarget, RoutePlan, SessionRouter, connect_in_background,
+    connect_smart, connect_smart_with_policy, connect_with_relay, format_host_port, normalize_addr,
+    plan_targets,
+};
+pub use rf_route::{
+    AuthStrength, CryptoProfile, MigrationDecision, MigrationError, PathCandidate, PathId,
+    PathKind as RoutePathKind, PathKindSet, PathMetrics, PathMode, PathSecurity, RouteDecision,
+    RouteError, RoutePolicy, RouteReason, RouteStatus, RouteUpdate, RouterConfig, SecurityContext,
+    SessionId, TickReport, Workload,
 };
 pub use file_browser::{
     FileBrowserMsg, OP_DELETE_REQ, OP_MKDIR_REQ, OP_RENAME_REQ, OP_SET_UPLOAD_DIR,
@@ -68,9 +75,29 @@ pub use system_ctl::{
 pub use trust::{AllowedControllers, KnownPeers, host_of};
 
 use rf_core::{AgentConfig, ControllerConfig};
-use rf_link::PathKind;
+use rf_link::{Identity, KeyStorageKind, LinkError, OsKeyStore, PathKind};
 use rf_proto::CapabilitySet;
 use rf_proto::msg::CloseReason;
+
+/// 统一加载本机设备身份：
+/// - 若已存在 `device.key.sealed` 或设置 `RUSTFLOWS_DPAPI=1`，使用平台封装（Windows DPAPI）；
+/// - 若设置 `RUSTFLOWS_KEYCHAIN=1` 且未禁用 `RUSTFLOWS_NO_KEYCHAIN`，使用系统钥匙串（macOS Keychain / Linux Secret Service）；
+/// - 否则使用 `0o600` 本地文件（保持与旧版本及 Windows SYSTEM 服务共享目录 100% 兼容，避免未签名构建反复弹出系统钥匙串窗口）。
+pub fn load_device_identity(dir: &std::path::Path) -> Result<(Identity, KeyStorageKind), LinkError> {
+    if dir.join("device.key.sealed").is_file() || std::env::var_os("RUSTFLOWS_DPAPI").is_some() {
+        return Identity::load_or_create_with_seal(
+            dir,
+            rf_platform::protect_local_secret,
+            rf_platform::unprotect_local_secret,
+        );
+    }
+    if std::env::var_os("RUSTFLOWS_KEYCHAIN").is_some()
+        && std::env::var_os("RUSTFLOWS_NO_KEYCHAIN").is_none()
+    {
+        return Identity::load_or_create_with_store(dir, "device-primary", &OsKeyStore::default());
+    }
+    Identity::load_or_create(dir).map(|id| (id, KeyStorageKind::PlainFile))
+}
 
 /// 按传输路径生成合适的控制端会话超时与心跳参数。
 ///

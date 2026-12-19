@@ -521,8 +521,8 @@ impl DesktopPlugin {
 
     fn identity(&mut self) -> Option<Arc<Identity>> {
         if self.identity.is_none() && self.identity_error.is_none() {
-            match Identity::load_or_create(&self.data_dir.join("identity")) {
-                Ok(id) => self.identity = Some(Arc::new(id)),
+            match rf_session::load_device_identity(&self.data_dir.join("identity")) {
+                Ok((id, _)) => self.identity = Some(Arc::new(id)),
                 Err(e) => self.identity_error = Some(e.to_string()),
             }
         }

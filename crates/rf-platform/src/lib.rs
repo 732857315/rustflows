@@ -359,6 +359,32 @@ pub fn permission(permission: Permission) -> PermissionState {
     platform_backend().permission(permission)
 }
 
+/// 使用平台本地密钥保护机制封装敏感字节（Windows 上使用 DPAPI；其他平台返回 `None`）。
+pub fn protect_local_secret(data: &[u8]) -> Option<Vec<u8>> {
+    #[cfg(target_os = "windows")]
+    {
+        backend::keychain::dpapi_protect(data).ok()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = data;
+        None
+    }
+}
+
+/// 解封由 [`protect_local_secret`] 保护的本地敏感字节（Windows 上使用 DPAPI；其他平台返回 `None`）。
+pub fn unprotect_local_secret(data: &[u8]) -> Option<Vec<u8>> {
+    #[cfg(target_os = "windows")]
+    {
+        backend::keychain::dpapi_unprotect(data).ok()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = data;
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
