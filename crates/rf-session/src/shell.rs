@@ -335,6 +335,7 @@ mod host {
                     return;
                 }
             };
+            drop(pair.slave);
             let killer = child.clone_killer();
             let mut reader = match pair.master.try_clone_reader() {
                 Ok(r) => r,

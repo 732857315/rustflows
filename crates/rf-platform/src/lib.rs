@@ -234,6 +234,88 @@ pub fn relaunch_as_admin() -> Result<(), String> {
     }
 }
 
+/// Windows 系统服务运行状态（其他平台 `supported = false`）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ServiceStatus {
+    /// 当前平台是否支持内置 SYSTEM 服务管理。
+    pub supported: bool,
+    /// 服务是否已安装到系统服务管理器（SCM）。
+    pub installed: bool,
+    /// 服务当前是否正在运行。
+    pub running: bool,
+    /// 当前进程是否具备管理员权限。
+    pub elevated: bool,
+}
+
+/// 查询系统服务状态。
+pub fn service_status() -> ServiceStatus {
+    #[cfg(target_os = "windows")]
+    {
+        let st = backend::service::status();
+        ServiceStatus {
+            supported: true,
+            installed: st.installed,
+            running: st.running,
+            elevated: st.elevated,
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        ServiceStatus::default()
+    }
+}
+
+/// 安装并启动 Windows SYSTEM 系统服务（需管理员权限）。
+pub fn install_service(data_dir: Option<&std::path::Path>) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        backend::service::install(data_dir)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = data_dir;
+        Err("仅 Windows 平台支持内置系统服务（macOS/Linux 请使用开机自启 / systemd）".to_owned())
+    }
+}
+
+/// 停止并卸载 Windows SYSTEM 系统服务（需管理员权限）。
+pub fn uninstall_service() -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        backend::service::uninstall()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Err("仅 Windows 平台支持内置系统服务".to_owned())
+    }
+}
+
+/// 通过 Windows UAC 提权执行 `rustflows service ...` 命令（用于 GUI 一键安装/卸载）。
+pub fn launch_elevated_service_cmd(args: &str) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        backend::service::launch_elevated_service_cmd(args)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = args;
+        Err("仅 Windows 平台支持 UAC 提权执行服务命令".to_owned())
+    }
+}
+
+/// 运行 Windows SCM 服务主调度器（由 `rustflows service run` 调用）。
+pub fn run_service(data_dir: Option<std::path::PathBuf>) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        backend::service::run_dispatcher(data_dir)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = data_dir;
+        Err("仅 Windows 平台支持运行 SCM 服务调度器".to_owned())
+    }
+}
+
 /// 当前平台后端的名称。
 pub fn backend_name() -> &'static str {
     backend::INFO.name

@@ -1002,6 +1002,8 @@ fn cmd_shell(args: &[String]) -> Result<ExitCode, String> {
             }
         });
 
+    let auto_reply_dsr = !io::stdin().is_terminal();
+    let mut dsr_tail: Vec<u8> = Vec::new();
     let mut stdout = io::stdout().lock();
     let exit_code = loop {
         match ctl.next_event(Duration::from_millis(30)) {
@@ -1014,6 +1016,39 @@ fn cmd_shell(args: &[String]) -> Result<ExitCode, String> {
                         ShellMsg::Stdout { id: mid, data } if mid == id => {
                             let _ = stdout.write_all(&data);
                             let _ = stdout.flush();
+                            if auto_reply_dsr {
+                                dsr_tail.extend_from_slice(&data);
+                                const QUERIES: &[(&[u8], &[u8])] = &[
+                                    (b"\x1b[6n", b"\x1b[1;1R"),
+                                    (b"\x1b[?6n", b"\x1b[?1;1R"),
+                                    (b"\x1b[5n", b"\x1b[0n"),
+                                    (b"\x1b[c", b"\x1b[?1;2c"),
+                                    (b"\x1b[0c", b"\x1b[?1;2c"),
+                                ];
+                                let mut matched_end = 0usize;
+                                let mut pos = 0usize;
+                                while pos < dsr_tail.len() {
+                                    if let Some(&(q, reply)) =
+                                        QUERIES.iter().find(|&&(q, _)| dsr_tail[pos..].starts_with(q))
+                                    {
+                                        let _ = ctl.link.send(
+                                            ChannelKind::Terminal,
+                                            encode_shell(&ShellMsg::Stdin {
+                                                id,
+                                                data: reply.to_vec(),
+                                            }),
+                                        );
+                                        pos += q.len();
+                                        matched_end = pos;
+                                    } else {
+                                        pos += 1;
+                                    }
+                                }
+                                let rem = dsr_tail.len().saturating_sub(matched_end);
+                                let keep = rem.min(4);
+                                let drop_n = dsr_tail.len() - keep;
+                                dsr_tail.drain(..drop_n);
+                            }
                         }
                         ShellMsg::Exit {
                             id: mid,

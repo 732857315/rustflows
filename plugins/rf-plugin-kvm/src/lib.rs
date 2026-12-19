@@ -619,12 +619,19 @@ impl KvmPlugin {
             self.bus.toast("请先输入主机地址，如 root@192.168.1.20");
             return;
         }
-        let target = if trimmed.contains('@') {
+        let target = if trimmed.contains('@')
+            || trimmed.starts_with("pty://")
+            || trimmed.starts_with("shell://")
+        {
             trimmed.to_owned()
         } else if Fingerprint::parse(trimmed).is_ok() {
-            format!("{}@rf://{trimmed}", Self::default_ssh_user())
+            format!("pty://{trimmed}")
         } else if let Some(dev) = self.resolve_device_by_code(trimmed) {
-            format!("{}@rf://{}", Self::default_ssh_user(), dev.fingerprint)
+            if dev.services.contains_key("desktop") && !dev.services.contains_key("terminal") {
+                format!("pty://{}", dev.fingerprint)
+            } else {
+                format!("{}@rf://{}", Self::default_ssh_user(), dev.fingerprint)
+            }
         } else {
             format!("{}@{trimmed}", Self::default_ssh_user())
         };
@@ -641,9 +648,11 @@ impl KvmPlugin {
         let user = Self::default_ssh_user();
         let target = if device.services.contains_key("terminal")
             || device.services.contains_key("ssh")
-            || device.addrs.is_empty()
         {
             format!("{user}@rf://{}", device.fingerprint)
+        } else if device.services.contains_key("desktop") {
+            // 桌面设备（Windows/macOS/Linux）直接走内置 RFSH PTY，无需对方安装 SSH 服务端。
+            format!("pty://{}", device.fingerprint)
         } else if let Some(ip) = rf_personal::preferred_peer_addr(&device.addrs) {
             format!("{user}@{ip}")
         } else {

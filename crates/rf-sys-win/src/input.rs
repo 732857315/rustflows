@@ -4,8 +4,8 @@
 //! - 注入的事件带有标记，本机的全局捕获会忽略它们，避免回环；
 //! - 捕获在独立线程中安装 `WH_MOUSE_LL` 与 `WH_KEYBOARD_LL` 钩子并运行消息循环；
 //!   回调拦截鼠标移动时系统光标不动，位移按“钩子报告的位置 − 当前光标位置”计算；
-//! - 已知限制（Windows 的安全设计）：普通权限的进程不能向以管理员身份运行的窗口注入输入，
-//!   也不能作用于安全桌面（锁屏、UAC 确认框）。
+//! - 安全桌面（锁屏、UAC 确认框）切换时，无窗口的 SYSTEM 服务 worker 线程会在 `SendInput`
+//!   返回 `ERROR_ACCESS_DENIED` 时限频同步到当前输入桌面并重试；普通权限进程仍受 UIPI 限制。
 
 use std::cell::RefCell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -96,6 +96,8 @@ const WM_REARM_ALL_HOOKS: u32 = WM_APP + 4;
 const TIMER_RAW_KBD: usize = 1;
 /// 连续相对注入时沿用软件追踪坐标的窗口，规避 `SendInput` 异步导致 `GetCursorPos` 读旧值漂移。
 const TRACKED_POS_TTL: Duration = Duration::from_millis(250);
+/// `SendInput` 因桌面切换返回 `ERROR_ACCESS_DENIED` 时，尝试同步输入桌面的最小间隔。
+const DESKTOP_SYNC_COOLDOWN: Duration = Duration::from_millis(500);
 
 fn mono_ms() -> u64 {
     static EPOCH: OnceLock<Instant> = OnceLock::new();
@@ -152,7 +154,7 @@ fn windows_mouse_gain() -> f64 {
     gain
 }
 
-fn send(inputs: &[INPUT]) -> Result<(), u32> {
+fn send(inputs: &[INPUT]) -> Result<(), (u32, u32)> {
     if inputs.is_empty() {
         return Ok(());
     }
@@ -168,7 +170,7 @@ fn send(inputs: &[INPUT]) -> Result<(), u32> {
         Ok(())
     } else {
         // SAFETY: 读取本线程最近一次 Win32 错误码。
-        Err(unsafe { GetLastError() })
+        Err((sent, unsafe { GetLastError() }))
     }
 }
 
@@ -230,6 +232,8 @@ pub(crate) struct WinInjector {
     last_err: Option<String>,
     /// 虚拟追踪的物理亚像素坐标：避免连续 `PointerRelative` 读到尚未生效的 `GetCursorPos` 旧值或丢失 DPI 小数部分。
     last_pos: Option<(Instant, f64, f64)>,
+    /// 最近一次尝试同步输入桌面的时间（用于限频，避免在持有 GUI 窗口或受 UIPI 拦截的线程上高频调用）。
+    last_desktop_sync: Option<Instant>,
 }
 
 impl WinInjector {
@@ -238,14 +242,33 @@ impl WinInjector {
         Self::default()
     }
 
+    fn try_sync_input_desktop(&mut self) -> bool {
+        if self
+            .last_desktop_sync
+            .is_some_and(|t| t.elapsed() < DESKTOP_SYNC_COOLDOWN)
+        {
+            return false;
+        }
+        self.last_desktop_sync = Some(Instant::now());
+        crate::service::sync_thread_to_input_desktop()
+    }
+
     fn send_checked(&mut self, inputs: &[INPUT]) -> bool {
         LAST_SELF_INJECT_MS.store(mono_ms(), Ordering::SeqCst);
-        match send(inputs) {
+        let result = match send(inputs) {
+            Ok(()) => Ok(()),
+            Err((0, ERROR_ACCESS_DENIED)) if self.try_sync_input_desktop() => {
+                LAST_SELF_INJECT_MS.store(mono_ms(), Ordering::SeqCst);
+                send(inputs)
+            }
+            Err(err) => Err(err),
+        };
+        match result {
             Ok(()) => {
                 self.last_err = None;
                 true
             }
-            Err(code) => {
+            Err((_, code)) => {
                 self.last_err = Some(format_inject_error(code));
                 false
             }

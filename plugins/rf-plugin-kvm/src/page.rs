@@ -1433,8 +1433,13 @@ impl KvmPlugin {
                             actions.push(("键鼠".to_owned(), CONNECT_DEVICE[i], !has_desktop));
                         }
                         if can_ssh() {
+                            let label = if has_desktop && !d.services.contains_key("terminal") {
+                                "终端"
+                            } else {
+                                "SSH"
+                            };
                             actions.push((
-                                "SSH".to_owned(),
+                                label.to_owned(),
                                 LAUNCH_SSH_DEVICE[i],
                                 !has_desktop && !can_kvm_now,
                             ));
@@ -1476,7 +1481,12 @@ impl KvmPlugin {
                             sec.push(("键鼠".to_owned(), CONNECT_DEVICE[i]));
                         }
                         if can_ssh() {
-                            sec.push(("SSH".to_owned(), LAUNCH_SSH_DEVICE[i]));
+                            let label = if !d.services.contains_key("terminal") {
+                                "终端"
+                            } else {
+                                "SSH"
+                            };
+                            sec.push((label.to_owned(), LAUNCH_SSH_DEVICE[i]));
                         }
                         (
                             Some(("远程桌面".to_owned(), LAUNCH_DESKTOP_DEVICE[i])),

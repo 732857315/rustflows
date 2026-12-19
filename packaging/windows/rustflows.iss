@@ -3,7 +3,7 @@
 ; 既可直接双击使用，又支持后续应用内零权限弹窗原地自动更新。
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.6.0"
+  #define MyAppVersion "0.7.0"
 #endif
 #ifndef MyExePath
   #define MyExePath "..\..\target\x86_64-pc-windows-msvc\release\rustflows.exe"
@@ -12,7 +12,7 @@
   #define MyOutputDir "..\..\release-out"
 #endif
 #ifndef MyOutputBaseFilename
-  #define MyOutputBaseFilename "rustflows-v0.6.0-windows-x86_64-setup"
+  #define MyOutputBaseFilename "rustflows-v0.7.0-windows-x86_64-setup"
 #endif
 
 [Setup]
@@ -46,6 +46,7 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
+Name: "installservice"; Description: "Install RustFlows SYSTEM service (supports lock screen, UAC & Ctrl+Alt+Del)"; GroupDescription: "System Service (Admin only):"; Flags: unchecked; Check: IsAdminInstallMode
 
 [Files]
 Source: "{#MyExePath}"; DestDir: "{app}"; DestName: "rustflows.exe"; Flags: ignoreversion
@@ -62,4 +63,8 @@ Name: "{autodesktop}\RustFlows"; Filename: "{app}\rustflows.exe"; Tasks: desktop
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueName: "RustFlows"; Flags: uninsdeletevalue dontcreatekey
 
 [Run]
+Filename: "{app}\rustflows.exe"; Parameters: "service install"; StatusMsg: "Installing RustFlows SYSTEM service..."; Flags: runhidden waituntilterminated; Tasks: installservice
 Filename: "{app}\rustflows.exe"; Description: "{cm:LaunchProgram,RustFlows}"; Flags: nowait postinstall skipifsilent
+
+[UninstallRun]
+Filename: "{app}\rustflows.exe"; Parameters: "service uninstall"; RunOnceId: "RustFlowsUninstallService"; Flags: runhidden waituntilterminated skipifdoesntexist

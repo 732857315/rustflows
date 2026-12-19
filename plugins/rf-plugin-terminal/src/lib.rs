@@ -85,6 +85,10 @@ const TOGGLE_SNIPPETS: ActionId = ActionId("terminal-snippets");
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 const REFRESH_CONFIG: ActionId = ActionId("terminal-refresh-config");
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+const RECONNECT: ActionId = ActionId("terminal-reconnect");
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+const ENABLE_AND_RECONNECT: ActionId = ActionId("terminal-enable-reconnect");
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 const SELECT_TAB: [ActionId; MAX_TABS] = [
     ActionId("terminal-tab-0"),
     ActionId("terminal-tab-1"),
@@ -723,6 +727,11 @@ impl TerminalPlugin {
     /// 经 RustFlows `RFSH` 内置协议直连远端受控 PTY（无需对方安装或配置 SSH 服务端）。
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     fn connect_rf_pty(&mut self, dest: &str) {
+        self.connect_rf_pty_inner(dest, false);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    fn connect_rf_pty_inner(&mut self, dest: &str, auto_enable: bool) {
         use rf_link::{Fingerprint, Identity, RelayService};
         use rf_session::{
             GitConnector, KnownPeers, Prefs, RelayTarget, connect_smart, format_host_port, host_of,
@@ -846,6 +855,7 @@ impl TerminalPlugin {
                 connecting,
                 self.cols,
                 self.rows,
+                auto_enable,
                 self.waker.clone(),
             )?;
             Ok(ActiveTerminal {
@@ -972,7 +982,12 @@ impl TerminalPlugin {
                 ));
             }
             if let session::State::Exited(why) = &s.state {
-                badges.push(Badge::new(why.clone(), Tone::Neutral));
+                let short = if why.chars().count() > 22 {
+                    "已退出 · 见下方提示".to_owned()
+                } else {
+                    why.clone()
+                };
+                badges.push(Badge::new(short, Tone::Neutral));
             }
             let mut actions = vec![
                 ToolbarAction::new("上翻", SCROLL_UP),
@@ -990,6 +1005,13 @@ impl TerminalPlugin {
                 );
                 actions.push(ToolbarAction::danger("断开", DISCONNECT));
             } else {
+                let needs_shell_perm = active.target.starts_with("pty://")
+                    && matches!(&s.state, session::State::Exited(w) if w.contains("未授予内置命令行权限"));
+                if needs_shell_perm {
+                    actions.push(ToolbarAction::primary("远程开启并重连", ENABLE_AND_RECONNECT));
+                } else if !active.target.is_empty() {
+                    actions.push(ToolbarAction::primary("重连", RECONNECT));
+                }
                 actions.push(ToolbarAction::new("关闭标签", CLOSE));
             }
             view = view.toolbar(badges, actions);
@@ -1246,6 +1268,23 @@ impl Plugin for TerminalPlugin {
                     self.close_tab(i);
                 }
             }
+            RECONNECT => {
+                if let Some(i) = self.active_tab
+                    && let Some(target) = self.sessions.get(i).map(|s| s.target.clone())
+                {
+                    self.close_tab(i);
+                    self.connect_target(&target);
+                }
+            }
+            ENABLE_AND_RECONNECT => {
+                if let Some(i) = self.active_tab
+                    && let Some(target) = self.sessions.get(i).map(|s| s.target.clone())
+                    && let Some(dest) = target.strip_prefix("pty://")
+                {
+                    self.close_tab(i);
+                    self.connect_rf_pty_inner(dest, true);
+                }
+            }
             SCROLL_UP => {
                 if let Some(a) = self.current_session_mut() {
                     let step = i32::from(a.session.term.size().rows / 2).max(5);
@@ -1417,8 +1456,19 @@ impl Plugin for TerminalPlugin {
                 self.target = target.clone();
                 self.connect_target(&target);
             }
-            for a in &mut self.sessions {
+            let mut auto_reconnect: Vec<(usize, String)> = Vec::new();
+            for (idx, a) in self.sessions.iter_mut().enumerate() {
                 a.session.pump();
+                if a.session.pending_reconnect {
+                    a.session.pending_reconnect = false;
+                    auto_reconnect.push((idx, a.target.clone()));
+                }
+            }
+            for (idx, target) in auto_reconnect.into_iter().rev() {
+                self.close_tab(idx);
+                if let Some(dest) = target.strip_prefix("pty://") {
+                    self.connect_rf_pty_inner(dest, false);
+                }
             }
         }
     }

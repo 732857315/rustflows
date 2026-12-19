@@ -3,10 +3,10 @@
 //! 平台 unsafe 集中在本 crate，需维护所有权、线程、回调和生命周期说明（README §3、§5.2）。
 //!
 //! 已实现：显示器枚举（每显示器 DPI 感知，物理像素换算为逻辑点）、屏幕采集（优先 DXGI 1.2
-//! Desktop Duplication，异常或隐私防窥时回退 GDI）、H.264 编解码（Media Foundation）、
-//! 音频环回采集与低延迟播放（WASAPI）、系统音量控制、键鼠注入（SendInput，按扫描码）、
-//! 全局键鼠捕获与拦截（低级钩子）、光标定位、剪贴板文字/图片。
-//! 尚未实现：Milestone 3 的 SYSTEM 系统服务（锁屏/UAC 交互）与真机实测。
+//! Desktop Duplication，异常或隐私防窥时回退 GDI，支持安全桌面切换同步）、H.264 编解码（Media Foundation）、
+//! 音频环回采集与低延迟播放（WASAPI）、系统音量控制、键鼠注入（SendInput，按扫描码，支持输入桌面切换重试）、
+//! 全局键鼠捕获与拦截（低级钩子）、光标定位、剪贴板文字/图片、SYSTEM 系统服务（会话 worker 监管与
+//! SAS 代理命名管道，支持锁屏/UAC 交互）。
 //!
 //! 与系统 API 无关的部分（键码表、坐标换算、换行与滚轮换算）在所有目标上编译并测试；
 //! 调用系统 API 的部分只在 Windows 上编译。
@@ -31,9 +31,13 @@ mod mf_video;
 mod privacy;
 #[cfg(target_os = "windows")]
 mod screen;
+#[cfg(target_os = "windows")]
+pub mod service;
 
 #[cfg(target_os = "windows")]
 pub use backend::*;
+#[cfg(target_os = "windows")]
+pub use service::WinServiceStatus;
 
 /// 将远程无缝切屏叠加窗保持在所有普通置顶窗与任务栏之上（不抢焦点）。
 #[cfg(target_os = "windows")]
@@ -134,6 +138,20 @@ impl Drop for LoadedModule {
 }
 
 #[cfg(target_os = "windows")]
+pub(crate) fn invoke_send_sas() -> Result<(), String> {
+    use windows_sys::core::BOOL;
+
+    let module = LoadedModule::load("sas.dll")?;
+    type SendSasFn = unsafe extern "system" fn(BOOL);
+    // SAFETY: `SendSAS` 导出签名为 `void WINAPI SendSAS(BOOL AsUser)`，与 `FARPROC` 等宽。
+    let send_sas: SendSasFn = unsafe { module.get_symbol(c"SendSAS") }?;
+    // SAFETY: `send_sas` 来自仍处于加载状态的 `sas.dll`；传入 0 表示以服务身份触发 SAS。
+    unsafe { send_sas(0) };
+    drop(module);
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
 mod backend {
     use std::os::windows::process::CommandExt;
     use std::process::{Command, Stdio};
@@ -145,15 +163,14 @@ mod backend {
     };
     use windows_sys::Win32::System::Power::SetSuspendState;
     use windows_sys::Win32::System::Shutdown::LockWorkStation;
-    use windows_sys::core::BOOL;
 
-    use crate::{LoadedModule, audio, clipboard, display, input, mf_video, privacy, screen};
+    use crate::{audio, clipboard, display, input, mf_video, privacy, screen, service};
 
     /// 后端名称。
     pub const NAME: &str = "rf-sys-win";
 
-    /// 平台层是否已完整实现（DXGI/MF H.264/WASAPI 已实现，待 Milestone 3 SYSTEM 服务与实测后置 true）。
-    pub const IMPLEMENTED: bool = false;
+    /// 平台层是否已完整实现（DXGI/MF H.264/WASAPI 与 SYSTEM 系统服务均已实现）。
+    pub const IMPLEMENTED: bool = true;
 
     /// 后端信息与已实现的能力。
     pub const INFO: BackendInfo = BackendInfo {
@@ -308,8 +325,7 @@ mod backend {
     }
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    const SAS_UNAVAILABLE: &str =
-        "触发 Ctrl+Alt+Del 需要 Windows 系统服务（SYSTEM）并开启 SoftwareSASGeneration 组策略";
+    const SAS_UNAVAILABLE: &str = "触发 Ctrl+Alt+Del 需要 Windows 系统服务（SYSTEM）并开启 SoftwareSASGeneration 组策略；请运行 rustflows service install 或在设置 → 常规中安装 Windows 系统服务";
 
     fn perform_system_action(action: SystemAction) -> Result<(), PlatformError> {
         match action {
@@ -399,19 +415,33 @@ mod backend {
         })
     }
 
+    fn sas_data_dir_candidates() -> Vec<std::path::PathBuf> {
+        let mut dirs = Vec::with_capacity(3);
+        if let Some(dir) = std::env::var_os("RUSTFLOWS_DATA_DIR") {
+            dirs.push(std::path::PathBuf::from(dir));
+        }
+        if let Some(appdata) = std::env::var_os("APPDATA") {
+            let path = std::path::PathBuf::from(appdata).join("RustFlows");
+            if !dirs.contains(&path) {
+                dirs.push(path);
+            }
+        }
+        let default = std::path::PathBuf::from(service::DEFAULT_DATA_DIR);
+        if !dirs.contains(&default) {
+            dirs.push(default);
+        }
+        dirs
+    }
+
     fn send_sas() -> Result<(), PlatformError> {
+        for dir in sas_data_dir_candidates() {
+            if service::request_sas_via_broker(&dir).is_ok() {
+                return Ok(());
+            }
+        }
         if !is_software_sas_enabled() {
             return Err(PlatformError::Failed(SAS_UNAVAILABLE.to_owned()));
         }
-        let module =
-            LoadedModule::load("sas.dll").map_err(|_| PlatformError::Failed(SAS_UNAVAILABLE.to_owned()))?;
-        type SendSasFn = unsafe extern "system" fn(BOOL);
-        // SAFETY: `SendSAS` 导出签名为 `void WINAPI SendSAS(BOOL AsUser)`，与 `FARPROC` 等宽。
-        let send_sas: SendSasFn = unsafe { module.get_symbol(c"SendSAS") }
-            .map_err(|_| PlatformError::Failed(SAS_UNAVAILABLE.to_owned()))?;
-        // SAFETY: send_sas 来自仍处于加载状态的 sas.dll；传入 0 表示以服务身份触发 SAS。
-        unsafe { send_sas(0) };
-        drop(module);
-        Ok(())
+        crate::invoke_send_sas().map_err(|_| PlatformError::Failed(SAS_UNAVAILABLE.to_owned()))
     }
 }

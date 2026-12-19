@@ -21,6 +21,8 @@ const USAGE: &str = "\
                启动零信任密文中继与会合服务器（默认 0.0.0.0:47800）
   ctl <子命令> [参数]
                远程控制与自动化命令行（devices/info/exec/shell/screenshot/ls/get/put/settings 等）
+  service install|uninstall|status|run [--data-dir 路径]
+               管理 Windows SYSTEM 无人值守系统服务（支持锁屏、UAC 与 Ctrl+Alt+Del）
   info         显示本构建的平台、角色和插件
   snapshot <输出.png> [--page 页面] [--set 输入框=值]... [--invoke 操作]...
            [--wait 毫秒] [--size 宽x高] [--scale 倍数] [--dark]
@@ -85,6 +87,7 @@ fn main() -> ExitCode {
         Some("agent") => return start_agent(None, rest),
         Some("server") => return start_server(None, rest),
         Some("ctl") => return rustflows::run_ctl(rest),
+        Some("service") => return rustflows::run_service_cli(rest),
         Some("snapshot") => return snapshot(None, rest),
         Some("--version" | "-V") => {
             if let Some(extra) = rest.first() {

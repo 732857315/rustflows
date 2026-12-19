@@ -33,6 +33,8 @@ const MANIFEST: Manifest = Manifest {
 const TOGGLE_AUTOSTART: ActionId = ActionId("sys-autostart");
 const TOGGLE_AUTOSTART_AGENT: ActionId = ActionId("sys-autostart-agent");
 const RELAUNCH_ADMIN: ActionId = ActionId("sys-relaunch-admin");
+const INSTALL_SERVICE: ActionId = ActionId("sys-service-install");
+const UNINSTALL_SERVICE: ActionId = ActionId("sys-service-uninstall");
 const OPEN_MAC_SCREEN_PERM: ActionId = ActionId("sys-mac-screen-perm");
 const RESET_MAC_TCC: ActionId = ActionId("sys-mac-reset-tcc");
 const TOGGLE_AUTO_CHECK: ActionId = ActionId("sys-update-auto");
@@ -789,9 +791,22 @@ impl Plugin for SystemPlugin {
                 }
             }
             if cfg!(target_os = "windows") {
+                let st = rf_platform::service_status();
+                let (svc_label, svc_tone) = if st.running {
+                    ("系统服务：运行中（支持锁屏/UAC）", Tone::Positive)
+                } else if st.installed {
+                    ("系统服务：已安装（未运行）", Tone::Warning)
+                } else {
+                    ("系统服务：未安装", Tone::Neutral)
+                };
+                let svc_btn = if st.installed {
+                    ToolbarAction::new("卸载系统服务", UNINSTALL_SERVICE)
+                } else {
+                    ToolbarAction::new("安装系统服务", INSTALL_SERVICE)
+                };
                 general = general.toolbar(
-                    vec![Badge::new("Windows 权限", Tone::Neutral)],
-                    vec![ToolbarAction::new("以管理员重启", RELAUNCH_ADMIN)],
+                    vec![Badge::new(svc_label, svc_tone)],
+                    vec![svc_btn, ToolbarAction::new("以管理员重启", RELAUNCH_ADMIN)],
                 );
             }
             sections.push(("常规".to_owned(), general));
@@ -844,6 +859,38 @@ impl Plugin for SystemPlugin {
                 Ok(()) => std::process::exit(0),
                 Err(e) => self.bus.toast(e),
             },
+            INSTALL_SERVICE => {
+                let st = rf_platform::service_status();
+                if st.elevated {
+                    match rf_platform::install_service(Some(&self.data_dir)) {
+                        Ok(()) => self.bus.toast("已安装并启动 RustFlows Windows 系统服务"),
+                        Err(e) => self.bus.toast(e),
+                    }
+                } else {
+                    let arg = format!(
+                        "service install --data-dir \"{}\"",
+                        self.data_dir.display()
+                    );
+                    match rf_platform::launch_elevated_service_cmd(&arg) {
+                        Ok(()) => self.bus.toast("已弹出 UAC 授权窗口安装系统服务，请确认"),
+                        Err(e) => self.bus.toast(e),
+                    }
+                }
+            }
+            UNINSTALL_SERVICE => {
+                let st = rf_platform::service_status();
+                if st.elevated {
+                    match rf_platform::uninstall_service() {
+                        Ok(()) => self.bus.toast("已停止并卸载 RustFlows Windows 系统服务"),
+                        Err(e) => self.bus.toast(e),
+                    }
+                } else {
+                    match rf_platform::launch_elevated_service_cmd("service uninstall") {
+                        Ok(()) => self.bus.toast("已弹出 UAC 授权窗口卸载系统服务，请确认"),
+                        Err(e) => self.bus.toast(e),
+                    }
+                }
+            }
             OPEN_MAC_SCREEN_PERM => {
                 self.perms_checked_ms = None;
                 let backend = rf_platform::platform_backend();

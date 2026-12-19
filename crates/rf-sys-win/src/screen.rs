@@ -4,7 +4,7 @@
 //! - DXGI 路径在画面与光标均无更新时由 `DXGI_ERROR_WAIT_TIMEOUT` 直接跳过，零额外 CPU 开销；
 //! - 画面与上一帧完全相同时不产出新帧，静止桌面不占用编码与带宽；
 //! - 隐私防窥开启时主动切回 GDI，避免与 DWM 隐私黑屏自检冲突；关闭或显示器变更后自动重试 DXGI；
-//! - 已知限制：安全桌面（锁屏、UAC 确认框）不属于用户桌面，普通进程会触发访问丢失或采集黑屏。
+//! - 定期或在后端丢失时同步采集线程到当前输入桌面，在 SYSTEM 服务下可跟随 `Default` / `Winlogon`（锁屏、UAC）切换。
 
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -31,6 +31,7 @@ use crate::layout::Monitor;
 const INTERVAL: Duration = Duration::from_millis(16);
 const DXGI_TIMEOUT_MS: u32 = 16;
 const DXGI_RETRY_INTERVAL: Duration = Duration::from_secs(5);
+const DESKTOP_SYNC_INTERVAL: Duration = Duration::from_millis(500);
 const MAX_CURSOR_DIM: i32 = 256;
 
 /// 屏幕设备上下文与内存位图。只在创建它的采集线程中使用。
@@ -571,6 +572,7 @@ fn run(
     let mut work_buf: Vec<u8> = Vec::new();
     let mut previous: Vec<u8> = Vec::new();
     let mut checked = Instant::now();
+    let mut desktop_checked = Instant::now();
     let mut was_privacy = crate::privacy::is_active();
 
     while !shared.stop.load(Ordering::SeqCst) {
@@ -586,6 +588,21 @@ fn run(
         } else if was_privacy {
             was_privacy = false;
             dxgi_retry_at = Some(Instant::now());
+        }
+
+        // 每 500ms 或后端缺失时同步到当前输入桌面（如 Default <-> Winlogon 锁屏/UAC 切换）。
+        if backend.is_none() || desktop_checked.elapsed() >= DESKTOP_SYNC_INTERVAL {
+            desktop_checked = Instant::now();
+            if crate::service::sync_thread_to_input_desktop() {
+                drop(backend.take());
+                cursor = CursorOverlay::new();
+                previous.clear();
+                dxgi_retry_at = None;
+                if let Some(m) = find(display) {
+                    source = m;
+                }
+                backend = open_backend(source, max_width, privacy_on, &mut dxgi_retry_at).ok();
+            }
         }
 
         // 每两秒检查一次显示器是否改变了分辨率或位置。
@@ -624,8 +641,20 @@ fn run(
                 AcquireStatus::Timeout => continue,
                 AcquireStatus::Lost => {
                     drop(backend.take());
-                    dxgi_retry_at = Some(Instant::now() + DXGI_RETRY_INTERVAL);
-                    backend = Grabber::new(source, max_width).ok().map(CaptureBackend::Gdi);
+                    desktop_checked = Instant::now();
+                    if crate::service::sync_thread_to_input_desktop() {
+                        cursor = CursorOverlay::new();
+                        previous.clear();
+                        dxgi_retry_at = None;
+                        if let Some(m) = find(display) {
+                            source = m;
+                        }
+                        backend =
+                            open_backend(source, max_width, privacy_on, &mut dxgi_retry_at).ok();
+                    } else {
+                        dxgi_retry_at = Some(Instant::now() + DXGI_RETRY_INTERVAL);
+                        backend = Grabber::new(source, max_width).ok().map(CaptureBackend::Gdi);
+                    }
                     continue;
                 }
                 AcquireStatus::Frame => {
@@ -669,6 +698,7 @@ pub(crate) fn start(display: u32, max_width: u32) -> Result<Box<dyn ScreenStream
     let thread = thread::Builder::new()
         .name("rf-win-capture".to_owned())
         .spawn(move || {
+            let _ = crate::service::sync_thread_to_input_desktop();
             let mut dxgi_retry_at = None;
             let privacy_on = crate::privacy::is_active();
             match open_backend(source, max_width, privacy_on, &mut dxgi_retry_at) {

@@ -6,6 +6,7 @@
 //! - 会话结束或被丢弃时结束子进程。
 
 use std::io::{Read, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -18,8 +19,9 @@ use rf_plugin::Waker;
 use rf_proto::msg::CloseReason;
 use rf_proto::{Capability, CapabilitySet};
 use rf_session::{
-    Connecting, SHELL_CHUNK_BYTES, ShellMsg, close_text, controller_config_for, decode_shell,
-    encode_shell, is_shell_message, wire,
+    Connecting, RemoteSettingsMsg, RemoteSettingsPatch, SHELL_CHUNK_BYTES, ShellMsg, close_text,
+    controller_config_for, decode_remote_settings, decode_shell, encode_remote_settings_update,
+    encode_shell, is_remote_settings_message, is_shell_message, wire,
 };
 use rf_terminal::{Terminal, TerminalSize};
 
@@ -55,10 +57,15 @@ enum Backend {
 pub(crate) struct Session {
     backend: Backend,
     output: Receiver<Vec<u8>>,
+    /// 跨帧 ANSI 终端查询缓冲（用于及时应答 Windows ConPTY 等发送的 `ESC[6n` 等 DSR/DA 查询）。
+    query_tail: Vec<u8>,
     pub(crate) term: Terminal,
     pub(crate) state: State,
     /// 向上回看的历史行数（0 表示紧跟实时底部）。
     pub(crate) scroll_offset: usize,
+    /// 远端权限被拒后由 `auto_enable` 远端开启成功，提示上层自动重连一次。
+    pub(crate) pending_reconnect: bool,
+    auto_reconnect_flag: Option<Arc<AtomicBool>>,
 }
 
 impl std::fmt::Debug for Session {
@@ -140,17 +147,22 @@ impl Session {
                 child,
             },
             output: rx,
+            query_tail: Vec::new(),
             term: Terminal::new(size),
             state: State::Running,
             scroll_offset: 0,
+            pending_reconnect: false,
+            auto_reconnect_flag: None,
         })
     }
 
     /// 经 RustFlows `RFSH` 内置受控命令行协议在远端打开交互式 PTY（无需 SSH 服务端）。
+    /// 当 `auto_enable == true` 且远端未授予 `Terminal` 时，尝试经 `RFRS` 开启 `allow_remote_shell` 并请求重连。
     pub(crate) fn spawn_rf_shell(
         connecting: Connecting,
         cols: u16,
         rows: u16,
+        auto_enable: bool,
         waker: Option<Waker>,
     ) -> Result<Self, String> {
         let size = TerminalSize::new(rows, cols).map_err(|e| e.to_string())?;
@@ -158,6 +170,8 @@ impl Session {
         let (cmd_tx, cmd_rx) = mpsc::channel::<RemoteCmd>();
         let exit_note: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let exit_note_bg = Arc::clone(&exit_note);
+        let reconnect_flag = Arc::new(AtomicBool::new(false));
+        let reconnect_flag_bg = Arc::clone(&reconnect_flag);
         let wake = move || {
             if let Some(w) = &waker {
                 w();
@@ -311,7 +325,72 @@ impl Session {
                                         );
                                     }
                                     if !ctl.granted().contains(Capability::Terminal) {
-                                        let msg = "远端未授予内置命令行权限：请在远端「设置 → 常规 → 被控与隐私」开启「允许同账号远程命令行（PTY）」（仅同账号可用）".to_owned();
+                                        if auto_enable {
+                                            send_banner(
+                                                &out_tx,
+                                                "\r\n\x1b[36m正在经远程设置开启远端「允许同账号远程命令行（PTY）」…\x1b[0m\r\n",
+                                            );
+                                            wake();
+                                            let patch = RemoteSettingsPatch {
+                                                allow_remote_shell: Some(true),
+                                                ..RemoteSettingsPatch::default()
+                                            };
+                                            let _ = link.send(
+                                                ChannelKind::Data,
+                                                encode_remote_settings_update(&patch),
+                                            );
+                                            let wait_end = Instant::now() + Duration::from_secs(4);
+                                            let mut enabled_ok = None;
+                                            while Instant::now() < wait_end {
+                                                if let Some(LinkEvent::Frame {
+                                                    kind: ChannelKind::Data,
+                                                    payload,
+                                                }) = link.recv_timeout(Duration::from_millis(50))
+                                                    && is_remote_settings_message(&payload)
+                                                    && let Some(RemoteSettingsMsg::UpdateResp {
+                                                        ok,
+                                                        message,
+                                                        ..
+                                                    }) = decode_remote_settings(&payload)
+                                                {
+                                                    enabled_ok = Some((ok, message));
+                                                    break;
+                                                }
+                                            }
+                                            let note = match enabled_ok {
+                                                Some((true, _)) => {
+                                                    send_banner(
+                                                        &out_tx,
+                                                        "\x1b[32m已远程开启，正在自动重连…\x1b[0m\r\n",
+                                                    );
+                                                    reconnect_flag_bg.store(true, Ordering::Release);
+                                                    "正在自动重连…".to_owned()
+                                                }
+                                                Some((false, m)) => {
+                                                    let msg = format!("远程开启失败：{m}");
+                                                    send_banner(
+                                                        &out_tx,
+                                                        &format!("\x1b[31m{msg}\x1b[0m\r\n"),
+                                                    );
+                                                    msg
+                                                }
+                                                None => {
+                                                    let msg = "远程开启超时（请确认远端已升级至 v0.5.0+ 并开启「允许同账号设备远程修改设置」）".to_owned();
+                                                    send_banner(
+                                                        &out_tx,
+                                                        &format!("\x1b[31m{msg}\x1b[0m\r\n"),
+                                                    );
+                                                    msg
+                                                }
+                                            };
+                                            ctl.close(CloseReason::LocalDisconnect);
+                                            pump(&mut ctl, &link);
+                                            link.close();
+                                            finish(note);
+                                            wake();
+                                            return;
+                                        }
+                                        let msg = "远端未授予内置命令行权限：可在上方点击「远程开启并重连」，或在远端「设置 → 常规 → 被控与隐私」开启「允许同账号远程命令行（PTY）」".to_owned();
                                         send_banner(
                                             &out_tx,
                                             &format!("\r\n\x1b[33m{msg}\x1b[0m\r\n"),
@@ -392,24 +471,39 @@ impl Session {
         Ok(Self {
             backend: Backend::Remote { cmd_tx, exit_note },
             output: out_rx,
+            query_tail: Vec::new(),
             term: Terminal::new(size),
             state: State::Running,
             scroll_offset: 0,
+            pending_reconnect: false,
+            auto_reconnect_flag: Some(reconnect_flag),
         })
     }
 
-    /// 取出所有已到达的输出喂给终端模型，并检查进程是否结束。返回界面是否需要更新。
+    /// 取出所有已到达的输出喂给终端模型，并自动应答标准 ANSI 设备状态/光标查询（解决 Windows ConPTY
+    /// 启动时发送 `ESC[6n` 等待应答导致的阻塞空白）。返回界面是否需要更新。
     pub(crate) fn pump(&mut self) -> bool {
         let mut changed = false;
         loop {
             match self.output.try_recv() {
                 Ok(bytes) => {
-                    self.term.feed(&bytes);
+                    self.feed_and_reply(&bytes);
                     changed = true;
                 }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
                     if self.state == State::Running {
+                        if !self.query_tail.is_empty() {
+                            let leftover = std::mem::take(&mut self.query_tail);
+                            self.term.feed(&leftover);
+                        }
+                        if self
+                            .auto_reconnect_flag
+                            .as_ref()
+                            .is_some_and(|f| f.load(Ordering::Acquire))
+                        {
+                            self.pending_reconnect = true;
+                        }
                         self.state = State::Exited(self.exit_text());
                         changed = true;
                     }
@@ -420,6 +514,64 @@ impl Session {
         // 终端模型产生的事件（标题、未知序列等）目前只需要丢弃，避免积压。
         let _ = self.term.take_events();
         changed
+    }
+
+    fn feed_and_reply(&mut self, incoming: &[u8]) {
+        const QUERIES: &[&[u8]] = &[
+            b"\x1b[6n",
+            b"\x1b[?6n",
+            b"\x1b[5n",
+            b"\x1b[c",
+            b"\x1b[0c",
+            b"\x1b[>c",
+            b"\x1b[>0c",
+        ];
+        const MAX_QUERY_LEN: usize = 5;
+
+        let mut buf = std::mem::take(&mut self.query_tail);
+        buf.extend_from_slice(incoming);
+        let mut start = 0usize;
+        let mut i = 0usize;
+        while i < buf.len() {
+            if buf[i] != 0x1b {
+                i += 1;
+                continue;
+            }
+            let rem = &buf[i..];
+            if let Some(&q) = QUERIES.iter().find(|&&q| rem.starts_with(q)) {
+                if i > start {
+                    self.term.feed(&buf[start..i]);
+                }
+                self.term.feed(q);
+                let c = self.term.cursor();
+                let reply: Vec<u8> = match q {
+                    b"\x1b[6n" => format!("\x1b[{};{}R", c.row + 1, c.col + 1).into_bytes(),
+                    b"\x1b[?6n" => format!("\x1b[?{};{}R", c.row + 1, c.col + 1).into_bytes(),
+                    b"\x1b[5n" => b"\x1b[0n".to_vec(),
+                    b"\x1b[c" | b"\x1b[0c" => b"\x1b[?1;2c".to_vec(),
+                    b"\x1b[>c" | b"\x1b[>0c" => b"\x1b[>0;10;1c".to_vec(),
+                    _ => Vec::new(),
+                };
+                if !reply.is_empty() {
+                    self.write_raw(&reply);
+                }
+                i += q.len();
+                start = i;
+                continue;
+            }
+            if rem.len() < MAX_QUERY_LEN && QUERIES.iter().any(|&q| q.starts_with(rem)) {
+                // 可能是被分片截断的查询序列尾部，留到下一帧再判断。
+                if i > start {
+                    self.term.feed(&buf[start..i]);
+                }
+                self.query_tail = rem.to_vec();
+                return;
+            }
+            i += 1;
+        }
+        if start < buf.len() {
+            self.term.feed(&buf[start..]);
+        }
     }
 
     fn exit_text(&mut self) -> String {
@@ -438,10 +590,9 @@ impl Session {
         }
     }
 
-    /// 写入键盘输入（自动回到底部最新输出）。
-    pub(crate) fn write(&mut self, bytes: &[u8]) {
+    /// 写入原始协议应答字节（不重置用户回看滚动位置）。
+    fn write_raw(&mut self, bytes: &[u8]) {
         if self.state == State::Running && !bytes.is_empty() {
-            self.scroll_offset = 0;
             match &mut self.backend {
                 Backend::Local { writer, .. } => {
                     let _ = writer.write_all(bytes);
@@ -451,6 +602,14 @@ impl Session {
                     let _ = cmd_tx.send(RemoteCmd::Write(bytes.to_vec()));
                 }
             }
+        }
+    }
+
+    /// 写入键盘输入（自动回到底部最新输出）。
+    pub(crate) fn write(&mut self, bytes: &[u8]) {
+        if self.state == State::Running && !bytes.is_empty() {
+            self.scroll_offset = 0;
+            self.write_raw(bytes);
         }
     }
 

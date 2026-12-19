@@ -3037,7 +3037,7 @@ impl Plugin for DesktopPlugin {
             )
             .toggle(
                 "允许同账号远程命令行（PTY）",
-                "仅本人设备可免 SSH 打开 PowerShell/Shell 或通过 rustflows ctl exec 执行命令（默认关闭）",
+                "仅本人设备可免 SSH 打开 PowerShell/Shell 或通过 rustflows ctl exec 执行命令（陌生设备与共享仓库一律禁止）",
                 prefs.allow_remote_shell,
                 TOGGLE_ALLOW_REMOTE_SHELL,
             )

@@ -46,7 +46,7 @@ impl Default for Prefs {
             swap_shortcut_keys: true,
             keymap: KeymapConfig::default(),
             allow_remote_settings: false,
-            allow_remote_shell: false,
+            allow_remote_shell: true,
             default_view_only: false,
             kvm_edge_dwell_ms: 0,
             kvm_pointer_scale: 100,

@@ -60,6 +60,10 @@ pub struct AgentCliOptions {
     pub allowed_fingerprints: Vec<Fingerprint>,
     /// 管理员显式开启的无人值守模式（允许未经交互确认的新设备按允许能力接入）。
     pub unattended: bool,
+    /// 允许独立被控端共享桌面画面（供 Windows SYSTEM 服务会话工作进程使用，支持锁屏/UAC）。
+    pub enable_view: bool,
+    /// 可选数据目录覆盖（优先级高于 `RUSTFLOWS_DATA_DIR` / 默认目录，供 SYSTEM 服务共享用户身份）。
+    pub data_dir: Option<std::path::PathBuf>,
 }
 
 impl Default for AgentCliOptions {
@@ -74,6 +78,8 @@ impl Default for AgentCliOptions {
             ssh_forward: None,
             allowed_fingerprints: Vec::new(),
             unattended: false,
+            enable_view: false,
+            data_dir: None,
         }
     }
 }
@@ -120,6 +126,13 @@ impl AgentCliOptions {
                     opts.allowed_fingerprints.push(fp);
                 }
                 "--unattended" => opts.unattended = true,
+                "--enable-view" => opts.enable_view = true,
+                "--data-dir" => {
+                    let raw = it
+                        .next()
+                        .ok_or_else(|| "--data-dir 需要目录路径".to_owned())?;
+                    opts.data_dir = Some(std::path::PathBuf::from(raw));
+                }
                 other => return Err(format!("无法识别的 agent 参数：{other}")),
             }
         }
@@ -133,7 +146,7 @@ fn short_fp(fp: Fingerprint) -> String {
 
 /// 启动独立被控端并常驻运行。
 pub fn run_agent(opts: AgentCliOptions) -> Result<(), RunError> {
-    let dir = data_dir();
+    let dir = opts.data_dir.unwrap_or_else(data_dir);
     crate::updater::cleanup_previous_update();
     let identity = Arc::new(
         Identity::load_or_create(&dir.join("identity"))
@@ -157,6 +170,9 @@ pub fn run_agent(opts: AgentCliOptions) -> Result<(), RunError> {
         .with(Capability::Audio)
         .with(Capability::Terminal)
         .with(Capability::DeviceAdmin);
+    if opts.enable_view && caps.capture {
+        grantable = grantable.with(Capability::View);
+    }
     if caps.inject_keyboard && caps.inject_pointer {
         grantable = grantable.with(Capability::Input);
     }
@@ -166,6 +182,8 @@ pub fn run_agent(opts: AgentCliOptions) -> Result<(), RunError> {
 
     let required = if opts.ssh_forward.is_some() {
         Capability::SshForward
+    } else if opts.enable_view && grantable.contains(Capability::View) {
+        Capability::View
     } else if grantable.contains(Capability::Input) {
         Capability::Input
     } else {
@@ -177,6 +195,8 @@ pub fn run_agent(opts: AgentCliOptions) -> Result<(), RunError> {
 
     let service = if opts.ssh_forward.is_some() {
         RelayService::Terminal
+    } else if opts.enable_view && grantable.contains(Capability::View) {
+        RelayService::Desktop
     } else {
         RelayService::Kvm
     };
@@ -188,6 +208,12 @@ pub fn run_agent(opts: AgentCliOptions) -> Result<(), RunError> {
     })
     .with_transfers(prefs_path(&dir), downloads_dir(&dir))
     .with_remote_settings_host(Arc::new(HeadlessSettingsHost(personal.clone())));
+    if opts.enable_view && grantable.contains(Capability::View) {
+        let media = rf_session::video::local_media();
+        agent = agent.with_view(Box::new(move |link, displays| {
+            rf_session::video::start_stream(link, displays, media.clone(), false)
+        }));
+    }
     if let Some(target) = opts.ssh_forward {
         agent = agent.with_ssh_forward(target);
     }
