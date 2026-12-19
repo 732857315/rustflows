@@ -23,9 +23,9 @@ pub use rf_platform::Os;
 pub use rf_proto::{Capability, CapabilitySet};
 pub use rf_ui_core::{
     ActionId, ArrangeScreen, ArrangeView, Badge, Block, DeviceKind, FieldId, Item, Key, KeyInput,
-    ListRow, MetricCard, Modifiers, PageIcon, PageId, PageSpec, RemoteOverlay, TOGGLE_FULLSCREEN,
-    TabItem, TermRun, TerminalView, Tile, Tone, ToolbarAction, ToolbarTone, UiHost, VideoGridTile,
-    VideoInput, VideoSurface, View, Waker, set_hang_breadcrumb,
+    ListRow, MetricCard, Modifiers, PageIcon, PageId, PageSpec, RemoteOverlay, SHOW_SOFT_KEYBOARD,
+    TOGGLE_FULLSCREEN, TabItem, TermRun, TerminalView, Tile, Tone, ToolbarAction, ToolbarTone,
+    UiHost, VideoGridTile, VideoInput, VideoSurface, View, Waker, set_hang_breadcrumb,
 };
 
 type DesktopLaunch = (Option<String>, Option<String>);
@@ -1024,6 +1024,7 @@ impl UiHost for Host {
     }
 
     fn set_waker(&mut self, waker: Waker) {
+        rf_platform::PlatformBackend::set_ime_waker(&rf_platform::platform_backend(), waker.clone());
         self.bus.set_waker(waker.clone());
         for p in &mut self.plugins {
             p.set_waker(waker.clone());
@@ -1107,6 +1108,31 @@ impl UiHost for Host {
 
     fn set_soft_keyboard(&mut self, visible: bool) {
         rf_platform::PlatformBackend::set_soft_keyboard(&rf_platform::platform_backend(), visible);
+    }
+
+    fn drain_platform_input(&mut self) -> Vec<KeyInput> {
+        use rf_platform::{PlatformBackend, PlatformImeEvent, PlatformImeKey};
+        rf_platform::platform_backend()
+            .drain_ime_events()
+            .into_iter()
+            .map(|ev| match ev {
+                PlatformImeEvent::Commit(text) => KeyInput::Text(text),
+                PlatformImeEvent::Key(k) => KeyInput::Key {
+                    key: match k {
+                        PlatformImeKey::Backspace => Key::Backspace,
+                        PlatformImeKey::Enter => Key::Enter,
+                        PlatformImeKey::Tab => Key::Tab,
+                        PlatformImeKey::Escape => Key::Escape,
+                        PlatformImeKey::Delete => Key::Delete,
+                        PlatformImeKey::Left => Key::Left,
+                        PlatformImeKey::Right => Key::Right,
+                        PlatformImeKey::Up => Key::Up,
+                        PlatformImeKey::Down => Key::Down,
+                    },
+                    mods: Modifiers::default(),
+                },
+            })
+            .collect()
     }
 }
 

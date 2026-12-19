@@ -84,8 +84,7 @@ const SEND_SUPER: ActionId = ActionId("desktop-send-super");
 const SEND_COPY: ActionId = ActionId("desktop-send-copy");
 const SEND_PASTE: ActionId = ActionId("desktop-send-paste");
 const SHOW_SOFT_KBD: ActionId = ActionId("desktop-show-soft-kbd");
-const MOBILE_TEXT_FIELD: FieldId = FieldId("desktop-mobile-text");
-const SEND_MOBILE_TEXT: ActionId = ActionId("desktop-send-mobile-text");
+const TOGGLE_TOUCH_MODE: ActionId = ActionId("desktop-toggle-touch-mode");
 const SEND_ENTER: ActionId = ActionId("desktop-send-enter");
 const SEND_BACKSPACE: ActionId = ActionId("desktop-send-backspace");
 const SEND_TAB: ActionId = ActionId("desktop-send-tab");
@@ -121,10 +120,6 @@ const COPY_LOCAL_IP: ActionId = ActionId("desktop-copy-ip");
 const COPY_LOCAL_FP: ActionId = ActionId("desktop-copy-fp");
 const TOGGLE_SHARE_QUICK: ActionId = ActionId("desktop-share-quick");
 const SYNC_DEVICES: ActionId = ActionId("desktop-sync-devices");
-#[cfg(target_os = "android")]
-const ANDROID_AUTH_SCREEN: ActionId = ActionId("desktop-android-screen");
-#[cfg(target_os = "android")]
-const ANDROID_AUTH_A11Y: ActionId = ActionId("desktop-android-a11y");
 const CONFIRM_WINDOW: Duration = Duration::from_secs(5);
 const MAX_VIEWERS: usize = 4;
 const SELECT_VIEWER: [ActionId; MAX_VIEWERS] = [
@@ -329,9 +324,10 @@ struct DesktopPlugin {
     adding_peer: bool,
     /// 工具栏折叠的扩展操作抽屉（缩放/只读/组合键/截图/远程设置）是否展开。
     more_open: bool,
-    /// 移动端 / XR 头显内联软键盘文字发送栏是否展开及待发送文字。
+    /// 移动端 / XR 头显快捷按键条与系统软键盘是否处于展开态（输入文字直接发往远端电脑）。
     mobile_kbd_open: bool,
-    mobile_text: String,
+    /// 移动端虚拟触控板模式（手机默认开启，Quest 3 / 平板默认直接射线点击，支持一键切换）。
+    trackpad_mode: bool,
     /// 上次同步中继偏好的时间戳（毫秒），避免每次视频帧唤醒都读磁盘。
     relay_synced_ms: Option<u64>,
     /// 上次刷新本机网卡 IP 的时间戳（毫秒），避免 `view()` 内触发系统调用。
@@ -421,9 +417,10 @@ fn platform() -> impl PlatformBackend {
     rf_platform::platform_backend()
 }
 
-/// 本机能否被查看（需要屏幕采集）。
+/// 本机能否被查看（需要屏幕采集；XR 头显专注做控制端，不主动开启易劫持 VR 路由的录屏服务）。
 fn can_share() -> bool {
     platform().info().capabilities.capture
+        && rf_platform::device_profile().form != FormFactor::Headset
 }
 
 fn share_off_path(data_dir: &Path) -> PathBuf {
@@ -521,7 +518,8 @@ impl DesktopPlugin {
             personal,
             agent: AgentWorker::new(agent),
             share_off,
-            auto_share: !share_off,
+            // 仅桌面计算机默认自动广播被控端；Android 手机按需在「设置 → 常规」手动授权后再开启共享。
+            auto_share: !share_off && rf_platform::device_profile().form == FormFactor::Computer,
             recent,
             addr: String::new(),
             connecting: None,
@@ -533,7 +531,7 @@ impl DesktopPlugin {
             adding_peer: false,
             more_open: false,
             mobile_kbd_open: false,
-            mobile_text: String::new(),
+            trackpad_mode: rf_platform::device_profile().form == FormFactor::Phone,
             relay_synced_ms: None,
             env_synced_ms: None,
             cached_local_ip,
@@ -1265,32 +1263,6 @@ impl DesktopPlugin {
     }
 
     fn incoming(&self, mut view: View) -> View {
-        #[cfg(target_os = "android")]
-        {
-            let backend = platform();
-            let screen_ok = backend.permission(rf_platform::Permission::ScreenCapture)
-                == rf_platform::PermissionState::Granted;
-            let a11y_ok = backend.permission(rf_platform::Permission::Accessibility)
-                == rf_platform::PermissionState::Granted;
-            if !screen_ok || !a11y_ok {
-                let s_lbl = if screen_ok { "已开启" } else { "未授权" };
-                let a_lbl = if a11y_ok { "已开启" } else { "未开启" };
-                let mut acts = Vec::new();
-                if !screen_ok {
-                    acts.push(("授权屏幕共享".to_owned(), ANDROID_AUTH_SCREEN, true));
-                }
-                if !a11y_ok {
-                    acts.push(("开启无障碍触控".to_owned(), ANDROID_AUTH_A11Y, screen_ok));
-                }
-                view = view.notice(
-                    Tone::Accent,
-                    format!("本机被控权限：屏幕共享（{s_lbl}）· 远程触控（{a_lbl}）"),
-                    "授权屏幕共享后，Mac / Windows 即可直接查看手机或 Quest 画面；开启无障碍服务后，电脑端可直接点击、滑动、滚轮与输入文字操控本机。",
-                    None,
-                    acts,
-                );
-            }
-        }
         view = self.agent.read(|agent| {
             if let Some(conn) = &agent.conn {
                 if conn.prompt.is_some() {
@@ -2015,6 +1987,11 @@ impl DesktopPlugin {
                     badges.push(Badge::new("断开熄屏", Tone::Neutral));
                 }
 
+                let form = rf_platform::device_profile().form;
+                let mobile_or_xr = matches!(
+                    form,
+                    FormFactor::Phone | FormFactor::Tablet | FormFactor::Headset
+                );
                 let mut actions = Vec::new();
                 if v.displays.len() > 1 {
                     for (i, s) in v.displays.iter().enumerate().take(DISPLAY.len()) {
@@ -2029,34 +2006,53 @@ impl DesktopPlugin {
                         );
                     }
                 }
-                actions.push(ToolbarAction::new(
-                    format!("画质:{}", v.quality.label()),
-                    CYCLE_QUALITY,
-                ));
-                if v.granted.contains(Capability::Input) {
+                if mobile_or_xr && v.granted.contains(Capability::Input) && !v.read_only {
+                    // 手机 / 平板 / Meta Quest 精简高频操控栏：单行放置触控模式、软键盘、右键，最大化画面空间。
                     actions.push(
                         ToolbarAction::new(
-                            if v.peer_privacy_active {
-                                "解除黑屏"
-                            } else {
-                                "黑屏防窥"
-                            },
-                            TOGGLE_PRIVACY_SCREEN,
+                            if self.trackpad_mode { "触控板" } else { "直触" },
+                            TOGGLE_TOUCH_MODE,
                         )
-                        .with_active(v.peer_privacy_active),
+                        .with_active(self.trackpad_mode),
                     );
-                }
-                if v.granted.contains(Capability::Audio) {
-                    let on = v.audio.is_enabled();
                     actions.push(
-                        ToolbarAction::new(if on { "声音开" } else { "声音" }, TOGGLE_AUDIO)
-                            .with_active(on),
+                        ToolbarAction::new(
+                            if self.mobile_kbd_open { "收起键盘" } else { "键盘" },
+                            SHOW_SOFT_KBD,
+                        )
+                        .with_active(self.mobile_kbd_open),
                     );
-                }
-                if v.can_browse_files() {
-                    actions.push(
-                        ToolbarAction::new("文件", TOGGLE_FILES).with_active(v.files_open),
-                    );
+                    actions.push(ToolbarAction::new("右键", SEND_RIGHT_CLICK));
+                } else {
+                    actions.push(ToolbarAction::new(
+                        format!("画质:{}", v.quality.label()),
+                        CYCLE_QUALITY,
+                    ));
+                    if v.granted.contains(Capability::Input) {
+                        actions.push(
+                            ToolbarAction::new(
+                                if v.peer_privacy_active {
+                                    "解除黑屏"
+                                } else {
+                                    "黑屏防窥"
+                                },
+                                TOGGLE_PRIVACY_SCREEN,
+                            )
+                            .with_active(v.peer_privacy_active),
+                        );
+                    }
+                    if v.granted.contains(Capability::Audio) {
+                        let on = v.audio.is_enabled();
+                        actions.push(
+                            ToolbarAction::new(if on { "声音开" } else { "声音" }, TOGGLE_AUDIO)
+                                .with_active(on),
+                        );
+                    }
+                    if v.can_browse_files() {
+                        actions.push(
+                            ToolbarAction::new("文件", TOGGLE_FILES).with_active(v.files_open),
+                        );
+                    }
                 }
                 actions.push(
                     ToolbarAction::new(if self.more_open { "收起" } else { "更多" }, TOGGLE_MORE)
@@ -2073,53 +2069,25 @@ impl DesktopPlugin {
                 ));
                 view = view.toolbar(badges, actions);
 
-                // 手机、平板与 Meta Quest 3 / PICO / Android XR 头显：提供免物理键盘的触控/手柄快捷栏。
-                let form = rf_platform::device_profile().form;
-                let mobile_or_xr = matches!(
-                    form,
-                    FormFactor::Phone | FormFactor::Tablet | FormFactor::Headset
-                );
-                if mobile_or_xr && v.granted.contains(Capability::Input) && !v.read_only {
-                    let bar_label = if form == FormFactor::Headset {
-                        "XR 手势 · 长按/双指右键 · 双指滚轮"
-                    } else {
-                        "触控快捷 · 长按右键 · 双指滚动"
-                    };
+                // 移动端 / XR 展开「键盘」时显示单行高频功能键，系统软键盘输入的中英文直接发往远端电脑。
+                if mobile_or_xr
+                    && self.mobile_kbd_open
+                    && v.granted.contains(Capability::Input)
+                    && !v.read_only
+                {
                     view = view.toolbar(
-                        vec![Badge::new(bar_label, Tone::Neutral)],
+                        vec![Badge::new("直输远端 · 软键盘已唤起", Tone::Accent)],
                         vec![
-                            ToolbarAction::new("右键", SEND_RIGHT_CLICK),
                             ToolbarAction::new("Esc", SEND_ESC),
-                            ToolbarAction::new("Win / ⌘", SEND_SUPER),
+                            ToolbarAction::new("Tab", SEND_TAB),
+                            ToolbarAction::new("回车", SEND_ENTER),
+                            ToolbarAction::new("退格", SEND_BACKSPACE),
                             ToolbarAction::new("复制", SEND_COPY),
                             ToolbarAction::new("粘贴", SEND_PASTE),
-                            ToolbarAction::new(
-                                if self.mobile_kbd_open { "收起键盘" } else { "输入文字" },
-                                SHOW_SOFT_KBD,
-                            )
-                            .with_active(self.mobile_kbd_open),
+                            ToolbarAction::new("Win / ⌘", SEND_SUPER),
+                            ToolbarAction::new("切窗", SEND_SWITCH_APP),
                         ],
                     );
-                    if self.mobile_kbd_open {
-                        view = view
-                            .field_button(
-                                MOBILE_TEXT_FIELD,
-                                "",
-                                self.mobile_text.clone(),
-                                "用系统软键盘输入英文、符号或中文，按回车或点发送即可输入到远端电脑",
-                                "发送文字",
-                                SEND_MOBILE_TEXT,
-                            )
-                            .toolbar(
-                                vec![Badge::new("常用键", Tone::Accent)],
-                                vec![
-                                    ToolbarAction::new("回车", SEND_ENTER),
-                                    ToolbarAction::new("退格", SEND_BACKSPACE),
-                                    ToolbarAction::new("Tab", SEND_TAB),
-                                    ToolbarAction::new("切换窗口", SEND_SWITCH_APP),
-                                ],
-                            );
-                    }
                 }
 
                 if self.more_open {
@@ -2127,6 +2095,37 @@ impl DesktopPlugin {
                         ToolbarAction::new(if v.fit { "适应窗口" } else { "原始 1:1" }, TOGGLE_FIT)
                             .with_active(!v.fit),
                     ];
+                    if mobile_or_xr {
+                        extra.push(ToolbarAction::new(
+                            format!("画质:{}", v.quality.label()),
+                            CYCLE_QUALITY,
+                        ));
+                        if v.granted.contains(Capability::Audio) {
+                            let on = v.audio.is_enabled();
+                            extra.push(
+                                ToolbarAction::new(if on { "声音开" } else { "声音" }, TOGGLE_AUDIO)
+                                    .with_active(on),
+                            );
+                        }
+                        if v.can_browse_files() {
+                            extra.push(
+                                ToolbarAction::new("文件", TOGGLE_FILES).with_active(v.files_open),
+                            );
+                        }
+                        if v.granted.contains(Capability::Input) {
+                            extra.push(
+                                ToolbarAction::new(
+                                    if v.peer_privacy_active {
+                                        "解除黑屏"
+                                    } else {
+                                        "黑屏防窥"
+                                    },
+                                    TOGGLE_PRIVACY_SCREEN,
+                                )
+                                .with_active(v.peer_privacy_active),
+                            );
+                        }
+                    }
                     if v.granted.contains(Capability::Input) {
                         extra.push(
                             ToolbarAction::new(
@@ -2247,7 +2246,12 @@ impl DesktopPlugin {
                     view = view.video_grid(tiles);
                 } else {
                     let interactive = !v.read_only && v.granted.contains(Capability::Input);
-                    view = view.video_with_options(v.surface.clone(), v.fit, interactive);
+                    view = view.video_with_mode(
+                        v.surface.clone(),
+                        v.fit,
+                        interactive,
+                        mobile_or_xr && self.trackpad_mode,
+                    );
                 }
                 view = self.transfers(view);
             } else if v.awaiting_consent {
@@ -2516,15 +2520,13 @@ impl Plugin for DesktopPlugin {
                 self.mobile_kbd_open = !self.mobile_kbd_open;
                 rf_platform::platform_backend().set_soft_keyboard(self.mobile_kbd_open);
             }
-            SEND_MOBILE_TEXT => {
-                let text = std::mem::take(&mut self.mobile_text);
-                if text.is_empty() {
-                    if let Some(v) = self.current_viewer_mut() {
-                        v.send_key_tap(0x28); // Enter
-                    }
-                } else if let Some(v) = self.current_viewer_mut() {
-                    v.send_text(&text);
-                }
+            TOGGLE_TOUCH_MODE => {
+                self.trackpad_mode = !self.trackpad_mode;
+                self.bus.toast(if self.trackpad_mode {
+                    "触控板模式：单指滑动移动光标 · 轻点左键 · 双击拖动 · 双指右键/滚轮"
+                } else {
+                    "直接触控/射线模式：点哪按哪 · 长按或双指右键 · 双指滚轮"
+                });
             }
             SEND_ENTER => {
                 if let Some(v) = self.current_viewer_mut() {
@@ -2817,27 +2819,6 @@ impl Plugin for DesktopPlugin {
                     self.bus.toast("正在同步 Git 设备目录…");
                 }
             }
-            #[cfg(target_os = "android")]
-            ANDROID_AUTH_SCREEN => {
-                if self.agent.listening().is_none() {
-                    self.start_sharing();
-                }
-                if platform().request_permission(rf_platform::Permission::ScreenCapture) {
-                    self.bus
-                        .toast("请在系统弹窗中同意屏幕共享，同意后电脑端即可连接查看本机画面");
-                } else {
-                    self.bus.toast("当前无法调起系统屏幕共享弹窗，请重试");
-                }
-            }
-            #[cfg(target_os = "android")]
-            ANDROID_AUTH_A11Y => {
-                if platform().request_permission(rf_platform::Permission::Accessibility) {
-                    self.bus
-                        .toast("请在系统无障碍设置中启用 RustFlows，启用后即可远程触控与打字");
-                } else {
-                    self.bus.toast("无法打开系统无障碍设置，请在系统设置中手动启用 RustFlows");
-                }
-            }
             ALLOW => {
                 let fp = self
                     .agent
@@ -2968,8 +2949,6 @@ impl Plugin for DesktopPlugin {
         } else if field == DEVICE_SEARCH {
             self.device_search = value.chars().take(MAX_FIELD).collect();
             self.device_page = 0;
-        } else if field == MOBILE_TEXT_FIELD {
-            self.mobile_text = value.chars().take(2048).collect();
         } else if field == FILES_MKDIR_FIELD
             && let Some(v) = self.current_viewer_mut()
         {

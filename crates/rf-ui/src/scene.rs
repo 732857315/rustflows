@@ -136,6 +136,8 @@ pub(crate) struct VideoArea {
     pub(crate) page: PageId,
     /// 画面已出帧且处于可交互控制态时隐藏本机系统光标，仅显示远端画面内的光标，彻底消除双光标。
     pub(crate) hide_local_cursor: bool,
+    /// 是否启用移动端虚拟触控板模式（单指相对移动光标、轻点左键、双击按住拖动）。
+    pub(crate) trackpad_mode: bool,
 }
 
 impl VideoArea {
@@ -234,7 +236,7 @@ struct Builder<'a> {
     quads: Vec<Quad>,
     texts: Vec<TextItem>,
     images: Vec<ImageQuad>,
-    videos: Vec<(Rect, PageId, Rect, bool)>,
+    videos: Vec<(Rect, PageId, Rect, bool, bool)>,
     /// 原始点击区域、目标及其裁剪矩形；滚动平移之后再裁剪。
     hits: Vec<(Rect, Target, Rect)>,
     terminal_size: Option<(PageId, u16, u16)>,
@@ -491,7 +493,7 @@ pub(crate) fn build(f: &Frame<'_>, text: &mut TextEngine) -> Scene {
     for img in &mut b.images {
         img.rect.y -= scroll;
     }
-    for (rect, _, _, _) in &mut b.videos {
+    for (rect, _, _, _, _) in &mut b.videos {
         rect.y -= scroll;
     }
 
@@ -609,6 +611,29 @@ pub(crate) fn build(f: &Frame<'_>, text: &mut TextEngine) -> Scene {
         })
     {
         floating_fullscreen_bar(&mut b, f, page.id, badges, actions, w, px);
+    } else if pure_fullscreen && cfg!(any(target_os = "android", target_os = "ios")) {
+        // 触控/头显无鼠标顶部悬停事件：在全屏顶部居中保留极小半透明拉环，轻点即可呼出退出全屏/工具栏。
+        let pill_w = 104.0 * s;
+        let pill_h = 22.0 * s;
+        let bx = ((w - pill_w) / 2.0).round();
+        let by = (6.0 * s).round();
+        let r = Rect::new(bx, by, pill_w, pill_h);
+        outline(
+            &mut b,
+            r,
+            pill_h / 2.0,
+            px,
+            [1.0, 1.0, 1.0, 0.22],
+            [0.06, 0.08, 0.13, 0.62],
+        );
+        let laid = b.layout("▾ 全屏菜单", Style::Small, None, false);
+        let (lw, lh) = (laid.width, laid.height);
+        b.place(
+            laid,
+            r.x + (r.w - lw) / 2.0,
+            r.y + (r.h - lh) / 2.0,
+            [0.92, 0.95, 1.0, 0.88],
+        );
     }
     if let Some(msg) = f.toast {
         let laid = b.layout(msg, Style::Strong, Some((w - 80.0 * s).max(120.0 * s)), false);
@@ -650,13 +675,14 @@ pub(crate) fn build(f: &Frame<'_>, text: &mut TextEngine) -> Scene {
     let video_areas = b
         .videos
         .iter()
-        .filter_map(|(rect, page, clip, hide_local_cursor)| {
+        .filter_map(|(rect, page, clip, hide_local_cursor, trackpad_mode)| {
             let visible = rect.intersect(clip);
             (visible.w > 0.0 && visible.h > 0.0).then_some(VideoArea {
                 rect: *rect,
                 visible,
                 page: *page,
                 hide_local_cursor: *hide_local_cursor,
+                trackpad_mode: *trackpad_mode,
             })
         })
         .collect();
@@ -1352,7 +1378,11 @@ fn badge_width(b: &mut Builder<'_>, badge: &Badge) -> f32 {
     b.layout(&badge.text, Style::Small, None, false).width + 16.0 * b.s
 }
 
-const BUTTON_H: f32 = 34.0;
+const BUTTON_H: f32 = if cfg!(any(target_os = "android", target_os = "ios")) {
+    38.0
+} else {
+    34.0
+};
 
 fn button_width(b: &mut Builder<'_>, label: &str) -> f32 {
     b.layout(label, Style::Button, None, false).width + 30.0 * b.s
@@ -1736,7 +1766,11 @@ fn toolbar(
     let px = s.max(1.0).round();
     let pad_x = 12.0 * s;
     let pad_y = 6.0 * s;
-    let btn_h = 28.0 * s;
+    let btn_h = if cfg!(any(target_os = "android", target_os = "ios")) {
+        33.0 * s
+    } else {
+        28.0 * s
+    };
     let gap = 7.0 * s;
     let border_idx = b.rect(Rect::new(x, y, w, 0.0), th.border, 10.0 * s);
     let fill_idx = b.rect(
@@ -1969,7 +2003,17 @@ fn list_rows(
             b.layout(&row.detail, Style::Caption, Some(text_w), false).height + 3.0 * s
         };
         let row_h = if stack_actions {
-            14.0 * s + (th_title + th_detail).max(22.0 * s) + 12.0 * s + btn_h + 14.0 * s
+            let mut bx = x + pad;
+            let mut lines = 1usize;
+            for bw in &btn_widths {
+                if bx > x + pad && bx + *bw > x + w - pad + 0.5 {
+                    bx = x + pad;
+                    lines += 1;
+                }
+                bx += *bw + 8.0 * s;
+            }
+            let btns_h = lines as f32 * btn_h + (lines.saturating_sub(1) as f32) * 8.0 * s;
+            14.0 * s + (th_title + th_detail).max(22.0 * s) + 12.0 * s + btns_h + 14.0 * s
         } else {
             (th_title + th_detail).max(btn_h) + 26.0 * s
         };
@@ -2005,12 +2049,16 @@ fn list_rows(
             );
         }
         if !row.actions.is_empty() {
-            let (mut bx, by) = if stack_actions {
-                (x + pad, cy + row_h - 14.0 * s - btn_h)
+            let (mut bx, mut by) = if stack_actions {
+                (x + pad, cy + 14.0 * s + (th_title + th_detail).max(22.0 * s) + 12.0 * s)
             } else {
                 (x + w - pad - actions_w, cy + (row_h - btn_h) / 2.0)
             };
             for ((label, act, primary), bw) in row.actions.iter().zip(btn_widths) {
+                if stack_actions && bx > x + pad && bx + bw > x + w - pad + 0.5 {
+                    bx = x + pad;
+                    by += btn_h + 8.0 * s;
+                }
                 let br = Rect::new(bx, by, bw, btn_h);
                 button_at(
                     b,
@@ -2452,13 +2500,29 @@ fn field(
     let btn_gap = 8.0 * s;
     let widths: Vec<f32> = attached.iter().map(|(l, _, _)| button_width(b, l)).collect();
     let bw: f32 = widths.iter().map(|w1| w1 + btn_gap).sum();
-    let bx = Rect::new(x, top, (total - bw).max(80.0 * s), 40.0 * s);
-    let mut rx = bx.right() + btn_gap;
-    for ((l, a, primary), w1) in attached.iter().zip(widths) {
-        let br = Rect::new(rx, top, w1, bx.h);
-        button_at(b, f, l, *a, *primary, false, br);
-        rx += w1 + btn_gap;
-    }
+    // 手机竖屏/窄屏下若右侧附带按钮过多导致输入框过窄，自动将按钮换行排列到输入框下方，避免右侧裁切。
+    let stack_attached = !attached.is_empty() && (total - bw) < 160.0 * s;
+    let bx = Rect::new(
+        x,
+        top,
+        if stack_attached {
+            total
+        } else {
+            (total - bw).max(80.0 * s)
+        },
+        40.0 * s,
+    );
+    let extra_btns_h = if stack_attached {
+        8.0 * s + button_row(b, f, attached, false, x, bx.bottom() + 8.0 * s, total)
+    } else {
+        let mut rx = bx.right() + btn_gap;
+        for ((l, a, primary), w1) in attached.iter().zip(widths) {
+            let br = Rect::new(rx, top, w1, bx.h);
+            button_at(b, f, l, *a, *primary, false, br);
+            rx += w1 + btn_gap;
+        }
+        0.0
+    };
     let t = s.max(1.0).round();
     let border = if focused { th.accent } else { th.border };
     b.rect(bx, border, 10.0 * s);
@@ -2546,7 +2610,7 @@ fn field(
     }
     b.clip = saved;
     b.focus_area(bx, Focus::Field(page, id));
-    lh + bx.h
+    lh + bx.h + extra_btns_h
 }
 
 /// 视频画面：按比例放进可用区域（宽度为内容列宽，高度不超过可视区域），居中显示。
@@ -2612,7 +2676,8 @@ fn video(
     b.focus_area(rect, Focus::Video(page));
     let clip = b.clip;
     let hide_local_cursor = view.width > 0 && view.height > 0 && view.interactive;
-    b.videos.push((rect, page, clip, hide_local_cursor));
+    b.videos
+        .push((rect, page, clip, hide_local_cursor, view.trackpad_mode));
     stage.h
 }
 
@@ -2729,7 +2794,7 @@ fn video_grid(
         if tile.active {
             b.focus_area(img_rect, Focus::Video(page));
             let hide_local_cursor = tile.width > 0 && tile.height > 0 && tile.interactive;
-            b.videos.push((img_rect, page, clip, hide_local_cursor));
+            b.videos.push((img_rect, page, clip, hide_local_cursor, false));
         } else {
             b.hit(card_rect, Action::Invoke(page, tile.select));
         }

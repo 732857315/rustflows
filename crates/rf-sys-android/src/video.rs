@@ -20,6 +20,156 @@ pub fn split_nals(mut data: &[u8]) -> Vec<&[u8]> {
     out
 }
 
+/// 从 H.264 SPS NAL 单元解析精确裁剪后的视频宽高（兼容 Baseline/Main/High 等 Profile 与 16px 宏块裁剪）。
+pub fn parse_sps_dimensions(nal: &[u8]) -> Option<(u32, u32)> {
+    if nal.len() < 4 || (nal[0] & 0x1F) != 7 {
+        return None;
+    }
+    // 剥离 Annex B 防竞争字节 0x00 0x00 0x03 -> 0x00 0x00。
+    let body = &nal[1..];
+    let mut rbsp = Vec::with_capacity(body.len());
+    let mut i = 0;
+    while i < body.len() {
+        if i + 2 < body.len() && body[i] == 0 && body[i + 1] == 0 && body[i + 2] == 3 {
+            rbsp.push(0);
+            rbsp.push(0);
+            i += 3;
+        } else {
+            rbsp.push(body[i]);
+            i += 1;
+        }
+    }
+
+    struct Bits<'a> {
+        data: &'a [u8],
+        bit: usize,
+    }
+    impl Bits<'_> {
+        fn read_bit(&mut self) -> Option<u32> {
+            let byte = *self.data.get(self.bit / 8)?;
+            let shift = 7 - (self.bit % 8);
+            self.bit += 1;
+            Some(u32::from((byte >> shift) & 1))
+        }
+        fn read_bits(&mut self, n: usize) -> Option<u32> {
+            let mut v = 0u32;
+            for _ in 0..n {
+                v = (v << 1) | self.read_bit()?;
+            }
+            Some(v)
+        }
+        fn read_ue(&mut self) -> Option<u32> {
+            let mut zeros = 0usize;
+            while self.read_bit()? == 0 {
+                zeros += 1;
+                if zeros > 31 {
+                    return None;
+                }
+            }
+            if zeros == 0 {
+                return Some(0);
+            }
+            let suffix = self.read_bits(zeros)?;
+            ((1u32 << zeros).checked_sub(1))?.checked_add(suffix)
+        }
+        fn read_se(&mut self) -> Option<i32> {
+            let ue = self.read_ue()?;
+            let mag = ue.div_ceil(2) as i32;
+            Some(if ue % 2 == 1 { mag } else { -mag })
+        }
+    }
+
+    let mut b = Bits {
+        data: &rbsp,
+        bit: 0,
+    };
+    let profile_idc = b.read_bits(8)?;
+    let _ = b.read_bits(16)?; // constraint flags + level_idc
+    let _ = b.read_ue()?; // seq_parameter_set_id
+
+    let mut chroma_format_idc = 1u32;
+    let mut separate_colour_plane_flag = 0u32;
+    if matches!(
+        profile_idc,
+        100 | 110 | 122 | 244 | 44 | 83 | 86 | 118 | 128 | 138 | 139 | 134 | 135
+    ) {
+        chroma_format_idc = b.read_ue()?;
+        if chroma_format_idc == 3 {
+            separate_colour_plane_flag = b.read_bit()?;
+        }
+        let _ = b.read_ue()?; // bit_depth_luma_minus8
+        let _ = b.read_ue()?; // bit_depth_chroma_minus8
+        let _ = b.read_bit()?; // qpprime_y_zero_transform_bypass_flag
+        if b.read_bit()? == 1 {
+            let count = if chroma_format_idc != 3 { 8 } else { 12 };
+            for idx in 0..count {
+                if b.read_bit()? == 1 {
+                    let size = if idx < 6 { 16 } else { 64 };
+                    let mut last_scale = 8i32;
+                    let mut next_scale = 8i32;
+                    for _ in 0..size {
+                        if next_scale != 0 {
+                            let delta = b.read_se()?;
+                            next_scale = (last_scale + delta + 256) % 256;
+                        }
+                        if next_scale != 0 {
+                            last_scale = next_scale;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let _ = b.read_ue()?; // log2_max_frame_num_minus4
+    let poc_type = b.read_ue()?;
+    if poc_type == 0 {
+        let _ = b.read_ue()?;
+    } else if poc_type == 1 {
+        let _ = b.read_bit()?;
+        let _ = b.read_se()?;
+        let _ = b.read_se()?;
+        let n = b.read_ue()?.min(256);
+        for _ in 0..n {
+            let _ = b.read_se()?;
+        }
+    }
+    let _ = b.read_ue()?; // max_num_ref_frames
+    let _ = b.read_bit()?; // gaps_in_frame_num_value_allowed_flag
+    let pic_width_mbs_m1 = b.read_ue()?;
+    let pic_height_map_m1 = b.read_ue()?;
+    let frame_mbs_only = b.read_bit()?;
+    if frame_mbs_only == 0 {
+        let _ = b.read_bit()?; // mb_adaptive_frame_field_flag
+    }
+    let _ = b.read_bit()?; // direct_8x8_inference_flag
+    let (crop_l, crop_r, crop_t, crop_b) = if b.read_bit()? == 1 {
+        (b.read_ue()?, b.read_ue()?, b.read_ue()?, b.read_ue()?)
+    } else {
+        (0, 0, 0, 0)
+    };
+    let chroma_array = if separate_colour_plane_flag == 0 {
+        chroma_format_idc
+    } else {
+        0
+    };
+    let (sub_w, sub_h) = match chroma_array {
+        0 => (1u32, 1u32),
+        1 => (2, 2),
+        2 => (2, 1),
+        _ => (1, 1),
+    };
+    let crop_unit_x = sub_w;
+    let crop_unit_y = sub_h.checked_mul(2u32.checked_sub(frame_mbs_only)?)?;
+    let raw_w = pic_width_mbs_m1.checked_add(1)?.checked_mul(16)?;
+    let raw_h = pic_height_map_m1
+        .checked_add(1)?
+        .checked_mul(16)?
+        .checked_mul(2u32.checked_sub(frame_mbs_only)?)?;
+    let w = raw_w.checked_sub(crop_l.checked_add(crop_r)?.checked_mul(crop_unit_x)?)?;
+    let h = raw_h.checked_sub(crop_t.checked_add(crop_b)?.checked_mul(crop_unit_y)?)?;
+    (w > 0 && h > 0 && w <= 8192 && h <= 8192).then_some((w, h))
+}
+
 fn find_start_code(data: &[u8]) -> Option<(usize, usize)> {
     let mut i = 0;
     while i + 3 <= data.len() {
@@ -149,14 +299,23 @@ pub(crate) use native::MediaCodecDecoder;
 #[cfg(target_os = "android")]
 mod native {
     use std::ffi::{CStr, c_char, c_void};
+    use std::sync::OnceLock;
 
     use rf_platform_api::{PlatformError, ScreenFrame, VideoDecoder};
 
-    use super::{i420_to_bgra, nv12_to_bgra, split_nals};
+    use super::{i420_to_bgra, nv12_to_bgra, parse_sps_dimensions, split_nals};
 
     type AMediaCodec = c_void;
     type AMediaFormat = c_void;
     type MediaStatus = i32;
+    type GetRectFn = unsafe extern "C" fn(
+        *mut AMediaFormat,
+        *const c_char,
+        *mut i32,
+        *mut i32,
+        *mut i32,
+        *mut i32,
+    ) -> bool;
 
     const AMEDIA_OK: MediaStatus = 0;
     const AMEDIACODEC_BUFFER_FLAG_CODEC_CONFIG: u32 = 2;
@@ -165,9 +324,10 @@ mod native {
     const AMEDIACODEC_INFO_TRY_AGAIN_LATER: isize = -1;
 
     const COLOR_FORMAT_YUV420_PLANAR: i32 = 19; // I420
+    const COLOR_FORMAT_YUV420_PACKED_PLANAR: i32 = 20; // I420 packed
     const COLOR_FORMAT_YUV420_SEMIPLANAR: i32 = 21; // NV12
-    const COLOR_FORMAT_YUV420_FLEXIBLE: i32 = 0x7F42_0888;
-    const COLOR_FORMAT_NV21: i32 = 39;
+    const COLOR_FORMAT_NV21: i32 = 17; // ImageFormat.NV21 (VU 交错)
+    const RTLD_DEFAULT: *mut c_void = std::ptr::null_mut();
 
     #[repr(C)]
     #[derive(Default)]
@@ -178,9 +338,30 @@ mod native {
         flags: u32,
     }
 
+    unsafe extern "C" {
+        fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+    }
+
+    /// API 28+ `AMediaFormat_getRect` 动态查找：在 minSdk 26 链接环境下安全兼容，
+    /// 在 Android 9–15 / Meta Quest 3（API 34）上精准读取 NDK `crop` 裁剪矩形（修复 1080p 输出 1088px 导致的黑屏）。
+    fn get_rect_fn() -> Option<GetRectFn> {
+        static FN: OnceLock<Option<GetRectFn>> = OnceLock::new();
+        *FN.get_or_init(|| {
+            // SAFETY: RTLD_DEFAULT 与静态 NUL 结尾符号名均合法。
+            let ptr = unsafe { dlsym(RTLD_DEFAULT, c"AMediaFormat_getRect".as_ptr()) };
+            if ptr.is_null() {
+                None
+            } else {
+                // SAFETY: libmediandk.so 中 AMediaFormat_getRect 的 C ABI 签名与 GetRectFn 完全一致。
+                Some(unsafe { std::mem::transmute::<*mut c_void, GetRectFn>(ptr) })
+            }
+        })
+    }
+
     #[link(name = "mediandk")]
     unsafe extern "C" {
         fn AMediaCodec_createDecoderByType(mime_type: *const c_char) -> *mut AMediaCodec;
+        fn AMediaCodec_createCodecByName(name: *const c_char) -> *mut AMediaCodec;
         fn AMediaCodec_delete(codec: *mut AMediaCodec) -> MediaStatus;
         fn AMediaCodec_configure(
             codec: *mut AMediaCodec,
@@ -268,19 +449,24 @@ mod native {
         }
     }
 
-    /// Android / Meta Quest / PICO 硬件 H.264 解码器。
+    /// Android / Meta Quest / PICO 硬件 H.264 解码器（自动降级 `c2.android.avc.decoder` 兜底）。
     pub(crate) struct MediaCodecDecoder {
         codec: *mut AMediaCodec,
         sps: Option<Vec<u8>>,
         pps: Option<Vec<u8>>,
+        sps_dims: Option<(usize, usize)>,
         spec: OutputSpec,
         pts_us: u64,
+        use_software: bool,
+        decoded_any: bool,
+        convert_failures: u32,
     }
 
     impl std::fmt::Debug for MediaCodecDecoder {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             f.debug_struct("MediaCodecDecoder")
                 .field("configured", &(!self.codec.is_null()))
+                .field("use_software", &self.use_software)
                 .field("spec", &self.spec)
                 .finish()
         }
@@ -295,14 +481,18 @@ mod native {
                 codec: std::ptr::null_mut(),
                 sps: None,
                 pps: None,
+                sps_dims: None,
                 spec: OutputSpec::default(),
                 pts_us: 0,
+                use_software: false,
+                decoded_any: false,
+                convert_failures: 0,
             }
         }
 
         fn destroy(&mut self) {
             if !self.codec.is_null() {
-                // SAFETY: codec 由 AMediaCodec_createDecoderByType 创建且尚未释放。
+                // SAFETY: codec 由 AMediaCodec_create* 创建且尚未释放。
                 unsafe { AMediaCodec_stop(self.codec) };
                 // SAFETY: stop 后释放同一 codec 实例并置空指针。
                 unsafe { AMediaCodec_delete(self.codec) };
@@ -310,50 +500,44 @@ mod native {
             }
         }
 
-        fn ensure_started(&mut self) -> Result<bool, PlatformError> {
-            if !self.codec.is_null() {
-                return Ok(true);
-            }
-            let (Some(sps), Some(pps)) = (&self.sps, &self.pps) else {
-                return Ok(false);
+        fn try_open_codec(
+            software_name: Option<&CStr>,
+            color_format: Option<i32>,
+            low_latency: bool,
+            (init_w, init_h): (i32, i32),
+            csd0: &[u8],
+            csd1: &[u8],
+        ) -> Option<*mut AMediaCodec> {
+            let codec = match software_name {
+                // SAFETY: 静态 NUL 结尾解码器名，返回新分配实例或空指针。
+                Some(name) => unsafe { AMediaCodec_createCodecByName(name.as_ptr()) },
+                // SAFETY: 静态 NUL 结尾 MIME 字符串，返回新分配实例或空指针。
+                None => unsafe { AMediaCodec_createDecoderByType(c"video/avc".as_ptr()) },
             };
-            // SAFETY: 静态 NUL 结尾 MIME 字符串，返回新分配的解码器实例或空指针。
-            let codec = unsafe { AMediaCodec_createDecoderByType(c"video/avc".as_ptr()) };
             if codec.is_null() {
-                return Err(PlatformError::Failed(
-                    "Android MediaCodec 无法创建 video/avc 硬解器".to_owned(),
-                ));
+                return None;
             }
             // SAFETY: 创建新的 AMediaFormat，本函数退出前确保 delete。
             let fmt = unsafe { AMediaFormat_new() };
             if fmt.is_null() {
                 // SAFETY: codec 有效且尚未启动，直接释放。
                 unsafe { AMediaCodec_delete(codec) };
-                return Err(PlatformError::Failed("无法创建 AMediaFormat".to_owned()));
+                return None;
             }
-            let mut csd0 = Vec::with_capacity(4 + sps.len());
-            csd0.extend_from_slice(&[0, 0, 0, 1]);
-            csd0.extend_from_slice(sps);
-            let mut csd1 = Vec::with_capacity(4 + pps.len());
-            csd1.extend_from_slice(&[0, 0, 0, 1]);
-            csd1.extend_from_slice(pps);
-
-            // SAFETY: fmt 有效，所有键名和值均为合法静态 NUL 字符串或有效切片。
+            // SAFETY: fmt 有效，键值均为合法静态 NUL 字符串。
             unsafe { AMediaFormat_setString(fmt, c"mime".as_ptr(), c"video/avc".as_ptr()) };
-            // SAFETY: fmt 有效，提供初始分辨率上限（实际尺寸以输出格式为准）。
-            unsafe { AMediaFormat_setInt32(fmt, c"width".as_ptr(), 1920) };
+            // SAFETY: fmt 有效，写入 SPS 解析出的实际分辨率。
+            unsafe { AMediaFormat_setInt32(fmt, c"width".as_ptr(), init_w) };
             // SAFETY: 同上。
-            unsafe { AMediaFormat_setInt32(fmt, c"height".as_ptr(), 1080) };
-            // SAFETY: 请求常见 YUV420 格式，便于直接读取输出像素缓冲。
-            unsafe {
-                AMediaFormat_setInt32(
-                    fmt,
-                    c"color-format".as_ptr(),
-                    COLOR_FORMAT_YUV420_FLEXIBLE,
-                );
+            unsafe { AMediaFormat_setInt32(fmt, c"height".as_ptr(), init_h) };
+            if let Some(cf) = color_format {
+                // SAFETY: fmt 有效，优先请求标准线性 NV12/I420 输出以避免高通 UBWC 压缩布局。
+                unsafe { AMediaFormat_setInt32(fmt, c"color-format".as_ptr(), cf) };
             }
-            // SAFETY: 请求低延迟解码（API 30+ 生效，旧版本安全忽略）。
-            unsafe { AMediaFormat_setInt32(fmt, c"low-latency".as_ptr(), 1) };
+            if low_latency {
+                // SAFETY: fmt 有效，请求低延迟解码（API 30+ 生效，不支持时由外层回退关闭）。
+                unsafe { AMediaFormat_setInt32(fmt, c"low-latency".as_ptr(), 1) };
+            }
             // SAFETY: csd0 在调用期间有效，AMediaFormat 内部会拷贝缓冲。
             unsafe {
                 AMediaFormat_setBuffer(fmt, c"csd-0".as_ptr(), csd0.as_ptr().cast(), csd0.len());
@@ -362,7 +546,6 @@ mod native {
             unsafe {
                 AMediaFormat_setBuffer(fmt, c"csd-1".as_ptr(), csd1.as_ptr().cast(), csd1.len());
             }
-
             // SAFETY: codec 与 fmt 均有效，无 Surface / Crypto，flags=0 表示解码器。
             let cfg_rc = unsafe {
                 AMediaCodec_configure(
@@ -378,20 +561,99 @@ mod native {
             if cfg_rc != AMEDIA_OK {
                 // SAFETY: 配置失败时释放 codec。
                 unsafe { AMediaCodec_delete(codec) };
-                return Err(PlatformError::Failed(format!(
-                    "MediaCodec 配置失败（状态 {cfg_rc}）"
-                )));
+                return None;
             }
             // SAFETY: codec 已成功配置。
             let start_rc = unsafe { AMediaCodec_start(codec) };
             if start_rc != AMEDIA_OK {
                 // SAFETY: 启动失败时释放 codec。
                 unsafe { AMediaCodec_delete(codec) };
-                return Err(PlatformError::Failed(format!(
-                    "MediaCodec 启动失败（状态 {start_rc}）"
-                )));
+                return None;
             }
+            Some(codec)
+        }
+
+        fn ensure_started(&mut self) -> Result<bool, PlatformError> {
+            if !self.codec.is_null() {
+                return Ok(true);
+            }
+            let (Some(sps), Some(pps)) = (&self.sps, &self.pps) else {
+                return Ok(false);
+            };
+            let (init_w, init_h) = self
+                .sps_dims
+                .map(|(w, h)| (w.clamp(64, 4096) as i32, h.clamp(64, 4096) as i32))
+                .unwrap_or((1920, 1080));
+            self.spec = OutputSpec {
+                width: init_w as usize,
+                height: init_h as usize,
+                stride: init_w as usize,
+                slice_height: init_h as usize,
+                crop_x: 0,
+                crop_y: 0,
+                color_format: COLOR_FORMAT_YUV420_SEMIPLANAR,
+            };
+
+            let mut csd0 = Vec::with_capacity(4 + sps.len());
+            csd0.extend_from_slice(&[0, 0, 0, 1]);
+            csd0.extend_from_slice(sps);
+            let mut csd1 = Vec::with_capacity(4 + pps.len());
+            csd1.extend_from_slice(&[0, 0, 0, 1]);
+            csd1.extend_from_slice(pps);
+
+            // 分级尝试配置解码器：优先硬件线性 NV12 + 低延迟，逐级回退至标准硬件与软解 c2.android.avc.decoder。
+            let attempts: &[(Option<&CStr>, Option<i32>, bool)] = if self.use_software {
+                &[
+                    (
+                        Some(c"c2.android.avc.decoder"),
+                        Some(COLOR_FORMAT_YUV420_SEMIPLANAR),
+                        false,
+                    ),
+                    (
+                        Some(c"c2.android.avc.decoder"),
+                        Some(COLOR_FORMAT_YUV420_PLANAR),
+                        false,
+                    ),
+                    (Some(c"c2.android.avc.decoder"), None, false),
+                ]
+            } else {
+                &[
+                    (None, Some(COLOR_FORMAT_YUV420_SEMIPLANAR), true),
+                    (None, Some(COLOR_FORMAT_YUV420_SEMIPLANAR), false),
+                    (None, Some(COLOR_FORMAT_YUV420_PLANAR), false),
+                    (None, None, false),
+                    (
+                        Some(c"c2.android.avc.decoder"),
+                        Some(COLOR_FORMAT_YUV420_SEMIPLANAR),
+                        false,
+                    ),
+                    (
+                        Some(c"c2.android.avc.decoder"),
+                        Some(COLOR_FORMAT_YUV420_PLANAR),
+                        false,
+                    ),
+                ]
+            };
+
+            let mut opened = None;
+            for &(sw, cf, ll) in attempts {
+                if let Some(codec) =
+                    Self::try_open_codec(sw, cf, ll, (init_w, init_h), &csd0, &csd1)
+                {
+                    if sw.is_some() {
+                        self.use_software = true;
+                    }
+                    opened = Some(codec);
+                    break;
+                }
+            }
+            let Some(codec) = opened else {
+                return Err(PlatformError::Failed(
+                    "Android MediaCodec 无法启动 video/avc 解码器".to_owned(),
+                ));
+            };
             self.codec = codec;
+            self.convert_failures = 0;
             let _ = self.queue_bytes(&csd0, AMEDIACODEC_BUFFER_FLAG_CODEC_CONFIG);
             let _ = self.queue_bytes(&csd1, AMEDIACODEC_BUFFER_FLAG_CODEC_CONFIG);
             Ok(true)
@@ -443,35 +705,71 @@ mod native {
                 .unwrap_or(h as i32)
                 .max(h as i32) as usize;
             let color = get_i32(c"color-format").unwrap_or(self.spec.color_format);
-            let crop_left = get_i32(c"crop-left").unwrap_or(0).max(0) as usize;
-            let crop_top = get_i32(c"crop-top").unwrap_or(0).max(0) as usize;
-            let crop_right = get_i32(c"crop-right")
-                .filter(|&r| r >= crop_left as i32)
-                .map(|r| (r - crop_left as i32 + 1) as usize)
-                .unwrap_or(w);
-            let crop_bottom = get_i32(c"crop-bottom")
-                .filter(|&b| b >= crop_top as i32)
-                .map(|b| (b - crop_top as i32 + 1) as usize)
-                .unwrap_or(h);
+            // Android NDK (API 28+) 将 H.264 宏块裁剪矩形写入 `"crop"` Rect 键（如 1920x1088 -> 0,0,1919,1079），
+            // 而非 4 个分离 int32 键；优先调用 AMediaFormat_getRect，再依次回退 crop-* 与 SPS 尺寸。
+            let mut rect_crop = None;
+            if let Some(get_rect) = get_rect_fn() {
+                let (mut l, mut t, mut r, mut b) = (0i32, 0i32, 0i32, 0i32);
+                // SAFETY: fmt 有效，key 为静态 NUL 字符串，4 个输出指针有效。
+                if unsafe { get_rect(fmt, c"crop".as_ptr(), &mut l, &mut t, &mut r, &mut b) }
+                    && l >= 0
+                    && t >= 0
+                    && r >= l
+                    && b >= t
+                {
+                    let cw = ((r - l + 1) as usize).min(w);
+                    let ch = ((b - t + 1) as usize).min(h);
+                    rect_crop = Some((l as usize, t as usize, cw, ch));
+                }
+            }
+            let (crop_x, crop_y, out_w, out_h) = if let Some(rc) = rect_crop {
+                rc
+            } else if let (Some(cr), Some(cb)) = (get_i32(c"crop-right"), get_i32(c"crop-bottom")) {
+                let cl = get_i32(c"crop-left").unwrap_or(0).max(0);
+                let ct = get_i32(c"crop-top").unwrap_or(0).max(0);
+                let cw = if cr >= cl {
+                    ((cr - cl + 1) as usize).min(w)
+                } else {
+                    w
+                };
+                let ch = if cb >= ct {
+                    ((cb - ct + 1) as usize).min(h)
+                } else {
+                    h
+                };
+                (cl as usize, ct as usize, cw, ch)
+            } else if let Some((sw, sh)) = self.sps_dims
+                && sw <= w
+                && sh <= h
+            {
+                (0, 0, sw, sh)
+            } else {
+                (0, 0, w, h)
+            };
             // SAFETY: 释放上方 AMediaCodec_getOutputFormat 返回的对象。
             unsafe { AMediaFormat_delete(fmt) };
             self.spec = OutputSpec {
-                width: crop_right.min(w),
-                height: crop_bottom.min(h),
+                width: out_w,
+                height: out_h,
                 stride,
                 slice_height: slice_h,
-                crop_x: crop_left,
-                crop_y: crop_top,
+                crop_x,
+                crop_y,
                 color_format: color,
             };
         }
 
-        fn drain_output(&mut self) -> Option<ScreenFrame> {
+        fn drain_output(&mut self) -> Result<Option<ScreenFrame>, PlatformError> {
             let mut latest = None;
-            for _ in 0..8 {
+            let max_iters = if self.decoded_any { 8 } else { 16 };
+            for _ in 0..max_iters {
                 let mut info = AMediaCodecBufferInfo::default();
-                let wait = if latest.is_none() { 4_000 } else { 0 };
-                // SAFETY: codec 已启动，轮询已解码完成帧（首次最多等 4ms，后续非阻塞）。
+                let wait = if latest.is_none() {
+                    if self.decoded_any { 4_000 } else { 8_000 }
+                } else {
+                    0
+                };
+                // SAFETY: codec 已启动，轮询已解码完成帧（首次短等待，后续非阻塞）。
                 let out_idx = unsafe { AMediaCodec_dequeueOutputBuffer(self.codec, &mut info, wait) };
                 if out_idx == AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED {
                     self.refresh_output_format();
@@ -497,15 +795,17 @@ mod native {
                         let slice = unsafe { std::slice::from_raw_parts(data_ptr, end - start) };
                         let s = self.spec;
                         let frame = match s.color_format {
-                            COLOR_FORMAT_YUV420_PLANAR => i420_to_bgra(
-                                slice,
-                                s.width,
-                                s.height,
-                                s.stride,
-                                s.slice_height,
-                                s.crop_x,
-                                s.crop_y,
-                            ),
+                            COLOR_FORMAT_YUV420_PLANAR | COLOR_FORMAT_YUV420_PACKED_PLANAR => {
+                                i420_to_bgra(
+                                    slice,
+                                    s.width,
+                                    s.height,
+                                    s.stride,
+                                    s.slice_height,
+                                    s.crop_x,
+                                    s.crop_y,
+                                )
+                            }
                             COLOR_FORMAT_NV21 => nv12_to_bgra(
                                 slice,
                                 s.width,
@@ -516,7 +816,7 @@ mod native {
                                 s.crop_y,
                                 true,
                             ),
-                            // 兼容 SEMIPLANAR / QCOM_SEMIPLANAR / YUV420_FLEXIBLE 及其他 NV12 变体。
+                            // 兼容 SEMIPLANAR(21) / PACKED_SEMIPLANAR(39) / QCOM / FLEXIBLE 及其他线性 NV12 变体。
                             _ => nv12_to_bgra(
                                 slice,
                                 s.width,
@@ -540,14 +840,26 @@ mod native {
                             }),
                         };
                         if frame.is_some() {
+                            self.decoded_any = true;
+                            self.convert_failures = 0;
                             latest = frame;
+                        } else {
+                            self.convert_failures = self.convert_failures.saturating_add(1);
                         }
                     }
                 }
                 // SAFETY: 归还本次取出的输出缓冲（render=false，无 Surface）。
                 unsafe { AMediaCodec_releaseOutputBuffer(self.codec, idx, false) };
+                if self.convert_failures >= 3 && !self.use_software {
+                    // 某些设备硬件解码器默认输出厂商专有压缩格式（如 UBWC），立即切换至标准软解兜底。
+                    self.use_software = true;
+                    self.destroy();
+                    return Err(PlatformError::Failed(
+                        "硬件解码输出格式不受支持，正在切换标准软件解码".to_owned(),
+                    ));
+                }
             }
-            latest
+            Ok(latest)
         }
     }
 
@@ -566,6 +878,8 @@ mod native {
                 match kind {
                     7 => {
                         if self.sps.as_deref() != Some(nal) {
+                            self.sps_dims =
+                                parse_sps_dimensions(nal).map(|(w, h)| (w as usize, h as usize));
                             self.sps = Some(nal.to_vec());
                             params_changed = true;
                         }
@@ -587,7 +901,7 @@ mod native {
                 return Ok(None);
             }
             self.queue_bytes(annex_b, 0)?;
-            Ok(self.drain_output())
+            self.drain_output()
         }
     }
 }
@@ -617,5 +931,22 @@ mod tests {
         let i420 = [235u8, 235, 235, 235, 128, 128];
         let f2 = i420_to_bgra(&i420, 2, 2, 2, 2, 0, 0).expect("i420");
         assert_eq!(f2.data, f1.data);
+    }
+
+    #[test]
+    fn parses_1080p_and_720p_h264_sps_dimensions() {
+        // 标准 Baseline 1920x1080 SPS（120x68 宏块 + frame_crop_bottom_offset=4 -> 1088-8=1080）
+        let sps_1080p: &[u8] = &[
+            0x67, 0x42, 0xC0, 0x28, 0xD9, 0x00, 0x78, 0x02, 0x27, 0xE5, 0xC0, 0x44, 0x00, 0x00,
+            0x03, 0x00, 0x04, 0x00, 0x00, 0x03, 0x00, 0xF0, 0x3C, 0x60, 0xC6, 0x58,
+        ];
+        assert_eq!(parse_sps_dimensions(sps_1080p), Some((1920, 1080)));
+        // 标准 High 1280x720 SPS（80x45 宏块，无裁剪）
+        let sps_720p: &[u8] = &[
+            0x67, 0x64, 0x00, 0x1F, 0xAC, 0xD9, 0x40, 0x50, 0x05, 0xBB, 0x01, 0x10, 0x00, 0x00,
+            0x03, 0x00, 0x10, 0x00, 0x00, 0x03, 0x03, 0xC0, 0xF1, 0x83, 0x19, 0x60,
+        ];
+        assert_eq!(parse_sps_dimensions(sps_720p), Some((1280, 720)));
+        assert_eq!(parse_sps_dimensions(&[0x68, 0xCE, 0x38, 0x80]), None);
     }
 }

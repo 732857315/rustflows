@@ -3,7 +3,7 @@
 ; 既可直接双击使用，又支持后续应用内零权限弹窗原地自动更新。
 
 #ifndef MyAppVersion
-  #define MyAppVersion "1.0.9"
+  #define MyAppVersion "1.0.10"
 #endif
 #ifndef MyExePath
   #define MyExePath "..\..\target\x86_64-pc-windows-msvc\release\rustflows.exe"

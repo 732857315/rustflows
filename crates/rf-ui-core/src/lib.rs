@@ -14,6 +14,8 @@ pub struct ActionId(pub &'static str);
 
 /// 统一 UI 拦截的内置窗口全屏切换操作，插件可直接放入工具栏按钮。
 pub const TOGGLE_FULLSCREEN: ActionId = ActionId("__rf-toggle-fullscreen");
+/// 统一 UI 拦截的内置系统软键盘唤起操作（手机、平板与 XR 头显终端/远程桌面按键栏直接复用）。
+pub const SHOW_SOFT_KEYBOARD: ActionId = ActionId("__rf-show-soft-keyboard");
 
 /// 页面内输入框的标识，在所属页面内唯一。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -156,6 +158,8 @@ pub struct VideoView {
     pub fit: bool,
     /// `true` 表示当前可交互控制远端（悬停画面时隐藏本机系统光标，只显示远端光标，杜绝双光标）。
     pub interactive: bool,
+    /// `true` 表示使用虚拟触控板模式（单指滑动相对移动远端光标、轻点左键、双击按住拖动），适合手机小屏精准点按。
+    pub trackpad_mode: bool,
 }
 
 /// 远程无缝切屏全屏叠加层（软件 KVM 模式二）：鼠标越边进入不在身边的远端电脑时，
@@ -974,10 +978,22 @@ impl View {
     /// 追加视频画面并指定缩放模式与是否可交互控制。
     #[must_use]
     pub fn video_with_options(
+        self,
+        surface: VideoSurface,
+        fit: bool,
+        interactive: bool,
+    ) -> Self {
+        self.video_with_mode(surface, fit, interactive, false)
+    }
+
+    /// 追加视频画面并指定缩放模式、交互性与移动端触控板模式。
+    #[must_use]
+    pub fn video_with_mode(
         mut self,
         surface: VideoSurface,
         fit: bool,
         interactive: bool,
+        trackpad_mode: bool,
     ) -> Self {
         let (seq, width, height) = {
             let b = surface.lock();
@@ -990,6 +1006,7 @@ impl View {
             height,
             fit,
             interactive,
+            trackpad_mode,
         }));
         self
     }
@@ -1159,6 +1176,10 @@ pub trait UiHost {
     fn configure_overlay_window(&mut self, _title: &str, _order_front: bool) {}
     /// 请求系统显示或隐藏虚拟软键盘（手机、平板与 Meta Quest / PICO 等头显）。
     fn set_soft_keyboard(&mut self, _visible: bool) {}
+    /// 取出平台原生输入法桥接队列中的文字与按键输入（Android / Meta Quest / iOS）。
+    fn drain_platform_input(&mut self) -> Vec<KeyInput> {
+        Vec::new()
+    }
 }
 
 /// 用户操作。

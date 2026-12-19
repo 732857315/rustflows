@@ -3,6 +3,8 @@
 //! - 纯 Rust RGBA8→BGRA8 像素转换、坐标归一化、滚轮滑动规划与 HID→ASCII 映射在全平台编译，便于在桌面主机运行单元测试；
 //! - JNI 导出与 Java 胶水调用仅在 `target_os = "android"` 下编译。
 
+#[cfg(any(target_os = "android", test))]
+use rf_platform_api::PlatformImeKey;
 use rf_platform_api::ScreenFrame;
 
 const MAX_FRAME_DIM: usize = 4096;
@@ -163,28 +165,53 @@ pub(crate) fn wheel_to_swipe_segment(
     Some((x1, y1, x2, y2))
 }
 
+/// 将 `RustFlowsActivity` 软键盘回调的数字键码解码为 [`PlatformImeKey`]。
+#[cfg(any(target_os = "android", test))]
+pub(crate) fn decode_ime_key(code: i32) -> Option<PlatformImeKey> {
+    match code {
+        1 => Some(PlatformImeKey::Backspace),
+        2 => Some(PlatformImeKey::Enter),
+        3 => Some(PlatformImeKey::Tab),
+        4 => Some(PlatformImeKey::Escape),
+        5 => Some(PlatformImeKey::Delete),
+        6 => Some(PlatformImeKey::Left),
+        7 => Some(PlatformImeKey::Right),
+        8 => Some(PlatformImeKey::Up),
+        9 => Some(PlatformImeKey::Down),
+        _ => None,
+    }
+}
+
 #[cfg(target_os = "android")]
-pub use native::Java_dev_rustflows_RustFlowsCaptureService_nativeOnScreenFrame;
+pub use native::{
+    Java_dev_rustflows_RustFlowsActivity_nativeOnImeCommit,
+    Java_dev_rustflows_RustFlowsActivity_nativeOnImeKey,
+    Java_dev_rustflows_RustFlowsCaptureService_nativeOnScreenFrame,
+};
 #[cfg(target_os = "android")]
 pub(crate) use native::{
-    AndroidGestureInjector, AndroidScreenStream, display_size, ensure_jni_linked, install_apk,
-    is_accessibility_enabled, is_capturing, open_accessibility_settings, request_screen_capture,
+    AndroidGestureInjector, AndroidScreenStream, clipboard_gen, display_size, drain_ime_events,
+    ensure_jni_linked, install_apk, is_accessibility_enabled, is_capturing, is_window_focused,
+    open_accessibility_settings, request_screen_capture, set_ime_waker, set_soft_keyboard,
     stop_screen_capture,
 };
 
 #[cfg(target_os = "android")]
 mod native {
+    use std::collections::VecDeque;
     use std::ffi::{CStr, c_void};
     use std::sync::atomic::{AtomicU64, Ordering};
-    use std::sync::{Mutex, PoisonError};
+    use std::sync::{Arc, Mutex, PoisonError};
     use std::time::Instant;
 
-    use rf_platform_api::{InputInjector, PlatformError, ScreenFrame, ScreenStream};
+    use rf_platform_api::{
+        InputInjector, PlatformError, PlatformImeEvent, ScreenFrame, ScreenStream,
+    };
 
     use super::{
         GLOBAL_ACTION_BACK, HID_BACKSPACE, HID_CAPS_LOCK, HID_ENTER, HID_KP_ENTER, HID_LEFT_SHIFT,
-        HID_RIGHT_SHIFT, MAX_FRAME_DIM, hid_to_ascii, hid_to_global_action, normalized_to_pixel,
-        rgba_to_bgra, wheel_to_swipe_segment,
+        HID_RIGHT_SHIFT, MAX_FRAME_DIM, decode_ime_key, hid_to_ascii, hid_to_global_action,
+        normalized_to_pixel, rgba_to_bgra, wheel_to_swipe_segment,
     };
     use crate::jni::{EnvGuard, JValue};
 
@@ -192,9 +219,90 @@ mod native {
     const CAPTURE_CLASS: &str = "dev.rustflows.RustFlowsCaptureService";
     const A11Y_CLASS: &str = "dev.rustflows.RustFlowsAccessibilityService";
     const TAP_SLOP_PX: f32 = 12.0;
+    const MAX_IME_QUEUE: usize = 256;
+
+    type ImeWaker = Arc<dyn Fn() + Send + Sync>;
 
     static LATEST_FRAME: Mutex<Option<ScreenFrame>> = Mutex::new(None);
     static LAST_FRAME_DIM: AtomicU64 = AtomicU64::new(0);
+    static IME_QUEUE: Mutex<VecDeque<PlatformImeEvent>> = Mutex::new(VecDeque::new());
+    static IME_WAKER: Mutex<Option<ImeWaker>> = Mutex::new(None);
+
+    fn push_ime_event(event: PlatformImeEvent) {
+        {
+            let mut q = IME_QUEUE.lock().unwrap_or_else(PoisonError::into_inner);
+            if q.len() >= MAX_IME_QUEUE {
+                q.pop_front();
+            }
+            q.push_back(event);
+        }
+        let waker = IME_WAKER
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some(w) = waker {
+            w();
+        }
+    }
+
+    pub(crate) fn set_ime_waker(waker: ImeWaker) {
+        *IME_WAKER.lock().unwrap_or_else(PoisonError::into_inner) = Some(waker);
+    }
+
+    pub(crate) fn drain_ime_events() -> Vec<PlatformImeEvent> {
+        let mut q = IME_QUEUE.lock().unwrap_or_else(PoisonError::into_inner);
+        q.drain(..).collect()
+    }
+
+    /// 由 `RustFlowsActivity.ImeBridgeView` 在 UI 线程回调，投递 UTF-8 字节流（完整支持英文、符号、中文拼音与 Emoji）。
+    ///
+    /// # Safety
+    /// `env` 必须是当前线程有效的 `JNIEnv *`，`utf8` 必须是有效的 `jbyteArray` 引用或空指针。
+    #[unsafe(no_mangle)]
+    #[allow(non_snake_case)]
+    pub unsafe extern "system" fn Java_dev_rustflows_RustFlowsActivity_nativeOnImeCommit(
+        env: *mut c_void,
+        _cls: *mut c_void,
+        utf8: *mut c_void,
+    ) {
+        // SAFETY: ART 在调用本 JNI 导出函数时传入当前线程有效的 JNIEnv 指针。
+        let Some(guard) = (unsafe { EnvGuard::from_raw(env) }) else {
+            return;
+        };
+        let mut text = None;
+        // SAFETY: utf8 为 JNI 传入的 byte[]（jbyteArray）局部引用或 null。
+        unsafe {
+            guard.with_byte_array(utf8, |bytes| {
+                if !bytes.is_empty() {
+                    text = Some(String::from_utf8_lossy(bytes).into_owned());
+                }
+            });
+        }
+        if let Some(s) = text {
+            push_ime_event(PlatformImeEvent::Commit(s));
+        }
+    }
+
+    /// 由 `RustFlowsActivity.ImeBridgeView` 在 UI 线程回调，投递软键盘编辑控制键（退格、回车、Tab、方向键等）。
+    ///
+    /// # Safety
+    /// 由 ART 按标准 JNI 签名调用，不解引用任何指针参数。
+    #[unsafe(no_mangle)]
+    #[allow(non_snake_case)]
+    pub unsafe extern "system" fn Java_dev_rustflows_RustFlowsActivity_nativeOnImeKey(
+        _env: *mut c_void,
+        _cls: *mut c_void,
+        key_code: i32,
+        count: i32,
+    ) {
+        let Some(key) = decode_ime_key(key_code) else {
+            return;
+        };
+        let n = count.clamp(1, 64);
+        for _ in 0..n {
+            push_ime_event(PlatformImeEvent::Key(key));
+        }
+    }
 
     /// 由 `RustFlowsCaptureService` 的 `OnImageAvailableListener` 在采集线程直接调用。
     ///
@@ -234,11 +342,45 @@ mod native {
         }
     }
 
-    /// 阻止链接器裁掉 `nativeOnScreenFrame` JNI 导出符号。
+    /// 阻止链接器裁掉 `nativeOnScreenFrame` 与 `nativeOnIme*` JNI 导出符号。
     pub(crate) fn ensure_jni_linked() {
         let _ = std::hint::black_box(
             Java_dev_rustflows_RustFlowsCaptureService_nativeOnScreenFrame as *const () as usize,
         );
+        let _ = std::hint::black_box(
+            Java_dev_rustflows_RustFlowsActivity_nativeOnImeCommit as *const () as usize,
+        );
+        let _ = std::hint::black_box(
+            Java_dev_rustflows_RustFlowsActivity_nativeOnImeKey as *const () as usize,
+        );
+    }
+
+    pub(crate) fn is_window_focused() -> bool {
+        call_static_bool(ACTIVITY_CLASS, c"isWindowFocused", c"()Z", &[])
+    }
+
+    pub(crate) fn clipboard_gen() -> Option<u64> {
+        let (env, act) = EnvGuard::attach()?;
+        let cls = env.load_app_class(act, ACTIVITY_CLASS)?;
+        let ret = env
+            .static_method_id(cls, c"getClipboardGen", c"()I")
+            .and_then(|mid| env.call_static_int(cls, mid, &[]))
+            .map(|v| u64::from(v as u32));
+        env.delete_local(cls);
+        ret
+    }
+
+    pub(crate) fn set_soft_keyboard(visible: bool) {
+        let Some((env, act)) = EnvGuard::attach() else {
+            return;
+        };
+        let Some(cls) = env.load_app_class(act, ACTIVITY_CLASS) else {
+            return;
+        };
+        if let Some(mid) = env.static_method_id(cls, c"setSoftKeyboard", c"(Z)V") {
+            let _ = env.call_static_void(cls, mid, &[JValue::bool(visible)]);
+        }
+        env.delete_local(cls);
     }
 
     fn call_static_bool(class_name: &str, method: &CStr, sig: &CStr, args: &[JValue]) -> bool {
@@ -636,5 +778,20 @@ mod tests {
         let top = wheel_to_swipe_segment(10.0, 10.0, 0, -200, 1080, 1920);
         assert_eq!(top, Some((10.0, 10.0, 10.0, 4.0)));
         assert_eq!(wheel_to_swipe_segment(500.0, 400.0, 0, 0, 1080, 1920), None);
+    }
+
+    #[test]
+    fn decode_ime_key_covers_editing_and_navigation_keys() {
+        assert_eq!(decode_ime_key(1), Some(PlatformImeKey::Backspace));
+        assert_eq!(decode_ime_key(2), Some(PlatformImeKey::Enter));
+        assert_eq!(decode_ime_key(3), Some(PlatformImeKey::Tab));
+        assert_eq!(decode_ime_key(4), Some(PlatformImeKey::Escape));
+        assert_eq!(decode_ime_key(5), Some(PlatformImeKey::Delete));
+        assert_eq!(decode_ime_key(6), Some(PlatformImeKey::Left));
+        assert_eq!(decode_ime_key(7), Some(PlatformImeKey::Right));
+        assert_eq!(decode_ime_key(8), Some(PlatformImeKey::Up));
+        assert_eq!(decode_ime_key(9), Some(PlatformImeKey::Down));
+        assert_eq!(decode_ime_key(0), None);
+        assert_eq!(decode_ime_key(99), None);
     }
 }

@@ -73,6 +73,7 @@ const IDX_RELEASE_BYTE_ARRAY_ELEMENTS: usize = 192;
 #[repr(C)]
 #[derive(Copy, Clone)]
 pub(crate) union JValue {
+    z: JBoolean,
     l: JObject,
     i: JInt,
     f: f32,
@@ -80,6 +81,9 @@ pub(crate) union JValue {
 }
 
 impl JValue {
+    pub(crate) fn bool(z: bool) -> Self {
+        Self { z: u8::from(z) }
+    }
     pub(crate) fn obj(l: JObject) -> Self {
         Self { l }
     }
@@ -95,16 +99,7 @@ static JAVA_VM: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 static ACTIVITY: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 static CLIPBOARD_CACHE: Mutex<Option<String>> = Mutex::new(None);
 static CLIPBOARD_GEN: AtomicU64 = AtomicU64::new(0);
-static LAST_CLIP_POLL_MS: AtomicU64 = AtomicU64::new(0);
-
-fn mono_ms() -> u64 {
-    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-    START
-        .get_or_init(std::time::Instant::now)
-        .elapsed()
-        .as_millis()
-        .min(u128::from(u64::MAX)) as u64
-}
+static LAST_JAVA_CLIP_GEN: AtomicU64 = AtomicU64::new(0);
 
 /// 由 `android_main` 在应用启动时注册 `JavaVM *` 与 NativeActivity `jobject`。
 pub fn init_android_app(vm: *mut c_void, activity: *mut c_void) {
@@ -584,7 +579,15 @@ pub(crate) fn open_url(url: &str) -> Result<(), PlatformError> {
 }
 
 /// 读取 Android / Quest 系统剪贴板纯文本。
+/// 仅在 Activity 拥有窗口焦点时读取 `ClipboardManager`，失焦时直接返回缓存，
+/// 彻底避免 Android 10–15 / Horizon OS 后台读取被拒刷屏与 Android 12+ 粘贴提示条骚扰。
 pub(crate) fn clipboard_text() -> Option<String> {
+    if !crate::host::is_window_focused() {
+        return CLIPBOARD_CACHE
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+    }
     let (env, act) = EnvGuard::attach()?;
     env.ensure_looper();
     let cm = env.system_service(act, "clipboard")?;
@@ -715,87 +718,25 @@ pub(crate) fn clipboard_change_count() -> Option<u64> {
     if JAVA_VM.load(Ordering::SeqCst).is_null() {
         return None;
     }
-    // 节流 JNI 轮询（800ms），避免远程桌面高频刷新时反复穿透 JVM 读取系统剪贴板。
-    let now = mono_ms();
-    let prev = LAST_CLIP_POLL_MS.load(Ordering::Relaxed);
-    if prev == 0 || now.saturating_sub(prev) >= 800 {
-        LAST_CLIP_POLL_MS.store(now, Ordering::Relaxed);
-        let _ = clipboard_text();
+    // 使用 RustFlowsActivity 的 OnPrimaryClipChangedListener 计数器检测变化，
+    // 无需轮询 getPrimaryClip()，杜绝 Android 10+ 后台拒绝报错与 Android 12+ 重复弹出「已粘贴」提示条。
+    if crate::host::is_window_focused()
+        && let Some(java_gen) = crate::host::clipboard_gen()
+    {
+        let prev = LAST_JAVA_CLIP_GEN.swap(java_gen, Ordering::Relaxed);
+        if prev != 0 && prev != java_gen {
+            CLIPBOARD_GEN.fetch_add(1, Ordering::Relaxed);
+        }
     }
     Some(CLIPBOARD_GEN.load(Ordering::Relaxed))
 }
 
 /// 唤起或隐藏 Android / Meta Quest 虚拟软键盘。
+/// 委托给 `RustFlowsActivity.setSoftKeyboard(visible)` 在 Android UI 线程聚焦隐藏的
+/// `ImeBridgeView`（`onCheckIsTextEditor() = true` + 完整 `InputConnection`），
+/// 解决 Android 12–15 与 Meta Quest 3（Horizon OS）下 NativeActivity 无法弹出软键盘及无法输入中文的问题。
 pub(crate) fn set_soft_keyboard(visible: bool) {
-    let Some((env, act)) = EnvGuard::attach() else {
-        return;
-    };
-    let Some(imm) = env.system_service(act, "input_method") else {
-        return;
-    };
-    let Some(act_cls) = env.object_class(act) else {
-        env.delete_local(imm);
-        return;
-    };
-    let get_win = env.method_id(act_cls, c"getWindow", c"()Landroid/view/Window;");
-    env.delete_local(act_cls);
-    let Some(win) = get_win.and_then(|m| env.call_obj(act, m, &[])) else {
-        env.delete_local(imm);
-        return;
-    };
-    let Some(win_cls) = env.object_class(win) else {
-        env.delete_local(win);
-        env.delete_local(imm);
-        return;
-    };
-    let get_decor = env.method_id(win_cls, c"getDecorView", c"()Landroid/view/View;");
-    env.delete_local(win_cls);
-    let Some(view) = get_decor.and_then(|m| env.call_obj(win, m, &[])) else {
-        env.delete_local(win);
-        env.delete_local(imm);
-        return;
-    };
-    env.delete_local(win);
-    let Some(imm_cls) = env.object_class(imm) else {
-        env.delete_local(view);
-        env.delete_local(imm);
-        return;
-    };
-    if visible {
-        // NativeActivity 的 DecorView 默认未聚焦，先请求焦点再以 SHOW_FORCED(2) 唤起软键盘，
-        // 失败时回退 toggleSoftInput(SHOW_FORCED=2, 0)，确保 Android 与 Quest 3 均能可靠弹出。
-        if let Some(v_cls) = env.object_class(view) {
-            if let Some(req) = env.method_id(v_cls, c"requestFocus", c"()Z") {
-                let _ = env.call_int(view, req, &[]);
-            }
-            env.delete_local(v_cls);
-        }
-        let shown = env
-            .method_id(imm_cls, c"showSoftInput", c"(Landroid/view/View;I)Z")
-            .and_then(|m| env.call_int(imm, m, &[JValue::obj(view), JValue::int(2)]))
-            .is_some_and(|ok| ok != 0);
-        if !shown
-            && let Some(toggle) = env.method_id(imm_cls, c"toggleSoftInput", c"(II)V")
-        {
-            let _ = env.call_void(imm, toggle, &[JValue::int(2), JValue::int(0)]);
-        }
-    } else if let Some(v_cls) = env.object_class(view) {
-        let tok_mid = env.method_id(v_cls, c"getWindowToken", c"()Landroid/os/IBinder;");
-        env.delete_local(v_cls);
-        if let Some(tok) = tok_mid.and_then(|m| env.call_obj(view, m, &[])) {
-            if let Some(m) = env.method_id(
-                imm_cls,
-                c"hideSoftInputFromWindow",
-                c"(Landroid/os/IBinder;I)Z",
-            ) {
-                let _ = env.call_int(imm, m, &[JValue::obj(tok), JValue::int(0)]);
-            }
-            env.delete_local(tok);
-        }
-    }
-    env.delete_local(imm_cls);
-    env.delete_local(view);
-    env.delete_local(imm);
+    crate::host::set_soft_keyboard(visible);
 }
 
 /// 读取 Android / Meta Quest 当前 Wi-Fi 系统代理（`java.lang.System.getProperty`）。

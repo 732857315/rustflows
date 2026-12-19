@@ -33,10 +33,18 @@ use crate::text::TextEngine;
 use crate::theme::{Theme, ThemeMode};
 use crate::watchdog::{LastEvent, Phase, WatchdogHandle};
 
-/// 触摸移动超过该逻辑距离后视为滚动。
-const TOUCH_SLOP: f32 = 10.0;
-/// 远程桌面触摸：超过该逻辑距离进入左键拖动。
-const VIDEO_DRAG_SLOP: f32 = 8.0;
+/// 手机/平板触摸移动超过该逻辑距离后视为滚动。
+const TOUCH_SLOP: f32 = 12.0;
+/// XR 头显（手柄射线 / 隔空手势捏合）防抖滚动阈值。
+const HEADSET_TOUCH_SLOP: f32 = 22.0;
+/// 远程桌面触摸：超过该逻辑距离进入左键拖动或触控板滑动。
+const VIDEO_DRAG_SLOP: f32 = 10.0;
+/// XR 头显远程桌面射线防抖阈值：避免扣动扳机微抖把点击误判为拖动。
+const HEADSET_VIDEO_DRAG_SLOP: f32 = 18.0;
+/// 触控板模式下双击按住拖动的双击最大间隔。
+const TRACKPAD_DOUBLE_TAP: Duration = Duration::from_millis(300);
+/// 触控板模式光标相对移动灵敏度倍率。
+const TRACKPAD_SENSITIVITY: f64 = 1.35;
 /// 远程桌面单指静止长按超过该时长触发右键点击（手机/平板/VR 单手势操作必备）。
 const VIDEO_LONG_PRESS: Duration = Duration::from_millis(450);
 /// 远程桌面双指轻点最长持续时间（短于该时间且移动极小视为快捷右键）。
@@ -437,11 +445,14 @@ struct TouchState {
 /// - 双指拖动：平滑滚轮滚动；双指轻点：快捷右键点击。
 struct VideoTouchState {
     page: PageId,
+    trackpad: bool,
     primary_id: u64,
     primary_start: PhysicalPosition<f64>,
     primary_last: PhysicalPosition<f64>,
     started_at: Instant,
     dragging: bool,
+    trackpad_moved: bool,
+    double_tap_drag_ready: bool,
     right_clicked: bool,
     secondary_id: Option<u64>,
     secondary_start: Option<PhysicalPosition<f64>>,
@@ -479,6 +490,10 @@ pub(crate) struct App {
     video_buttons: u8,
     /// 正在视频画面上的单指/双指触摸手势状态。
     video_touch: Option<VideoTouchState>,
+    /// 虚拟触控板模式下的远端光标归一化位置（0..=1），切换模式或松手后持续记住位置。
+    trackpad_cursor: (f64, f64),
+    /// 触控板模式上次轻点时间（用于识别双击按住拖动）。
+    last_trackpad_tap: Option<Instant>,
     /// 正在拖动的分组与上一次指针位置。
     dragging: Option<(DragArea, PhysicalPosition<f64>, Option<u64>)>,
     focus: Option<Focus>,
@@ -549,6 +564,8 @@ impl App {
             video_areas: Vec::new(),
             video_buttons: 0,
             video_touch: None,
+            trackpad_cursor: (0.5, 0.5),
+            last_trackpad_tap: None,
             dragging: None,
             focus: None,
             field_caret: 0,
@@ -796,6 +813,11 @@ impl App {
             self.toggle_fullscreen();
             return;
         }
+        if matches!(action, Action::Invoke(_, a) if a == rf_ui_core::SHOW_SOFT_KEYBOARD) {
+            self.blurred = false;
+            self.host.set_soft_keyboard(true);
+            return;
+        }
         if self.state.apply(action, self.host.as_mut()) {
             self.scroll = 0.0;
             self.set_focus(None);
@@ -950,7 +972,14 @@ impl App {
         match self.focus_at(at) {
             Some(f) => {
                 self.blurred = false;
-                self.set_focus(Some(f));
+                if self.focus == Some(f) {
+                    // 用户手动收起系统软键盘后再次轻点同一输入框或终端，需重新唤起软键盘。
+                    if matches!(f, Focus::Field(..) | Focus::Terminal(_)) {
+                        self.host.set_soft_keyboard(true);
+                    }
+                } else {
+                    self.set_focus(Some(f));
+                }
             }
             None if pressed.is_none() => {
                 self.blurred = true;
@@ -988,8 +1017,139 @@ impl App {
         }
     }
 
+    /// 消费平台原生软键盘/输入法桥接队列（Android / Meta Quest / iOS `ImeBridgeView`）。
+    fn drain_platform_input(&mut self) {
+        let events = self.host.drain_platform_input();
+        if events.is_empty() {
+            return;
+        }
+        for input in events {
+            match input {
+                KeyInput::Text(text) => {
+                    if self.focus.is_none()
+                        && let Some(page) = self.state.current().map(|p| p.id)
+                    {
+                        let targets = focus_targets(page, &self.last_view);
+                        if let Some(&f) = targets
+                            .iter()
+                            .find(|f| matches!(f, Focus::Video(_) | Focus::Terminal(_)))
+                        {
+                            self.focus = Some(f);
+                        }
+                    }
+                    self.text_input(&text);
+                }
+                KeyInput::Key { key, mods } => self.handle_platform_key(key, mods),
+            }
+        }
+    }
+
+    fn handle_platform_key(&mut self, key: Key, mods: Modifiers) {
+        let target = self.focus.or_else(|| {
+            let page = self.state.current()?.id;
+            focus_targets(page, &self.last_view)
+                .into_iter()
+                .find(|f| matches!(f, Focus::Video(_) | Focus::Terminal(_)))
+        });
+        match target {
+            Some(Focus::Field(page, field)) => match key {
+                Key::Enter => {
+                    if let Some(action) = field_submit(&self.last_view, field) {
+                        self.dispatch(Action::Invoke(page, action));
+                    }
+                }
+                Key::Backspace => {
+                    let cur = field_value(&self.last_view, field).unwrap_or_default();
+                    if self.field_select_all {
+                        self.field_select_all = false;
+                        self.field_caret = 0;
+                        self.host.field_changed(page, field, String::new());
+                        self.request_redraw();
+                    } else {
+                        let chars: Vec<char> = cur.chars().collect();
+                        let pos = self.field_caret.min(chars.len());
+                        if pos > 0 {
+                            let del_from = pos - 1;
+                            let next: String = chars[..del_from]
+                                .iter()
+                                .chain(&chars[pos..])
+                                .collect();
+                            self.field_caret = del_from;
+                            self.host.field_changed(page, field, next);
+                            self.request_redraw();
+                        }
+                    }
+                }
+                Key::Delete => {
+                    let cur = field_value(&self.last_view, field).unwrap_or_default();
+                    if self.field_select_all {
+                        self.field_select_all = false;
+                        self.field_caret = 0;
+                        self.host.field_changed(page, field, String::new());
+                        self.request_redraw();
+                    } else {
+                        let chars: Vec<char> = cur.chars().collect();
+                        let pos = self.field_caret.min(chars.len());
+                        if pos < chars.len() {
+                            let next: String = chars[..pos]
+                                .iter()
+                                .chain(&chars[pos + 1..])
+                                .collect();
+                            self.host.field_changed(page, field, next);
+                            self.request_redraw();
+                        }
+                    }
+                }
+                Key::Left => {
+                    let len = field_value(&self.last_view, field).map_or(0, |v| v.chars().count());
+                    self.field_select_all = false;
+                    self.field_caret = self.field_caret.min(len).saturating_sub(1);
+                    self.request_redraw();
+                }
+                Key::Right => {
+                    let len = field_value(&self.last_view, field).map_or(0, |v| v.chars().count());
+                    self.field_select_all = false;
+                    self.field_caret = (self.field_caret + 1).min(len);
+                    self.request_redraw();
+                }
+                Key::Escape => {
+                    self.field_select_all = false;
+                    self.blurred = true;
+                    self.set_focus(None);
+                }
+                _ => {}
+            },
+            Some(Focus::Terminal(page)) => {
+                self.host.key_input(page, KeyInput::Key { key, mods });
+                self.request_redraw();
+            }
+            Some(Focus::Video(page)) => {
+                let usage = match key {
+                    Key::Enter => Some(0x28),
+                    Key::Escape => Some(0x29),
+                    Key::Backspace => Some(0x2A),
+                    Key::Tab => Some(0x2B),
+                    Key::Delete => Some(0x4C),
+                    Key::Right => Some(0x4F),
+                    Key::Left => Some(0x50),
+                    Key::Down => Some(0x51),
+                    Key::Up => Some(0x52),
+                    _ => None,
+                };
+                if let Some(usage) = usage {
+                    self.host
+                        .video_input(page, VideoInput::Key { usage, pressed: true });
+                    self.host
+                        .video_input(page, VideoInput::Key { usage, pressed: false });
+                }
+            }
+            None => {}
+        }
+    }
+
     /// 驱动插件；仅在窗口可见且未被全屏无缝切屏覆盖、且当前页面内容变化时重绘。
     fn tick_host(&mut self, force_view: bool) {
+        self.drain_platform_input();
         let elapsed = self.clock_start.elapsed().as_millis().min(u64::MAX as u128) as u64;
         {
             let _guard = self.watchdog.enter(Phase::TickHost);
@@ -1138,6 +1298,22 @@ impl App {
 
     fn keyboard(&mut self, event: &KeyEvent) {
         let mods = to_modifiers(self.modifiers);
+        // Android / Quest 系统返回键：优先退出全屏或收起输入框键盘，避免误退出应用。
+        if event.state == ElementState::Pressed
+            && !event.repeat
+            && (matches!(&event.logical_key, WinitKey::Named(NamedKey::GoBack))
+                || matches!(event.physical_key, PhysicalKey::Code(KeyCode::BrowserBack)))
+        {
+            if self.gfx.as_ref().is_some_and(|g| window_is_fullscreen(&g.window)) {
+                self.toggle_fullscreen();
+                return;
+            }
+            if matches!(self.focus, Some(Focus::Field(..))) {
+                self.blurred = true;
+                self.set_focus(None);
+                return;
+            }
+        }
         // Ctrl+Alt+F（在任何焦点下）或 F11（非文字输入框焦点下）切换无边框全屏。
         if event.state == ElementState::Pressed && !event.repeat {
             let is_f = matches!(&event.logical_key, WinitKey::Character(s) if s.eq_ignore_ascii_case("f"))
@@ -1608,21 +1784,27 @@ impl App {
     fn check_video_long_press(&mut self) {
         let trigger = self.video_touch.as_ref().and_then(|vt| {
             if !vt.dragging
+                && !vt.trackpad_moved
                 && !vt.right_clicked
                 && vt.secondary_id.is_none()
                 && vt.started_at.elapsed() >= VIDEO_LONG_PRESS
             {
-                Some((vt.page, vt.primary_last))
+                Some((vt.page, vt.trackpad, vt.primary_last))
             } else {
                 None
             }
         });
-        if let Some((page, pos)) = trigger {
+        if let Some((page, trackpad, pos)) = trigger {
             if let Some(vt) = &mut self.video_touch {
                 vt.right_clicked = true;
             }
-            if let Some(area) = self.video_areas.iter().find(|a| a.page == page).copied() {
+            if trackpad {
+                let (x, y) = self.trackpad_cursor;
+                self.host
+                    .video_input(page, VideoInput::PointerMove { x, y });
+            } else if let Some(area) = self.video_areas.iter().find(|a| a.page == page).copied() {
                 let (x, y) = area.normalize(pos.x as f32, pos.y as f32);
+                self.trackpad_cursor = (x, y);
                 self.host
                     .video_input(page, VideoInput::PointerMove { x, y });
             }
@@ -1645,16 +1827,42 @@ impl App {
 
     fn touch(&mut self, t: Touch) {
         let scale = self.scale().max(0.1);
-        let drag_slop = f64::from(VIDEO_DRAG_SLOP * scale);
+        let headset = self.zoom > 1.05;
+        let drag_slop = f64::from(
+            if headset {
+                HEADSET_VIDEO_DRAG_SLOP
+            } else {
+                VIDEO_DRAG_SLOP
+            } * scale,
+        );
+        // 移动端/XR 纯净全屏下，轻点顶部居中拉环即可展开悬浮控制条（点击画面其他区域时自动收起）。
+        if t.phase == TouchPhase::Started
+            && let Some(g) = &self.gfx
+            && window_is_fullscreen(&g.window)
+        {
+            let w = f64::from(g.config.width);
+            let s = f64::from(scale);
+            let in_pull_tab = !self.fs_drawer_open
+                && t.location.y <= 36.0 * s
+                && (t.location.x - w * 0.5).abs() <= 76.0 * s;
+            if in_pull_tab {
+                self.fs_drawer_open = true;
+                self.request_redraw();
+                return;
+            }
+            if self.fs_drawer_open && self.hit_at(t.location).is_none() && t.location.y > 68.0 * s {
+                self.fs_drawer_open = false;
+                self.request_redraw();
+            }
+        }
         // 视频画面上的多点触控与 XR 手势：
-        // - 单指轻点 → 左键；单指拖动 → 左键拖动；单指长按 450ms → 右键；
-        // - 双指拖动 → 远端滚轮；双指轻点 → 快捷右键。
+        // - 触控板模式（手机默认）：单指滑动相对移动远端光标、短轻点左键、双击按住拖动、长按/双指轻点右键、双指滚轮；
+        // - 直接触控/射线模式（Quest 3 与平板默认）：轻点即定位+左键、拖动即左键拖选、长按/双指轻点右键、双指滚轮。
         if let Some(mut vt) = self.video_touch.take() {
             let page = vt.page;
             let area = self.video_areas.iter().find(|a| a.page == page).copied();
             if t.phase == TouchPhase::Started && vt.secondary_id.is_none() && t.id != vt.primary_id
             {
-                // 第二根手指按下：若正在左键拖动则先释放左键，转入双指滚动 / 双指右键模式。
                 if vt.dragging {
                     self.host.video_input(
                         page,
@@ -1704,11 +1912,16 @@ impl App {
                             && vt.started_at.elapsed() <= VIDEO_TWO_FINGER_TAP
                         {
                             vt.right_clicked = true;
-                            if let Some(a) = area {
+                            if vt.trackpad {
+                                let (x, y) = self.trackpad_cursor;
+                                self.host
+                                    .video_input(page, VideoInput::PointerMove { x, y });
+                            } else if let Some(a) = area {
                                 let (x, y) = a.normalize(
                                     vt.primary_last.x as f32,
                                     vt.primary_last.y as f32,
                                 );
+                                self.trackpad_cursor = (x, y);
                                 self.host
                                     .video_input(page, VideoInput::PointerMove { x, y });
                             }
@@ -1730,7 +1943,6 @@ impl App {
                         vt.secondary_id = None;
                         vt.secondary_start = None;
                         vt.secondary_last = None;
-                        // 第二根手指松开后，保持已消费状态，避免主指抬起误发左键。
                         vt.right_clicked = true;
                         self.video_touch = Some(vt);
                     }
@@ -1742,7 +1954,6 @@ impl App {
                 match t.phase {
                     TouchPhase::Moved => {
                         if vt.secondary_id.is_some() {
-                            // 双指滚动期间以主指位移驱动滚轮。
                             let dx = (t.location.x - vt.primary_last.x) / f64::from(scale);
                             let dy = (t.location.y - vt.primary_last.y) / f64::from(scale);
                             if (t.location.x - vt.primary_start.x)
@@ -1766,32 +1977,72 @@ impl App {
                             let dist = (t.location.x - vt.primary_start.x)
                                 .abs()
                                 .max((t.location.y - vt.primary_start.y).abs());
+                            let step_dx = t.location.x - vt.primary_last.x;
+                            let step_dy = t.location.y - vt.primary_last.y;
                             vt.primary_last = t.location;
-                            if !vt.dragging && dist > drag_slop {
-                                vt.dragging = true;
-                                if let Some(a) = area {
-                                    let (sx, sy) = a.normalize(
-                                        vt.primary_start.x as f32,
-                                        vt.primary_start.y as f32,
-                                    );
-                                    self.host
-                                        .video_input(page, VideoInput::PointerMove { x: sx, y: sy });
+                            if vt.trackpad {
+                                if dist > drag_slop {
+                                    vt.trackpad_moved = true;
+                                    if vt.double_tap_drag_ready && !vt.dragging {
+                                        vt.dragging = true;
+                                        let (x, y) = self.trackpad_cursor;
+                                        self.host
+                                            .video_input(page, VideoInput::PointerMove { x, y });
+                                        self.host.video_input(
+                                            page,
+                                            VideoInput::Button {
+                                                button: 1,
+                                                pressed: true,
+                                            },
+                                        );
+                                    }
                                 }
-                                self.host.video_input(
-                                    page,
-                                    VideoInput::Button {
-                                        button: 1,
-                                        pressed: true,
-                                    },
-                                );
-                            }
-                            if vt.dragging
-                                && let Some(a) = area
-                            {
-                                let (x, y) =
-                                    a.normalize(t.location.x as f32, t.location.y as f32);
-                                self.host
-                                    .video_input(page, VideoInput::PointerMove { x, y });
+                                if vt.trackpad_moved
+                                    && let Some(a) = area
+                                {
+                                    let dnx = (step_dx / f64::from(a.rect.w.max(1.0)))
+                                        * TRACKPAD_SENSITIVITY;
+                                    let dny = (step_dy / f64::from(a.rect.h.max(1.0)))
+                                        * TRACKPAD_SENSITIVITY;
+                                    let nx = (self.trackpad_cursor.0 + dnx).clamp(0.0, 1.0);
+                                    let ny = (self.trackpad_cursor.1 + dny).clamp(0.0, 1.0);
+                                    self.trackpad_cursor = (nx, ny);
+                                    self.host.video_input(
+                                        page,
+                                        VideoInput::PointerMove { x: nx, y: ny },
+                                    );
+                                }
+                            } else {
+                                if !vt.dragging && dist > drag_slop {
+                                    vt.dragging = true;
+                                    if let Some(a) = area {
+                                        let (sx, sy) = a.normalize(
+                                            vt.primary_start.x as f32,
+                                            vt.primary_start.y as f32,
+                                        );
+                                        self.trackpad_cursor = (sx, sy);
+                                        self.host.video_input(
+                                            page,
+                                            VideoInput::PointerMove { x: sx, y: sy },
+                                        );
+                                    }
+                                    self.host.video_input(
+                                        page,
+                                        VideoInput::Button {
+                                            button: 1,
+                                            pressed: true,
+                                        },
+                                    );
+                                }
+                                if vt.dragging
+                                    && let Some(a) = area
+                                {
+                                    let (x, y) =
+                                        a.normalize(t.location.x as f32, t.location.y as f32);
+                                    self.trackpad_cursor = (x, y);
+                                    self.host
+                                        .video_input(page, VideoInput::PointerMove { x, y });
+                                }
                             }
                         }
                         self.video_touch = Some(vt);
@@ -1806,18 +2057,26 @@ impl App {
                                 },
                             );
                         } else if t.phase == TouchPhase::Ended
+                            && !vt.trackpad_moved
                             && !vt.right_clicked
                             && vt.secondary_id.is_none()
                         {
-                            // 单指短轻点：瞬间左键点击（长按超过 450ms 则改发右键）。
                             let btn = if vt.started_at.elapsed() >= VIDEO_LONG_PRESS {
                                 2
                             } else {
                                 1
                             };
-                            if let Some(a) = area {
+                            if vt.trackpad {
+                                let (x, y) = self.trackpad_cursor;
+                                self.host
+                                    .video_input(page, VideoInput::PointerMove { x, y });
+                                if btn == 1 {
+                                    self.last_trackpad_tap = Some(Instant::now());
+                                }
+                            } else if let Some(a) = area {
                                 let (x, y) =
                                     a.normalize(t.location.x as f32, t.location.y as f32);
+                                self.trackpad_cursor = (x, y);
                                 self.host
                                     .video_input(page, VideoInput::PointerMove { x, y });
                             }
@@ -1836,31 +2095,41 @@ impl App {
                                 },
                             );
                         }
-                        // 主指结束：若仍有第二指，把会话结束清空，等待下次全新手势。
                     }
                     TouchPhase::Started => self.video_touch = Some(vt),
                 }
                 return;
             }
-            // 其他无关触点，保留当前视频手势。
             self.video_touch = Some(vt);
             return;
         }
+        // 按钮（含全屏悬浮控制条按钮）优先于视频画面命中，避免点击浮层按钮被画面吞掉。
         if t.phase == TouchPhase::Started
+            && self.hit_at(t.location).is_none()
             && let Some(area) = self.video_at(t.location)
         {
             self.blurred = false;
             self.set_focus(Some(Focus::Video(area.page)));
-            let (x, y) = area.normalize(t.location.x as f32, t.location.y as f32);
-            self.host
-                .video_input(area.page, VideoInput::PointerMove { x, y });
+            let double_tap_drag_ready = area.trackpad_mode
+                && self
+                    .last_trackpad_tap
+                    .is_some_and(|prev| prev.elapsed() <= TRACKPAD_DOUBLE_TAP);
+            if !area.trackpad_mode {
+                let (x, y) = area.normalize(t.location.x as f32, t.location.y as f32);
+                self.trackpad_cursor = (x, y);
+                self.host
+                    .video_input(area.page, VideoInput::PointerMove { x, y });
+            }
             self.video_touch = Some(VideoTouchState {
                 page: area.page,
+                trackpad: area.trackpad_mode,
                 primary_id: t.id,
                 primary_start: t.location,
                 primary_last: t.location,
                 started_at: Instant::now(),
                 dragging: false,
+                trackpad_moved: false,
+                double_tap_drag_ready,
                 right_clicked: false,
                 secondary_id: None,
                 secondary_start: None,
@@ -1869,7 +2138,11 @@ impl App {
             });
             return;
         }
-        let slop = TOUCH_SLOP * self.scale();
+        let slop = if headset {
+            HEADSET_TOUCH_SLOP
+        } else {
+            TOUCH_SLOP
+        } * self.scale();
         match t.phase {
             TouchPhase::Started => {
                 if let Some(area) = self.drag_at(t.location) {
@@ -2034,6 +2307,14 @@ impl ApplicationHandler<Wake> for App {
     }
 
     fn suspended(&mut self, _event_loop: &ActiveEventLoop) {
+        if let Some(Focus::Video(page)) = self.focus {
+            self.host.video_input(page, VideoInput::FocusLost);
+        }
+        self.video_buttons = 0;
+        self.video_touch = None;
+        self.touch = None;
+        self.pressed = None;
+        self.host.set_soft_keyboard(false);
         self.overlay_gfx = None;
         self.overlay = None;
         self.gfx = None;

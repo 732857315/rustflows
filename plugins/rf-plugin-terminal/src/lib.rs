@@ -19,7 +19,8 @@ use std::path::PathBuf;
 
 use rf_plugin::{
     ActionId, AppBus, Badge, Capability, CapabilitySet, FieldId, KeyInput, ListRow, Manifest,
-    Maturity, PageId, PageSpec, Plugin, TabItem, Tone, ToolbarAction, View, Waker,
+    Maturity, PageId, PageSpec, Plugin, SHOW_SOFT_KEYBOARD, TabItem, Tone, ToolbarAction, View,
+    Waker,
 };
 use rf_ssh::SshEndpoint;
 
@@ -66,6 +67,11 @@ const SCROLL_BOTTOM: ActionId = ActionId("terminal-scroll-bottom");
 const COPY_SCREEN: ActionId = ActionId("terminal-copy-screen");
 const CLEAR_SCREEN: ActionId = ActionId("terminal-clear");
 const TOGGLE_SNIPPETS: ActionId = ActionId("terminal-snippets");
+const TERM_KEY_ESC: ActionId = ActionId("terminal-key-esc");
+const TERM_KEY_TAB: ActionId = ActionId("terminal-key-tab");
+const TERM_KEY_CTRL_C: ActionId = ActionId("terminal-key-ctrl-c");
+const TERM_KEY_UP: ActionId = ActionId("terminal-key-up");
+const TERM_KEY_DOWN: ActionId = ActionId("terminal-key-down");
 const REFRESH_CONFIG: ActionId = ActionId("terminal-refresh-config");
 const RECONNECT: ActionId = ActionId("terminal-reconnect");
 const ENABLE_AND_RECONNECT: ActionId = ActionId("terminal-enable-reconnect");
@@ -990,6 +996,14 @@ impl TerminalPlugin {
             }
             actions.push(ToolbarAction::new("复制屏幕", COPY_SCREEN));
             if running {
+                if !DESKTOP {
+                    actions.push(ToolbarAction::primary("键盘", SHOW_SOFT_KEYBOARD));
+                    actions.push(ToolbarAction::new("Esc", TERM_KEY_ESC));
+                    actions.push(ToolbarAction::new("Tab", TERM_KEY_TAB));
+                    actions.push(ToolbarAction::new("Ctrl+C", TERM_KEY_CTRL_C));
+                    actions.push(ToolbarAction::new("↑", TERM_KEY_UP));
+                    actions.push(ToolbarAction::new("↓", TERM_KEY_DOWN));
+                }
                 actions.push(ToolbarAction::new("清屏", CLEAR_SCREEN));
                 actions.push(
                     ToolbarAction::new("快捷命令", TOGGLE_SNIPPETS)
@@ -1311,6 +1325,31 @@ impl Plugin for TerminalPlugin {
                 let (_, cur, total_pages, _) = self.rf_terminal_paged();
                 if cur + 1 < total_pages {
                     self.rf_dev_page = cur + 1;
+                }
+            }
+            TERM_KEY_ESC => {
+                if let Some(a) = self.current_session_mut() {
+                    a.session.write(&[0x1B]);
+                }
+            }
+            TERM_KEY_TAB => {
+                if let Some(a) = self.current_session_mut() {
+                    a.session.write(b"\t");
+                }
+            }
+            TERM_KEY_CTRL_C => {
+                if let Some(a) = self.current_session_mut() {
+                    a.session.write(&[0x03]);
+                }
+            }
+            TERM_KEY_UP => {
+                if let Some(a) = self.current_session_mut() {
+                    a.session.write(b"\x1B[A");
+                }
+            }
+            TERM_KEY_DOWN => {
+                if let Some(a) = self.current_session_mut() {
+                    a.session.write(b"\x1B[B");
                 }
             }
             other => {

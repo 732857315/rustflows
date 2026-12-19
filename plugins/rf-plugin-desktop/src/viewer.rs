@@ -48,6 +48,9 @@ pub(crate) struct Viewer {
     h264: Option<Box<dyn VideoDecoder>>,
     /// 上次请求关键帧的时间（限制频率）。
     key_requested: Option<Instant>,
+    /// 连续 H.264 解码失败或无输出计数（超限时自动降级 RFT2 智能图块，杜绝永久黑屏）。
+    h264_err_streak: u32,
+    h264_empty_streak: u32,
     /// 收到的 H.264 帧数。
     pub(crate) h264_frames: u64,
     /// 收到的 RFT2 智能混合帧数。
@@ -167,6 +170,8 @@ impl Viewer {
             h264_factory: h264,
             h264: None,
             key_requested: None,
+            h264_err_streak: 0,
+            h264_empty_streak: 0,
             h264_frames: 0,
             rft2_frames: 0,
             quality: QualityMode::Smart,
@@ -464,17 +469,14 @@ impl Viewer {
         self.pump();
     }
 
-    /// H.264 画面：解码后整幅更新共享画面。解码器不可用时退回图块编码，解码出错时请求关键帧。
+    /// H.264 画面：解码后整幅更新共享画面。兼容解码器宏块对齐裁剪，连续失败或长期无输出时自动退回 RFT2 智能图块。
     fn on_h264(&mut self, width: u32, height: u32, annex_b: &[u8]) {
         self.capture_error = None;
         if self.h264.is_none() {
             match self.h264_factory.as_ref().map(|make| make()) {
                 Some(Ok(d)) => self.h264 = Some(d),
                 _ => {
-                    self.h264_factory = None;
-                    let _ = self
-                        .link
-                        .send(ChannelKind::Data, encode_caps(CAP_TILES | CAP_TILES_V2));
+                    self.fallback_to_tiles();
                     return;
                 }
             }
@@ -483,20 +485,74 @@ impl Viewer {
             return;
         };
         match dec.decode(annex_b) {
-            Ok(Some(frame)) if (frame.width, frame.height) == (width, height) => {
+            Ok(Some(frame)) if frame.width > 0 && frame.height > 0 => {
+                let row_bytes = frame.stride.max(frame.width as usize * 4);
+                let needed = row_bytes.saturating_mul(frame.height as usize);
+                if frame.data.len() < needed {
+                    return;
+                }
+                self.h264_err_streak = 0;
+                self.h264_empty_streak = 0;
                 self.h264_frames += 1;
+                // 若硬件解码器保留了 H.264 16/32 像素宏块填充（例如 1920x1080 输出 1920x1088），
+                // 自动裁剪到包头声明的目标宽高，绝不静默丢帧导致黑屏。
+                let (out_w, out_h, pixels) =
+                    if (frame.width, frame.height) == (width, height)
+                        && row_bytes == width as usize * 4
+                    {
+                        (width, height, frame.data)
+                    } else {
+                        let tw = if width > 0
+                            && frame.width >= width
+                            && frame.width - width <= 32
+                        {
+                            width
+                        } else {
+                            frame.width
+                        };
+                        let th = if height > 0
+                            && frame.height >= height
+                            && frame.height - height <= 32
+                        {
+                            height
+                        } else {
+                            frame.height
+                        };
+                        let dst_row = tw as usize * 4;
+                        let mut cropped = vec![0u8; dst_row * th as usize];
+                        for y in 0..th as usize {
+                            let s0 = y * row_bytes;
+                            let d0 = y * dst_row;
+                            cropped[d0..d0 + dst_row].copy_from_slice(&frame.data[s0..s0 + dst_row]);
+                        }
+                        (tw, th, cropped)
+                    };
                 let mut buf = self.surface.lock();
-                buf.width = frame.width;
-                buf.height = frame.height;
-                buf.pixels = frame.data;
+                buf.width = out_w;
+                buf.height = out_h;
+                buf.pixels = pixels;
                 buf.dirty = None;
                 buf.seq += 1;
                 drop(buf);
                 self.frames += 1;
             }
-            Ok(_) => {}
+            Ok(_) => {
+                if self.h264_frames == 0 {
+                    self.h264_empty_streak = self.h264_empty_streak.saturating_add(1);
+                    if self.h264_empty_streak >= 45 {
+                        self.fallback_to_tiles();
+                    }
+                }
+            }
             Err(_) => {
                 self.h264 = None;
+                self.h264_err_streak = self.h264_err_streak.saturating_add(1);
+                if self.h264_err_streak >= 3
+                    || (self.h264_frames == 0 && self.h264_err_streak >= 2)
+                {
+                    self.fallback_to_tiles();
+                    return;
+                }
                 let due = self
                     .key_requested
                     .is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(1));
@@ -506,6 +562,16 @@ impl Viewer {
                 }
             }
         }
+    }
+
+    /// 硬件 H.264 解码不可用或持续失败时自动退回 RFT2 智能图块编码，确保任意设备始终可见画面。
+    fn fallback_to_tiles(&mut self) {
+        self.h264 = None;
+        self.h264_factory = None;
+        let _ = self
+            .link
+            .send(ChannelKind::Data, encode_caps(CAP_TILES | CAP_TILES_V2));
+        let _ = self.link.send(ChannelKind::Data, encode_keyframe_request());
     }
 
     /// 把解码后的变化区域复制到共享画面。

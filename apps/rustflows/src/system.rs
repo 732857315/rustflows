@@ -1014,29 +1014,45 @@ impl Plugin for SystemPlugin {
             }
             sections.push(("常规".to_owned(), general));
         } else if cfg!(target_os = "android") {
-            let (screen_ok, a11y_ok) = self.cached_perms;
-            let screen_badge = if screen_ok {
-                Badge::new("屏幕共享：已开启", Tone::Positive)
+            let is_headset =
+                rf_platform::device_profile().form == rf_platform::FormFactor::Headset;
+            let general = if is_headset {
+                View::new()
+                    .section("头显控制端模式（Meta Quest / PICO / Android XR）")
+                    .toolbar(
+                        vec![
+                            Badge::new("60 FPS H.264 硬解", Tone::Positive),
+                            Badge::new("AAudio 远程音频", Tone::Positive),
+                            Badge::new("原生软键盘输入", Tone::Positive),
+                        ],
+                        vec![],
+                    )
+                    .text("头显端专注作为大屏远程控制端（支持远程桌面、2×2 多机宫格、内置终端与文件管理）。Meta Horizon OS 未向第三方应用开放无障碍触控设置，因此不再显示无效的被控授权跳转。")
             } else {
-                Badge::new("屏幕共享：未授权", Tone::Warning)
+                let (screen_ok, a11y_ok) = self.cached_perms;
+                let screen_badge = if screen_ok {
+                    Badge::new("屏幕共享：已开启", Tone::Positive)
+                } else {
+                    Badge::new("屏幕共享：未授权", Tone::Warning)
+                };
+                let a11y_badge = if a11y_ok {
+                    Badge::new("无障碍触控：已开启", Tone::Positive)
+                } else {
+                    Badge::new("无障碍触控：未开启", Tone::Warning)
+                };
+                let mut actions = vec![if screen_ok {
+                    ToolbarAction::new("停止屏幕共享", ANDROID_STOP_SCREEN)
+                } else {
+                    ToolbarAction::new("授权屏幕共享", ANDROID_REQ_SCREEN).with_active(true)
+                }];
+                if !a11y_ok {
+                    actions.push(ToolbarAction::new("开启无障碍触控", ANDROID_REQ_A11Y));
+                }
+                View::new()
+                    .section("被控权限（可选 · 仅当需要用电脑反控本手机时开启）")
+                    .toolbar(vec![screen_badge, a11y_badge], actions)
+                    .text("仅在需要用 Mac / Windows 查看或操作本手机画面时才需要授权；使用本手机远程控制电脑无需开启上述权限。")
             };
-            let a11y_badge = if a11y_ok {
-                Badge::new("无障碍触控：已开启", Tone::Positive)
-            } else {
-                Badge::new("无障碍触控：未开启", Tone::Warning)
-            };
-            let mut actions = vec![if screen_ok {
-                ToolbarAction::new("停止屏幕共享", ANDROID_STOP_SCREEN)
-            } else {
-                ToolbarAction::new("授权屏幕共享", ANDROID_REQ_SCREEN).with_active(true)
-            }];
-            if !a11y_ok {
-                actions.push(ToolbarAction::new("开启无障碍触控", ANDROID_REQ_A11Y));
-            }
-            let general = View::new()
-                .section("被控权限（Android 手机 / Meta Quest / VR）")
-                .toolbar(vec![screen_badge, a11y_badge], actions)
-                .text("授权屏幕共享后，Mac / Windows 可查看本机画面；开启无障碍服务后，电脑端可点击、拖拽、右键长按、滚轮滚动及在输入框中直接打字。");
             sections.push(("常规".to_owned(), general));
         }
         sections.push(("关于".to_owned(), self.about_update_view()));

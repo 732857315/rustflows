@@ -23,8 +23,9 @@ pub use jni::init_android_app;
 #[cfg(target_os = "android")]
 mod backend {
     use rf_platform_api::{
-        AudioPlayback, BackendCapabilities, BackendInfo, DeviceProfile, DisplayDesc, InputInjector,
-        Permission, PermissionState, PlatformError, ScreenRect, ScreenStream, VideoDecoder,
+        AudioPlayback, BackendCapabilities, BackendInfo, DeviceProfile, DisplayDesc, FormFactor,
+        InputInjector, Permission, PermissionState, PlatformError, PlatformImeEvent, ScreenRect,
+        ScreenStream, VideoDecoder,
     };
 
     use crate::{audio, device, host, jni, video};
@@ -69,7 +70,14 @@ mod backend {
         fn permission(&self, permission: Permission) -> PermissionState {
             match permission {
                 Permission::ScreenCapture => granted(host::is_capturing()),
-                Permission::Accessibility => granted(host::is_accessibility_enabled()),
+                Permission::Accessibility => {
+                    // Meta Quest / Horizon OS 与多数 XR 头显未开放第三方无障碍服务设置入口，诚实回报 Unsupported。
+                    if device::profile().form == FormFactor::Headset {
+                        PermissionState::Unsupported
+                    } else {
+                        granted(host::is_accessibility_enabled())
+                    }
+                }
                 _ => PermissionState::Unsupported,
             }
         }
@@ -152,6 +160,14 @@ mod backend {
 
         fn set_soft_keyboard(&self, visible: bool) {
             jni::set_soft_keyboard(visible);
+        }
+
+        fn set_ime_waker(&self, waker: std::sync::Arc<dyn Fn() + Send + Sync>) {
+            host::set_ime_waker(waker);
+        }
+
+        fn drain_ime_events(&self) -> Vec<PlatformImeEvent> {
+            host::drain_ime_events()
         }
 
         fn install_package(&self, path: &str) -> Result<(), PlatformError> {

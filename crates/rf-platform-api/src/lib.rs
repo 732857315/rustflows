@@ -478,6 +478,29 @@ impl DeviceProfile {
     }
 }
 
+/// 平台原生软键盘 / 输入法发送的编辑控制键（Android / Meta Quest / iOS `InputConnection`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PlatformImeKey {
+    Backspace,
+    Enter,
+    Tab,
+    Escape,
+    Delete,
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+/// 平台原生输入法事件（由移动/XR 外壳桥接送入统一 UI）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlatformImeEvent {
+    /// 提交的 UTF-8 文字（英文、数字、符号、中文或表情）。
+    Commit(String),
+    /// 编辑或导航控制键。
+    Key(PlatformImeKey),
+}
+
 /// 平台后端。输入相关方法默认不支持，后端按能力逐项实现。
 pub trait PlatformBackend {
     fn info(&self) -> BackendInfo;
@@ -593,6 +616,14 @@ pub trait PlatformBackend {
 
     /// 请求显示或隐藏系统虚拟软键盘（手机、平板与 VR/XR 头显输入文字时使用）。
     fn set_soft_keyboard(&self, _visible: bool) {}
+
+    /// 注册软键盘/输入法事件唤醒回调，确保移动/头显输入文字后立即唤醒界面事件循环。
+    fn set_ime_waker(&self, _waker: std::sync::Arc<dyn Fn() + Send + Sync>) {}
+
+    /// 取出并清空队列中待处理的平台原生软键盘/输入法事件。
+    fn drain_ime_events(&self) -> Vec<PlatformImeEvent> {
+        Vec::new()
+    }
 
     /// 开启或关闭本机「隐私黑屏防窥」：让本机物理显示器变黑并阻止旁人通过本机键鼠攻击，
     /// 同时保持远端画面清晰采集与远端键鼠正常控制。本机按下紧急热键或断连时自动恢复。
