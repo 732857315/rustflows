@@ -12,14 +12,15 @@ use std::sync::{Mutex, PoisonError};
 
 use rf_platform_api::PlatformError;
 
-type JObject = *mut c_void;
-type JClass = *mut c_void;
+pub(crate) type JObject = *mut c_void;
+pub(crate) type JClass = *mut c_void;
 type JString = *mut c_void;
-type JMethodID = *mut c_void;
+pub(crate) type JMethodID = *mut c_void;
 type JBoolean = u8;
-type JInt = i32;
+pub(crate) type JInt = i32;
 
 const JNI_OK: JInt = 0;
+const JNI_ABORT: JInt = 2;
 const JNI_VERSION_1_6: JInt = 0x0001_0006;
 const FLAG_ACTIVITY_NEW_TASK: JInt = 0x1000_0000;
 
@@ -59,25 +60,34 @@ const IDX_CALL_INT_METHOD_A: usize = 51;
 const IDX_CALL_VOID_METHOD_A: usize = 63;
 const IDX_GET_STATIC_METHOD_ID: usize = 113;
 const IDX_CALL_STATIC_OBJECT_METHOD_A: usize = 116;
+const IDX_CALL_STATIC_BOOLEAN_METHOD_A: usize = 119;
+const IDX_CALL_STATIC_INT_METHOD_A: usize = 131;
 const IDX_CALL_STATIC_VOID_METHOD_A: usize = 143;
 const IDX_NEW_STRING_UTF: usize = 167;
 const IDX_GET_STRING_UTF_CHARS: usize = 169;
 const IDX_RELEASE_STRING_UTF_CHARS: usize = 170;
+const IDX_GET_ARRAY_LENGTH: usize = 171;
+const IDX_GET_BYTE_ARRAY_ELEMENTS: usize = 184;
+const IDX_RELEASE_BYTE_ARRAY_ELEMENTS: usize = 192;
 
 #[repr(C)]
 #[derive(Copy, Clone)]
-union JValue {
+pub(crate) union JValue {
     l: JObject,
     i: JInt,
+    f: f32,
     _pad: u64,
 }
 
 impl JValue {
-    fn obj(l: JObject) -> Self {
+    pub(crate) fn obj(l: JObject) -> Self {
         Self { l }
     }
-    fn int(i: JInt) -> Self {
+    pub(crate) fn int(i: JInt) -> Self {
         Self { i }
+    }
+    pub(crate) fn float(f: f32) -> Self {
+        Self { f }
     }
 }
 
@@ -100,16 +110,34 @@ fn mono_ms() -> u64 {
 pub fn init_android_app(vm: *mut c_void, activity: *mut c_void) {
     JAVA_VM.store(vm, Ordering::SeqCst);
     ACTIVITY.store(activity, Ordering::SeqCst);
+    crate::host::ensure_jni_linked();
 }
 
-struct EnvGuard {
+pub(crate) struct EnvGuard {
     vm: *mut JavaVM,
     env: *mut JniEnv,
     detach: bool,
 }
 
 impl EnvGuard {
-    fn attach() -> Option<(Self, JObject)> {
+    pub(crate) unsafe fn from_raw(raw_env: *mut c_void) -> Option<Self> {
+        let env = raw_env.cast::<JniEnv>();
+        if env.is_null() {
+            return None;
+        }
+        // SAFETY: 调用方保证 raw_env 为当前线程有效的 JNIEnv 指针。
+        let funcs = unsafe { (*env).functions };
+        if funcs.is_null() {
+            return None;
+        }
+        Some(Self {
+            vm: std::ptr::null_mut(),
+            env,
+            detach: false,
+        })
+    }
+
+    pub(crate) fn attach() -> Option<(Self, JObject)> {
         let vm = JAVA_VM.load(Ordering::SeqCst).cast::<JavaVM>();
         let act = ACTIVITY.load(Ordering::SeqCst);
         if vm.is_null() || act.is_null() {
@@ -175,7 +203,7 @@ impl EnvGuard {
         false
     }
 
-    fn delete_local(&self, obj: JObject) {
+    pub(crate) fn delete_local(&self, obj: JObject) {
         if obj.is_null() {
             return;
         }
@@ -225,7 +253,7 @@ impl EnvGuard {
         }
     }
 
-    fn static_method_id(&self, cls: JClass, name: &CStr, sig: &CStr) -> Option<JMethodID> {
+    pub(crate) fn static_method_id(&self, cls: JClass, name: &CStr, sig: &CStr) -> Option<JMethodID> {
         // SAFETY: GetStaticMethodID 槽位签名固定。
         let f: unsafe extern "C" fn(*mut JniEnv, JClass, *const c_char, *const c_char) -> JMethodID =
             unsafe { self.fn_ptr(IDX_GET_STATIC_METHOD_ID) };
@@ -343,6 +371,99 @@ impl EnvGuard {
         // SAFETY: cls/mid/args 匹配目标静态方法签名。
         unsafe { f(self.env, cls, mid, args.as_ptr()) };
         !self.clear_exception()
+    }
+
+    pub(crate) fn call_static_bool(&self, cls: JClass, mid: JMethodID, args: &[JValue]) -> bool {
+        // SAFETY: CallStaticBooleanMethodA 槽位签名固定。
+        let f: unsafe extern "C" fn(*mut JniEnv, JClass, JMethodID, *const JValue) -> JBoolean =
+            unsafe { self.fn_ptr(IDX_CALL_STATIC_BOOLEAN_METHOD_A) };
+        // SAFETY: cls/mid/args 匹配目标静态方法签名。
+        let ret = unsafe { f(self.env, cls, mid, args.as_ptr()) };
+        !self.clear_exception() && ret != 0
+    }
+
+    pub(crate) fn call_static_int(
+        &self,
+        cls: JClass,
+        mid: JMethodID,
+        args: &[JValue],
+    ) -> Option<JInt> {
+        // SAFETY: CallStaticIntMethodA 槽位签名固定。
+        let f: unsafe extern "C" fn(*mut JniEnv, JClass, JMethodID, *const JValue) -> JInt =
+            unsafe { self.fn_ptr(IDX_CALL_STATIC_INT_METHOD_A) };
+        // SAFETY: cls/mid/args 匹配目标静态方法签名。
+        let ret = unsafe { f(self.env, cls, mid, args.as_ptr()) };
+        if self.clear_exception() {
+            None
+        } else {
+            Some(ret)
+        }
+    }
+
+    /// 通过 `activity.getClass().getClassLoader().loadClass(dotted_name)` 加载应用 APK 内的 Java 类。
+    /// 原生线程上 `FindClass` 只能看到系统类加载器，无法找到 `dev.rustflows.*`。
+    pub(crate) fn load_app_class(&self, act: JObject, dotted_name: &str) -> Option<JClass> {
+        let act_cls = self.object_class(act)?;
+        let class_cls = self.find_class(c"java/lang/Class");
+        let get_cl = class_cls.and_then(|c| {
+            let m = self.method_id(c, c"getClassLoader", c"()Ljava/lang/ClassLoader;");
+            self.delete_local(c);
+            m
+        });
+        let loader = get_cl.and_then(|m| self.call_obj(act_cls, m, &[]));
+        self.delete_local(act_cls);
+        let loader = loader?;
+        let loader_cls = self.object_class(loader);
+        let load_mid = loader_cls.and_then(|c| {
+            let m = self.method_id(c, c"loadClass", c"(Ljava/lang/String;)Ljava/lang/Class;");
+            self.delete_local(c);
+            m
+        });
+        let cls = if let Some(mid) = load_mid
+            && let Some(name_js) = self.new_string(dotted_name)
+        {
+            let loaded = self.call_obj(loader, mid, &[JValue::obj(name_js)]);
+            self.delete_local(name_js);
+            loaded
+        } else {
+            None
+        };
+        self.delete_local(loader);
+        cls
+    }
+
+    /// 读取 Java `byte[]` 内容并在 `ReleaseByteArrayElements(..., JNI_ABORT)` 前交给闭包处理。
+    pub(crate) unsafe fn with_byte_array(&self, array: JObject, f: impl FnOnce(&[u8])) {
+        if array.is_null() {
+            return;
+        }
+        // SAFETY: GetArrayLength 槽位签名固定为 fn(*mut JniEnv, JObject) -> JInt。
+        let get_len: unsafe extern "C" fn(*mut JniEnv, JObject) -> JInt =
+            unsafe { self.fn_ptr(IDX_GET_ARRAY_LENGTH) };
+        // SAFETY: 调用方保证 array 为当前线程有效的非空 jbyteArray。
+        let len = unsafe { get_len(self.env, array) };
+        if self.clear_exception() || len <= 0 {
+            return;
+        }
+        // SAFETY: GetByteArrayElements 槽位签名固定。
+        let get_elems: unsafe extern "C" fn(*mut JniEnv, JObject, *mut JBoolean) -> *mut i8 =
+            unsafe { self.fn_ptr(IDX_GET_BYTE_ARRAY_ELEMENTS) };
+        // SAFETY: ReleaseByteArrayElements 槽位签名固定。
+        let rel_elems: unsafe extern "C" fn(*mut JniEnv, JObject, *mut i8, JInt) =
+            unsafe { self.fn_ptr(IDX_RELEASE_BYTE_ARRAY_ELEMENTS) };
+        // SAFETY: array 为有效 jbyteArray，isCopy 传空指针。
+        let ptr = unsafe { get_elems(self.env, array, std::ptr::null_mut()) };
+        if ptr.is_null() {
+            self.clear_exception();
+            return;
+        }
+        let byte_len = len as usize;
+        // SAFETY: ptr 由 GetByteArrayElements 返回且在 Release 前包含 byte_len 个连续字节，
+        // u8 与 i8 尺寸及对齐完全一致。
+        let slice = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), byte_len) };
+        f(slice);
+        // SAFETY: 与上方 GetByteArrayElements 成对调用，使用 JNI_ABORT 避免无意义回拷。
+        unsafe { rel_elems(self.env, array, ptr, JNI_ABORT) };
     }
 
     /// 确保当前线程具备 Android Looper（`ClipboardManager` 需要）。

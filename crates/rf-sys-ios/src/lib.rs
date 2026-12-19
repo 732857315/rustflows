@@ -31,6 +31,7 @@ mod backend {
         implemented: IMPLEMENTED,
         capabilities: BackendCapabilities {
             hardware_decode: true,
+            terminal: true,
             ..BackendCapabilities::NONE
         },
     };

@@ -21,6 +21,8 @@ use crate::audio::ComPtr;
 use crate::convert::output_size;
 use crate::layout::Monitor;
 
+/// `IID_IDXGIFactory1` (`770aae78-f26f-4dba-a829-253c83d1b387`)。
+const IID_IDXGI_FACTORY1: GUID = GUID::from_u128(0x770aae78_f26f_4dba_a829_253c83d1b387);
 /// `IID_IDXGIDevice` (`54ec77fa-1377-44e6-8c32-88fd5f44c84c`)。
 const IID_IDXGI_DEVICE: GUID = GUID::from_u128(0x54ec77fa_1377_44e6_8c32_88fd5f44c84c);
 /// `IID_IDXGIOutput1` (`00cddea8-939b-4b83-a340-a685226666cc`)。
@@ -28,6 +30,7 @@ const IID_IDXGI_OUTPUT1: GUID = GUID::from_u128(0x00cddea8_939b_4b83_a340_a68522
 /// `IID_ID3D11Texture2D` (`6f15aaf2-d208-4e89-9ab4-489535d34f9c`)。
 const IID_ID3D11_TEXTURE2D: GUID = GUID::from_u128(0x6f15aaf2_d208_4e89_9ab4_489535d34f9c);
 
+const D3D_DRIVER_TYPE_UNKNOWN: i32 = 0;
 const D3D_DRIVER_TYPE_HARDWARE: i32 = 1;
 const D3D11_CREATE_DEVICE_BGRA_SUPPORT: u32 = 0x20;
 const D3D11_SDK_VERSION: u32 = 7;
@@ -55,6 +58,21 @@ type D3d11CreateDeviceFn = unsafe extern "system" fn(
     feature_level: *mut i32,
     immediate_context: *mut *mut c_void,
 ) -> HRESULT;
+
+type CreateDxgiFactory1Fn =
+    unsafe extern "system" fn(riid: *const GUID, factory: *mut *mut c_void) -> HRESULT;
+
+fn load_create_dxgi_factory1() -> Option<CreateDxgiFactory1Fn> {
+    static FN: OnceLock<Option<CreateDxgiFactory1Fn>> = OnceLock::new();
+    *FN.get_or_init(|| {
+        let module = LoadedModule::load("dxgi.dll").ok()?;
+        // SAFETY: `CreateDXGIFactory1` 导出签名与 `CreateDxgiFactory1Fn` 一致。
+        let func: CreateDxgiFactory1Fn = unsafe { module.get_symbol(c"CreateDXGIFactory1") }.ok()?;
+        // 保持 dxgi.dll 常驻进程，使缓存的函数指针在 `'static` 生命周期内始终有效。
+        module.leak();
+        Some(func)
+    })
+}
 
 fn load_d3d11_create_device() -> Result<D3d11CreateDeviceFn, PlatformError> {
     static FN: OnceLock<Result<D3d11CreateDeviceFn, String>> = OnceLock::new();
@@ -185,6 +203,22 @@ struct ID3D11Texture2DVtbl {
     get_desc: unsafe extern "system" fn(this: *mut c_void, desc: *mut D3d11Texture2dDesc),
 }
 
+/// `IDXGIFactory1` 虚表（`dxgi.h`），槽位 0..=12。
+#[repr(C)]
+struct IDXGIFactory1Vtbl {
+    base: IUnknown_Vtbl,
+    // 槽位 3..=6: IDXGIObject
+    _pad_obj: [*const c_void; 4],
+    // 槽位 7..=11: IDXGIFactory (EnumAdapters, MakeWindowAssociation, GetWindowAssociation, CreateSwapChain, CreateSoftwareAdapter)
+    _pad_factory: [*const c_void; 5],
+    // 槽位 12: EnumAdapters1
+    enum_adapters1: unsafe extern "system" fn(
+        this: *mut c_void,
+        adapter_index: u32,
+        adapter: *mut *mut c_void,
+    ) -> HRESULT,
+}
+
 /// `IDXGIDevice` 虚表（`dxgi.h`），槽位 0..=7。
 #[repr(C)]
 struct IDXGIDeviceVtbl {
@@ -267,6 +301,7 @@ const _: () = {
     assert!(offset_of!(ID3D11DeviceContextVtbl, unmap) == 15 * PTR);
     assert!(offset_of!(ID3D11DeviceContextVtbl, copy_resource) == 47 * PTR);
     assert!(offset_of!(ID3D11Texture2DVtbl, get_desc) == 10 * PTR);
+    assert!(offset_of!(IDXGIFactory1Vtbl, enum_adapters1) == 12 * PTR);
     assert!(offset_of!(IDXGIDeviceVtbl, get_adapter) == 7 * PTR);
     assert!(offset_of!(IDXGIAdapterVtbl, enum_outputs) == 7 * PTR);
     assert!(offset_of!(IDXGIOutputVtbl, get_desc) == 7 * PTR);
@@ -330,21 +365,7 @@ impl DxgiGrabber {
             return Err(PlatformError::Failed("无效的显示器尺寸".to_owned()));
         }
         let create_device = load_d3d11_create_device()?;
-        let (device, ctx) = create_d3d11_device(create_device)?;
-        // SAFETY: `IDXGIDeviceVtbl` 与 `IID_IDXGI_DEVICE` 精确匹配。
-        let dxgi_device: ComPtr<IDXGIDeviceVtbl> = unsafe { device.query_interface(&IID_IDXGI_DEVICE) }
-            .map_err(|hr| hr_err("QueryInterface(IDXGIDevice)", hr))?;
-
-        let mut adapter_raw: *mut c_void = ptr::null_mut();
-        let get_adapter = dxgi_device.vtbl().get_adapter;
-        // SAFETY: `dxgi_device` 有效，`adapter_raw` 为可写输出指针。
-        let hr = unsafe { get_adapter(dxgi_device.as_ptr(), &mut adapter_raw) };
-        check_hr("IDXGIDevice::GetAdapter", hr)?;
-        // SAFETY: `GetAdapter` 成功返回带引用计数的 `IDXGIAdapter` 指针。
-        let adapter: ComPtr<IDXGIAdapterVtbl> = unsafe { ComPtr::from_raw(adapter_raw) }
-            .ok_or_else(|| PlatformError::Failed("IDXGIAdapter 返回空指针".to_owned()))?;
-
-        let output = find_matching_output(&adapter, source)?;
+        let (device, ctx, output) = create_device_and_output(create_device, source)?;
         // SAFETY: `IDXGIOutput1Vtbl` 与 `IID_IDXGI_OUTPUT1` 精确匹配。
         let output1: ComPtr<IDXGIOutput1Vtbl> = unsafe { output.query_interface(&IID_IDXGI_OUTPUT1) }
             .map_err(|hr| hr_err("QueryInterface(IDXGIOutput1)", hr))?;
@@ -386,6 +407,10 @@ impl DxgiGrabber {
         self.out_h
     }
 
+    pub(crate) fn has_base(&self) -> bool {
+        self.has_base
+    }
+
     /// 获取下一帧并写入 `out_buf`（紧凑 BGRA，`alpha = 0xFF`，不含硬件光标）。
     pub(crate) fn acquire(&mut self, timeout_ms: u32, out_buf: &mut Vec<u8>) -> AcquireStatus {
         let mut info = DxgiOutduplFrameInfo::default();
@@ -406,8 +431,13 @@ impl DxgiGrabber {
             return AcquireStatus::Lost;
         };
 
-        let desktop_changed =
-            info.last_present_time != 0 || info.accumulated_frames != 0 || !self.has_base;
+        // `protected_content_masked_out` 为真时仍保留已呈现帧，不主动报错回退。
+        let desktop_changed = info.last_present_time != 0 || info.accumulated_frames != 0;
+        if !desktop_changed && !self.has_base {
+            // 首次 `AcquireNextFrame` 若仅为光标/元数据事件，桌面纹理尚未呈现（全零黑屏），必须跳过。
+            drop(desktop_res);
+            return AcquireStatus::Timeout;
+        }
         if desktop_changed {
             // SAFETY: `ID3D11Texture2DVtbl` 与 `IID_ID3D11_TEXTURE2D` 精确匹配。
             let Ok(desktop_tex) =
@@ -509,17 +539,96 @@ impl DxgiGrabber {
     }
 }
 
+type DeviceAndOutput = (
+    ComPtr<ID3D11DeviceVtbl>,
+    ComPtr<ID3D11DeviceContextVtbl>,
+    ComPtr<IDXGIOutputVtbl>,
+);
+
+fn create_device_and_output(
+    create_device: D3d11CreateDeviceFn,
+    source: Monitor,
+) -> Result<DeviceAndOutput, PlatformError> {
+    // 优先经 `CreateDXGIFactory1` 枚举全部显卡适配器（兼容核显 + 独显混合本与多 GPU / IDD）。
+    if let Some(create_factory) = load_create_dxgi_factory1() {
+        let mut factory_raw: *mut c_void = ptr::null_mut();
+        // SAFETY: `IID_IDXGI_FACTORY1` 有效，`factory_raw` 为可写输出指针。
+        let hr = unsafe { create_factory(&IID_IDXGI_FACTORY1, &mut factory_raw) };
+        if hr >= 0
+            // SAFETY: `CreateDXGIFactory1` 成功返回带引用计数的 `IDXGIFactory1` 指针。
+            && let Some(factory) = unsafe { ComPtr::<IDXGIFactory1Vtbl>::from_raw(factory_raw) }
+        {
+            let enum_adapters = factory.vtbl().enum_adapters1;
+            for index in 0..32u32 {
+                let mut adapter_raw: *mut c_void = ptr::null_mut();
+                // SAFETY: `factory` 有效，`adapter_raw` 为可写输出指针。
+                let ahr = unsafe { enum_adapters(factory.as_ptr(), index, &mut adapter_raw) };
+                if ahr == DXGI_ERROR_NOT_FOUND {
+                    break;
+                }
+                if ahr < 0 {
+                    continue;
+                }
+                // SAFETY: `IDXGIAdapter1` 继承自 `IDXGIAdapter`，首 8 个虚表槽位完全兼容。
+                let Some(adapter) = (unsafe { ComPtr::<IDXGIAdapterVtbl>::from_raw(adapter_raw) })
+                else {
+                    continue;
+                };
+                match find_matching_output(&adapter, source) {
+                    OutputMatch::Found(output) => {
+                        let (device, ctx) = create_d3d11_device(
+                            create_device,
+                            adapter.as_ptr(),
+                            D3D_DRIVER_TYPE_UNKNOWN,
+                        )?;
+                        return Ok((device, ctx, output));
+                    }
+                    OutputMatch::Unsupported(err) => return Err(err),
+                    OutputMatch::NotFound => {}
+                }
+            }
+            return Err(PlatformError::Failed("未找到匹配的 DXGI 显示器输出".to_owned()));
+        }
+    }
+
+    // `dxgi.dll` 加载或工厂创建失败时回退到默认硬件适配器。
+    let (device, ctx) =
+        create_d3d11_device(create_device, ptr::null_mut(), D3D_DRIVER_TYPE_HARDWARE)?;
+    // SAFETY: `IDXGIDeviceVtbl` 与 `IID_IDXGI_DEVICE` 精确匹配。
+    let dxgi_device: ComPtr<IDXGIDeviceVtbl> = unsafe { device.query_interface(&IID_IDXGI_DEVICE) }
+        .map_err(|hr| hr_err("QueryInterface(IDXGIDevice)", hr))?;
+
+    let mut adapter_raw: *mut c_void = ptr::null_mut();
+    let get_adapter = dxgi_device.vtbl().get_adapter;
+    // SAFETY: `dxgi_device` 有效，`adapter_raw` 为可写输出指针。
+    let hr = unsafe { get_adapter(dxgi_device.as_ptr(), &mut adapter_raw) };
+    check_hr("IDXGIDevice::GetAdapter", hr)?;
+    // SAFETY: `GetAdapter` 成功返回带引用计数的 `IDXGIAdapter` 指针。
+    let adapter: ComPtr<IDXGIAdapterVtbl> = unsafe { ComPtr::from_raw(adapter_raw) }
+        .ok_or_else(|| PlatformError::Failed("IDXGIAdapter 返回空指针".to_owned()))?;
+
+    match find_matching_output(&adapter, source) {
+        OutputMatch::Found(output) => Ok((device, ctx, output)),
+        OutputMatch::Unsupported(err) => Err(err),
+        OutputMatch::NotFound => {
+            Err(PlatformError::Failed("未找到匹配的 DXGI 显示器输出".to_owned()))
+        }
+    }
+}
+
 fn create_d3d11_device(
     create_device: D3d11CreateDeviceFn,
+    adapter: *mut c_void,
+    driver_type: i32,
 ) -> Result<(ComPtr<ID3D11DeviceVtbl>, ComPtr<ID3D11DeviceContextVtbl>), PlatformError> {
     let mut device_raw: *mut c_void = ptr::null_mut();
     let mut ctx_raw: *mut c_void = ptr::null_mut();
     let mut feature_level: i32 = 0;
-    // SAFETY: `D3D_FEATURE_LEVELS` 为有效静态数组，输出指针均可写。
+    // SAFETY: `adapter` 为空或有效 `IDXGIAdapter`（对应 `D3D_DRIVER_TYPE_UNKNOWN`），输出指针均可写。
     let hr = unsafe {
         create_device(
-            ptr::null_mut(),
-            D3D_DRIVER_TYPE_HARDWARE,
+            adapter,
+            driver_type,
             ptr::null_mut(),
             D3D11_CREATE_DEVICE_BGRA_SUPPORT,
             D3D_FEATURE_LEVELS.as_ptr(),
@@ -540,10 +649,13 @@ fn create_d3d11_device(
     Ok((device, ctx))
 }
 
-fn find_matching_output(
-    adapter: &ComPtr<IDXGIAdapterVtbl>,
-    source: Monitor,
-) -> Result<ComPtr<IDXGIOutputVtbl>, PlatformError> {
+enum OutputMatch {
+    Found(ComPtr<IDXGIOutputVtbl>),
+    NotFound,
+    Unsupported(PlatformError),
+}
+
+fn find_matching_output(adapter: &ComPtr<IDXGIAdapterVtbl>, source: Monitor) -> OutputMatch {
     let enum_outputs = adapter.vtbl().enum_outputs;
     for index in 0..32u32 {
         let mut out_raw: *mut c_void = ptr::null_mut();
@@ -552,7 +664,9 @@ fn find_matching_output(
         if hr == DXGI_ERROR_NOT_FOUND {
             break;
         }
-        check_hr("IDXGIAdapter::EnumOutputs", hr)?;
+        if hr < 0 {
+            continue;
+        }
         // SAFETY: `EnumOutputs` 成功返回带引用计数的 `IDXGIOutput`。
         let Some(output) = (unsafe { ComPtr::<IDXGIOutputVtbl>::from_raw(out_raw) }) else {
             continue;
@@ -577,12 +691,15 @@ fn find_matching_output(
             && (r.bottom - r.top) == source.height
         {
             if desc.rotation > DXGI_MODE_ROTATION_IDENTITY {
-                return Err(hr_err("不支持旋转显示器的 DXGI 直接复制", DXGI_ERROR_UNSUPPORTED));
+                return OutputMatch::Unsupported(hr_err(
+                    "不支持旋转显示器的 DXGI 直接复制",
+                    DXGI_ERROR_UNSUPPORTED,
+                ));
             }
-            return Ok(output);
+            return OutputMatch::Found(output);
         }
     }
-    Err(PlatformError::Failed("未找到匹配的 DXGI 显示器输出".to_owned()))
+    OutputMatch::NotFound
 }
 
 fn create_staging_texture(

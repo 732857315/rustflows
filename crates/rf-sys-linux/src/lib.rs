@@ -1,7 +1,10 @@
-//! Linux FFI 与平台能力（X11 采集/多屏/XTest 注入/全局捕获与 X11/Wayland 剪贴板）。
+//! Linux FFI 与平台能力（X11、Wayland Portal `ScreenCast`/`RemoteDesktop`、VA-API 硬件编解码与音频）。
 //!
-//! 平台 unsafe 集中于本 crate，按运行时动态加载 X11 库：
-//! - 有图形桌面的 Linux（`$DISPLAY` 且存在 `libX11.so.6`）自动启用多显示器、屏幕采集、键鼠注入与捕获；
+//! 平台 unsafe 集中于 `x11` 模块，按运行时动态加载 X11 库；其余模块（Wayland Portal、VA-API、音频、剪贴板）
+//! 全部零 `unsafe`，通过 `Command` 参数数组调用系统工具：
+//! - 有 X11 桌面的 Linux（`$DISPLAY` 且存在 `libX11.so.6`）自动启用多显示器、屏幕采集、键鼠注入与捕获；
+//! - Wayland 会话（`$WAYLAND_DISPLAY`）通过 `xdg-desktop-portal` 触发原生授权并提供屏幕采集与按需输入注入；
+//! - 具备 `/dev/dri/renderD128..=135` 与 `ffmpeg` `h264_vaapi` 时启用 VA-API H.264 硬件编解码；
 //! - 无图形 Linux（服务器 / musl 静态构建）零依赖优雅降级，不报错不崩溃；
 //! - 与系统调用无关的键码表、按钮与坐标换算在所有目标上编译并单元测试。
 
@@ -12,6 +15,10 @@ pub mod keymap;
 mod audio;
 #[cfg(target_os = "linux")]
 mod clipboard;
+#[cfg(target_os = "linux")]
+mod vaapi;
+#[cfg(target_os = "linux")]
+mod wayland;
 #[cfg(all(target_os = "linux", not(target_env = "musl")))]
 mod x11;
 
@@ -26,10 +33,10 @@ mod backend {
     use rf_platform_api::{
         AudioCapture, AudioPlayback, AudioVolume, BackendCapabilities, BackendInfo, CaptureHandler,
         DisplayDesc, InputCapture, InputInjector, LocalKeymapSpec, Permission, PermissionState,
-        PlatformError, ScreenStream, SystemAction,
+        PlatformError, ScreenStream, SystemAction, VideoDecoder, VideoEncoder,
     };
 
-    use crate::{audio, clipboard};
+    use crate::{audio, clipboard, vaapi, wayland};
 
     static PRIVACY_ACTIVE: AtomicBool = AtomicBool::new(false);
     static LOCAL_KEYMAP_APPLIED: AtomicBool = AtomicBool::new(false);
@@ -37,7 +44,8 @@ mod backend {
     /// 后端名称。
     pub const NAME: &str = "rf-sys-linux";
 
-    /// 平台层是否已完整实现（Wayland 采集/输入 Portal 与 VA-API 硬件编解码尚未接入，因此为 false）。
+    /// 平台层是否已完整实现（X11、Wayland Portal `ScreenCast`/`RemoteDesktop`、VA-API 硬件编解码
+    /// 与音频均已接入，但仍依赖运行时桌面会话、Portal 与 VA-API 驱动实机验证，因此静态标记保持 `false`）。
     pub const IMPLEMENTED: bool = false;
 
     /// 静态能力描述（实际可用性在运行时按 `$DISPLAY` 检测，无图形环境返回 `NONE`）。
@@ -197,39 +205,36 @@ mod backend {
 
     impl rf_platform_api::PlatformBackend for Backend {
         fn info(&self) -> BackendInfo {
-            #[cfg(not(target_env = "musl"))]
-            {
-                let (has_x11, has_xtest) = crate::x11::available();
-                BackendInfo {
-                    name: NAME,
-                    implemented: IMPLEMENTED,
-                    capabilities: BackendCapabilities {
-                        capture: has_x11,
-                        inject_keyboard: has_x11 && has_xtest,
-                        inject_pointer: has_x11 && has_xtest,
-                        global_input_capture: has_x11,
-                        terminal: true,
-                        file_transfer: true,
-                        privacy_screen: has_x11,
-                        audio_capture: audio::capture_available(),
-                        audio_playback: audio::playback_available(),
-                        ..BackendCapabilities::NONE
-                    },
+            let (has_x11, has_xtest, has_terminal) = {
+                #[cfg(not(target_env = "musl"))]
+                {
+                    let (x11, xtest) = crate::x11::available();
+                    (x11, xtest, true)
                 }
-            }
-            #[cfg(target_env = "musl")]
-            {
-                BackendInfo {
-                    name: NAME,
-                    implemented: IMPLEMENTED,
-                    capabilities: BackendCapabilities {
-                        terminal: false,
-                        file_transfer: true,
-                        audio_capture: audio::capture_available(),
-                        audio_playback: audio::playback_available(),
-                        ..BackendCapabilities::NONE
-                    },
+                #[cfg(target_env = "musl")]
+                {
+                    (false, false, false)
                 }
+            };
+            let has_vaapi = vaapi::available();
+            BackendInfo {
+                name: NAME,
+                implemented: IMPLEMENTED,
+                capabilities: BackendCapabilities {
+                    capture: has_x11 || wayland::capture_available(),
+                    hardware_encode: has_vaapi,
+                    hardware_decode: has_vaapi,
+                    // 纯 Wayland 下 RemoteDesktop 注入需用户交互授权，打开会话前保持 false。
+                    inject_keyboard: has_x11 && has_xtest,
+                    inject_pointer: has_x11 && has_xtest,
+                    global_input_capture: has_x11,
+                    terminal: has_terminal,
+                    file_transfer: true,
+                    privacy_screen: has_x11,
+                    audio_capture: audio::capture_available(),
+                    audio_playback: audio::playback_available(),
+                    ..BackendCapabilities::NONE
+                },
             }
         }
 
@@ -264,26 +269,27 @@ mod backend {
         ) -> Result<Box<dyn ScreenStream>, PlatformError> {
             #[cfg(not(target_env = "musl"))]
             {
-                Ok(Box::new(crate::x11::X11ScreenStream::start(
-                    display, max_width,
-                )?))
+                if crate::x11::available().0 {
+                    return Ok(Box::new(crate::x11::X11ScreenStream::start(
+                        display, max_width,
+                    )?));
+                }
             }
-            #[cfg(target_env = "musl")]
-            {
-                let _ = (display, max_width);
-                Err(PlatformError::Unsupported)
-            }
+            let _ = display;
+            wayland::start_screen_stream(max_width)
         }
 
         fn input_injector(&self) -> Result<Box<dyn InputInjector>, PlatformError> {
             #[cfg(not(target_env = "musl"))]
             {
-                Ok(Box::new(crate::x11::X11Injector::open()?))
+                if crate::x11::available().0 {
+                    return Ok(Box::new(crate::x11::X11Injector::open()?));
+                }
             }
-            #[cfg(target_env = "musl")]
-            {
-                Err(PlatformError::Unsupported)
+            if wayland::is_wayland_session() {
+                return wayland::start_input_injector();
             }
+            Err(PlatformError::Unsupported)
         }
 
         fn capture_input(
@@ -504,6 +510,22 @@ mod backend {
 
         fn audio_playback(&self) -> Result<Box<dyn AudioPlayback>, PlatformError> {
             Ok(Box::new(audio::LinuxAudioPlayback::start()?))
+        }
+
+        fn h264_encoder(
+            &self,
+            width: u32,
+            height: u32,
+            fps: u32,
+            bitrate: u32,
+        ) -> Result<Box<dyn VideoEncoder>, PlatformError> {
+            Ok(Box::new(vaapi::VaapiH264Encoder::new(
+                width, height, fps, bitrate,
+            )?))
+        }
+
+        fn h264_decoder(&self) -> Result<Box<dyn VideoDecoder>, PlatformError> {
+            Ok(Box::new(vaapi::VaapiH264Decoder::new()?))
         }
     }
 }

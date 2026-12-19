@@ -458,7 +458,7 @@ fn dist_apk(p: &Platform, abis: &[(&str, &str)], label: &str) -> Res<Vec<PathBuf
         )?;
     }
 
-    // NativeActivity 由系统提供，APK 中不包含任何 Java/dex 代码（manifest 声明 hasCode=false）。
+    // 通过最小纯 Android SDK Java 胶水支持 MediaProjection 录屏与无障碍手势注入（manifest 声明 hasCode=true）。
     let packaging = workspace_root().join("packaging").join("android");
     let res_dir = packaging.join("res");
     let compiled_res = work.join("res.zip");
@@ -493,6 +493,60 @@ fn dist_apk(p: &Platform, abis: &[(&str, &str)], label: &str) -> Res<Vec<PathBuf
     }
     exec(&mut aapt2)?;
 
+    // 若存在 Java 胶水源码，先用 javac --release 11 编译为字节码，再由 d8 打包为 classes*.dex。
+    let java_dir = packaging.join("java");
+    let mut java_files: Vec<PathBuf> = if java_dir.is_dir() {
+        all_files(&java_dir)
+            .into_iter()
+            .filter(|f| f.extension().and_then(|e| e.to_str()) == Some("java"))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    java_files.sort();
+    let mut dex_files: Vec<String> = Vec::new();
+    if !java_files.is_empty() {
+        let classes_dir = work.join("classes");
+        fresh_dir(&classes_dir)?;
+        let mut javac = Command::new(java_tool("javac"));
+        javac
+            .args(["--release", "11", "-encoding", "UTF-8", "-classpath"])
+            .arg(&android_jar)
+            .arg("-d")
+            .arg(&classes_dir)
+            .args(&java_files);
+        exec(&mut javac)?;
+
+        let mut class_files: Vec<PathBuf> = all_files(&classes_dir)
+            .into_iter()
+            .filter(|f| f.extension().and_then(|e| e.to_str()) == Some("class"))
+            .collect();
+        class_files.sort();
+        if !class_files.is_empty() {
+            let mut d8 = Command::new(sdk_script(&build_tools, "d8"));
+            d8.args(["--min-api", &api])
+                .arg("--lib")
+                .arg(&android_jar)
+                .arg("--output")
+                .arg(&stage)
+                .args(&class_files);
+            exec(&mut d8)?;
+
+            for entry in
+                io(&format!("读取 {}", stage.display()), fs::read_dir(&stage))?.filter_map(Result::ok)
+            {
+                if entry.path().is_file()
+                    && let Ok(name) = entry.file_name().into_string()
+                    && name.starts_with("classes")
+                    && name.ends_with(".dex")
+                {
+                    dex_files.push(name);
+                }
+            }
+            dex_files.sort();
+        }
+    }
+
     // 原生库不压缩存放，再按 16 KiB 页对齐，可直接从 APK 映射加载。
     let mut zip_libs = Command::new("zip");
     zip_libs
@@ -501,6 +555,16 @@ fn dist_apk(p: &Platform, abis: &[(&str, &str)], label: &str) -> Res<Vec<PathBuf
         .arg(&base)
         .arg("lib");
     exec(&mut zip_libs)?;
+
+    if !dex_files.is_empty() {
+        let mut zip_dex = Command::new("zip");
+        zip_dex
+            .current_dir(&stage)
+            .args(["-q", "-r"])
+            .arg(&base)
+            .args(&dex_files);
+        exec(&mut zip_dex)?;
+    }
 
     let aligned = work.join("aligned.apk");
     let mut zipalign = Command::new(sdk_exe(&build_tools, "zipalign"));

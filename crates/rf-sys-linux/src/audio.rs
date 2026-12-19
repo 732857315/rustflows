@@ -72,7 +72,7 @@ const PW_PLAYBACK_ARGS: &[&str] = &[
     "-",
 ];
 
-fn find_cmd(name: &str) -> Option<PathBuf> {
+pub(crate) fn find_cmd(name: &str) -> Option<PathBuf> {
     let path_var = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path_var) {
         let candidate = dir.join(name);

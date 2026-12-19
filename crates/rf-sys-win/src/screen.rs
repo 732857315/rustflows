@@ -31,6 +31,8 @@ use crate::layout::Monitor;
 const INTERVAL: Duration = Duration::from_millis(16);
 const DXGI_TIMEOUT_MS: u32 = 16;
 const DXGI_RETRY_INTERVAL: Duration = Duration::from_secs(5);
+const DXGI_BROKEN_RETRY_INTERVAL: Duration = Duration::from_secs(60);
+const DARK_RECHECK_INTERVAL: Duration = Duration::from_secs(2);
 const DESKTOP_SYNC_INTERVAL: Duration = Duration::from_millis(500);
 const MAX_CURSOR_DIM: i32 = 256;
 
@@ -86,8 +88,8 @@ impl Grabber {
         })
     }
 
-    /// 复制一帧到内存位图并画上指针。
-    fn grab(&mut self) -> bool {
+    /// 复制一帧到内存位图（不绘制指针）。
+    fn grab_raw(&self) -> bool {
         let m = self.source;
         // 不使用 CAPTUREBLT：Windows 10/11 DWM 下 CAPTUREBLT 会导致硬件光标每秒闪烁 30 次且帧率骤降。
         let rop = SRCCOPY;
@@ -128,7 +130,12 @@ impl Grabber {
                 )
             }
         };
-        if ok == 0 {
+        ok != 0
+    }
+
+    /// 复制一帧到内存位图并画上指针。
+    fn grab(&mut self) -> bool {
+        if !self.grab_raw() {
             return false;
         }
         self.draw_cursor();
@@ -484,6 +491,81 @@ fn query_cursor_metrics(cursor: HCURSOR) -> Option<CursorMetrics> {
     })
 }
 
+/// 在 BGRA 图像内部均匀采样 4×4 共 16 个像素点；若全部通道 `<= 2`（全黑）则返回 `true`。
+fn all_samples_dark(bgra: &[u8], width: i32, height: i32) -> bool {
+    if width <= 0 || height <= 0 {
+        return false;
+    }
+    let (w, h) = (width as usize, height as usize);
+    if bgra.len() < w.saturating_mul(h).saturating_mul(4) {
+        return false;
+    }
+    for row in 0..4usize {
+        let y = ((row + 1) * h / 5).min(h - 1);
+        for col in 0..4usize {
+            let x = ((col + 1) * w / 5).min(w - 1);
+            let off = (y * w + x) * 4;
+            let (b, g, r) = (bgra[off], bgra[off + 1], bgra[off + 2]);
+            if r > 2 || g > 2 || b > 2 {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// 在 BGRA 图像内部均匀采样 4×4 共 16 个像素点；若任一点存在 `> 12` 的通道则返回 `true`。
+fn any_sample_bright(bgra: &[u8], width: i32, height: i32) -> bool {
+    if width <= 0 || height <= 0 {
+        return false;
+    }
+    let (w, h) = (width as usize, height as usize);
+    if bgra.len() < w.saturating_mul(h).saturating_mul(4) {
+        return false;
+    }
+    for row in 0..4usize {
+        let y = ((row + 1) * h / 5).min(h - 1);
+        for col in 0..4usize {
+            let x = ((col + 1) * w / 5).min(w - 1);
+            let off = (y * w + x) * 4;
+            let (b, g, r) = (bgra[off], bgra[off + 1], bgra[off + 2]);
+            if r > 12 || g > 12 || b > 12 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// 刚打开 DXGI 且尚未发布过帧时，做一次 GDI 首帧种子采集，避免静止桌面等待首个 DWM 呈现。
+fn seed_gdi_if_empty(shared: &Shared, source: Monitor, max_width: u32, previous: &mut Vec<u8>) {
+    if !previous.is_empty() {
+        return;
+    }
+    if let Ok(mut gdi) = Grabber::new(source, max_width)
+        && gdi.grab()
+        && let Some(frame) = gdi.copy_opaque_frame(previous)
+    {
+        shared.publish(frame);
+    }
+}
+
+fn prepare_dxgi_if_active(
+    backend: &Option<CaptureBackend>,
+    shared: &Shared,
+    source: Monitor,
+    max_width: u32,
+    previous: &mut Vec<u8>,
+    first_dxgi_verified: &mut bool,
+    dark_checked_at: &mut Option<Instant>,
+) {
+    if matches!(backend, Some(CaptureBackend::Dxgi(_))) {
+        *first_dxgi_verified = false;
+        *dark_checked_at = None;
+        seed_gdi_if_empty(shared, source, max_width, previous);
+    }
+}
+
 fn dedup_frame(src: &[u8], width: i32, height: i32, previous: &mut Vec<u8>) -> Option<ScreenFrame> {
     if src == previous.as_slice() {
         return None;
@@ -566,14 +648,16 @@ fn run(
     mut source: Monitor,
     initial: CaptureBackend,
     mut dxgi_retry_at: Option<Instant>,
+    mut previous: Vec<u8>,
 ) {
     let mut backend = Some(initial);
     let mut cursor = CursorOverlay::new();
     let mut work_buf: Vec<u8> = Vec::new();
-    let mut previous: Vec<u8> = Vec::new();
     let mut checked = Instant::now();
     let mut desktop_checked = Instant::now();
     let mut was_privacy = crate::privacy::is_active();
+    let mut first_dxgi_verified = false;
+    let mut dark_checked_at: Option<Instant> = None;
 
     while !shared.stop.load(Ordering::SeqCst) {
         let started = Instant::now();
@@ -602,6 +686,15 @@ fn run(
                     source = m;
                 }
                 backend = open_backend(source, max_width, privacy_on, &mut dxgi_retry_at).ok();
+                prepare_dxgi_if_active(
+                    &backend,
+                    shared,
+                    source,
+                    max_width,
+                    &mut previous,
+                    &mut first_dxgi_verified,
+                    &mut dark_checked_at,
+                );
             }
         }
 
@@ -616,6 +709,15 @@ fn run(
                 drop(backend.take());
                 dxgi_retry_at = None;
                 backend = open_backend(source, max_width, privacy_on, &mut dxgi_retry_at).ok();
+                prepare_dxgi_if_active(
+                    &backend,
+                    shared,
+                    source,
+                    max_width,
+                    &mut previous,
+                    &mut first_dxgi_verified,
+                    &mut dark_checked_at,
+                );
             }
         }
 
@@ -628,7 +730,15 @@ fn run(
                 Ok(dxgi) => {
                     backend = Some(CaptureBackend::Dxgi(dxgi));
                     dxgi_retry_at = None;
-                    previous.clear();
+                    prepare_dxgi_if_active(
+                        &backend,
+                        shared,
+                        source,
+                        max_width,
+                        &mut previous,
+                        &mut first_dxgi_verified,
+                        &mut dark_checked_at,
+                    );
                 }
                 Err(_) => {
                     dxgi_retry_at = Some(Instant::now() + DXGI_RETRY_INTERVAL);
@@ -651,6 +761,15 @@ fn run(
                         }
                         backend =
                             open_backend(source, max_width, privacy_on, &mut dxgi_retry_at).ok();
+                        prepare_dxgi_if_active(
+                            &backend,
+                            shared,
+                            source,
+                            max_width,
+                            &mut previous,
+                            &mut first_dxgi_verified,
+                            &mut dark_checked_at,
+                        );
                     } else {
                         dxgi_retry_at = Some(Instant::now() + DXGI_RETRY_INTERVAL);
                         backend = Grabber::new(source, max_width).ok().map(CaptureBackend::Gdi);
@@ -658,7 +777,33 @@ fn run(
                     continue;
                 }
                 AcquireStatus::Frame => {
-                    let (w, h) = (dxgi.width(), dxgi.height());
+                    let (w, h, has_base) = (dxgi.width(), dxgi.height(), dxgi.has_base());
+                    if !first_dxgi_verified && has_base {
+                        if all_samples_dark(&work_buf, w, h) {
+                            let due = dark_checked_at
+                                .is_none_or(|t| t.elapsed() >= DARK_RECHECK_INTERVAL);
+                            if due
+                                && let Ok(mut gdi) = Grabber::new(source, max_width)
+                                && gdi.grab_raw()
+                            {
+                                dark_checked_at = Some(Instant::now());
+                                if any_sample_bright(gdi.raw_slice(), gdi.width, gdi.height) {
+                                    gdi.draw_cursor();
+                                    if let Some(frame) = gdi.copy_opaque_frame(&mut previous) {
+                                        shared.publish(frame);
+                                    }
+                                    drop(backend.take());
+                                    dxgi_retry_at =
+                                        Some(Instant::now() + DXGI_BROKEN_RETRY_INTERVAL);
+                                    backend = Some(CaptureBackend::Gdi(gdi));
+                                    continue;
+                                }
+                            }
+                        } else {
+                            first_dxgi_verified = true;
+                            dark_checked_at = None;
+                        }
+                    }
                     cursor.draw_onto(&mut work_buf, w, h, source);
                     if let Some(frame) = dedup_frame(&work_buf, w, h, &mut previous) {
                         shared.publish(frame);
@@ -678,6 +823,15 @@ fn run(
                     source = m;
                 }
                 backend = open_backend(source, max_width, privacy_on, &mut dxgi_retry_at).ok();
+                prepare_dxgi_if_active(
+                    &backend,
+                    shared,
+                    source,
+                    max_width,
+                    &mut previous,
+                    &mut first_dxgi_verified,
+                    &mut dark_checked_at,
+                );
                 continue;
             }
         }
@@ -703,8 +857,12 @@ pub(crate) fn start(display: u32, max_width: u32) -> Result<Box<dyn ScreenStream
             let privacy_on = crate::privacy::is_active();
             match open_backend(source, max_width, privacy_on, &mut dxgi_retry_at) {
                 Ok(b) => {
+                    let mut previous = Vec::new();
+                    if matches!(b, CaptureBackend::Dxgi(_)) {
+                        seed_gdi_if_empty(&s, source, max_width, &mut previous);
+                    }
                     let _ = ready_tx.send(Ok(()));
-                    run(&s, display, max_width, source, b, dxgi_retry_at);
+                    run(&s, display, max_width, source, b, dxgi_retry_at, previous);
                 }
                 Err(e) => {
                     let _ = ready_tx.send(Err(e));

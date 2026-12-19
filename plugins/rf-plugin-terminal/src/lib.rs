@@ -5,25 +5,22 @@
 //! 未知主机由 OpenSSH 在终端中显示指纹，用户核对后输入 yes 才会继续（不使用
 //! `accept-new` 或 `no`），主机密钥变化时拒绝连接。密码只由 OpenSSH 从终端读取。
 //!
-//! 移动平台不允许 App 启动外部进程，需要内置 SSH 实现，尚未完成。
+//! 移动平台：支持 `pty://` 内置受控 PTY 与基于 `russh`（`ring` 后端）的纯 Rust 内置 SSH
+//! （同样支持 `user@rf://` 加密隧道），严格按 `known_hosts.txt` 校验主机密钥，密码在终端内不回显读取。
 
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 mod hosts;
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 mod keys;
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 mod screen;
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 mod session;
+#[cfg(any(target_os = "android", target_os = "ios"))]
+mod ssh_embedded;
 
 use std::path::PathBuf;
 
 use rf_plugin::{
-    ActionId, AppBus, Capability, CapabilitySet, FieldId, KeyInput, Manifest, Maturity, PageId,
-    PageSpec, Plugin, View, Waker,
+    ActionId, AppBus, Badge, Capability, CapabilitySet, FieldId, KeyInput, ListRow, Manifest,
+    Maturity, PageId, PageSpec, Plugin, TabItem, Tone, ToolbarAction, View, Waker,
 };
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-use rf_plugin::{Badge, ListRow, TabItem, Tone, ToolbarAction};
 use rf_ssh::SshEndpoint;
 
 const DESKTOP: bool = cfg!(any(
@@ -38,13 +35,9 @@ const MANIFEST: Manifest = Manifest {
     summary: if DESKTOP {
         "多标签 OpenSSH 终端、主机簿、~/.ssh/config 导入、历史回看与加密隧道；严格按 known_hosts 校验主机密钥。"
     } else {
-        "移动平台需要内置 SSH 实现，尚未实现。"
+        "多标签终端、主机簿、历史回看、内置 pty:// 远端 PTY 与纯 Rust 内置 SSH（支持 user@rf:// 加密隧道）；严格按 known_hosts 校验主机密钥。"
     },
-    maturity: if DESKTOP {
-        Maturity::Ready
-    } else {
-        Maturity::NotImplemented
-    },
+    maturity: Maturity::Ready,
     capabilities: CapabilitySet::EMPTY
         .with(Capability::Terminal)
         .with(Capability::SshForward),
@@ -64,31 +57,18 @@ pub const DISCONNECT: ActionId = ActionId("disconnect");
 /// 关闭当前标签。
 pub const CLOSE: ActionId = ActionId("close");
 
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 const MAX_TABS: usize = 8;
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 const NEW_TAB: ActionId = ActionId("terminal-new-tab");
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 const SAVE_HOST: ActionId = ActionId("terminal-save-host");
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 const SCROLL_UP: ActionId = ActionId("terminal-scroll-up");
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 const SCROLL_DOWN: ActionId = ActionId("terminal-scroll-down");
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 const SCROLL_BOTTOM: ActionId = ActionId("terminal-scroll-bottom");
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 const COPY_SCREEN: ActionId = ActionId("terminal-copy-screen");
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 const CLEAR_SCREEN: ActionId = ActionId("terminal-clear");
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 const TOGGLE_SNIPPETS: ActionId = ActionId("terminal-snippets");
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 const REFRESH_CONFIG: ActionId = ActionId("terminal-refresh-config");
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 const RECONNECT: ActionId = ActionId("terminal-reconnect");
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 const ENABLE_AND_RECONNECT: ActionId = ActionId("terminal-enable-reconnect");
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 const SELECT_TAB: [ActionId; MAX_TABS] = [
     ActionId("terminal-tab-0"),
     ActionId("terminal-tab-1"),
@@ -99,7 +79,6 @@ const SELECT_TAB: [ActionId; MAX_TABS] = [
     ActionId("terminal-tab-6"),
     ActionId("terminal-tab-7"),
 ];
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 const CLOSE_TAB: [ActionId; MAX_TABS] = [
     ActionId("terminal-close-0"),
     ActionId("terminal-close-1"),
@@ -110,7 +89,6 @@ const CLOSE_TAB: [ActionId; MAX_TABS] = [
     ActionId("terminal-close-6"),
     ActionId("terminal-close-7"),
 ];
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 const CONNECT_SAVED: [ActionId; 16] = [
     ActionId("terminal-saved-0"),
     ActionId("terminal-saved-1"),
@@ -129,7 +107,6 @@ const CONNECT_SAVED: [ActionId; 16] = [
     ActionId("terminal-saved-14"),
     ActionId("terminal-saved-15"),
 ];
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 const DELETE_SAVED: [ActionId; 16] = [
     ActionId("terminal-del-saved-0"),
     ActionId("terminal-del-saved-1"),
@@ -148,7 +125,6 @@ const DELETE_SAVED: [ActionId; 16] = [
     ActionId("terminal-del-saved-14"),
     ActionId("terminal-del-saved-15"),
 ];
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 const CONNECT_SSH_CFG: [ActionId; 12] = [
     ActionId("terminal-cfg-0"),
     ActionId("terminal-cfg-1"),
@@ -163,9 +139,7 @@ const CONNECT_SSH_CFG: [ActionId; 12] = [
     ActionId("terminal-cfg-10"),
     ActionId("terminal-cfg-11"),
 ];
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 const DEV_PAGE_SIZE: usize = 24;
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 const CONNECT_RF_DEV: [ActionId; DEV_PAGE_SIZE] = [
     ActionId("terminal-rf-dev-0"),
     ActionId("terminal-rf-dev-1"),
@@ -192,7 +166,6 @@ const CONNECT_RF_DEV: [ActionId; DEV_PAGE_SIZE] = [
     ActionId("terminal-rf-dev-22"),
     ActionId("terminal-rf-dev-23"),
 ];
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 const CONNECT_RF_PTY: [ActionId; DEV_PAGE_SIZE] = [
     ActionId("terminal-rf-pty-0"),
     ActionId("terminal-rf-pty-1"),
@@ -219,13 +192,9 @@ const CONNECT_RF_PTY: [ActionId; DEV_PAGE_SIZE] = [
     ActionId("terminal-rf-pty-22"),
     ActionId("terminal-rf-pty-23"),
 ];
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 const TERM_DEV_SEARCH: rf_plugin::FieldId = rf_plugin::FieldId("terminal-rf-dev-search");
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 const TERM_DEV_PREV: ActionId = ActionId("terminal-rf-dev-prev");
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 const TERM_DEV_NEXT: ActionId = ActionId("terminal-rf-dev-next");
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 const CONNECT_RECENT: [ActionId; 8] = [
     ActionId("terminal-recent-0"),
     ActionId("terminal-recent-1"),
@@ -236,7 +205,6 @@ const CONNECT_RECENT: [ActionId; 8] = [
     ActionId("terminal-recent-6"),
     ActionId("terminal-recent-7"),
 ];
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 const RUN_SNIPPET: [ActionId; 8] = [
     ActionId("terminal-snip-0"),
     ActionId("terminal-snip-1"),
@@ -249,9 +217,7 @@ const RUN_SNIPPET: [ActionId; 8] = [
 ];
 
 const MAX_TARGET_LEN: usize = 256;
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 const DEFAULT_AGENT_PORT: u16 = 47803;
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 const DEFAULT_DESKTOP_PORT: u16 = 47802;
 
 /// 解析经 RustFlows 隧道转发的 SSH 目标：`[user@]rf://<地址[:端口] 或 64 位设备指纹>`。
@@ -305,7 +271,6 @@ pub fn parse_target(input: &str) -> Result<SshEndpoint, String> {
     SshEndpoint::new(&user, host, port).map_err(|e| format!("目标不正确：{e}"))
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 struct ActiveTerminal {
     label: String,
     target: String,
@@ -316,17 +281,8 @@ struct ActiveTerminal {
 
 #[derive(Default)]
 struct TerminalPlugin {
-    #[cfg_attr(
-        not(any(target_os = "macos", target_os = "linux", target_os = "windows")),
-        allow(dead_code)
-    )]
     data_dir: Option<PathBuf>,
-    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     personal: Option<rf_personal::Personal>,
-    #[cfg_attr(
-        not(any(target_os = "macos", target_os = "linux", target_os = "windows")),
-        allow(dead_code)
-    )]
     bus: AppBus,
     attention: bool,
     target: String,
@@ -335,24 +291,15 @@ struct TerminalPlugin {
     cols: u16,
     rows: u16,
     waker: Option<Waker>,
-    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     sessions: Vec<ActiveTerminal>,
     /// 当前显示的标签下标；`None` 表示处于“主机簿 / 新建连接”视图。
-    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     active_tab: Option<usize>,
-    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     saved_hosts: Vec<hosts::SavedHost>,
-    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     ssh_config_hosts: Vec<hosts::SshConfigHost>,
-    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     recent: Vec<String>,
-    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     snippets_open: bool,
-    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     rf_dev_search: String,
-    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     rf_dev_page: usize,
-    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     restore_checked: bool,
 }
 
@@ -361,25 +308,12 @@ pub fn plugin() -> Box<dyn Plugin> {
     plugin_with_data_dir(None)
 }
 
-/// 创建支持经 RustFlows 加密隧道（`user@rf://...`）的终端插件。
+/// 创建支持经 RustFlows 加密隧道（`user@rf://...`）与内置 PTY（`pty://...`）的终端插件。
 pub fn plugin_with_data_dir(data_dir: Option<PathBuf>) -> Box<dyn Plugin> {
-    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-    {
-        plugin_with_context(data_dir, None, AppBus::new())
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-    {
-        Box::new(TerminalPlugin {
-            data_dir,
-            cols: 80,
-            rows: 24,
-            ..TerminalPlugin::default()
-        })
-    }
+    plugin_with_context(data_dir, None, AppBus::new())
 }
 
-/// 创建支持经 RustFlows 加密隧道与 Git 账号 P2P / 兜底通道的桌面终端插件。
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+/// 创建支持经 RustFlows 加密隧道与 Git 账号 P2P / 兜底通道的终端插件。
 pub fn plugin_with_personal(
     data_dir: Option<PathBuf>,
     personal: Option<rf_personal::Personal>,
@@ -387,8 +321,7 @@ pub fn plugin_with_personal(
     plugin_with_context(data_dir, personal, AppBus::new())
 }
 
-/// 创建完整桌面终端插件（接入个人目录与应用总线）。
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+/// 创建完整终端插件（接入个人目录与应用总线）。
 pub fn plugin_with_context(
     data_dir: Option<PathBuf>,
     personal: Option<rf_personal::Personal>,
@@ -402,7 +335,11 @@ pub fn plugin_with_context(
         .as_deref()
         .map(hosts::load_recent)
         .unwrap_or_default();
-    let ssh_config_hosts = hosts::load_user_ssh_config();
+    let ssh_config_hosts = if DESKTOP {
+        hosts::load_user_ssh_config()
+    } else {
+        Vec::new()
+    };
     Box::new(TerminalPlugin {
         data_dir,
         personal,
@@ -417,17 +354,14 @@ pub fn plugin_with_context(
 }
 
 impl TerminalPlugin {
-    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     fn current_session(&self) -> Option<&ActiveTerminal> {
         self.active_tab.and_then(|i| self.sessions.get(i))
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     fn current_session_mut(&mut self) -> Option<&mut ActiveTerminal> {
         self.active_tab.and_then(|i| self.sessions.get_mut(i))
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     fn push_session(&mut self, tab: ActiveTerminal) {
         if self.sessions.len() >= MAX_TABS {
             self.error = Some(format!("最多同时打开 {MAX_TABS} 个终端标签，请先关闭一个"));
@@ -438,7 +372,6 @@ impl TerminalPlugin {
         self.error = None;
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     fn close_tab(&mut self, idx: usize) {
         if idx >= self.sessions.len() {
             return;
@@ -458,7 +391,6 @@ impl TerminalPlugin {
         };
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     fn record_recent(&mut self, target: &str) {
         let t = target.trim();
         if t.is_empty() {
@@ -472,7 +404,6 @@ impl TerminalPlugin {
         }
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     fn save_current_host(&mut self) {
         let target = self.target.trim().to_owned();
         if target.is_empty() {
@@ -533,7 +464,6 @@ impl TerminalPlugin {
         }
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     fn connect_target(&mut self, raw: &str) {
         let trimmed = raw.trim().to_owned();
         if trimmed.is_empty() {
@@ -541,6 +471,7 @@ impl TerminalPlugin {
             return;
         }
         // 若恰好匹配 `~/.ssh/config` 中的主机别名，直接交由 OpenSSH 解析完整配置。
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
         if self.ssh_config_hosts.iter().any(|h| h.alias == trimmed) {
             self.connect_ssh_alias(&trimmed);
             return;
@@ -556,16 +487,48 @@ impl TerminalPlugin {
             self.connect_over_rustflows(&user, &dest);
             return;
         }
-        use rf_ssh::{AuthMethod, OpenSshCommand, SshConfig};
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        let result = {
+            use rf_ssh::{AuthMethod, OpenSshCommand, SshConfig};
+            parse_target(&trimmed).and_then(|endpoint| {
+                let label = endpoint.destination();
+                let config = SshConfig::new(endpoint, AuthMethod::Auto)
+                    .map_err(|e| e.to_string())?
+                    .with_unknown_host_key_confirmation(true);
+                let command = OpenSshCommand::direct(&config).map_err(|e| e.to_string())?;
+                let session = session::Session::spawn(
+                    command.program(),
+                    command.args(),
+                    self.cols,
+                    self.rows,
+                    self.waker.clone(),
+                )?;
+                Ok(ActiveTerminal {
+                    label,
+                    target: raw.to_owned(),
+                    path_tag: Some("直连".to_owned()),
+                    session,
+                    _proxy: None,
+                })
+            })
+        };
+        #[cfg(any(target_os = "android", target_os = "ios"))]
         let result = parse_target(&trimmed).and_then(|endpoint| {
             let label = endpoint.destination();
-            let config = SshConfig::new(endpoint, AuthMethod::Auto)
-                .map_err(|e| e.to_string())?
-                .with_unknown_host_key_confirmation(true);
-            let command = OpenSshCommand::direct(&config).map_err(|e| e.to_string())?;
-            let session = session::Session::spawn(
-                command.program(),
-                command.args(),
+            let host = endpoint.host().as_str().to_owned();
+            let port = endpoint.port();
+            let user = endpoint.user().to_owned();
+            let alias = if port == 22 {
+                host.clone()
+            } else {
+                format!("[{host}]:{port}")
+            };
+            let session = session::Session::spawn_embedded_ssh(
+                host,
+                port,
+                user,
+                alias,
+                self.data_dir.clone(),
                 self.cols,
                 self.rows,
                 self.waker.clone(),
@@ -573,11 +536,20 @@ impl TerminalPlugin {
             Ok(ActiveTerminal {
                 label,
                 target: raw.to_owned(),
-                path_tag: Some("直连".to_owned()),
+                path_tag: Some("内置 SSH".to_owned()),
                 session,
                 _proxy: None,
             })
         });
+        #[cfg(not(any(
+            target_os = "macos",
+            target_os = "linux",
+            target_os = "windows",
+            target_os = "android",
+            target_os = "ios"
+        )))]
+        let result: Result<ActiveTerminal, String> =
+            Err("当前平台不支持直连 SSH，请使用 pty:// 内置终端".to_owned());
         match result {
             Ok(s) => {
                 self.record_recent(&trimmed);
@@ -587,18 +559,15 @@ impl TerminalPlugin {
         }
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     fn connect(&mut self) {
         let t = self.target.clone();
         self.connect_target(&t);
     }
 
-    /// 经 RustFlows 加密路径连接远端 `rustflows agent --ssh-forward` 并启动 OpenSSH。
-    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    /// 经 RustFlows 加密路径连接远端 `rustflows agent --ssh-forward` 并启动 OpenSSH（桌面）或内置 SSH（移动）。
     fn connect_over_rustflows(&mut self, user: &str, dest: &str) {
         use rf_link::{Fingerprint, Identity, RelayService};
         use rf_session::{LocalSshProxy, Prefs, normalize_addr, prefs_path};
-        use rf_ssh::{AuthMethod, OpenSshCommand, SshConfig};
         use std::sync::Arc;
 
         let result = (|| -> Result<ActiveTerminal, String> {
@@ -692,21 +661,47 @@ impl TerminalPlugin {
                 dest.to_owned()
             };
             let proxy = LocalSshProxy::open(Arc::new(link))?;
-            let endpoint = SshEndpoint::new(user, "127.0.0.1", proxy.local_addr().port())
-                .map_err(|e| e.to_string())?;
-            let config = SshConfig::new(endpoint, AuthMethod::Auto)
-                .map_err(|e| e.to_string())?
-                .with_unknown_host_key_confirmation(true);
-            let command = OpenSshCommand::direct(&config).map_err(|e| e.to_string())?;
-            let mut args = vec!["-o".to_owned(), format!("HostKeyAlias=rf-{alias}")];
-            args.extend_from_slice(command.args());
-            let session = session::Session::spawn(
-                command.program(),
-                &args,
+            #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+            let session = {
+                use rf_ssh::{AuthMethod, OpenSshCommand, SshConfig};
+                let endpoint = SshEndpoint::new(user, "127.0.0.1", proxy.local_addr().port())
+                    .map_err(|e| e.to_string())?;
+                let config = SshConfig::new(endpoint, AuthMethod::Auto)
+                    .map_err(|e| e.to_string())?
+                    .with_unknown_host_key_confirmation(true);
+                let command = OpenSshCommand::direct(&config).map_err(|e| e.to_string())?;
+                let mut args = vec!["-o".to_owned(), format!("HostKeyAlias=rf-{alias}")];
+                args.extend_from_slice(command.args());
+                session::Session::spawn(
+                    command.program(),
+                    &args,
+                    self.cols,
+                    self.rows,
+                    self.waker.clone(),
+                )?
+            };
+            #[cfg(any(target_os = "android", target_os = "ios"))]
+            let session = session::Session::spawn_embedded_ssh(
+                "127.0.0.1".to_owned(),
+                proxy.local_addr().port(),
+                user.to_owned(),
+                format!("rf-{alias}"),
+                Some(dir),
                 self.cols,
                 self.rows,
                 self.waker.clone(),
             )?;
+            #[cfg(not(any(
+                target_os = "macos",
+                target_os = "linux",
+                target_os = "windows",
+                target_os = "android",
+                target_os = "ios"
+            )))]
+            let session: session::Session = {
+                let _ = (alias, proxy);
+                return Err("当前平台不支持经隧道 SSH，请使用 pty:// 内置终端".to_owned());
+            };
             Ok(ActiveTerminal {
                 label: format!("{user}@{short_dest}"),
                 target: format!("{user}@rf://{dest}"),
@@ -725,12 +720,10 @@ impl TerminalPlugin {
     }
 
     /// 经 RustFlows `RFSH` 内置协议直连远端受控 PTY（无需对方安装或配置 SSH 服务端）。
-    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     fn connect_rf_pty(&mut self, dest: &str) {
         self.connect_rf_pty_inner(dest, false);
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     fn connect_rf_pty_inner(&mut self, dest: &str, auto_enable: bool) {
         use rf_link::{Fingerprint, Identity, RelayService};
         use rf_session::{
@@ -875,7 +868,6 @@ impl TerminalPlugin {
         }
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     fn rf_terminal_devices(&self) -> Vec<rf_personal::DeviceRecord> {
         self.personal
             .as_ref()
@@ -886,7 +878,6 @@ impl TerminalPlugin {
             .collect()
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     fn rf_terminal_paged(&self) -> (Vec<rf_personal::DeviceRecord>, usize, usize, usize) {
         let q = self.rf_dev_search.trim().to_ascii_lowercase();
         let filtered: Vec<_> = self
@@ -914,7 +905,6 @@ impl TerminalPlugin {
         (slice, page, total_pages, total)
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     fn session_tabs(&self) -> Option<Vec<TabItem>> {
         if self.sessions.is_empty() {
             return None;
@@ -953,7 +943,6 @@ impl TerminalPlugin {
         Some(items)
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     fn desktop_view(&self) -> View {
         let mut view = View::new();
         if let Some(tabs) = self.session_tabs() {
@@ -1047,7 +1036,7 @@ impl TerminalPlugin {
                     Tone::Neutral,
                 ));
             }
-            if !self.ssh_config_hosts.is_empty() {
+            if DESKTOP && !self.ssh_config_hosts.is_empty() {
                 badges.push(Badge::new(
                     format!("ssh/config {}", self.ssh_config_hosts.len()),
                     Tone::Neutral,
@@ -1059,17 +1048,24 @@ impl TerminalPlugin {
                     Tone::Accent,
                 ));
             }
-            view = view.toolbar(
-                badges,
-                vec![ToolbarAction::new("刷新 SSH 配置", REFRESH_CONFIG)],
-            );
+            let toolbar_actions = if DESKTOP {
+                vec![ToolbarAction::new("刷新 SSH 配置", REFRESH_CONFIG)]
+            } else {
+                Vec::new()
+            };
+            view = view.toolbar(badges, toolbar_actions);
         }
 
+        let placeholder = if DESKTOP {
+            "pty://设备名 · user@host[:端口] · ~/.ssh/config 别名 · user@rf://指纹"
+        } else {
+            "pty://设备名 · user@host[:端口] · user@rf://指纹"
+        };
         view = view.section("快速连接").field_button(
             TARGET,
             "",
             self.target.clone(),
-            "pty://设备名 · user@host[:端口] · ~/.ssh/config 别名 · user@rf://指纹",
+            placeholder,
             "连接",
             CONNECT,
         );
@@ -1106,7 +1102,7 @@ impl TerminalPlugin {
             view = view.section("已保存主机簿").list_rows(rows);
         }
 
-        if !self.ssh_config_hosts.is_empty() {
+        if DESKTOP && !self.ssh_config_hosts.is_empty() {
             let rows: Vec<ListRow> = self
                 .ssh_config_hosts
                 .iter()
@@ -1206,11 +1202,12 @@ impl TerminalPlugin {
             && rf_devs.is_empty()
             && self.recent.is_empty()
         {
-            view = view.section("主机簿").empty(
-                "尚未保存任何 SSH 主机",
-                "在上方输入 user@host 后填写别名点击「保存主机」即可收藏；若本机配置了 ~/.ssh/config 或其他设备运行了 rustflows agent，也会自动出现在这里。",
-                None,
-            );
+            let empty_hint = if DESKTOP {
+                "在上方输入 user@host 后填写别名点击「保存主机」即可收藏；若本机配置了 ~/.ssh/config 或其他设备运行了 rustflows agent，也会自动出现在这里。"
+            } else {
+                "在上方输入 pty://设备名、user@host 或 user@rf://指纹 后填写别名点击「保存主机」即可收藏；同账号内开启远程终端的设备也会自动出现在这里。"
+            };
+            view = view.section("主机簿").empty("尚未保存任何 SSH 主机", empty_hint, None);
         }
 
         view
@@ -1223,9 +1220,6 @@ impl Plugin for TerminalPlugin {
     }
 
     fn pages(&self) -> Vec<PageSpec> {
-        if !DESKTOP {
-            return Vec::new();
-        }
         vec![PageSpec {
             id: PAGE,
             title: "终端".to_owned(),
@@ -1235,18 +1229,10 @@ impl Plugin for TerminalPlugin {
     }
 
     fn view(&mut self, _page: PageId) -> View {
-        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-        {
-            self.desktop_view()
-        }
-        #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-        {
-            View::new().text("移动平台不允许 App 启动外部进程，SSH 需要内置实现，尚未完成。")
-        }
+        self.desktop_view()
     }
 
     fn act(&mut self, _page: PageId, action: ActionId) {
-        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
         match action {
             CONNECT => self.connect(),
             SAVE_HOST => self.save_current_host(),
@@ -1344,9 +1330,16 @@ impl Plugin for TerminalPlugin {
                         self.bus.toast(format!("已删除主机「{}」", removed.name));
                     }
                 } else if let Some(i) = CONNECT_SSH_CFG.iter().position(|a| *a == other) {
+                    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
                     if let Some(alias) = self.ssh_config_hosts.get(i).map(|h| h.alias.clone()) {
                         self.connect_ssh_alias(&alias);
                     }
+                    #[cfg(not(any(
+                        target_os = "macos",
+                        target_os = "linux",
+                        target_os = "windows"
+                    )))]
+                    let _ = i;
                 } else if let Some(i) = CONNECT_RF_PTY.iter().position(|a| *a == other) {
                     if let Some(dev) = self.rf_terminal_paged().0.into_iter().nth(i) {
                         self.connect_rf_pty(&dev.fingerprint);
@@ -1371,7 +1364,6 @@ impl Plugin for TerminalPlugin {
                 }
             }
         }
-        let _ = action;
     }
 
     fn field_changed(&mut self, _page: PageId, field: rf_plugin::FieldId, value: String) {
@@ -1380,17 +1372,13 @@ impl Plugin for TerminalPlugin {
             self.error = None;
         } else if field == HOST_ALIAS {
             self.host_alias = value.chars().take(64).collect();
-        } else {
-            #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-            if field == TERM_DEV_SEARCH {
-                self.rf_dev_search = value.chars().take(MAX_TARGET_LEN).collect();
-                self.rf_dev_page = 0;
-            }
+        } else if field == TERM_DEV_SEARCH {
+            self.rf_dev_search = value.chars().take(MAX_TARGET_LEN).collect();
+            self.rf_dev_page = 0;
         }
     }
 
     fn key_input(&mut self, _page: PageId, input: KeyInput) {
-        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
         if let Some(a) = self.current_session_mut() {
             // Shift+PageUp / Shift+PageDown 快捷回看终端历史。
             if let KeyInput::Key { key, mods } = &input
@@ -1412,63 +1400,57 @@ impl Plugin for TerminalPlugin {
             let bytes = keys::encode(&input, a.session.term.modes().application_cursor_keys);
             a.session.write(&bytes);
         }
-        let _ = input;
     }
 
     fn terminal_scroll(&mut self, _page: PageId, delta_lines: i32) {
-        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
         if let Some(a) = self.current_session_mut() {
             a.session.scroll_by(delta_lines);
         }
-        let _ = delta_lines;
     }
 
     fn terminal_resize(&mut self, _page: PageId, cols: u16, rows: u16) {
         self.cols = cols;
         self.rows = rows;
-        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
         for a in &mut self.sessions {
             a.session.resize(cols, rows);
         }
     }
 
     fn tick(&mut self, _now_ms: u64) {
-        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-        {
-            if !self.restore_checked && self.waker.is_some() {
-                self.restore_checked = true;
-                if let Some(dir) = self.data_dir.clone()
-                    && let Some(lines) = rf_session::restore::take_lines(&dir, "terminal")
-                {
-                    for line in lines {
-                        if let Some(target) = line.strip_prefix("target=") {
-                            if self.ssh_config_hosts.iter().any(|h| h.alias == target) {
-                                self.connect_ssh_alias(target);
-                            } else {
-                                self.connect_target(target);
-                            }
+        if !self.restore_checked && self.waker.is_some() {
+            self.restore_checked = true;
+            if let Some(dir) = self.data_dir.clone()
+                && let Some(lines) = rf_session::restore::take_lines(&dir, "terminal")
+            {
+                for line in lines {
+                    if let Some(target) = line.strip_prefix("target=") {
+                        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+                        if self.ssh_config_hosts.iter().any(|h| h.alias == target) {
+                            self.connect_ssh_alias(target);
+                            continue;
                         }
+                        self.connect_target(target);
                     }
                 }
             }
-            if let Some(target) = self.bus.take_terminal_launch() {
-                self.attention = true;
-                self.target = target.clone();
-                self.connect_target(&target);
+        }
+        if let Some(target) = self.bus.take_terminal_launch() {
+            self.attention = true;
+            self.target = target.clone();
+            self.connect_target(&target);
+        }
+        let mut auto_reconnect: Vec<(usize, String)> = Vec::new();
+        for (idx, a) in self.sessions.iter_mut().enumerate() {
+            a.session.pump();
+            if a.session.pending_reconnect {
+                a.session.pending_reconnect = false;
+                auto_reconnect.push((idx, a.target.clone()));
             }
-            let mut auto_reconnect: Vec<(usize, String)> = Vec::new();
-            for (idx, a) in self.sessions.iter_mut().enumerate() {
-                a.session.pump();
-                if a.session.pending_reconnect {
-                    a.session.pending_reconnect = false;
-                    auto_reconnect.push((idx, a.target.clone()));
-                }
-            }
-            for (idx, target) in auto_reconnect.into_iter().rev() {
-                self.close_tab(idx);
-                if let Some(dest) = target.strip_prefix("pty://") {
-                    self.connect_rf_pty_inner(dest, false);
-                }
+        }
+        for (idx, target) in auto_reconnect.into_iter().rev() {
+            self.close_tab(idx);
+            if let Some(dest) = target.strip_prefix("pty://") {
+                self.connect_rf_pty_inner(dest, false);
             }
         }
     }
@@ -1482,22 +1464,19 @@ impl Plugin for TerminalPlugin {
     }
 
     fn stop(&mut self) {
-        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        if self.bus.is_update_restarting()
+            && let Some(dir) = &self.data_dir
         {
-            if self.bus.is_update_restarting()
-                && let Some(dir) = &self.data_dir
-            {
-                let lines: Vec<String> = self
-                    .sessions
-                    .iter()
-                    .filter(|s| s.session.state == session::State::Running && !s.target.is_empty())
-                    .map(|s| format!("target={}", s.target))
-                    .collect();
-                rf_session::restore::save_lines(dir, "terminal", &lines);
-            }
-            self.sessions.clear();
-            self.active_tab = None;
+            let lines: Vec<String> = self
+                .sessions
+                .iter()
+                .filter(|s| s.session.state == session::State::Running && !s.target.is_empty())
+                .map(|s| format!("target={}", s.target))
+                .collect();
+            rf_session::restore::save_lines(dir, "terminal", &lines);
         }
+        self.sessions.clear();
+        self.active_tab = None;
     }
 }
 
@@ -1526,14 +1505,14 @@ mod tests {
     #[test]
     fn manifest_matches_platform() {
         let p = plugin();
-        assert_eq!(p.manifest().maturity == Maturity::Ready, DESKTOP);
-        assert_eq!(p.pages().len(), usize::from(DESKTOP));
+        assert_eq!(p.manifest().maturity, Maturity::Ready);
+        assert_eq!(p.pages().len(), 1);
     }
 
     /// 真实 SSH 登录（默认不运行，需要一个可用的 sshd）：
     /// `RF_SSH_TEST_PORT`、`RF_SSH_TEST_KEY`（私钥路径）、`RF_SSH_TEST_KNOWN_HOSTS`（含该主机密钥）。
     /// 以公钥登录，执行命令并退出，检查输出与退出状态。
-    #[cfg(unix)]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     #[ignore = "需要可用的 sshd，见注释中的环境变量"]
     fn real_ssh_login() {
@@ -1592,7 +1571,7 @@ mod tests {
     }
 
     /// 桌面平台：在伪终端中运行一个真实进程，确认输出进入终端模型并在结束后报告状态。
-    #[cfg(unix)]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn pty_session_runs_a_real_process() {
         let mut s = session::Session::spawn(

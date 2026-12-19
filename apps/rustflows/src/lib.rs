@@ -184,18 +184,11 @@ fn build_host(publish_self: bool) -> Result<Host, HostError> {
     }
     #[cfg(feature = "plugin-terminal")]
     {
-        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-        {
-            builder = builder.plugin(rf_plugin_terminal::plugin_with_context(
-                Some(data_dir()),
-                Some(personal.clone()),
-                bus.clone(),
-            ));
-        }
-        #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-        {
-            builder = builder.plugin(rf_plugin_terminal::plugin_with_data_dir(Some(data_dir())));
-        }
+        builder = builder.plugin(rf_plugin_terminal::plugin_with_context(
+            Some(data_dir()),
+            Some(personal.clone()),
+            bus.clone(),
+        ));
     }
     #[cfg(feature = "plugin-transfer")]
     {

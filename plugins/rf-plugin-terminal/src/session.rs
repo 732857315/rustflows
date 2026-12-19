@@ -1,10 +1,11 @@
-//! 伪终端中的 OpenSSH 会话（桌面平台）。
+//! 终端会话：桌面端本地伪终端（OpenSSH）、跨平台 `RFSH` 内置远程 PTY 与移动端内置 SSH。
 //!
-//! - 进程以参数数组启动（`rf_ssh::OpenSshCommand`），不经过 shell，不传密码或私钥内容；
+//! - 桌面端进程以参数数组启动（`rf_ssh::OpenSshCommand`），不经过 shell，不传密码或私钥内容；
 //! - ssh 拿到真正的控制终端，因此密码提示、主机指纹确认都在终端里正常进行；
-//! - 读取线程经有界通道把输出交给插件：通道满时读取阻塞，背压传回 ssh，不会无界增长；
-//! - 会话结束或被丢弃时结束子进程。
+//! - 读取线程经有界通道把输出交给插件：通道满时读取阻塞，背压传回远端，不会无界增长；
+//! - 会话结束或被丢弃时结束子进程或关闭远程会话。
 
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
@@ -12,6 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use rf_core::{ControllerOutput, ControllerSession};
 use rf_link::{ChannelKind, Link, LinkEvent};
@@ -26,7 +28,8 @@ use rf_session::{
 use rf_terminal::{Terminal, TerminalSize};
 
 /// 读取通道中最多积压的数据块数（每块不超过 [`READ_CHUNK`] 字节）。
-const CHANNEL_CHUNKS: usize = 64;
+pub(crate) const CHANNEL_CHUNKS: usize = 64;
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 const READ_CHUNK: usize = 16 * 1024;
 
 /// 会话状态。
@@ -36,13 +39,14 @@ pub(crate) enum State {
     Exited(String),
 }
 
-enum RemoteCmd {
+pub(crate) enum RemoteCmd {
     Write(Vec<u8>),
     Resize(u16, u16),
     Kill,
 }
 
 enum Backend {
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     Local {
         master: Box<dyn MasterPty + Send>,
         writer: Box<dyn Write + Send>,
@@ -76,6 +80,7 @@ impl std::fmt::Debug for Session {
     }
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 fn pty_size(cols: u16, rows: u16) -> PtySize {
     PtySize {
         rows,
@@ -86,7 +91,27 @@ fn pty_size(cols: u16, rows: u16) -> PtySize {
 }
 
 impl Session {
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    pub(crate) fn from_remote(
+        size: TerminalSize,
+        cmd_tx: Sender<RemoteCmd>,
+        output: Receiver<Vec<u8>>,
+        exit_note: Arc<Mutex<Option<String>>>,
+    ) -> Self {
+        Self {
+            backend: Backend::Remote { cmd_tx, exit_note },
+            output,
+            query_tail: Vec::new(),
+            term: Terminal::new(size),
+            state: State::Running,
+            scroll_offset: 0,
+            pending_reconnect: false,
+            auto_reconnect_flag: None,
+        }
+    }
+
     /// 在新的伪终端中启动 `program args...`。
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     pub(crate) fn spawn(
         program: &str,
         args: &[String],
@@ -576,6 +601,7 @@ impl Session {
 
     fn exit_text(&mut self) -> String {
         match &mut self.backend {
+            #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
             Backend::Local { child, .. } => match child.try_wait() {
                 Ok(Some(status)) if status.success() => "已正常结束".to_owned(),
                 Ok(Some(status)) => format!("已结束，退出码 {}", status.exit_code()),
@@ -594,6 +620,7 @@ impl Session {
     fn write_raw(&mut self, bytes: &[u8]) {
         if self.state == State::Running && !bytes.is_empty() {
             match &mut self.backend {
+                #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
                 Backend::Local { writer, .. } => {
                     let _ = writer.write_all(bytes);
                     let _ = writer.flush();
@@ -642,6 +669,7 @@ impl Session {
             return;
         }
         match &mut self.backend {
+            #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
             Backend::Local { master, .. } => {
                 let _ = master.resize(pty_size(size.cols, size.rows));
             }
@@ -656,6 +684,7 @@ impl Session {
     pub(crate) fn kill(&mut self) {
         if self.state == State::Running {
             match &mut self.backend {
+                #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
                 Backend::Local { child, .. } => {
                     let _ = child.kill();
                 }

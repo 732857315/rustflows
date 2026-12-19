@@ -1,7 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
-  RustFlows Android 外壳：系统自带的 NativeActivity 直接加载 librustflows.so，
-  由 Rust 的 android_main 创建窗口并运行统一 UI，不包含任何 Java 代码。
+  RustFlows Android 外壳：RustFlowsActivity（继承自 NativeActivity）加载 librustflows.so，
+  由 Rust 的 android_main 创建窗口并运行统一 UI；配套最小纯 Android SDK Java 胶水以支持
+  MediaProjection 录屏前台服务与 AccessibilityService 手势注入。
   minSdk / targetSdk / 版本号由 `cargo xtask dist android|quest` 通过 aapt2 注入。
   同一份清单用于手机和 Meta Quest（Horizon OS）：supportedDevices 与 <layout> 是 Horizon OS
   的 2D 面板声明，手机上不起作用。
@@ -14,6 +15,9 @@
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
     <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
     <!-- VR / XR 可选特性声明（required="false" 以确保同一套清单完全兼容 Android 手机与平板）。 -->
     <uses-feature
@@ -25,7 +29,7 @@
 
     <application
         android:allowBackup="false"
-        android:hasCode="false"
+        android:hasCode="true"
         android:icon="@mipmap/ic_launcher"
         android:label="RustFlows">
         <!-- Horizon OS（Meta Quest 2 / Pro / 3 / 3S）支持型号与焦点感知。 -->
@@ -36,7 +40,7 @@
             android:name="com.oculus.vr.focusaware"
             android:value="true" />
         <activity
-            android:name="android.app.NativeActivity"
+            android:name=".RustFlowsActivity"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|keyboard|navigation|density|uiMode"
             android:exported="true"
             android:resizeableActivity="true"
@@ -55,5 +59,20 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+        <service
+            android:name=".RustFlowsCaptureService"
+            android:exported="false"
+            android:foregroundServiceType="mediaProjection" />
+        <service
+            android:name=".RustFlowsAccessibilityService"
+            android:exported="false"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/accessibility_service_config" />
+        </service>
     </application>
 </manifest>
