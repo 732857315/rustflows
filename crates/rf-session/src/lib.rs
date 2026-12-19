@@ -26,7 +26,7 @@ mod trust;
 pub mod video;
 pub mod wire;
 
-pub use agent::{Agent, AgentConn, AgentOptions, ViewStarter, ViewStream};
+pub use agent::{Agent, AgentConn, AgentOptions, AgentWorker, ViewStarter, ViewStream};
 pub use audio::{
     AudioSink, decode_audio_frame, decode_audio_set, encode_audio_frame, encode_audio_set,
     is_audio_frame,

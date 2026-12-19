@@ -24,9 +24,10 @@ use rf_plugin::{
     ToolbarAction, VideoGridTile, VideoInput, View, Waker,
 };
 use rf_session::{
-    Agent, AgentOptions, AllowedControllers, Connecting, GitConnector, KnownPeers, Prefs,
-    RelayTarget, RemoteSettingsHost, RemoteSettingsPatch, connect_in_background, connect_smart,
-    downloads_dir, format_host_port, format_size, join_remote_path, normalize_addr, prefs_path,
+    Agent, AgentOptions, AgentWorker, AllowedControllers, Connecting, GitConnector, KnownPeers,
+    Prefs, RelayTarget, RemoteSettingsHost, RemoteSettingsPatch, connect_in_background,
+    connect_smart, downloads_dir, format_host_port, format_size, join_remote_path, normalize_addr,
+    prefs_path,
 };
 
 use crate::stream::{DecoderFactory, Media};
@@ -304,7 +305,7 @@ struct DesktopPlugin {
     identity_error: Option<String>,
     waker: Option<Waker>,
     personal: Option<Personal>,
-    agent: Agent,
+    agent: AgentWorker,
     share_off: bool,
     auto_share: bool,
     known: KnownPeers,
@@ -380,6 +381,35 @@ impl RemoteSettingsHost for PersonalSettingsHost {
             let trimmed = relay.trim();
             p.set_relay((!trimmed.is_empty()).then_some(trimmed));
         }
+    }
+}
+
+/// 本人的设备请求查看本机：始终标记 `same_account`，并在本机允许时直接同意。
+fn accept_own_device(agent: &mut Agent, personal: &Personal, platform: &dyn PlatformBackend) {
+    if let Some(conn) = &mut agent.conn {
+        conn.same_account = personal.same_account(conn.peer_fingerprint()).is_some();
+    }
+    let Some(fp) = agent
+        .conn
+        .as_ref()
+        .filter(|c| c.prompt.is_some())
+        .map(|c| c.peer_fingerprint())
+    else {
+        return;
+    };
+    match personal.auto_accept(fp) {
+        Some(device) => {
+            if let Some(conn) = &mut agent.conn {
+                conn.trusted = Some(device.name);
+                conn.same_account = true;
+            }
+            let _ = agent.take_attention();
+            agent.decide(true, platform);
+        }
+        None if personal.same_account(fp).is_none() => {
+            personal.sync_if_stale(Duration::from_secs(20));
+        }
+        None => {}
     }
 }
 
@@ -485,7 +515,7 @@ impl DesktopPlugin {
             identity_error: None,
             waker: None,
             personal,
-            agent,
+            agent: AgentWorker::new(agent),
             share_off,
             auto_share: !share_off,
             recent,
@@ -529,6 +559,23 @@ impl DesktopPlugin {
         self.identity.clone()
     }
 
+    fn agent_waker(&self) -> Option<Waker> {
+        Some(self.agent.waker())
+    }
+
+    fn ensure_agent_driver(&mut self) {
+        if self.waker.is_none() || self.agent.is_running() {
+            return;
+        }
+        let personal = self.personal.clone();
+        self.agent
+            .start_driver("rf-desktop-agent", move |agent, platform| {
+                if let Some(p) = &personal {
+                    accept_own_device(agent, p, platform);
+                }
+            });
+    }
+
     fn start_sharing(&mut self) {
         if !can_share() {
             return;
@@ -536,21 +583,26 @@ impl DesktopPlugin {
         let Some(id) = self.identity() else {
             return;
         };
-        let publish_port = rf_session::restore::start_agent_resilient(
-            &mut self.agent,
-            &id,
-            self.waker.clone(),
-            DEFAULT_PORT,
-        );
+        let agent_waker = self.agent_waker();
+        let publish_port = self.agent.with(|agent| {
+            rf_session::restore::start_agent_resilient(
+                agent,
+                &id,
+                agent_waker.clone(),
+                DEFAULT_PORT,
+            )
+        });
         if let Some(addr) = self.agent.listening() {
+            self.ensure_agent_driver();
             self.sync_relay(&id);
             if let Some(p) = &self.personal
                 && publish_port
             {
-                let rx = p.register_issue_listener("desktop", id.clone(), self.waker.clone());
-                self.agent.set_external_incoming(Some(rx));
+                let rx = p.register_issue_listener("desktop", id.clone(), agent_waker);
+                self.agent.with(|agent| agent.set_external_incoming(Some(rx)));
                 p.set_service("desktop", Some(addr.port()));
             }
+            self.agent.notify();
             if self.share_off {
                 self.share_off = false;
                 let _ = std::fs::remove_file(share_off_path(&self.data_dir));
@@ -570,13 +622,17 @@ impl DesktopPlugin {
             p.set_relay(relay.as_deref());
         }
         if self.agent.listening().is_some() {
-            self.agent.sync_relay(
-                id.clone(),
-                self.waker.clone(),
-                RelayService::Desktop,
-                relay,
-                token,
-            );
+            let agent_waker = self.agent_waker();
+            self.agent.with(|agent| {
+                agent.sync_relay(
+                    id.clone(),
+                    agent_waker,
+                    RelayService::Desktop,
+                    relay,
+                    token,
+                );
+            });
+            self.agent.notify();
         }
     }
 
@@ -1030,39 +1086,6 @@ impl DesktopPlugin {
         self.active_viewer = 0;
     }
 
-    /// 本人的设备请求查看本机：始终标记 `same_account`，并在本机允许时直接同意。
-    fn accept_own_device(&mut self) {
-        let Some(personal) = &self.personal else {
-            return;
-        };
-        if let Some(conn) = &mut self.agent.conn {
-            conn.same_account = personal.same_account(conn.peer_fingerprint()).is_some();
-        }
-        let Some(fp) = self
-            .agent
-            .conn
-            .as_ref()
-            .filter(|c| c.prompt.is_some())
-            .map(|c| c.peer_fingerprint())
-        else {
-            return;
-        };
-        match personal.auto_accept(fp) {
-            Some(device) => {
-                if let Some(conn) = &mut self.agent.conn {
-                    conn.trusted = Some(device.name);
-                    conn.same_account = true;
-                }
-                let _ = self.agent.take_attention();
-                self.agent.decide(true, &platform());
-            }
-            None if personal.same_account(fp).is_none() => {
-                personal.sync_if_stale(Duration::from_secs(20));
-            }
-            None => {}
-        }
-    }
-
     fn is_armed(&self, action: ActionId) -> bool {
         self.confirm
             .is_some_and(|(a, at)| a == action && at.elapsed() <= CONFIRM_WINDOW)
@@ -1237,80 +1260,83 @@ impl DesktopPlugin {
     }
 
     fn incoming(&self, mut view: View) -> View {
-        if let Some(conn) = &self.agent.conn {
-            if conn.prompt.is_some() {
-                let known = if self.allowed.contains(conn.peer_fingerprint()) {
-                    "之前允许过这台设备。"
+        view = self.agent.read(|agent| {
+            if let Some(conn) = &agent.conn {
+                if conn.prompt.is_some() {
+                    let known = if self.allowed.contains(conn.peer_fingerprint()) {
+                        "之前允许过这台设备。"
+                    } else {
+                        "这是一台新设备。"
+                    };
+                    view = view.notice(
+                        Tone::Accent,
+                        format!("{} 想查看这台电脑的屏幕", conn.remote()),
+                        format!("{known}请确认对方屏幕上显示的是同一个验证码。"),
+                        Some(conn.code()),
+                        vec![
+                            ("允许".to_owned(), ALLOW, true),
+                            ("拒绝".to_owned(), DENY, false),
+                        ],
+                    );
+                } else if conn.active {
+                    let who = conn
+                        .trusted
+                        .clone()
+                        .map_or_else(|| conn.remote(), |n| format!("你的设备「{n}」"));
+                    let what = if conn.granted.contains(Capability::Input) {
+                        "正在查看并控制这台电脑"
+                    } else {
+                        "正在查看这台电脑的屏幕"
+                    };
+                    view = view.notice(
+                        Tone::Positive,
+                        format!("{who} {what}"),
+                        "",
+                        None,
+                        vec![(
+                            if self.is_armed(DROP_PEER) {
+                                "确认断开对方?"
+                            } else {
+                                "断开"
+                            }
+                            .to_owned(),
+                            DROP_PEER,
+                            false,
+                        )],
+                    );
+                }
+            }
+            if self.confirm_stop_share {
+                let active_warn = if agent.conn.is_some() {
+                    "当前正有设备连接，暂停将立即中断对方画面！"
                 } else {
-                    "这是一台新设备。"
+                    "暂停后其他设备将无法查看本机屏幕，可在上方卡片或设置中重新开启。"
                 };
                 view = view.notice(
-                    Tone::Accent,
-                    format!("{} 想查看这台电脑的屏幕", conn.remote()),
-                    format!("{known}请确认对方屏幕上显示的是同一个验证码。"),
-                    Some(conn.code()),
+                    Tone::Warning,
+                    "确认暂停本机桌面共享？",
+                    active_warn,
+                    None,
                     vec![
-                        ("允许".to_owned(), ALLOW, true),
-                        ("拒绝".to_owned(), DENY, false),
+                        ("保持开启".to_owned(), CANCEL_STOP_SHARE, true),
+                        ("确认暂停".to_owned(), CONFIRM_STOP_SHARE, false),
                     ],
                 );
-            } else if conn.active {
-                let who = conn
-                    .trusted
-                    .clone()
-                    .map_or_else(|| conn.remote(), |n| format!("你的设备「{n}」"));
-                let what = if conn.granted.contains(Capability::Input) {
-                    "正在查看并控制这台电脑"
-                } else {
-                    "正在查看这台电脑的屏幕"
-                };
-                view = view.notice(
-                    Tone::Positive,
-                    format!("{who} {what}"),
-                    "",
-                    None,
-                    vec![(
-                        if self.is_armed(DROP_PEER) {
-                            "确认断开对方?"
-                        } else {
-                            "断开"
-                        }
-                        .to_owned(),
-                        DROP_PEER,
-                        false,
-                    )],
-                );
             }
-        }
-        if self.confirm_stop_share {
-            let active_warn = if self.agent.conn.is_some() {
-                "当前正有设备连接，暂停将立即中断对方画面！"
-            } else {
-                "暂停后其他设备将无法查看本机屏幕，可在上方卡片或设置中重新开启。"
-            };
-            view = view.notice(
-                Tone::Warning,
-                "确认暂停本机桌面共享？",
-                active_warn,
-                None,
-                vec![
-                    ("保持开启".to_owned(), CANCEL_STOP_SHARE, true),
-                    ("确认暂停".to_owned(), CONFIRM_STOP_SHARE, false),
-                ],
-            );
-        }
-        if let Some(m) = &self.agent.message {
-            view = view.notice(Tone::Neutral, m.clone(), "", None, vec![]);
-        }
-        if let Some(rx) = self.agent.conn.as_ref().and_then(|c| c.files.as_ref()) {
-            for (name, got, total) in rx.progress() {
-                let pct = (got * 100).checked_div(total).unwrap_or(100);
-                view = view.summary(
-                    Badge::new("接收中", Tone::Accent),
-                    format!("{name} · {pct}%"),
-                );
+            if let Some(m) = &agent.message {
+                view = view.notice(Tone::Neutral, m.clone(), "", None, vec![]);
             }
-        }
+            if let Some(rx) = agent.conn.as_ref().and_then(|c| c.files.as_ref()) {
+                for (name, got, total) in rx.progress() {
+                    let pct = (got * 100).checked_div(total).unwrap_or(100);
+                    view = view.summary(
+                        Badge::new("接收中", Tone::Accent),
+                        format!("{name} · {pct}%"),
+                    );
+                }
+            }
+            view
+        });
         if let Some(last) = self.received.last() {
             let name = last
                 .file_name()
@@ -2761,17 +2787,26 @@ impl Plugin for DesktopPlugin {
                 }
             }
             ALLOW => {
-                if let Some(fp) = self.agent.conn.as_ref().map(|c| c.peer_fingerprint())
-                    && let Err(e) = self.allowed.insert(fp)
-                {
-                    self.agent.message = Some(format!("无法保存允许记录：{e}"));
-                }
-                self.agent.decide(true, &p);
+                let fp = self
+                    .agent
+                    .read(|a| a.conn.as_ref().map(|c| c.peer_fingerprint()));
+                let save_err = fp.and_then(|fp| self.allowed.insert(fp).err());
+                self.agent.with(|agent| {
+                    if let Some(e) = save_err {
+                        agent.message = Some(format!("无法保存允许记录：{e}"));
+                    }
+                    agent.decide(true, &p);
+                });
+                self.agent.notify();
             }
-            DENY => self.agent.decide(false, &p),
+            DENY => {
+                self.agent.with(|agent| agent.decide(false, &p));
+                self.agent.notify();
+            }
             DROP_PEER => {
                 if self.arm_or_confirm(DROP_PEER, "防误触：再次点击「确认断开对方?」") {
-                    self.agent.disconnect();
+                    self.agent.with(Agent::disconnect);
+                    self.agent.notify();
                 }
             }
             CLEAR_DEVICE_SEARCH => {
@@ -2966,11 +3001,21 @@ impl Plugin for DesktopPlugin {
                 self.connect(false);
             }
         }
-        self.agent.tick(&platform());
-        self.accept_own_device();
-        if let Some(rx) = self.agent.conn.as_mut().and_then(|c| c.files.as_mut()) {
-            self.received.append(&mut rx.saved);
+        if !self.agent.is_running() {
+            let personal = self.personal.clone();
+            self.agent.with(|agent| {
+                agent.tick(&platform());
+                if let Some(p) = &personal {
+                    accept_own_device(agent, p, &platform());
+                }
+            });
         }
+        let agent_active = self.agent.with(|agent| {
+            if let Some(rx) = agent.conn.as_mut().and_then(|c| c.files.as_mut()) {
+                self.received.append(&mut rx.saved);
+            }
+            agent.conn.as_ref().is_some_and(|c| c.active)
+        });
         if self
             .confirm
             .is_some_and(|(_, at)| at.elapsed() > CONFIRM_WINDOW)
@@ -2991,13 +3036,16 @@ impl Plugin for DesktopPlugin {
         }
         self.bus
             .set_remote_busy(rf_plugin::BUSY_DESKTOP_VIEWER, !self.viewers.is_empty());
-        let agent_active = self.agent.conn.as_ref().is_some_and(|c| c.active);
         self.bus
             .set_remote_busy(rf_plugin::BUSY_DESKTOP_AGENT, agent_active);
     }
 
     fn set_waker(&mut self, waker: Waker) {
+        self.agent.set_ui_waker(Some(waker.clone()));
         self.waker = Some(waker);
+        if self.agent.listening().is_some() {
+            self.ensure_agent_driver();
+        }
     }
 
     fn files_dropped(&mut self, _page: PageId, paths: Vec<PathBuf>) {
@@ -3026,7 +3074,7 @@ impl Plugin for DesktopPlugin {
     }
 
     fn wants_attention(&mut self) -> bool {
-        std::mem::take(&mut self.attention) || self.agent.take_attention()
+        std::mem::take(&mut self.attention) || self.agent.with(Agent::take_attention)
     }
 
     fn settings(&mut self) -> Option<(String, View)> {

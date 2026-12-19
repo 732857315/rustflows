@@ -697,75 +697,78 @@ impl KvmPlugin {
 
     /// 其他设备连接本机：请求、正在被控制。
     fn incoming_notice(&self, mut view: View) -> View {
-        if let Some(conn) = &self.agent.conn {
-            if conn.prompt.is_some() {
-                let known = if self.allowed.contains(conn.peer_fingerprint()) {
-                    "之前允许过这台设备。"
+        view = self.agent.read(|agent| {
+            if let Some(conn) = &agent.conn {
+                if conn.prompt.is_some() {
+                    let known = if self.allowed.contains(conn.peer_fingerprint()) {
+                        "之前允许过这台设备。"
+                    } else {
+                        "这是一台新设备。"
+                    };
+                    view = view.notice(
+                        Tone::Accent,
+                        format!("{} 想控制这台电脑的键盘和鼠标", conn.remote()),
+                        format!("{known}请确认对方屏幕上显示的是同一个验证码。"),
+                        Some(conn.code()),
+                        vec![
+                            ("允许".to_owned(), ALLOW, true),
+                            ("拒绝".to_owned(), DENY, false),
+                        ],
+                    );
+                } else if conn.active {
+                    let who = match &conn.trusted {
+                        Some(name) => format!("你的设备「{name}」"),
+                        None => conn.remote(),
+                    };
+                    view = view.notice(
+                        Tone::Positive,
+                        format!("{who} 正在控制这台电脑"),
+                        format!("已接收 {} 个键鼠事件。", conn.injected),
+                        None,
+                        vec![(
+                            if self.is_armed(DROP_PEER) {
+                                "确认断开对方?"
+                            } else {
+                                "断开"
+                            }
+                            .to_owned(),
+                            DROP_PEER,
+                            false,
+                        )],
+                    );
+                }
+            }
+            if self.confirm_stop_share {
+                let active_warn = if agent.conn.is_some() {
+                    "当前正有设备控制本机，暂停将立即中断连接！"
                 } else {
-                    "这是一台新设备。"
+                    "暂停后其他设备将无法用键鼠控制本机，可在上方卡片或设置中重新开启。"
                 };
                 view = view.notice(
-                    Tone::Accent,
-                    format!("{} 想控制这台电脑的键盘和鼠标", conn.remote()),
-                    format!("{known}请确认对方屏幕上显示的是同一个验证码。"),
-                    Some(conn.code()),
+                    Tone::Warning,
+                    "确认暂停本机键鼠共享？",
+                    active_warn,
+                    None,
                     vec![
-                        ("允许".to_owned(), ALLOW, true),
-                        ("拒绝".to_owned(), DENY, false),
+                        ("保持开启".to_owned(), CANCEL_STOP_SHARE, true),
+                        ("确认暂停".to_owned(), CONFIRM_STOP_SHARE, false),
                     ],
                 );
-            } else if conn.active {
-                let who = match &conn.trusted {
-                    Some(name) => format!("你的设备「{name}」"),
-                    None => conn.remote(),
-                };
-                view = view.notice(
-                    Tone::Positive,
-                    format!("{who} 正在控制这台电脑"),
-                    format!("已接收 {} 个键鼠事件。", conn.injected),
-                    None,
-                    vec![(
-                        if self.is_armed(DROP_PEER) {
-                            "确认断开对方?"
-                        } else {
-                            "断开"
-                        }
-                        .to_owned(),
-                        DROP_PEER,
-                        false,
-                    )],
-                );
             }
-        }
-        if self.confirm_stop_share {
-            let active_warn = if self.agent.conn.is_some() {
-                "当前正有设备控制本机，暂停将立即中断连接！"
-            } else {
-                "暂停后其他设备将无法用键鼠控制本机，可在上方卡片或设置中重新开启。"
-            };
-            view = view.notice(
-                Tone::Warning,
-                "确认暂停本机键鼠共享？",
-                active_warn,
-                None,
-                vec![
-                    ("保持开启".to_owned(), CANCEL_STOP_SHARE, true),
-                    ("确认暂停".to_owned(), CONFIRM_STOP_SHARE, false),
-                ],
-            );
-        }
-        if let Some(m) = &self.agent.message {
-            view = view.notice(Tone::Neutral, m.clone(), "", None, vec![]);
-        }
-        if let Some(rx) = self.agent.conn.as_ref().and_then(|c| c.files.as_ref()) {
-            for (name, got, total) in rx.progress() {
-                let pct = (got * 100).checked_div(total).unwrap_or(100);
-                view = view.summary(
-                    Badge::new("接收中", Tone::Accent),
-                    format!("{name} · {pct}%"),
-                );
+            if let Some(m) = &agent.message {
+                view = view.notice(Tone::Neutral, m.clone(), "", None, vec![]);
             }
-        }
+            if let Some(rx) = agent.conn.as_ref().and_then(|c| c.files.as_ref()) {
+                for (name, got, total) in rx.progress() {
+                    let pct = (got * 100).checked_div(total).unwrap_or(100);
+                    view = view.summary(
+                        Badge::new("接收中", Tone::Accent),
+                        format!("{name} · {pct}%"),
+                    );
+                }
+            }
+            view
+        });
         if let Some(last) = self.received.last() {
             let name = last
                 .file_name()
@@ -1059,7 +1062,9 @@ impl KvmPlugin {
             );
         }
         if let Some(m) = &self.ctl_message
-            && self.agent.message.as_deref() != Some(m.as_str())
+            && self
+                .agent
+                .read(|a| a.message.as_deref() != Some(m.as_str()))
         {
             view = view.notice(Tone::Neutral, m.clone(), "", None, vec![]);
         }

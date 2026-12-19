@@ -8,7 +8,7 @@
 //!   [`ViewStarter`] 开始推送画面，会话结束时停止。
 
 use std::net::{SocketAddr, TcpStream};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
@@ -1285,6 +1285,232 @@ fn inject(inj: &mut dyn InputInjector, event: InputEvent) {
     }
 }
 
+#[derive(PartialEq, Eq)]
+struct AgentUiDigest {
+    listening: Option<SocketAddr>,
+    relay: bool,
+    conn: Option<(
+        Fingerprint,
+        bool,
+        Option<CapabilitySet>,
+        usize,
+        bool,
+        bool,
+    )>,
+    message: Option<String>,
+    attention: bool,
+}
+
+impl AgentUiDigest {
+    fn capture(agent: &Agent) -> (Self, u64) {
+        let injected = agent.conn.as_ref().map_or(0, |c| c.injected);
+        let digest = Self {
+            listening: agent.listening(),
+            relay: agent.relay_connected(),
+            conn: agent.conn.as_ref().map(|c| {
+                (
+                    c.peer_fingerprint(),
+                    c.active,
+                    c.prompt,
+                    c.files.as_ref().map_or(0, |f| f.saved.len()),
+                    c.privacy_enabled,
+                    c.sleep_on_disconnect,
+                )
+            }),
+            message: agent.message.clone(),
+            attention: agent.attention,
+        };
+        (digest, injected)
+    }
+}
+
+/// 在独立后台线程驱动 [`Agent::tick`] 与同账号自动同意回调，把远端键鼠注入、画面推流与会话握手彻底从 GUI 主线程解耦。
+///
+/// 即使 GUI 主线程正处于系统模态循环中（例如 Windows 下远端鼠标点击本程序窗口的最小化/最大化/关闭按钮
+/// 或拖动标题栏进入 `DefWindowProcW` 模态追踪循环等待 `WM_LBUTTONUP`），本后台线程仍能以亚毫秒延迟注入
+/// 松键与移动事件并响应 `rustflows ctl`，彻底杜绝同线程模态循环自死锁。
+pub struct AgentWorker {
+    agent: Arc<Mutex<Agent>>,
+    wake_flag: Arc<AtomicBool>,
+    wake_lock: Arc<Mutex<()>>,
+    wake_cv: Arc<Condvar>,
+    stop: Arc<AtomicBool>,
+    ui_waker: Arc<Mutex<Option<Waker>>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl std::fmt::Debug for AgentWorker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgentWorker")
+            .field("running", &self.thread.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl AgentWorker {
+    /// 包装一个 [`Agent`]（初始不拉起后台线程，测试或离屏截图零额外线程开销）。
+    pub fn new(agent: Agent) -> Self {
+        Self {
+            agent: Arc::new(Mutex::new(agent)),
+            wake_flag: Arc::new(AtomicBool::new(false)),
+            wake_lock: Arc::new(Mutex::new(())),
+            wake_cv: Arc::new(Condvar::new()),
+            stop: Arc::new(AtomicBool::new(false)),
+            ui_waker: Arc::new(Mutex::new(None)),
+            thread: None,
+        }
+    }
+
+    /// 供底层网络 `Link` / `Listener` / `Relay` 使用的唤醒器：毫秒级唤醒后台驱动线程。
+    pub fn waker(&self) -> Waker {
+        let flag = self.wake_flag.clone();
+        let lock = self.wake_lock.clone();
+        let cv = self.wake_cv.clone();
+        Arc::new(move || {
+            flag.store(true, Ordering::Release);
+            let _guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            cv.notify_one();
+        })
+    }
+
+    /// 主动唤醒后台驱动线程一次（例如界面修改设置、投递外部连接或点击同意/拒绝后）。
+    pub fn notify(&self) {
+        self.wake_flag.store(true, Ordering::Release);
+        let _guard = self.wake_lock.lock().unwrap_or_else(PoisonError::into_inner);
+        self.wake_cv.notify_one();
+    }
+
+    /// 绑定界面唤醒器：当被控端状态发生变化时按需通知 GUI 重绘（高频键鼠计数按 60ms 节流）。
+    pub fn set_ui_waker(&self, waker: Option<Waker>) {
+        *self
+            .ui_waker
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = waker;
+    }
+
+    /// 后台驱动线程是否已启动。
+    pub fn is_running(&self) -> bool {
+        self.thread.is_some()
+    }
+
+    /// 启动独立后台驱动线程（幂等：已启动时直接返回）。
+    pub fn start_driver<F>(&mut self, thread_name: &str, post_tick: F)
+    where
+        F: Fn(&mut Agent, &dyn PlatformBackend) + Send + Sync + 'static,
+    {
+        self.start_driver_with_platform(thread_name, rf_platform::platform_backend, post_tick);
+    }
+
+    fn start_driver_with_platform<B, P, F>(&mut self, thread_name: &str, make_platform: P, post_tick: F)
+    where
+        B: PlatformBackend,
+        P: Fn() -> B + Send + 'static,
+        F: Fn(&mut Agent, &dyn PlatformBackend) + Send + Sync + 'static,
+    {
+        if self.thread.is_some() {
+            return;
+        }
+        self.stop.store(false, Ordering::Release);
+        let agent = self.agent.clone();
+        let wake_flag = self.wake_flag.clone();
+        let wake_lock = self.wake_lock.clone();
+        let wake_cv = self.wake_cv.clone();
+        let stop = self.stop.clone();
+        let ui_waker = self.ui_waker.clone();
+        self.thread = thread::Builder::new()
+            .name(thread_name.to_owned())
+            .spawn(move || {
+                let backend = make_platform();
+                let mut last_counter_wake = Instant::now();
+                while !stop.load(Ordering::Acquire) {
+                    let (active, notify_ui) = {
+                        let mut a = agent.lock().unwrap_or_else(PoisonError::into_inner);
+                        let (before, before_inj) = AgentUiDigest::capture(&a);
+                        a.tick(&backend);
+                        post_tick(&mut a, &backend);
+                        let (after, after_inj) = AgentUiDigest::capture(&a);
+                        let active = a.conn.is_some();
+                        let important = before != after;
+                        let counter = before_inj != after_inj
+                            && last_counter_wake.elapsed() >= Duration::from_millis(60);
+                        if counter {
+                            last_counter_wake = Instant::now();
+                        }
+                        (active, important || counter)
+                    };
+                    if notify_ui
+                        && let Some(w) = ui_waker
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .clone()
+                    {
+                        w();
+                    }
+                    let wait = if active {
+                        Duration::from_millis(8)
+                    } else {
+                        Duration::from_millis(100)
+                    };
+                    if !wake_flag.swap(false, Ordering::AcqRel) && !stop.load(Ordering::Acquire) {
+                        let guard = wake_lock.lock().unwrap_or_else(PoisonError::into_inner);
+                        if !wake_flag.load(Ordering::Acquire) && !stop.load(Ordering::Acquire) {
+                            let _ = wake_cv.wait_timeout(guard, wait);
+                        }
+                        wake_flag.store(false, Ordering::Release);
+                    }
+                }
+            })
+            .ok();
+    }
+
+    /// 停止后台驱动线程（有界等待 300ms，绝不阻塞退出）。
+    pub fn stop_driver(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        self.wake_flag.store(true, Ordering::Release);
+        {
+            let _guard = self.wake_lock.lock().unwrap_or_else(PoisonError::into_inner);
+            self.wake_cv.notify_all();
+        }
+        if let Some(t) = self.thread.take() {
+            join_bounded(t, Duration::from_millis(300));
+        }
+    }
+
+    /// 停止后台驱动线程并关闭底层 [`Agent`] 监听与连接。
+    pub fn stop(&mut self) {
+        self.stop_driver();
+        self.with(|a| a.stop());
+    }
+
+    /// 短期加锁读取或修改底层 [`Agent`]（仅做内存操作，绝不在闭包内长耗时阻塞）。
+    pub fn with<R>(&self, f: impl FnOnce(&mut Agent) -> R) -> R {
+        let mut guard = self.agent.lock().unwrap_or_else(PoisonError::into_inner);
+        f(&mut guard)
+    }
+
+    /// 短期加锁只读访问底层 [`Agent`]。
+    pub fn read<R>(&self, f: impl FnOnce(&Agent) -> R) -> R {
+        let guard = self.agent.lock().unwrap_or_else(PoisonError::into_inner);
+        f(&guard)
+    }
+
+    /// 当前监听地址（未启动监听返回 `None`）。
+    pub fn listening(&self) -> Option<SocketAddr> {
+        self.read(Agent::listening)
+    }
+
+    /// 中继是否已就绪。
+    pub fn relay_connected(&self) -> bool {
+        self.read(Agent::relay_connected)
+    }
+}
+
+impl Drop for AgentWorker {
+    fn drop(&mut self) {
+        self.stop_driver();
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -1311,7 +1537,7 @@ mod tests {
         }
     }
 
-    #[derive(Default)]
+    #[derive(Clone, Default)]
     struct MockPlatform {
         keys: Arc<Mutex<Vec<(u16, bool)>>>,
         privacy_supported: bool,
@@ -1664,5 +1890,62 @@ mod tests {
         link.close();
         agent.stop();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agent_worker_drives_session_on_background_thread() {
+        let p = MockPlatform::default();
+        let p_bg = p.clone();
+        let mut worker = AgentWorker::new(kvm_agent());
+        let agent_id = Identity::generate().unwrap();
+        let ctl_id = Identity::generate().unwrap();
+        let w = worker.waker();
+        worker.with(|a| a.start(&agent_id, Some(w), 0));
+        let port = worker.listening().unwrap().port();
+        worker.start_driver_with_platform(
+            "rf-agent-test",
+            move || p_bg.clone(),
+            |agent, platform| {
+                if agent.conn.as_ref().is_some_and(|c| c.prompt.is_some()) {
+                    agent.decide(true, platform);
+                }
+            },
+        );
+
+        let link = rf_link::connect(&format!("127.0.0.1:{port}"), &ctl_id, None, None).unwrap();
+        let mut ctl = ControllerSession::new(
+            ControllerConfig {
+                requested: CapabilitySet::EMPTY.with(Capability::Input),
+                ..ControllerConfig::default()
+            },
+            0,
+        );
+        drive_controller(&mut ctl, &link);
+
+        // 主线程不调用 agent.tick()，仅驱动控制端侧：后台线程应自动完成握手并激活会话。
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && !ctl.is_active() {
+            drive_controller(&mut ctl, &link);
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(ctl.is_active(), "后台 AgentWorker 应在主线程不参与的情况下自动激活会话");
+
+        // 发送按下与松开，验证后台线程在主线程完全不调用 agent.tick() 时直接完成注入。
+        let a_key = HidUsage::new(0x04).unwrap();
+        let _ = ctl.send_input(20, InputEvent::Key { usage: a_key, pressed: true });
+        let _ = ctl.send_input(25, InputEvent::Key { usage: a_key, pressed: false });
+        drive_controller(&mut ctl, &link);
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && p.keys.lock().unwrap().len() < 2 {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            *p.keys.lock().unwrap(),
+            vec![(0x04, true), (0x04, false)],
+            "即使 GUI 主线程阻塞于模态循环，后台线程也必须完整注入按下与松开"
+        );
+        link.close();
+        worker.stop();
     }
 }

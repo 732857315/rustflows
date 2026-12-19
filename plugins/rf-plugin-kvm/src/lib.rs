@@ -31,8 +31,8 @@ use rf_plugin::{
 
 use crate::controller::{CaptureDispatch, ControllerCore};
 use rf_session::{
-    Agent, AgentOptions, AllowedControllers, CapsLockMode, Connecting, GitConnector, KeymapConfig,
-    KeymapProfile, KnownPeers, LocalKeyStyle, Prefs, RelayTarget, RemoteSettingsHost,
+    Agent, AgentOptions, AgentWorker, AllowedControllers, CapsLockMode, Connecting, GitConnector,
+    KeymapConfig, KeymapProfile, KnownPeers, LocalKeyStyle, Prefs, RelayTarget, RemoteSettingsHost,
     RemoteSettingsPatch, connect_in_background, connect_smart, format_host_port, local_screens,
     normalize_addr, prefs_path,
 };
@@ -262,7 +262,7 @@ struct KvmPlugin {
     identity: Option<Arc<Identity>>,
     identity_error: Option<String>,
     waker: Option<Waker>,
-    agent: Agent,
+    agent: AgentWorker,
     addr: String,
     displays_polled: u64,
     connecting: Option<Connecting>,
@@ -486,7 +486,7 @@ pub fn plugin_with_bus(
         identity: None,
         identity_error: None,
         waker: None,
-        agent,
+        agent: AgentWorker::new(agent),
         addr: String::new(),
         displays_polled: 0,
         connecting: None,
@@ -767,6 +767,22 @@ impl KvmPlugin {
         }
     }
 
+    fn agent_waker(&self) -> Option<Waker> {
+        Some(self.agent.waker())
+    }
+
+    fn ensure_agent_driver(&mut self) {
+        if self.waker.is_none() || self.agent.is_running() {
+            return;
+        }
+        let personal = self.personal.clone();
+        self.agent.start_driver("rf-kvm-agent", move |agent, platform| {
+            if let Some(p) = &personal {
+                accept_own_device(agent, p, platform);
+            }
+        });
+    }
+
     /// 开始允许其他设备连接本机。默认端口被占用时（例如同一台机器上的第二个实例）改用随机端口，
     /// 端口通过账号设备目录告知本人的其他设备。
     fn start_sharing(&mut self) {
@@ -777,21 +793,26 @@ impl KvmPlugin {
         let Some(id) = self.identity() else {
             return;
         };
-        let publish_port = rf_session::restore::start_agent_resilient(
-            &mut self.agent,
-            &id,
-            self.waker.clone(),
-            DEFAULT_PORT,
-        );
+        let agent_waker = self.agent_waker();
+        let publish_port = self.agent.with(|agent| {
+            rf_session::restore::start_agent_resilient(
+                agent,
+                &id,
+                agent_waker.clone(),
+                DEFAULT_PORT,
+            )
+        });
         if let Some(addr) = self.agent.listening() {
+            self.ensure_agent_driver();
             self.sync_relay(&id);
             if let Some(p) = &self.personal
                 && publish_port
             {
-                let rx = p.register_issue_listener("kvm", id.clone(), self.waker.clone());
-                self.agent.set_external_incoming(Some(rx));
+                let rx = p.register_issue_listener("kvm", id.clone(), agent_waker);
+                self.agent.with(|agent| agent.set_external_incoming(Some(rx)));
                 p.set_service("kvm", Some(addr.port()));
             }
+            self.agent.notify();
             if self.share_off {
                 self.share_off = false;
                 let _ = std::fs::remove_file(share_off_path(&self.data_dir));
@@ -881,13 +902,17 @@ impl KvmPlugin {
             p.set_relay(relay.as_deref());
         }
         if self.agent.listening().is_some() {
-            self.agent.sync_relay(
-                id.clone(),
-                self.waker.clone(),
-                RelayService::Kvm,
-                relay,
-                token,
-            );
+            let agent_waker = self.agent_waker();
+            self.agent.with(|agent| {
+                agent.sync_relay(
+                    id.clone(),
+                    agent_waker,
+                    RelayService::Kvm,
+                    relay,
+                    token,
+                );
+            });
+            self.agent.notify();
         }
     }
 
@@ -1981,17 +2006,26 @@ impl Plugin for KvmPlugin {
             STOP_SHARE => self.stop_sharing(),
 
             ALLOW => {
-                if let Some(fp) = self.agent.conn.as_ref().map(|c| c.peer_fingerprint())
-                    && let Err(e) = self.allowed.insert(fp)
-                {
-                    self.agent.message = Some(format!("无法保存允许记录：{e}"));
-                }
-                self.agent.decide(true, &p);
+                let fp = self
+                    .agent
+                    .read(|a| a.conn.as_ref().map(|c| c.peer_fingerprint()));
+                let save_err = fp.and_then(|fp| self.allowed.insert(fp).err());
+                self.agent.with(|agent| {
+                    if let Some(e) = save_err {
+                        agent.message = Some(format!("无法保存允许记录：{e}"));
+                    }
+                    agent.decide(true, &p);
+                });
+                self.agent.notify();
             }
-            DENY => self.agent.decide(false, &p),
+            DENY => {
+                self.agent.with(|agent| agent.decide(false, &p));
+                self.agent.notify();
+            }
             DROP_PEER => {
                 if self.arm_or_confirm(DROP_PEER, "防误触：再次点击「确认断开对方?」") {
-                    self.agent.disconnect();
+                    self.agent.with(Agent::disconnect);
+                    self.agent.notify();
                 }
             }
             CONNECT => {
@@ -2429,14 +2463,22 @@ impl Plugin for KvmPlugin {
         }
         self.poll_git_login();
         rf_plugin::set_hang_breadcrumb(26);
-        self.agent.tick(&platform());
-        if let Some(rx) = self.agent.conn.as_mut().and_then(|c| c.files.as_mut()) {
-            self.received.append(&mut rx.saved);
+        if !self.agent.is_running() {
+            let personal = self.personal.clone();
+            self.agent.with(|agent| {
+                agent.tick(&platform());
+                if let Some(p) = &personal {
+                    accept_own_device(agent, p, &platform());
+                }
+            });
         }
+        let agent_injected = self.agent.with(|agent| {
+            if let Some(rx) = agent.conn.as_mut().and_then(|c| c.files.as_mut()) {
+                self.received.append(&mut rx.saved);
+            }
+            agent.conn.as_ref().filter(|c| c.active).map(|c| c.injected)
+        });
         rf_plugin::set_hang_breadcrumb(27);
-        if let Some(p) = &self.personal {
-            accept_own_device(&mut self.agent, p, &platform());
-        }
         if self
             .confirm
             .is_some_and(|(_, at)| at.elapsed() > CONFIRM_WINDOW)
@@ -2453,12 +2495,6 @@ impl Plugin for KvmPlugin {
             .is_some_and(|core| core.lock().ok().is_some_and(|c| c.active && c.remote_active()));
         self.bus
             .set_remote_busy(rf_plugin::BUSY_KVM_CONTROL, kvm_controlling);
-        let agent_injected = self
-            .agent
-            .conn
-            .as_ref()
-            .filter(|c| c.active)
-            .map(|c| c.injected);
         let agent_busy = match agent_injected {
             Some(count) => {
                 if count != self.last_agent_injected {
@@ -2488,7 +2524,11 @@ impl Plugin for KvmPlugin {
         {
             c.set_waker(Some(waker.clone()));
         }
+        self.agent.set_ui_waker(Some(waker.clone()));
         self.waker = Some(waker);
+        if self.agent.listening().is_some() {
+            self.ensure_agent_driver();
+        }
     }
 
     fn remote_overlay(&mut self) -> Option<rf_plugin::RemoteOverlay> {
@@ -2547,7 +2587,7 @@ impl Plugin for KvmPlugin {
     }
 
     fn wants_attention(&mut self) -> bool {
-        self.agent.take_attention()
+        self.agent.with(Agent::take_attention)
     }
 
     fn settings_sections(&mut self) -> Vec<(String, View)> {
@@ -3498,7 +3538,7 @@ mod tests {
             identity: None,
             identity_error: None,
             waker: None,
-            agent: Agent::new(AGENT),
+            agent: AgentWorker::new(Agent::new(AGENT)),
             addr: String::new(),
             displays_polled: 0,
             connecting: None,
