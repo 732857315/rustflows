@@ -38,7 +38,7 @@ agent = ["dep:rf-link", "dep:rf-personal", "dep:rf-proto"]
 # Rendezvous 与 Relay 服务器。
 server = ["dep:rf-link"]
 # 命令行入口与管理子命令（仅桌面 / 无图形服务端，零 UI 依赖）。
-cli = ["dep:png", "dep:rf-codec", "dep:rf-core", "dep:rf-input", "dep:rf-link", "dep:rf-personal", "dep:rf-proto"]
+cli = ["dep:png", "dep:rf-bare", "dep:rf-codec", "dep:rf-core", "dep:rf-fabric", "dep:rf-input", "dep:rf-link", "dep:rf-personal", "dep:rf-proto"]
 
 # 插件（README §3.3）：在编译期选择，各平台预设见 xtask。
 # 诊断与自检。
@@ -57,6 +57,7 @@ gethostname.workspace = true
 rf-platform.workspace = true
 rf-plugin.workspace = true
 rf-session.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
@@ -66,6 +67,8 @@ rf-ui = { workspace = true, optional = true }
 rf-link = { workspace = true, optional = true }
 rf-proto = { workspace = true, optional = true }
 rf-core = { workspace = true, optional = true }
+rf-bare = { workspace = true, features = ["std"], optional = true }
+rf-fabric = { workspace = true, optional = true }
 rf-codec = { workspace = true, optional = true }
 rf-input = { workspace = true, optional = true }
 png = { workspace = true, optional = true }

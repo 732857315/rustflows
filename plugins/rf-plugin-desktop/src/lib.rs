@@ -384,8 +384,15 @@ impl RemoteSettingsHost for PersonalSettingsHost {
     }
 }
 
-/// 本人的设备请求查看本机：始终标记 `same_account`，并在本机允许时直接同意。
+/// 本人的设备请求查看本机：始终标记 `same_account`，并在本机允许时直接同意（含并发辅助会话）。
 fn accept_own_device(agent: &mut Agent, personal: &Personal, platform: &dyn PlatformBackend) {
+    // 审批并发辅助会话（AI/SI MCP、daemon 连接池、加密隧道等）：仅允许同账号本人设备自动通过，
+    // 且与主会话共享单一 `LeaseArbiter`，绝不抢占人类正在持有的输入租约。
+    agent.approve_aux_where(platform, |fp| match personal.auto_accept(fp) {
+        Some(device) => (true, true, Some(device.name)),
+        None => (false, false, None),
+    });
+
     if let Some(conn) = &mut agent.conn {
         conn.same_account = personal.same_account(conn.peer_fingerprint()).is_some();
     }
@@ -504,7 +511,8 @@ impl DesktopPlugin {
                 rf_session::prefs_path(&data_dir),
                 rf_session::downloads_dir(&data_dir),
             )
-            .with_remote_settings_host(Arc::new(PersonalSettingsHost(personal.clone())));
+            .with_remote_settings_host(Arc::new(PersonalSettingsHost(personal.clone())))
+            .with_concurrent_sessions(8);
         let recent = load_recent(&data_dir);
         Self {
             known: KnownPeers::load(data_dir.join("devices").join("known.txt")),

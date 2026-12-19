@@ -694,6 +694,7 @@ fn invariants() -> ExitCode {
         "rf-sys-",
     ];
     for core in [
+        "rf-bare",
         "rf-proto",
         "rf-input",
         "rf-core",
@@ -714,6 +715,12 @@ fn invariants() -> ExitCode {
             &io_and_ui,
         );
     }
+
+    ok &= forbid(
+        "rf-fabric 不依赖 UI 与 Tokio",
+        &["-p", "rf-fabric"],
+        &["rf-ui", "winit", "wgpu", "glyphon", "tokio", "async-std"],
+    );
 
     ok &= forbid("rf-terminal 不反向依赖 rf-ssh", &["-p", "rf-terminal"], &["rf-ssh"]);
 

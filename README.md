@@ -27,7 +27,9 @@ RustFlows 是一个使用 Rust（edition 2024 / Rust 1.96+）编写的跨平台�
 - **软件 KVM、无缝切屏与统一键位**：支持**本地直控**（越边切键鼠）与**无缝切屏**（鼠标越边直接全屏接管远端画面并自动隐藏顶栏/消除双鼠标）；多显示器拖拽吸附排列、按键账本与看门狗、跨设备键位方案（智能适配 / 统一 Mac / 统一 Win / 原生）及本机键位映射。
 - **隐私黑屏防窥与系统操作**：支持被控时自动黑屏隐藏物理屏、解除控制后自动熄屏、远程音量读取/调节/静音，以及锁屏/睡眠/重启/关机/`Ctrl+Alt+Del`（`RFSY`，重启/关机仅限同账号，`CAD` 在 Windows 需已安装 `SYSTEM` 服务）；本机随时可按 `Ctrl+Alt+Esc`（Windows）或 `Control+Option+Esc`（macOS）紧急解除黑屏。
 - **跨平台多标签终端（内置 `pty://` + SSH）**：桌面端支持内置受控远程 PTY（`RFSH`，Windows ConPTY / Unix PTY，自动响应 `ESC[6n]` DSR 查询并支持在未开启时一键「远程开启并重连」）、系统 OpenSSH 直连、`user@rf://` 加密隧道与 `~/.ssh/config` 扫描；**Android / Meta Quest / iOS** 同步支持 `pty://` 与内置纯 Rust `russh` `0.54`（`ring` 后端、交互密码认证与严格 SHA-256 TOFU `known_hosts`）。
-- **远程控制命令行（`rustflows ctl`）**：复用本机设备身份与只读账号缓存，支持脚本化远程运维（设备发现、信息、设置、单次 `exec`、交互 `shell`、无损 PNG 截图、键鼠、文件增删改查、黑屏、音量、电源、身份与策略查询）。
+- **远程控制命令行、常驻守护与多设备编排（`ctl` / `daemon` / `fabric`）**：支持全局 `--profile <名称>` / `--data-dir <目录>` 同机多实例完全隔离与 `agent --listen` / `--listen-range` 多端口多会话并发（共享单一输入租约）；`rustflows daemon` 维护常驻加密连接池与带 Bearer 令牌的本地 JSON-RPC 2.0 控制总线（毫秒级复用）；内置端到端加密多路复用正向/反向端口转发（`RFTN` `-L/-R`）与远端 Chrome/Edge/WebView `browser cdp` 调试探测；支持 `fabric.toml` / JSON 声明式组合多台电脑、手机、Quest 3 与裸机板卡。
+- **内置 MCP Server 与 AI / SI / 人类三方协同（`rustflows mcp`）**：原生提供 stdio 与 Streamable HTTP MCP 服务端（19 个调试、测试、编程、浏览、裸机与编排 Tool），支持最小权限设备/能力范围与 TTL 租约、操作审计环形日志，以及人类随时一键全局或单设备接管暂停。
+- **无操作系统裸机与纯硬件支持（`rf-bare` + `rustflows bridge`）**：新增 `#![no_std]` 零堆分配、零 `unsafe`、零系统时钟依赖的 `rf-bare` 协议核心（COBS + CRC32C 成帧 + X25519 1-RTT 双向认证 + ChaCha20-Poly1305 AEAD），支持 ARM Cortex-M（`thumbv7em-none-eabihf`）、RISC-V（`riscv32imc-unknown-none-elf`）与 WebAssembly（`wasm32-unknown-unknown`），提供串口/控制台、GPIO、原始 USB-HID、MMIO 读写、单色 OLED 帧缓冲与无 POSIX 固件监视器；内置 CH9329 纯硬件 USB-HID 编码器，可零软件控制 BIOS / UEFI / 无操作系统主机。
 - **16 MiB 剪贴板同步与文件传输**：双向同步纯文本与最大 16 MiB PNG 图片（自动 768 KiB 分片、单次分片上限 256 片防放大分配、严格校验 8 字节 PNG 魔数、双向防回声）；文件拖入分块传输并逐块 + 整文件 SHA-256 校验。
 - **智能路由与零服务器跨公网互联**：默认传输为 **TLS 1.3 + 公钥指纹（SPKI SHA-256）固定**（禁用 0-RTT 与会话恢复，兼容 `v0.4–v1.0`），由 `rf-route`（`PathRouter`、`SessionRouter`、迟滞/冷却与 `MigrationGuard`）按优先级与策略排序：
   1. **局域网 / VPN / 公网 IPv6 双栈直连**（`直连`）；
@@ -107,8 +109,21 @@ rustflows.exe service uninstall
 # 零信任密文中继
 RUSTFLOWS_RELAY_TOKEN="your-shared-secret" rustflows server --listen 0.0.0.0:47800
 
-# 独立无界面被控端（Linux 服务器 / 容器）
-rustflows agent --port 47803 --relay relay.example.com:47800 --ssh-forward 127.0.0.1:22
+# 独立无界面被控端（支持多端口、端口段与多会话并发）
+rustflows --profile lab-1 agent --listen 0.0.0.0:47803,127.0.0.1:47903 --max-sessions 16
+rustflows --profile lab-2 agent --listen-range 47810-47899 --ssh-forward 127.0.0.1:22
+
+# 常驻控制守护、内置 MCP Server（供 AI / SI 直接编排）与加密端口转发 / 浏览器 CDP 调试
+rustflows daemon --listen 127.0.0.1:47990
+rustflows mcp --actor ai:debugger --allow-devices "MSI*,esp32-*" --allow-caps read,exec,tunnel,bare --ttl 3600
+rustflows ctl tunnel forward MSI2024 19222 9222
+rustflows ctl tunnel reverse MSI2024 3000 3000
+rustflows ctl browser cdp MSI2024 --remote-port 9222
+rustflows ctl fleet-exec local,MSI2024 -- uname -a
+
+# 无操作系统裸机桥接（#![no_std] 零堆分配 rf-bare / CH9329 BIOS 硬件键鼠）与工作台编排
+rustflows bridge --virtual-board esp32-s3 --bare-listen 127.0.0.1:47910
+rustflows fabric ./fabric.toml run
 ```
 
 ## 平台支持与验证状态
@@ -121,6 +136,7 @@ rustflows agent --port 47803 --relay relay.example.com:47800 --ssh-forward 127.0
 | **Linux 无图形** | 静态 musl `.tar.gz` | 独立 `agent`、受限回环 `--ssh-forward`、`server`、`ctl`（**零 UI 依赖**） | 通过 `cargo xtask invariants`、CI musl 静态编译与发布打包 |
 | **Android / Meta Quest** | 已签名 `.apk`（手机 + Quest 专用版） | 统一 UI 远程桌面控制端、多标签终端（`pty://` + 内置 `russh` `0.54`）、纯 SDK Java/JNI `MediaProjection` + `AccessibilityService` 宿主胶水（`javac --release 11` + `d8` 打入 `classes.dex`）、文件下载、剪贴板、Git 登录、应用内检查更新 | **CI APK 构建、JDK 17 `javac`/`d8`/`aapt2` 与 `xtask check` 通过；尚未在 Android / Quest 真机运行验证** |
 | **iOS / iPadOS** | 未签名 `.ipa` + XCFramework | 统一 UI 远程桌面控制端、VideoToolbox H.264 硬件解码、多标签终端（`pty://` + 内置 `russh` `0.54`）、`UIPasteboard`、文件下载、Git 登录 | **CI Xcode 构建与 `xtask check` 通过；尚未在 iOS 真机运行验证**。受系统限制不支持第三方输入注入，ReplayKit 录屏扩展尚未随包提供 |
+| **无 OS 裸机 / WASM** | `#![no_std]` 零分配库 `rf-bare` + `rustflows bridge` | COBS+CRC32C、X25519/ChaCha20-Poly1305 1-RTT 双向指纹认证、UART/GPIO/HID/MMIO/OLED/固件监视器、CH9329 硬件 USB-HID（BIOS/UEFI 零代码控制） | **通过 `thumbv7em-none-eabihf`（ARM Cortex-M）、`riscv32imc-unknown-none-elf`（RISC-V）与 `wasm32-unknown-unknown`（WASM）编译与端到端加密回环实测** |
 
 ### 外部边界说明
 
@@ -153,6 +169,8 @@ rustflows/
 ├── deny.toml                   # 依赖许可证与来源策略（475 个外部 crate：0 缺失、0 GPL/AGPL）
 ├── apps/rustflows/             # 单一程序入口（controller / agent / server / service / cli / 移动 FFI）
 ├── crates/
+│   ├── rf-bare/                # 无操作系统裸机与 WASM 的 #![no_std] 零分配协议核心 + CH9329 HID（sans-IO）
+│   ├── rf-fabric/              # 多设备常驻连接池、AI/SI 权限租约与接管、fabric.toml 编排、视觉对比与 CDP（零 UI）
 │   ├── rf-proto/               # 线格式、能力、版本协商与分帧上限（sans-IO）
 │   ├── rf-core/                # 会话状态机、授权、输入租约与看门狗（sans-IO）
 │   ├── rf-input/               # USB HID、按键账本与输入路由（sans-IO）
@@ -188,7 +206,7 @@ rustflows/
 
 ## 安全与工程不变量
 
-1. **纯逻辑隔离（18 项不变量）**：`rf-proto`、`rf-core`、`rf-input`、`rf-kvm`、`rf-codec`、`rf-terminal`、`rf-ssh`、`rf-transfer`、`rf-route`、`rf-account`、`rf-crypto-policy`、`rf-git-control` 与 `rf-platform-api` 共 13 个 crate 禁止 `unsafe`，且不依赖异步运行时、网络库、UI 或平台层；`rf-terminal` 不反向依赖 `rf-ssh`；`linux-headless` 不链接 UI；移动预设不含 `server` / `cli`（由 `cargo xtask invariants` 强制校验）。
+1. **纯逻辑隔离（20 项不变量）**：`rf-bare`、`rf-proto`、`rf-core`、`rf-input`、`rf-kvm`、`rf-codec`、`rf-terminal`、`rf-ssh`、`rf-transfer`、`rf-route`、`rf-account`、`rf-crypto-policy`、`rf-git-control` 与 `rf-platform-api` 共 14 个 crate 禁止 `unsafe`，且不依赖异步运行时、网络库、UI 或平台层；`rf-fabric` 不链接 UI 与 Tokio；`rf-terminal` 不反向依赖 `rf-ssh`；`linux-headless` 不链接 UI；移动预设不含 `server` / `cli`（由 `cargo xtask invariants` 强制校验）。
 2. **零信任传输**：禁止 0-RTT、禁止静默 TOFU、禁止明文回退；已知设备强制校验完整 SPKI SHA-256 指纹，首次连接核对 6 位验证码 / SAS 短认证码；中继只转发密文。
 3. **凭据不入库**：设备私钥默认以 `0600` 文件保存在本机（可选迁入 macOS Keychain / Linux Secret Service / Windows DPAPI），访问令牌与中继口令永不写入 Git 仓库或日志。
 4. **许可证审计**：[deny.toml](deny.toml) 仅允许 `Apache-2.0`、`Apache-2.0 WITH LLVM-exception`、`MIT`、`BSD-2-Clause`、`BSD-3-Clause`、`ISC`、`Unicode-3.0`、`Zlib`，以及 `IJG`（`jpeg-encoder 0.7.1`）与 `CDLA-Permissive-2.0`（`webpki-roots 1.0.12`）。全部 475 个外部依赖已通过 `cargo metadata` 严格 SPDX 解析校验，无 GPL/AGPL/LGPL，无缺失许可证。

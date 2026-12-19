@@ -48,8 +48,16 @@ pub const DEFAULT_AGENT_PORT: u16 = 47803;
 /// 独立被控端命令行选项。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentCliOptions {
-    /// 监听端口。
+    /// 默认主监听端口（未指定 `--listen` / `--listen-range` 时生效）。
     pub port: u16,
+    /// 可重复指定的多端口/多地址监听列表（如 `0.0.0.0:47803`、`127.0.0.1:47900`）。
+    pub listen_addrs: Vec<std::net::SocketAddr>,
+    /// 可选端口区间自动分配（`start..=end`，解决同机多实例端口冲突）。
+    pub listen_range: Option<(u16, u16)>,
+    /// 并发辅助会话上限（支持人机/AI/SI/隧道并发访问同一设备，共享单一输入租约）。
+    pub max_sessions: usize,
+    /// 是否允许加密隧道转发至非回环地址（默认 `false`，仅本机回环）。
+    pub allow_lan_tunnel: bool,
     /// 可选的中继服务器地址（未指定时沿用本机偏好）。
     pub relay: Option<String>,
     /// 可选的中继访问口令（也支持 `RUSTFLOWS_RELAY_TOKEN` 环境变量）。
@@ -70,6 +78,10 @@ impl Default for AgentCliOptions {
     fn default() -> Self {
         Self {
             port: DEFAULT_AGENT_PORT,
+            listen_addrs: Vec::new(),
+            listen_range: None,
+            max_sessions: 16,
+            allow_lan_tunnel: false,
             relay: None,
             relay_token: std::env::var("RUSTFLOWS_RELAY_TOKEN")
                 .ok()
@@ -97,6 +109,48 @@ impl AgentCliOptions {
                         .parse::<u16>()
                         .map_err(|_| format!("无效的端口号：{raw}"))?;
                 }
+                "--listen" | "-l" => {
+                    let raw = it
+                        .next()
+                        .ok_or_else(|| "--listen 需要地址列表，例如 0.0.0.0:47803,127.0.0.1:47900".to_owned())?;
+                    for part in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                        let cleaned = part.strip_prefix("tcp://").unwrap_or(part);
+                        let addr = if let Ok(port) = cleaned.parse::<u16>() {
+                            std::net::SocketAddr::from(([0, 0, 0, 0], port))
+                        } else {
+                            cleaned
+                                .parse::<std::net::SocketAddr>()
+                                .map_err(|_| format!("无效的监听地址：{part}"))?
+                        };
+                        opts.listen_addrs.push(addr);
+                    }
+                }
+                "--listen-range" => {
+                    let raw = it
+                        .next()
+                        .ok_or_else(|| "--listen-range 需要端口区间，例如 47810-47899".to_owned())?;
+                    let (lo_s, hi_s) = raw
+                        .split_once('-')
+                        .ok_or_else(|| format!("无效的端口区间：{raw}（示例：47810-47899）"))?;
+                    let lo = lo_s
+                        .trim()
+                        .parse::<u16>()
+                        .map_err(|_| format!("无效起始端口：{lo_s}"))?;
+                    let hi = hi_s
+                        .trim()
+                        .parse::<u16>()
+                        .map_err(|_| format!("无效结束端口：{hi_s}"))?;
+                    opts.listen_range = Some((lo.min(hi), lo.max(hi)));
+                }
+                "--max-sessions" => {
+                    let raw = it
+                        .next()
+                        .ok_or_else(|| "--max-sessions 需要并发上限数字".to_owned())?;
+                    opts.max_sessions = raw
+                        .parse::<usize>()
+                        .map_err(|_| format!("无效的并发上限：{raw}"))?;
+                }
+                "--allow-lan-tunnel" => opts.allow_lan_tunnel = true,
                 "--relay" => {
                     let raw = it
                         .next()
@@ -208,7 +262,9 @@ pub fn run_agent(opts: AgentCliOptions) -> Result<(), RunError> {
         thread_name: "rf-standalone-agent",
     })
     .with_transfers(prefs_path(&dir), downloads_dir(&dir))
-    .with_remote_settings_host(Arc::new(HeadlessSettingsHost(personal.clone())));
+    .with_remote_settings_host(Arc::new(HeadlessSettingsHost(personal.clone())))
+    .with_concurrent_sessions(opts.max_sessions)
+    .with_non_loopback_tunnel(opts.allow_lan_tunnel);
     if opts.enable_view && grantable.contains(Capability::View) {
         let media = rf_session::video::local_media();
         agent = agent.with_view(Box::new(move |link, displays| {
@@ -219,7 +275,13 @@ pub fn run_agent(opts: AgentCliOptions) -> Result<(), RunError> {
         agent = agent.with_ssh_forward(target);
     }
 
-    agent.start(&identity, None, opts.port);
+    if !opts.listen_addrs.is_empty() {
+        agent.start_addrs(&identity, None, &opts.listen_addrs);
+    } else if let Some((lo, hi)) = opts.listen_range {
+        let _ = agent.start_range(&identity, None, lo, hi);
+    } else {
+        agent.start(&identity, None, opts.port);
+    }
     let Some(listening) = agent.listening() else {
         return Err(RunError::Agent(
             agent
@@ -228,6 +290,7 @@ pub fn run_agent(opts: AgentCliOptions) -> Result<(), RunError> {
                 .unwrap_or_else(|| format!("无法监听端口 {}", opts.port)),
         ));
     };
+    let all_listening = agent.listening_addrs();
 
     if let Some(ref r) = relay {
         agent.sync_relay(identity.clone(), None, service, Some(r.clone()), relay_token);
@@ -240,7 +303,9 @@ pub fn run_agent(opts: AgentCliOptions) -> Result<(), RunError> {
 
     eprintln!("RustFlows 独立被控端已启动");
     eprintln!("  设备指纹  {}", identity.fingerprint());
-    eprintln!("  直连监听  {listening}（支持 IPv4 / 公网 IPv6 双栈）");
+    let listen_summary: Vec<String> = all_listening.iter().map(ToString::to_string).collect();
+    eprintln!("  直连监听  {}（支持多端口与 IPv4/IPv6 双栈）", listen_summary.join(", "));
+    eprintln!("  并发会话  最多 {} 路并行（共享唯一输入租约）", opts.max_sessions);
     eprintln!("  跨网通道  Git Issue P2P 打洞优先 + Git 密文兜底（已就绪）");
     eprintln!(
         "  密文中继  {}",
@@ -350,8 +415,21 @@ pub fn run_agent(opts: AgentCliOptions) -> Result<(), RunError> {
         }
         agent.tick(&backend);
 
+        // 并发辅助会话自动按同账号 / 管理员白名单 / 无人值守策略审批。
+        agent.approve_aux_where(&backend, |fp| {
+            let own = personal.auto_accept(fp);
+            let same = personal.same_account(fp).is_some();
+            let listed = opts.allowed_fingerprints.contains(&fp) || allowed.contains(fp);
+            let allow = own.is_some() || listed || opts.unattended;
+            let label = own.map(|d| d.name);
+            (allow, same || opts.unattended, label)
+        });
+
         if let Some(conn) = &mut agent.conn {
-            conn.same_account = personal.same_account(conn.peer_fingerprint()).is_some();
+            let fp = conn.peer_fingerprint();
+            let listed = opts.allowed_fingerprints.contains(&fp) || allowed.contains(fp);
+            conn.same_account =
+                personal.same_account(fp).is_some() || listed || opts.unattended;
         }
         if let Some(conn) = &agent.conn {
             if let Some(requested) = conn.prompt {
@@ -435,5 +513,24 @@ mod tests {
             .map(str::to_owned)
             .collect();
         assert!(AgentCliOptions::parse(&bad).is_err());
+
+        // 多端口、端口区间与并发会话上限解析。
+        let multi: Vec<String> = [
+            "--listen",
+            "0.0.0.0:47803,127.0.0.1:47903",
+            "--listen-range",
+            "47810-47899",
+            "--max-sessions",
+            "24",
+            "--allow-lan-tunnel",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        let mopts = AgentCliOptions::parse(&multi).unwrap();
+        assert_eq!(mopts.listen_addrs.len(), 2);
+        assert_eq!(mopts.listen_range, Some((47810, 47899)));
+        assert_eq!(mopts.max_sessions, 24);
+        assert!(mopts.allow_lan_tunnel);
     }
 }

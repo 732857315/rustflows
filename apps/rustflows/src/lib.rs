@@ -29,7 +29,13 @@ compile_error!("至少需要启用一个角色：controller、agent 或 server")
 #[cfg(all(feature = "agent", not(any(target_os = "android", target_os = "ios"))))]
 mod agent;
 #[cfg(all(feature = "cli", not(any(target_os = "android", target_os = "ios"))))]
+mod bridge;
+#[cfg(all(feature = "cli", not(any(target_os = "android", target_os = "ios"))))]
 mod ctl;
+#[cfg(all(feature = "cli", not(any(target_os = "android", target_os = "ios"))))]
+mod daemon;
+#[cfg(all(feature = "cli", not(any(target_os = "android", target_os = "ios"))))]
+mod mcp;
 #[cfg(all(feature = "cli", not(any(target_os = "android", target_os = "ios"))))]
 mod service;
 #[cfg(any(target_os = "android", target_os = "ios"))]
@@ -50,7 +56,13 @@ use rf_platform::{AgentInput, Os};
 #[cfg(all(feature = "agent", not(any(target_os = "android", target_os = "ios"))))]
 pub use agent::{AgentCliOptions, DEFAULT_AGENT_PORT, run_agent};
 #[cfg(all(feature = "cli", not(any(target_os = "android", target_os = "ios"))))]
+pub use bridge::{run_bridge, run_fabric};
+#[cfg(all(feature = "cli", not(any(target_os = "android", target_os = "ios"))))]
 pub use ctl::run_ctl;
+#[cfg(all(feature = "cli", not(any(target_os = "android", target_os = "ios"))))]
+pub use daemon::run_daemon;
+#[cfg(all(feature = "cli", not(any(target_os = "android", target_os = "ios"))))]
+pub use mcp::run_mcp;
 #[cfg(all(feature = "cli", not(any(target_os = "android", target_os = "ios"))))]
 pub use service::run_service_cli;
 pub use rf_plugin::{CommandOutcome, CommandSpec, Host, HostError, Manifest, Maturity};
@@ -65,6 +77,10 @@ pub const RESERVED_COMMANDS: &[&str] = &[
     "agent",
     "server",
     "ctl",
+    "daemon",
+    "mcp",
+    "bridge",
+    "fabric",
     "service",
     "info",
     "snapshot",
@@ -75,6 +91,43 @@ pub const RESERVED_COMMANDS: &[&str] = &[
     "-V",
 ];
 
+static DATA_DIR_OVERRIDE: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+static PROFILE_OVERRIDE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// 通过全局 `--data-dir` 显式覆盖程序数据目录（支持同机多实例完全隔离运行）。
+pub fn set_data_dir_override(dir: std::path::PathBuf) {
+    let _ = DATA_DIR_OVERRIDE.set(dir);
+}
+
+/// 通过全局 `--profile <name>` 隔离独立配置目录（`<base>/profiles/<name>`，零锁与端口冲突）。
+pub fn set_profile_override(profile: String) {
+    let sanitized: String = profile
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if !sanitized.is_empty() {
+        let _ = PROFILE_OVERRIDE.set(sanitized);
+    }
+}
+
+/// 当前生效的多实例 profile 名称（来自 `--profile` 或 `RUSTFLOWS_PROFILE`）。
+pub fn active_profile() -> Option<String> {
+    if let Some(p) = PROFILE_OVERRIDE.get() {
+        return Some(p.clone());
+    }
+    std::env::var("RUSTFLOWS_PROFILE")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
 #[cfg(target_os = "android")]
 static ANDROID_DATA_DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 
@@ -84,10 +137,13 @@ pub(crate) fn set_android_data_dir(dir: std::path::PathBuf) {
     let _ = ANDROID_DATA_DIR.set(dir);
 }
 
-/// 程序数据目录（设备身份等）。可用环境变量 `RUSTFLOWS_DATA_DIR` 指定，
-/// 便于在同一台机器上以不同身份运行多个实例做测试。
+/// 程序数据目录（设备身份、偏好、守护描述与实例锁）。
+/// 优先级：`--data-dir` > `RUSTFLOWS_DATA_DIR` > `--profile` / `RUSTFLOWS_PROFILE` 隔离目录 > 系统默认目录。
 pub fn data_dir() -> std::path::PathBuf {
     use std::path::PathBuf;
+    if let Some(dir) = DATA_DIR_OVERRIDE.get() {
+        return dir.clone();
+    }
     if let Some(dir) = std::env::var_os("RUSTFLOWS_DATA_DIR") {
         return PathBuf::from(dir);
     }
@@ -96,7 +152,7 @@ pub fn data_dir() -> std::path::PathBuf {
         return dir.clone();
     }
     let home = std::env::var_os("HOME").map(PathBuf::from);
-    match Os::current() {
+    let base = match Os::current() {
         Os::MacOs | Os::Ios => home
             .map(|h| h.join("Library/Application Support/RustFlows"))
             .unwrap_or_else(|| PathBuf::from("RustFlows")),
@@ -108,7 +164,11 @@ pub fn data_dir() -> std::path::PathBuf {
             .or_else(|| home.map(|h| h.join(".config")))
             .map(|c| c.join("rustflows"))
             .unwrap_or_else(|| PathBuf::from("rustflows")),
+    };
+    if let Some(profile) = active_profile() {
+        return base.join("profiles").join(profile);
     }
+    base
 }
 
 /// 按编译选项装配插件宿主（完整运行模式，会向账号目录发布本机服务端口）。

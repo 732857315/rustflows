@@ -1,0 +1,53 @@
+# RustFlows 声明式多设备组合工作台示例（fabric.toml）
+# 运行示例：
+#   rustflows fabric examples/fabric.toml status
+#   rustflows fabric examples/fabric.toml run
+#   rustflows fabric examples/fabric.toml up
+
+[fabric.dev_lab]
+description = "本机开发机 + 远端测试机 + 无操作系统裸机开发板统一联调工作台"
+
+[fabric.dev_lab.roles]
+coder = "local"
+mcu = "esp32-s3"
+
+[fabric.dev_lab.groups]
+all = ["coder", "mcu"]
+
+# 挂载内置 #![no_std] 零分配虚拟裸机节点（真机可替换为 serial:///dev/ttyUSB0@115200 或 tcp://127.0.0.1:47910）
+[[bare]]
+alias = "esp32-s3"
+transport = "virtual://esp32-s3"
+
+# 可选：跨设备加密端口转发（正向 -L 映射远端 Chrome CDP 9222，或反向 -R 暴露本地开发服 3000 给 Quest 3 / Win）
+# [[tunnels]]
+# name = "win_cdp"
+# device = "MSI2024"
+# mode = "forward"
+# local_port = 19222
+# remote_port = 9222
+
+[[steps]]
+name = "check-host"
+target = "coder"
+action = "exec"
+arg = "uname -a"
+
+[[steps]]
+name = "check-bare-uart"
+target = "mcu"
+action = "bare_serial"
+arg = "status\n"
+expect = "OS=NONE"
+
+[[steps]]
+name = "set-bare-gpio-4"
+target = "mcu"
+action = "bare_gpio"
+arg = "pin=4,high=true"
+
+[[steps]]
+name = "bare-monitor-info"
+target = "mcu"
+action = "bare_monitor"
+arg = "info"

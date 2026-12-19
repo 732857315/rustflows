@@ -1,0 +1,28 @@
+[package]
+name = "rf-fabric"
+description = "多设备编排、常驻连接池、AI/SI 最小权限租约、视觉对比与浏览器 CDP 调试底座（零 UI / 零 Tokio）"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+base64.workspace = true
+png.workspace = true
+rf-bare = { workspace = true, features = ["std"] }
+rf-codec.workspace = true
+rf-core.workspace = true
+rf-input.workspace = true
+rf-link.workspace = true
+rf-personal.workspace = true
+rf-platform.workspace = true
+rf-proto.workspace = true
+rf-session.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+ureq.workspace = true
+
+[lints]
+workspace = true

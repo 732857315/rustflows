@@ -45,6 +45,7 @@ use crate::ssh_tunnel::{AgentSshForwarder, LoopbackAddr};
 use crate::system_ctl::{
     SystemCtlMsg, decode_system_ctl, encode_system_ctl, is_system_ctl_message,
 };
+use crate::tunnel::{TunnelHub, decode_tunnel, is_tunnel_message};
 use crate::video::{
     decode_privacy_set, decode_sleep_on_disconnect_set, encode_privacy_state,
     encode_sleep_on_disconnect_state,
@@ -178,6 +179,8 @@ pub struct AgentConn {
     shell: Option<AgentShellHub>,
     /// 实时系统音频环回推流器（按需在收到 `encode_audio_set(true)` 且授予 `Audio` 时启用）。
     audio: Option<AudioStream>,
+    /// 端到端加密多路复用端口转发 / 反向隧道中枢（`RFTN`，仅同账号或显式允许时按需创建）。
+    tunnel: Option<Arc<TunnelHub>>,
     /// 本会话是否开启了本机「隐私黑屏防窥」。
     pub privacy_enabled: bool,
     /// 本会话结束（远端解除控制）后是否自动熄灭本机物理屏幕。
@@ -236,14 +239,20 @@ pub struct Agent {
     remote_settings_host: Option<Arc<dyn RemoteSettingsHost>>,
     /// 允许转发的本机回环 SSH 目标（默认关闭）。
     ssh_forward: Option<LoopbackAddr>,
-    listener: Option<ListenerHandle>,
+    /// 是否允许 `RFTN` 加密隧道转发至非回环目标（安全默认关闭，仅回环）。
+    allow_non_loopback_tunnel: bool,
+    /// 允许并发接入的辅助会话上限（0 = 传统严格单连接模式；> 0 时允许人机/AI/隧道并发协同，共享单一输入租约）。
+    max_aux_sessions: usize,
+    listeners: Vec<ListenerHandle>,
     incoming_tx: Option<Sender<Link>>,
     incoming: Option<Receiver<Link>>,
     external_incoming: Option<Receiver<Link>>,
     relay: Option<RelayStandby>,
     relay_spec: Option<(String, Option<String>, RelayService)>,
-    /// 当前连接。
+    /// 主连接（优先用于界面展示与输入控制）。
     pub conn: Option<AgentConn>,
+    /// 并发辅助连接（供常驻控制总线、AI/SI 自动化、终端、文件与加密隧道并行使用，共享单一 `arbiter`）。
+    aux_conns: Vec<AgentConn>,
     arbiter: LeaseArbiter,
     next_session: u64,
     /// 需要提示用户的消息。
@@ -273,13 +282,16 @@ impl Agent {
             files_dir: None,
             remote_settings_host: None,
             ssh_forward: None,
-            listener: None,
+            allow_non_loopback_tunnel: false,
+            max_aux_sessions: 0,
+            listeners: Vec::new(),
             incoming_tx: None,
             incoming: None,
             external_incoming: None,
             relay: None,
             relay_spec: None,
             conn: None,
+            aux_conns: Vec::new(),
             arbiter: LeaseArbiter::default(),
             next_session: 0,
             message: None,
@@ -321,9 +333,41 @@ impl Agent {
         self
     }
 
-    /// 正在监听的地址。
+    /// 启用并发辅助会话（支持人类 GUI、AI MCP、SI 编排与加密隧道同时访问同一设备，共享单一输入租约）。
+    #[must_use]
+    pub fn with_concurrent_sessions(mut self, max_aux: usize) -> Self {
+        self.max_aux_sessions = max_aux;
+        self
+    }
+
+    /// 控制是否允许 `RFTN` 加密隧道转发至非回环地址（默认 `false`，仅允许本机回环）。
+    #[must_use]
+    pub fn with_non_loopback_tunnel(mut self, allow: bool) -> Self {
+        self.allow_non_loopback_tunnel = allow;
+        self
+    }
+
+    /// 主监听地址（首个成功绑定的监听地址）。
     pub fn listening(&self) -> Option<SocketAddr> {
-        self.listener.as_ref().map(|l| l.addr)
+        self.listeners.first().map(|l| l.addr)
+    }
+
+    /// 全部正在监听的地址列表（支持多端口、多网卡并发监听）。
+    pub fn listening_addrs(&self) -> Vec<SocketAddr> {
+        self.listeners.iter().map(|l| l.addr).collect()
+    }
+
+    /// 当前活跃或待同意的并发辅助会话数量。
+    pub fn aux_count(&self) -> usize {
+        self.aux_conns.len()
+    }
+
+    /// 当前所有活跃辅助会话的公钥指纹与授予能力摘要（供审计与 UI 展示）。
+    pub fn aux_summaries(&self) -> Vec<(Fingerprint, bool, CapabilitySet)> {
+        self.aux_conns
+            .iter()
+            .map(|c| (c.peer_fingerprint(), c.active, c.granted))
+            .collect()
     }
 
     /// 是否已在中继服务器上在线待命。
@@ -369,7 +413,7 @@ impl Agent {
 
     /// 开始监听（自动尝试 IPv4 + IPv6 双栈监听，以便公网 IPv6 直连）。
     pub fn start(&mut self, identity: &Identity, waker: Option<Waker>, port: u16) {
-        if self.listener.is_some() {
+        if !self.listeners.is_empty() {
             return;
         }
         let mut listeners = Vec::new();
@@ -417,17 +461,96 @@ impl Agent {
             listeners.push(v6);
         }
 
-        let stop = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::channel();
+        let Some(handle) = self.spawn_listener_handle(addr, has_v6, listeners, &tx, waker) else {
+            return;
+        };
+        self.listeners.push(handle);
+        self.incoming_tx = Some(tx);
+        self.incoming = Some(rx);
+        self.message = None;
+    }
+
+    /// 同时绑定多个监听地址/端口（支持多网卡、多端口并发接入，全部汇入同一事件循环）。
+    pub fn start_addrs(&mut self, identity: &Identity, waker: Option<Waker>, addrs: &[SocketAddr]) {
+        if addrs.is_empty() {
+            self.start(identity, waker, 0);
+            return;
+        }
+        let tx = if let Some(existing) = &self.incoming_tx {
+            existing.clone()
+        } else {
+            let (tx, rx) = mpsc::channel();
+            self.incoming_tx = Some(tx.clone());
+            self.incoming = Some(rx);
+            tx
+        };
+        let mut errors = Vec::new();
+        for &target_addr in addrs {
+            match Listener::bind(target_addr, identity) {
+                Ok(listener) => {
+                    let Ok(bound) = listener.local_addr() else {
+                        continue;
+                    };
+                    let has_v6 = bound.is_ipv6();
+                    if let Some(handle) =
+                        self.spawn_listener_handle(bound, has_v6, vec![listener], &tx, waker.clone())
+                    {
+                        self.listeners.push(handle);
+                    }
+                }
+                Err(e) => errors.push(format!("{target_addr} ({e})")),
+            }
+        }
+        if self.listeners.is_empty() {
+            self.incoming_tx = None;
+            self.incoming = None;
+            self.message = Some(format!("无法监听指定地址：{}", errors.join("；")));
+        } else if !errors.is_empty() {
+            self.message = Some(format!("部分监听地址绑定失败：{}", errors.join("；")));
+        } else {
+            self.message = None;
+        }
+    }
+
+    /// 在端口区间 `[start_port, end_port]` 中顺序探测并绑定首个可用端口（支持多实例无冲突自启动）。
+    pub fn start_range(
+        &mut self,
+        identity: &Identity,
+        waker: Option<Waker>,
+        start_port: u16,
+        end_port: u16,
+    ) -> Option<SocketAddr> {
+        let lo = start_port.min(end_port);
+        let hi = start_port.max(end_port);
+        for port in lo..=hi {
+            self.start(identity, waker.clone(), port);
+            if let Some(bound) = self.listening() {
+                return Some(bound);
+            }
+        }
+        self.message = Some(format!("端口区间 {lo}–{hi} 内无可用端口"));
+        None
+    }
+
+    fn spawn_listener_handle(
+        &mut self,
+        addr: SocketAddr,
+        has_v6: bool,
+        listeners: Vec<Listener>,
+        tx: &Sender<Link>,
+        waker: Option<Waker>,
+    ) -> Option<ListenerHandle> {
+        let stop = Arc::new(AtomicBool::new(false));
         let mut threads = Vec::new();
         for (idx, listener) in listeners.into_iter().enumerate() {
             let accept_tx = tx.clone();
             let flag = stop.clone();
             let w = waker.clone();
             let name = if idx == 0 {
-                self.options.thread_name.to_owned()
+                format!("{}-{}", self.options.thread_name, addr.port())
             } else {
-                format!("{}-v6", self.options.thread_name)
+                format!("{}-{}-v6", self.options.thread_name, addr.port())
             };
             match thread::Builder::new().name(name).spawn(move || {
                 while !flag.load(Ordering::SeqCst) {
@@ -444,31 +567,170 @@ impl Agent {
                 Ok(t) => threads.push(t),
                 Err(e) if idx == 0 => {
                     self.message = Some(e.to_string());
-                    return;
+                    return None;
                 }
                 Err(_) => {}
             }
         }
-        self.listener = Some(ListenerHandle {
+        Some(ListenerHandle {
             stop,
             addr,
             has_v6,
             threads,
-        });
-        self.incoming_tx = Some(tx);
-        self.incoming = Some(rx);
-        self.message = None;
+        })
     }
 
-    /// 停止监听并断开当前连接。
+    /// 停止监听并断开主连接与全部并发辅助连接。
     pub fn stop(&mut self) {
         self.disconnect_internal(false);
+        self.disconnect_aux_all();
         self.relay = None;
         self.relay_spec = None;
         self.external_incoming = None;
-        self.listener = None;
+        self.listeners.clear();
         self.incoming_tx = None;
         self.incoming = None;
+    }
+
+    /// 立即断开全部并发辅助会话（人类一键接管 / 紧急暂停自动化）。
+    pub fn disconnect_aux_all(&mut self) {
+        let mut drained = Vec::new();
+        std::mem::swap(&mut drained, &mut self.aux_conns);
+        for mut conn in drained {
+            conn.session.close(CloseReason::LocalDisconnect);
+            while let Some(out) = conn.session.poll_output() {
+                match out {
+                    AgentOutput::SendControl(m) => wire::send_control(&conn.link, &m),
+                    AgentOutput::ReturnLease(l) => {
+                        self.arbiter.release(l);
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(t) = conn.tunnel.take() {
+                t.shutdown();
+            }
+            let old = (
+                conn.view.take(),
+                conn.ssh.take(),
+                conn.shell.take(),
+                conn.audio.take(),
+            );
+            drop_async(old);
+            conn.injector = None;
+            drop_conn_async(conn);
+        }
+    }
+
+    /// 对待决的并发辅助会话执行同账号/白名单策略审批：`predicate(peer_fp)` 返回 `(allow, same_account, trusted_label)`。
+    pub fn approve_aux_where<F>(&mut self, platform: &dyn PlatformBackend, mut predicate: F)
+    where
+        F: FnMut(Fingerprint) -> (bool, bool, Option<String>),
+    {
+        let count = self.aux_conns.len();
+        for idx in 0..count {
+            let peer = match self.aux_conns.get(idx) {
+                Some(c) if c.prompt.is_some() => c.peer_fingerprint(),
+                _ => continue,
+            };
+            let (allow, same_account, trusted) = predicate(peer);
+            if let Some(c) = self.aux_conns.get_mut(idx) {
+                c.same_account = same_account;
+                c.trusted = trusted;
+            }
+            self.decide_aux(idx, allow, platform);
+        }
+    }
+
+    /// 对指定下标的辅助会话执行同意/拒绝（共享同一 `LeaseArbiter`，确保输入租约严格唯一）。
+    fn decide_aux(&mut self, idx: usize, allow: bool, platform: &dyn PlatformBackend) {
+        let Some(conn) = self.aux_conns.get_mut(idx) else {
+            return;
+        };
+        let Some(requested) = conn.prompt.take() else {
+            return;
+        };
+        conn.displays = local_screens(platform);
+        conn.displays_polled = Instant::now();
+        if !allow {
+            let now = conn.now();
+            let _ = conn.session.consent(now, ConsentDecision::Deny);
+            return;
+        }
+        let mut granted = requested
+            .intersection(Os::current().agent_capability_ceiling())
+            .intersection(self.options.grantable);
+        let prefs = self.prefs_path.as_deref().map(Prefs::load);
+        if !prefs.as_ref().is_some_and(|p| p.clipboard) {
+            granted = granted
+                .without(Capability::ClipboardIn)
+                .without(Capability::ClipboardOut);
+        }
+        if !prefs.as_ref().is_some_and(|p| p.receive_files) || self.files_dir.is_none() {
+            granted = granted
+                .without(Capability::FileIn)
+                .without(Capability::FileOut);
+        }
+        if self.ssh_forward.is_none() {
+            granted = granted.without(Capability::SshForward);
+        }
+        let allow_shell = cfg!(any(
+            target_os = "macos",
+            target_os = "linux",
+            target_os = "windows"
+        )) && conn.same_account
+            && prefs.as_ref().is_some_and(|p| p.allow_remote_shell);
+        if !allow_shell {
+            granted = granted.without(Capability::Terminal);
+        }
+        if !conn.same_account {
+            granted = granted.without(Capability::DeviceAdmin);
+        }
+        // 辅助会话尝试获取输入租约：若主会话已持有，则优雅降级为无输入控制（仍保留 View/Terminal/File/Tunnel）。
+        let lease = if granted.contains(Capability::Input) {
+            match self.arbiter.try_acquire(conn.session.id()) {
+                Ok(l) => match platform.input_injector() {
+                    Ok(i) => {
+                        conn.injector = Some(i);
+                        Some(l)
+                    }
+                    Err(_) => {
+                        self.arbiter.release(l);
+                        granted = granted.without(Capability::Input);
+                        None
+                    }
+                },
+                Err(_) => {
+                    granted = granted.without(Capability::Input);
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let now = conn.now();
+        if granted.is_empty() {
+            if let Some(l) = lease {
+                self.arbiter.release(l);
+            }
+            conn.injector = None;
+            let _ = conn.session.consent(now, ConsentDecision::Deny);
+            return;
+        }
+        conn.granted = granted;
+        if let Err(e) = conn.session.consent(
+            now,
+            ConsentDecision::Accept {
+                granted,
+                input_lease: lease,
+            },
+        ) {
+            if let Some(l) = e.lease {
+                self.arbiter.release(l);
+            }
+            conn.injector = None;
+            let _ = conn.session.consent(now, ConsentDecision::Deny);
+        }
     }
 
     /// 本机用户（或上层按账号）的决定。
@@ -581,6 +843,9 @@ impl Agent {
             do_sleep = trigger_sleep && conn.active && conn.sleep_on_disconnect;
             conn.privacy_enabled = false;
             conn.session.close(CloseReason::LocalDisconnect);
+            if let Some(t) = conn.tunnel.take() {
+                t.shutdown();
+            }
             let old = (
                 conn.view.take(),
                 conn.ssh.take(),
@@ -609,6 +874,9 @@ impl Agent {
         if let Some(conn) = &mut self.conn {
             restore_privacy = conn.privacy_enabled;
             conn.privacy_enabled = false;
+            if let Some(t) = conn.tunnel.take() {
+                t.shutdown();
+            }
             let old = (
                 conn.view.take(),
                 conn.ssh.take(),
@@ -656,17 +924,22 @@ impl Agent {
                 drop_async(link);
                 continue;
             }
-            if let Some(existing) = &self.conn {
-                if existing.link.peer_fingerprint() == link.peer_fingerprint() {
+            let place_in_aux = if let Some(existing) = &self.conn {
+                if self.max_aux_sessions > 0 && self.aux_conns.len() < self.max_aux_sessions {
+                    true
+                } else if existing.link.peer_fingerprint() == link.peer_fingerprint() {
                     // 同一认证设备重连（例如断网恢复或更新重启后旧 TCP 仍处于半开状态）：
                     // 先安全释放旧会话按键与输入租约，再立即接管新连接，防止被控端永久卡在「被控中」。
                     self.preempt_current(platform);
+                    false
                 } else {
                     // 已有其他控制端：严格保持单控制端独占，异步关闭新的连接避免阻塞主线程。
                     drop_async(link);
                     continue;
                 }
-            }
+            } else {
+                false
+            };
             self.next_session += 1;
             self.message = None;
             let config = crate::agent_config_for(
@@ -676,7 +949,7 @@ impl Agent {
                     .intersection(self.options.grantable),
             );
             let now_inst = Instant::now();
-            self.conn = Some(AgentConn {
+            let new_conn = AgentConn {
                 link: Arc::new(link),
                 session: AgentSession::new(SessionId(self.next_session), config, 0),
                 start: now_inst,
@@ -698,9 +971,15 @@ impl Agent {
                 ssh: None,
                 shell: None,
                 audio: None,
+                tunnel: None,
                 privacy_enabled: false,
                 sleep_on_disconnect: false,
-            });
+            };
+            if place_in_aux {
+                self.aux_conns.push(new_conn);
+            } else {
+                self.conn = Some(new_conn);
+            }
         }
         if let Some(conn) = &mut self.conn {
             while let Some(event) = conn.link.try_recv() {
@@ -1009,6 +1288,22 @@ impl Agent {
                                     encode_sleep_on_disconnect_state(conn.sleep_on_disconnect),
                                 );
                             }
+                        } else if is_tunnel_message(&payload) {
+                            let allow_tun = conn.active
+                                && (conn.same_account
+                                    || conn.granted.contains(Capability::Terminal)
+                                    || conn.granted.contains(Capability::DeviceAdmin)
+                                    || conn.granted.contains(Capability::SshForward));
+                            if allow_tun && let Some(msg) = decode_tunnel(&payload) {
+                                let allow_non_lo = self.allow_non_loopback_tunnel;
+                                let hub = conn.tunnel.get_or_insert_with(|| {
+                                    Arc::new(TunnelHub::with_policy(
+                                        conn.link.clone(),
+                                        allow_non_lo,
+                                    ))
+                                });
+                                hub.on_message(msg);
+                            }
                         } else if crate::files::is_file_ack(&payload) {
                             conn.outbox.on_ack(&payload);
                         } else if let Some(v) = &mut conn.view {
@@ -1095,6 +1390,343 @@ impl Agent {
             }
         }
         self.pump(platform);
+        self.tick_aux_conns(platform);
+    }
+
+    /// 驱动所有并发辅助会话（共享 `arbiter` 输入租约，互不干扰地提供终端、文件、系统信息与加密隧道）。
+    fn tick_aux_conns(&mut self, platform: &dyn PlatformBackend) {
+        if self.aux_conns.is_empty() {
+            return;
+        }
+        let allow_non_lo = self.allow_non_loopback_tunnel;
+        let prefs_path = self.prefs_path.clone();
+        let files_dir = self.files_dir.clone();
+        let remote_settings_host = self.remote_settings_host.clone();
+        let ssh_forward = self.ssh_forward;
+        let mut closed_indices = Vec::new();
+
+        for (idx, conn) in self.aux_conns.iter_mut().enumerate() {
+            while let Some(event) = conn.link.try_recv() {
+                let now = conn.now();
+                if matches!(event, LinkEvent::Frame { .. }) {
+                    conn.last_peer_rx = Instant::now();
+                }
+                match event {
+                    LinkEvent::Frame {
+                        kind: ChannelKind::Control,
+                        payload,
+                    } => {
+                        if let Some(m) = wire::decode_control(&payload) {
+                            conn.session.handle_control(now, m);
+                        }
+                    }
+                    LinkEvent::Frame {
+                        kind: ChannelKind::Input,
+                        payload,
+                    } => {
+                        if let Some(m) = wire::decode_input(&payload) {
+                            conn.session.handle_input(now, m);
+                        }
+                    }
+                    LinkEvent::Frame {
+                        kind: ChannelKind::Data,
+                        payload,
+                    } => {
+                        if is_tunnel_message(&payload) {
+                            let allow_tun = conn.active
+                                && (conn.same_account
+                                    || conn.granted.contains(Capability::Terminal)
+                                    || conn.granted.contains(Capability::DeviceAdmin)
+                                    || conn.granted.contains(Capability::SshForward));
+                            if allow_tun && let Some(msg) = decode_tunnel(&payload) {
+                                let hub = conn.tunnel.get_or_insert_with(|| {
+                                    Arc::new(TunnelHub::with_policy(
+                                        conn.link.clone(),
+                                        allow_non_lo,
+                                    ))
+                                });
+                                hub.on_message(msg);
+                            }
+                        } else if is_file_browser_message(&payload) {
+                            if conn.active && let Some(msg) = decode_file_browser(&payload) {
+                                match msg {
+                                    FileBrowserMsg::ListReq(path) => {
+                                        if conn.granted.contains(Capability::FileOut) {
+                                            let listing = list_local_dir(&path);
+                                            let _ = conn.link.send(
+                                                ChannelKind::Data,
+                                                encode_list_resp(&listing),
+                                            );
+                                        }
+                                    }
+                                    FileBrowserMsg::DownloadReq(path) => {
+                                        if conn.granted.contains(Capability::FileOut) {
+                                            let p = std::path::PathBuf::from(path);
+                                            if p.is_file() {
+                                                let _ = conn.outbox.send(conn.link.clone(), &p);
+                                            }
+                                        }
+                                    }
+                                    FileBrowserMsg::SetUploadDir(path) => {
+                                        let resp = if !conn.granted.contains(Capability::FileIn) {
+                                            encode_op_resp(false, OP_SET_UPLOAD_DIR, "对方未允许写入文件")
+                                        } else if let Some(rx) = &mut conn.files {
+                                            match rx.set_target_dir(&path) {
+                                                Ok(p) => encode_op_resp(
+                                                    true,
+                                                    OP_SET_UPLOAD_DIR,
+                                                    &format!("上传目录已设为：{}", p.display()),
+                                                ),
+                                                Err(e) => encode_op_resp(false, OP_SET_UPLOAD_DIR, &e),
+                                            }
+                                        } else {
+                                            encode_op_resp(false, OP_SET_UPLOAD_DIR, "未启用文件接收目录")
+                                        };
+                                        let _ = conn.link.send(ChannelKind::Data, resp);
+                                    }
+                                    FileBrowserMsg::MkdirReq(path) => {
+                                        let resp = if !conn.granted.contains(Capability::FileIn) {
+                                            encode_op_resp(false, OP_MKDIR_REQ, "对方未允许写入文件")
+                                        } else {
+                                            match mkdir_local(&path) {
+                                                Ok(m) => encode_op_resp(true, OP_MKDIR_REQ, &m),
+                                                Err(e) => encode_op_resp(false, OP_MKDIR_REQ, &e),
+                                            }
+                                        };
+                                        let _ = conn.link.send(ChannelKind::Data, resp);
+                                    }
+                                    FileBrowserMsg::DeleteReq(path) => {
+                                        let resp = if !conn.granted.contains(Capability::FileIn) {
+                                            encode_op_resp(false, OP_DELETE_REQ, "对方未允许写入文件")
+                                        } else {
+                                            match delete_local(&path) {
+                                                Ok(m) => encode_op_resp(true, OP_DELETE_REQ, &m),
+                                                Err(e) => encode_op_resp(false, OP_DELETE_REQ, &e),
+                                            }
+                                        };
+                                        let _ = conn.link.send(ChannelKind::Data, resp);
+                                    }
+                                    FileBrowserMsg::RenameReq { from, to } => {
+                                        let resp = if !conn.granted.contains(Capability::FileIn) {
+                                            encode_op_resp(false, OP_RENAME_REQ, "对方未允许写入文件")
+                                        } else {
+                                            match rename_local(&from, &to) {
+                                                Ok(m) => encode_op_resp(true, OP_RENAME_REQ, &m),
+                                                Err(e) => encode_op_resp(false, OP_RENAME_REQ, &e),
+                                            }
+                                        };
+                                        let _ = conn.link.send(ChannelKind::Data, resp);
+                                    }
+                                    FileBrowserMsg::ListResp(_) | FileBrowserMsg::OpResp { .. } => {}
+                                }
+                            }
+                        } else if is_system_ctl_message(&payload) {
+                            if conn.active && let Some(msg) = decode_system_ctl(&payload) {
+                                let resp = match msg {
+                                    SystemCtlMsg::InfoReq => {
+                                        let info = platform.info();
+                                        let prefs = prefs_path
+                                            .as_deref()
+                                            .map(Prefs::load)
+                                            .unwrap_or_default();
+                                        let name = remote_settings_host
+                                            .as_deref()
+                                            .map(RemoteSettingsHost::device_name)
+                                            .unwrap_or_default();
+                                        let esc = |s: &str| {
+                                            s.replace('\\', "\\\\").replace('"', "\\\"")
+                                        };
+                                        let json = format!(
+                                            r#"{{"version":"{}","os":"{}","name":"{}","backend":"{}","terminal_granted":{},"allow_remote_shell":{},"allow_remote_settings":{},"privacy_active":{},"displays":{}}}"#,
+                                            env!("CARGO_PKG_VERSION"),
+                                            Os::current().id(),
+                                            esc(&name),
+                                            esc(info.name),
+                                            conn.granted.contains(Capability::Terminal),
+                                            prefs.allow_remote_shell,
+                                            prefs.allow_remote_settings,
+                                            conn.privacy_enabled,
+                                            conn.displays.len(),
+                                        );
+                                        SystemCtlMsg::InfoResp(json)
+                                    }
+                                    SystemCtlMsg::VolumeGetReq => match platform.system_volume() {
+                                        Some(volume) => SystemCtlMsg::VolumeResp {
+                                            ok: true,
+                                            volume,
+                                            message: String::new(),
+                                        },
+                                        None => SystemCtlMsg::VolumeResp {
+                                            ok: false,
+                                            volume: AudioVolume::default(),
+                                            message: "当前系统不支持读取主音量".to_owned(),
+                                        },
+                                    },
+                                    SystemCtlMsg::ActionReq(action) => {
+                                        let power_op = matches!(
+                                            action,
+                                            SystemAction::Reboot | SystemAction::Shutdown
+                                        );
+                                        if !conn.same_account {
+                                            SystemCtlMsg::ActionResp {
+                                                action,
+                                                ok: false,
+                                                message: "仅同账号本人设备可执行系统操作".to_owned(),
+                                            }
+                                        } else if power_op && !conn.granted.contains(Capability::DeviceAdmin) {
+                                            SystemCtlMsg::ActionResp {
+                                                action,
+                                                ok: false,
+                                                message: "辅助会话缺少设备管理权限".to_owned(),
+                                            }
+                                        } else {
+                                            match platform.perform_system_action(action) {
+                                                Ok(()) => SystemCtlMsg::ActionResp {
+                                                    action,
+                                                    ok: true,
+                                                    message: format!("已执行：{}", action.label()),
+                                                },
+                                                Err(e) => SystemCtlMsg::ActionResp {
+                                                    action,
+                                                    ok: false,
+                                                    message: format!("{}失败：{e}", action.label()),
+                                                },
+                                            }
+                                        }
+                                    }
+                                    SystemCtlMsg::VolumeSetReq { percent, muted } => {
+                                        match platform.set_system_volume(percent, muted) {
+                                            Ok(volume) => SystemCtlMsg::VolumeResp {
+                                                ok: true,
+                                                volume,
+                                                message: String::new(),
+                                            },
+                                            Err(e) => SystemCtlMsg::VolumeResp {
+                                                ok: false,
+                                                volume: AudioVolume::default(),
+                                                message: format!("调整音量失败：{e}"),
+                                            },
+                                        }
+                                    }
+                                    SystemCtlMsg::ActionResp { .. }
+                                    | SystemCtlMsg::VolumeResp { .. }
+                                    | SystemCtlMsg::InfoResp(_) => continue,
+                                };
+                                let _ = conn
+                                    .link
+                                    .send(ChannelKind::Data, encode_system_ctl(&resp));
+                            }
+                        } else if crate::files::is_file_ack(&payload) {
+                            conn.outbox.on_ack(&payload);
+                        } else if let Some(v) = &mut conn.view {
+                            v.on_data(&payload);
+                        }
+                    }
+                    LinkEvent::Frame {
+                        kind: ChannelKind::File,
+                        payload,
+                    } => {
+                        if conn.granted.contains(Capability::FileIn)
+                            && let Some(rx) = &mut conn.files
+                            && let Some(ack) = rx.on_message(&payload)
+                        {
+                            let _ = conn.link.send(ChannelKind::Data, ack);
+                        }
+                    }
+                    LinkEvent::Frame {
+                        kind: ChannelKind::Terminal,
+                        payload,
+                    } => {
+                        if conn.granted.contains(Capability::SshForward)
+                            && let Some(fwd) = &mut conn.ssh
+                        {
+                            fwd.on_bytes(&payload);
+                        } else if conn.granted.contains(Capability::Terminal)
+                            && is_shell_message(&payload)
+                            && let Some(msg) = decode_shell(&payload)
+                        {
+                            let hub = conn
+                                .shell
+                                .get_or_insert_with(|| AgentShellHub::new(conn.link.clone()));
+                            hub.on_message(msg);
+                        }
+                    }
+                    LinkEvent::Frame { .. } => {}
+                    LinkEvent::Closed(reason) => {
+                        conn.lost = Some(reason);
+                        conn.session.transport_lost();
+                    }
+                }
+            }
+            let now = conn.now();
+            conn.session.handle_timeout(now);
+            let mut is_closed = false;
+            while let Some(out) = conn.session.poll_output() {
+                match out {
+                    AgentOutput::SendControl(m) => wire::send_control(&conn.link, &m),
+                    AgentOutput::PromptConsent { requested } => conn.prompt = Some(requested),
+                    AgentOutput::DismissConsent => conn.prompt = None,
+                    AgentOutput::Activated { .. } => {
+                        conn.active = true;
+                        conn.last_peer_rx = Instant::now();
+                        if !conn.displays.is_empty() {
+                            let _ = conn
+                                .link
+                                .send(ChannelKind::Data, wire::encode_displays(&conn.displays));
+                        }
+                        if conn.granted.contains(Capability::View)
+                            && let Some(start) = &mut self.view_starter
+                            && let Ok(v) = start(conn.link.clone(), &conn.displays)
+                        {
+                            conn.view = Some(v);
+                        }
+                    }
+                    AgentOutput::Inject(event) => {
+                        if let Some(inj) = &mut conn.injector {
+                            inject(inj.as_mut(), event);
+                            conn.injected += 1;
+                        }
+                    }
+                    AgentOutput::ReturnLease(lease) => {
+                        self.arbiter.release(lease);
+                    }
+                    AgentOutput::Closed { .. } => is_closed = true,
+                }
+            }
+            if conn.active {
+                if conn.granted.contains(Capability::FileIn)
+                    && conn.files.is_none()
+                    && let Some(dir) = &files_dir
+                {
+                    conn.files = Some(FileReceiver::new(dir.clone()));
+                }
+                if conn.granted.contains(Capability::SshForward)
+                    && conn.ssh.is_none()
+                    && let Some(target) = ssh_forward
+                    && let Ok(fwd) = AgentSshForwarder::connect(target, conn.link.clone())
+                {
+                    conn.ssh = Some(fwd);
+                }
+            }
+            if is_closed {
+                closed_indices.push(idx);
+            }
+        }
+        for idx in closed_indices.into_iter().rev() {
+            let mut conn = self.aux_conns.swap_remove(idx);
+            if let Some(t) = conn.tunnel.take() {
+                t.shutdown();
+            }
+            let old = (
+                conn.view.take(),
+                conn.ssh.take(),
+                conn.shell.take(),
+                conn.audio.take(),
+            );
+            drop_async(old);
+            conn.injector = None;
+            drop_conn_async(conn);
+        }
     }
 
     fn pump(&mut self, platform: &dyn PlatformBackend) {
@@ -1429,7 +2061,7 @@ impl AgentWorker {
                         a.tick(&backend);
                         post_tick(&mut a, &backend);
                         let (after, after_inj) = AgentUiDigest::capture(&a);
-                        let active = a.conn.is_some();
+                        let active = a.conn.is_some() || a.aux_count() > 0;
                         let important = before != after;
                         let counter = before_inj != after_inj
                             && last_counter_wake.elapsed() >= Duration::from_millis(60);
@@ -1947,5 +2579,101 @@ mod tests {
         );
         link.close();
         worker.stop();
+    }
+
+    #[test]
+    fn multi_port_listener_and_concurrent_aux_session_share_single_input_lease() {
+        let p = MockPlatform::default();
+        let agent_id = Identity::generate().unwrap();
+        let human_id = Identity::generate().unwrap();
+        let ai_id = Identity::generate().unwrap();
+
+        let mut agent = Agent::new(AgentOptions {
+            grantable: CapabilitySet::EMPTY
+                .with(Capability::Input)
+                .with(Capability::DeviceAdmin)
+                .with(Capability::Terminal),
+            required: Capability::Input,
+            thread_name: "rf-multi-test",
+        })
+        .with_concurrent_sessions(8);
+
+        // 同时绑定两个独立端口。
+        agent.start_addrs(
+            &agent_id,
+            None,
+            &[
+                "127.0.0.1:0".parse().unwrap(),
+                "127.0.0.1:0".parse().unwrap(),
+            ],
+        );
+        let addrs = agent.listening_addrs();
+        assert_eq!(addrs.len(), 2, "应同时成功监听 2 个不同端口");
+        assert_ne!(addrs[0].port(), addrs[1].port());
+
+        // 人类主会话连接端口 0（持有唯一输入租约）。
+        let link1 = rf_link::connect(&addrs[0].to_string(), &human_id, None, None).unwrap();
+        let mut ctl1 = ControllerSession::new(
+            ControllerConfig {
+                requested: CapabilitySet::EMPTY
+                    .with(Capability::Input)
+                    .with(Capability::DeviceAdmin),
+                ..ControllerConfig::default()
+            },
+            0,
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            drive_controller(&mut ctl1, &link1);
+            agent.tick(&p);
+            if agent.conn.as_ref().is_some_and(|c| c.prompt.is_some()) {
+                agent.conn.as_mut().unwrap().same_account = true;
+                agent.decide(true, &p);
+            }
+            if ctl1.is_active() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(ctl1.is_active());
+
+        // AI 并发辅助会话连接端口 1：必须成功并行激活，且 Input 租约被安全降级不抢占人类输入！
+        let link2 = rf_link::connect(&addrs[1].to_string(), &ai_id, None, None).unwrap();
+        let mut ctl2 = ControllerSession::new(
+            ControllerConfig {
+                requested: CapabilitySet::EMPTY
+                    .with(Capability::Input)
+                    .with(Capability::DeviceAdmin),
+                ..ControllerConfig::default()
+            },
+            0,
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            drive_controller(&mut ctl2, &link2);
+            agent.tick(&p);
+            agent.approve_aux_where(&p, |_| (true, true, Some("AI-Agent".to_owned())));
+            if ctl2.is_active() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(ctl2.is_active(), "并发辅助会话应在第二个端口上同时激活");
+        assert_eq!(agent.aux_count(), 1);
+        let aux_caps = agent.aux_summaries()[0].2;
+        assert!(
+            !aux_caps.contains(Capability::Input),
+            "主会话持有输入租约时，并发辅助会话绝不可抢占输入权"
+        );
+        assert!(aux_caps.contains(Capability::DeviceAdmin));
+
+        // 人类一键接管断开所有辅助会话后，主会话保持不受影响。
+        agent.disconnect_aux_all();
+        assert_eq!(agent.aux_count(), 0);
+        assert!(agent.conn.as_ref().is_some_and(|c| c.active));
+
+        link1.close();
+        link2.close();
+        agent.stop();
     }
 }

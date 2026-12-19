@@ -10,17 +10,27 @@ use std::process::ExitCode;
 use rustflows::{CommandOutcome, Host, Role, build_info, host_readonly, run};
 
 const USAGE: &str = "\
-用法：rustflows [命令]
+用法：rustflows [--profile 名称] [--data-dir 目录] [命令]
 
 内置命令：
   controller   打开控制端界面
-  agent [--port 端口] [--relay 地址] [--relay-token 口令]
+  agent [--port 端口] [--listen 地址1,地址2...] [--listen-range 起始-结束]
+        [--max-sessions N] [--allow-lan-tunnel] [--relay 地址] [--relay-token 口令]
         [--ssh-forward 127.0.0.1:22] [--allow-fingerprint 指纹] [--unattended]
-               启动独立被控端进程（无界面服务器可用）
+               启动独立被控端进程（支持多端口并发与人机/AI 多会话）
   server [--listen 地址] [--token 口令] [--max-waiting N] [--max-sessions N]
                启动零信任密文中继与会合服务器（默认 0.0.0.0:47800）
-  ctl <子命令> [参数]
-               远程控制与自动化命令行（devices/info/exec/shell/screenshot/ls/get/put/settings 等）
+  daemon [--listen 127.0.0.1:端口] [--fabric 工作台.toml]
+               启动常驻多设备连接池与本地 JSON-RPC 2.0 控制总线（毫秒级复用）
+  mcp [--actor 名称] [--kind ai|si|human] [--allow-devices 列表] [--allow-caps 列表]
+      [--ttl 秒] [--fabric 工作台.toml] [--http 127.0.0.1:端口]
+               启动内置 MCP Server（stdio / HTTP），供 AI 与 SI 直接编排全部设备
+  bridge [--virtual-board 名称] [--bare-listen 127.0.0.1:47910] [--ch9329 串口]
+               桥接无操作系统裸机节点（rf-bare）或 CH9329 硬件 USB-HID（控制 BIOS/无 OS 主机）
+  fabric <工作台.toml|json> [run|up|status] [--json]
+               加载并执行声明式多设备组合工作台（电脑 + 手机 + Quest + 无 OS 裸机）
+  ctl [--json] <子命令> [参数]
+               远程控制与自动化命令行（devices/info/exec/fleet-exec/shell/screenshot/tunnel/browser/bare/lease 等）
   service install|uninstall|status|run [--data-dir 路径]
                管理 Windows SYSTEM 无人值守系统服务（支持锁屏、UAC 与 Ctrl+Alt+Del）
   info         显示本构建的平台、角色和插件
@@ -29,6 +39,10 @@ const USAGE: &str = "\
                不打开窗口，把界面渲染成 PNG（可先填写、点击并等待输出）
   --version    显示版本
   --help       显示本帮助
+
+全局多实例选项：
+  --profile <名称>     独立隔离配置、身份、实例锁与守护端点（支持同机并发启动任意多个实例）
+  --data-dir <目录>    显式指定数据目录
 
 不带命令时启动本构建包含的第一个角色（controller → agent → server）。";
 
@@ -57,7 +71,28 @@ fn main() -> ExitCode {
         std::thread::sleep(std::time::Duration::from_millis(250));
     }
 
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    let mut idx = 0usize;
+    while idx < raw_args.len() {
+        match raw_args[idx].as_str() {
+            "--profile" => {
+                let Some(name) = raw_args.get(idx + 1) else {
+                    return usage_error(None, "--profile 需要实例名称");
+                };
+                rustflows::set_profile_override(name.clone());
+                idx += 2;
+            }
+            "--data-dir" => {
+                let Some(dir) = raw_args.get(idx + 1) else {
+                    return usage_error(None, "--data-dir 需要目录路径");
+                };
+                rustflows::set_data_dir_override(std::path::PathBuf::from(dir));
+                idx += 2;
+            }
+            _ => break,
+        }
+    }
+    let args = raw_args.get(idx..).unwrap_or_default();
     let command = args.first().map(String::as_str);
     let rest = args.get(1..).unwrap_or_default();
 
@@ -86,6 +121,10 @@ fn main() -> ExitCode {
         }
         Some("agent") => return start_agent(None, rest),
         Some("server") => return start_server(None, rest),
+        Some("daemon") => return rustflows::run_daemon(rest),
+        Some("mcp") => return rustflows::run_mcp(rest),
+        Some("bridge") => return rustflows::run_bridge(rest),
+        Some("fabric") => return rustflows::run_fabric(rest),
         Some("ctl") => return rustflows::run_ctl(rest),
         Some("service") => return rustflows::run_service_cli(rest),
         Some("snapshot") => return snapshot(None, rest),

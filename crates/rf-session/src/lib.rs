@@ -23,6 +23,7 @@ mod shell;
 mod ssh_tunnel;
 mod system_ctl;
 mod trust;
+mod tunnel;
 pub mod video;
 pub mod wire;
 
@@ -73,6 +74,10 @@ pub use system_ctl::{
     SystemCtlMsg, decode_system_ctl, encode_system_ctl, is_system_ctl_message,
 };
 pub use trust::{AllowedControllers, KnownPeers, host_of};
+pub use tunnel::{
+    ForwardSpec, ReverseSpec, TUNNEL_CHUNK_BYTES, TunnelHub, TunnelMsg, decode_tunnel,
+    encode_tunnel, is_tunnel_message,
+};
 
 use rf_core::{AgentConfig, ControllerConfig};
 use rf_link::{Identity, KeyStorageKind, LinkError, OsKeyStore, PathKind};

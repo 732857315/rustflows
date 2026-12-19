@@ -40,6 +40,7 @@ use rf_session::{
     is_system_ctl_message, normalize_addr, prefs_path, wire,
 };
 
+use crate::daemon::{DaemonClient, dispatch_tool};
 use crate::data_dir;
 
 const DEFAULT_DESKTOP_PORT: u16 = 47802;
@@ -91,11 +92,31 @@ const CTL_USAGE: &str = "\
                                     查看本机指纹/配对二维码/SAS 短认证码、迁入密钥库或轮换密钥
   policy [status]                   查看当前账号签名策略状态（版本、撤销数、分组数与防回滚状态）
 
-<设备> 可填设备名（如 MSI2024，不区分大小写）、公钥指纹前缀（>=6 位）或 IP[:端口]。";
+多设备编排、隧道、浏览器调试与无 OS 裸机（优先自动复用本地 rustflows daemon 连接池）：
+  fleet-exec <设备1,设备2...> [--timeout 毫秒] [--] <命令...>
+                                    跨多台设备 / 分组并发执行命令并输出结构化 JSON 结果
+  tunnel forward <设备> <本地端口> <远端端口> [--host 127.0.0.1]
+                                    建立端到端加密正向端口转发（如映射远端 CDP/GDB/数据库）
+  tunnel reverse <设备> <远端端口> <本地端口>
+                                    建立端到端加密反向隧道（把本机开发服暴露给远端/Quest 3）
+  tunnel list | close <编号>        列举或关闭活跃加密隧道
+  browser cdp <设备> [--remote-port 9222] [--local-port 0]
+                                    通过加密隧道探测远端 Chrome/Edge/WebView CDP 调试地址
+  bare attach|serial|gpio|mem|monitor <参数...>
+                                    挂载并操控无操作系统裸机设备（UART / GPIO / MMIO / 监视器）
+  lease status|pause|resume|pause-device <设备>|resume-device <设备>
+                                    查看 AI/SI 租约与审计日志，或执行人类一键接管暂停/恢复
 
-/// 执行 `rustflows ctl <args...>`。
+可加前置参数 --json 切换为机器可读 JSON 输出。
+<设备> 可填设备名（如 MSI2024，不区分大小写）、角色别名、local、裸机别名、公钥指纹前缀（>=6 位）或 IP[:端口]。";
+
+/// 执行 `rustflows ctl [--json] <args...>`。
 pub fn run_ctl(args: &[String]) -> ExitCode {
-    let Some((sub, rest)) = args.split_first() else {
+    let (json_mode, rest_all) = match args.first().map(String::as_str) {
+        Some("--json") => (true, args.get(1..).unwrap_or_default()),
+        _ => (false, args),
+    };
+    let Some((sub, rest)) = rest_all.split_first() else {
         println!("{CTL_USAGE}");
         return ExitCode::SUCCESS;
     };
@@ -103,21 +124,47 @@ pub fn run_ctl(args: &[String]) -> ExitCode {
         println!("{CTL_USAGE}");
         return ExitCode::SUCCESS;
     }
-    match dispatch(sub, rest) {
+    match dispatch(sub, rest, json_mode) {
         Ok(code) => code,
         Err(msg) => {
-            eprintln!("rustflows ctl: {msg}");
+            if json_mode {
+                println!("{}", serde_json::json!({ "ok": false, "error": msg }));
+            } else {
+                eprintln!("rustflows ctl: {msg}");
+            }
             ExitCode::FAILURE
         }
     }
 }
 
-fn dispatch(sub: &str, args: &[String]) -> Result<ExitCode, String> {
+fn dispatch(sub: &str, args: &[String], json_mode: bool) -> Result<ExitCode, String> {
+    if json_mode {
+        match sub {
+            "devices" => {
+                let sync = args.iter().any(|a| a == "--sync");
+                let probe = !args.iter().any(|a| a == "--no-probe");
+                let v = call_fabric_or_daemon(
+                    "fleet_list",
+                    serde_json::json!({ "sync": sync, "probe": probe }),
+                )?;
+                print_json(&v);
+                return Ok(ExitCode::SUCCESS);
+            }
+            "info" => {
+                let dev = require_arg(args, 0, "rustflows ctl --json info <设备>")?;
+                let v = call_fabric_or_daemon("fleet_info", serde_json::json!({ "device": dev }))?;
+                print_json(&v);
+                return Ok(ExitCode::SUCCESS);
+            }
+            _ => {}
+        }
+    }
     match sub {
         "devices" => cmd_devices(args).map(|()| ExitCode::SUCCESS),
         "info" => cmd_info(args).map(|()| ExitCode::SUCCESS),
         "settings" => cmd_settings(args).map(|()| ExitCode::SUCCESS),
         "exec" => cmd_exec(args),
+        "fleet-exec" => cmd_fleet_exec(args),
         "shell" => cmd_shell(args),
         "screenshot" => cmd_screenshot(args).map(|()| ExitCode::SUCCESS),
         "click" => cmd_click(args).map(|()| ExitCode::SUCCESS),
@@ -139,6 +186,10 @@ fn dispatch(sub: &str, args: &[String]) -> Result<ExitCode, String> {
         "cad" => cmd_system_action(args, SystemAction::SendSas).map(|()| ExitCode::SUCCESS),
         "identity" => cmd_identity(args).map(|()| ExitCode::SUCCESS),
         "policy" => cmd_policy(args).map(|()| ExitCode::SUCCESS),
+        "tunnel" => cmd_tunnel(args).map(|()| ExitCode::SUCCESS),
+        "browser" => cmd_browser(args).map(|()| ExitCode::SUCCESS),
+        "bare" => cmd_bare(args).map(|()| ExitCode::SUCCESS),
+        "lease" => cmd_lease(args).map(|()| ExitCode::SUCCESS),
         other => Err(format!("未知子命令：{other}（运行 rustflows ctl --help 查看用法）")),
     }
 }
@@ -2159,5 +2210,327 @@ fn cmd_policy(args: &[String]) -> Result<(), String> {
     if let Some(err) = summary.last_error {
         println!("最近告警：{err}");
     }
+    Ok(())
+}
+
+fn print_json(v: &serde_json::Value) {
+    let pretty = serde_json::to_string_pretty(v).unwrap_or_else(|_| v.to_string());
+    println!("{pretty}");
+}
+
+fn call_fabric_or_daemon(
+    method: &str,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let dir = data_dir();
+    if let Some(client) = DaemonClient::try_connect(&dir) {
+        return client.call(method, params);
+    }
+    let pool = rf_fabric::FleetPool::open(dir)?;
+    dispatch_tool(
+        &pool,
+        method,
+        &params,
+        "human:ctl",
+        rf_fabric::ActorKind::Human,
+        None,
+    )
+}
+
+fn cmd_fleet_exec(args: &[String]) -> Result<ExitCode, String> {
+    let raw_targets = require_arg(
+        args,
+        0,
+        "rustflows ctl fleet-exec <设备1,设备2...> [--timeout 毫秒] [--] <命令...>",
+    )?;
+    let devices: Vec<String> = raw_targets
+        .split(',')
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let mut timeout_ms = 30_000u64;
+    let mut i = 1usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--timeout" => {
+                let raw = require_arg(args, i + 1, "--timeout <毫秒>")?;
+                timeout_ms = raw.parse::<u64>().map_err(|_| format!("无效毫秒数：{raw}"))?;
+                i += 2;
+            }
+            "--" => {
+                i += 1;
+                break;
+            }
+            _ => break,
+        }
+    }
+    let cmd_parts = args.get(i..).unwrap_or_default();
+    if cmd_parts.is_empty() {
+        return Err("请提供要在目标设备上并发执行的命令".to_owned());
+    }
+    let command = cmd_parts.join(" ");
+    let val = call_fabric_or_daemon(
+        "fleet_exec",
+        serde_json::json!({
+            "devices": devices,
+            "command": command,
+            "timeout_ms": timeout_ms,
+        }),
+    )?;
+    print_json(&val);
+    let all_ok = val
+        .as_array()
+        .is_some_and(|arr| arr.iter().all(|r| r["ok"].as_bool().unwrap_or(false)));
+    Ok(if all_ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
+}
+
+fn cmd_tunnel(args: &[String]) -> Result<(), String> {
+    let sub = args.first().map(String::as_str).unwrap_or("list");
+    let dir = data_dir();
+    match sub {
+        "list" => {
+            let v = call_fabric_or_daemon("tunnel_list", serde_json::json!({}))?;
+            print_json(&v);
+            Ok(())
+        }
+        "close" => {
+            let id = require_arg(args, 1, "rustflows ctl tunnel close <隧道编号>")?;
+            let v = call_fabric_or_daemon("tunnel_close", serde_json::json!({ "tunnel_id": id }))?;
+            print_json(&v);
+            Ok(())
+        }
+        "forward" | "reverse" => {
+            let dev = require_arg(
+                args,
+                1,
+                "rustflows ctl tunnel forward|reverse <设备> <端口1> <端口2>",
+            )?;
+            let p1 = require_arg(args, 2, "需要第一个端口")?
+                .parse::<u16>()
+                .map_err(|_| "无效端口号".to_owned())?;
+            let p2 = require_arg(args, 3, "需要第二个端口")?
+                .parse::<u16>()
+                .map_err(|_| "无效端口号".to_owned())?;
+            let mut remote_host = "127.0.0.1".to_owned();
+            let mut i = 4usize;
+            while i < args.len() {
+                if args[i] == "--host" {
+                    remote_host = require_arg(args, i + 1, "--host <地址>")?.to_owned();
+                    i += 2;
+                } else {
+                    return Err(format!("未知 tunnel 参数：{}", args[i]));
+                }
+            }
+            let (local_port, remote_port) = if sub == "forward" { (p1, p2) } else { (p2, p1) };
+            let params = serde_json::json!({
+                "device": dev,
+                "mode": sub,
+                "local_port": local_port,
+                "remote_port": remote_port,
+                "remote_host": remote_host,
+            });
+            if let Some(client) = DaemonClient::try_connect(&dir) {
+                let v = client.call("tunnel_open", params)?;
+                print_json(&v);
+                return Ok(());
+            }
+            // 无常驻 daemon 时在前台保持隧道存活直到 Ctrl+C。
+            let pool = rf_fabric::FleetPool::open(dir)?;
+            let v = dispatch_tool(
+                &pool,
+                "tunnel_open",
+                &params,
+                "human:ctl",
+                rf_fabric::ActorKind::Human,
+                None,
+            )?;
+            print_json(&v);
+            eprintln!("[rustflows ctl] 加密隧道已在前台保持运行（Ctrl+C 断开；建议先启动 rustflows daemon 实现后台常驻）");
+            loop {
+                thread::sleep(Duration::from_secs(60));
+            }
+        }
+        other => Err(format!(
+            "未知 tunnel 子操作：{other}（支持 forward / reverse / list / close）"
+        )),
+    }
+}
+
+fn cmd_browser(args: &[String]) -> Result<(), String> {
+    let sub = args.first().map(String::as_str).unwrap_or("");
+    if sub != "cdp" {
+        return Err("用法：rustflows ctl browser cdp <设备> [--remote-port 9222] [--local-port 0]".to_owned());
+    }
+    let dev = require_arg(
+        args,
+        1,
+        "rustflows ctl browser cdp <设备> [--remote-port 9222] [--local-port 0]",
+    )?;
+    let mut remote_port = 9222u16;
+    let mut local_port = 0u16;
+    let mut i = 2usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--remote-port" => {
+                remote_port = require_arg(args, i + 1, "--remote-port <端口>")?
+                    .parse::<u16>()
+                    .map_err(|_| "无效远端端口".to_owned())?;
+                i += 2;
+            }
+            "--local-port" => {
+                local_port = require_arg(args, i + 1, "--local-port <端口>")?
+                    .parse::<u16>()
+                    .map_err(|_| "无效本地端口".to_owned())?;
+                i += 2;
+            }
+            other => return Err(format!("未知 browser cdp 参数：{other}")),
+        }
+    }
+    let v = call_fabric_or_daemon(
+        "browser_cdp",
+        serde_json::json!({
+            "device": dev,
+            "remote_port": remote_port,
+            "local_port": local_port,
+        }),
+    )?;
+    print_json(&v);
+    Ok(())
+}
+
+fn cmd_bare(args: &[String]) -> Result<(), String> {
+    let sub = args.first().map(String::as_str).unwrap_or("");
+    match sub {
+        "attach" => {
+            let alias = require_arg(args, 1, "rustflows ctl bare attach <别名> <传输地址> [--fp 指纹]")?;
+            let transport = require_arg(args, 2, "需要传输地址（virtual://、tcp:// 或 serial://）")?;
+            let mut fp = None;
+            let mut i = 3usize;
+            while i < args.len() {
+                if args[i] == "--fp" {
+                    fp = Some(require_arg(args, i + 1, "--fp <64位指纹>")?.to_owned());
+                    i += 2;
+                } else {
+                    return Err(format!("未知 bare attach 参数：{}", args[i]));
+                }
+            }
+            let v = call_fabric_or_daemon(
+                "bare_attach",
+                serde_json::json!({ "alias": alias, "transport": transport, "expected_fp": fp }),
+            )?;
+            print_json(&v);
+            Ok(())
+        }
+        "serial" => {
+            let dev = require_arg(args, 1, "rustflows ctl bare serial <别名> [发送文本] [--expect 子串]")?;
+            let mut tx = String::new();
+            let mut expect: Option<String> = None;
+            let mut i = 2usize;
+            while i < args.len() {
+                if args[i] == "--expect" {
+                    expect = Some(require_arg(args, i + 1, "--expect <子串>")?.to_owned());
+                    i += 2;
+                } else if tx.is_empty() {
+                    tx = args[i].clone();
+                    i += 1;
+                } else {
+                    return Err(format!("未知 bare serial 参数：{}", args[i]));
+                }
+            }
+            let v = call_fabric_or_daemon(
+                "bare_serial",
+                serde_json::json!({ "device": dev, "tx": tx, "expect": expect }),
+            )?;
+            print_json(&v);
+            Ok(())
+        }
+        "gpio" => {
+            let dev = require_arg(args, 1, "rustflows ctl bare gpio <别名> <引脚> [0|1]")?;
+            let pin = require_arg(args, 2, "需要 GPIO 引脚编号")?
+                .parse::<u16>()
+                .map_err(|_| "无效 GPIO 引脚编号".to_owned())?;
+            let high = args
+                .get(3)
+                .map(|s| matches!(s.as_str(), "1" | "true" | "high" | "on"));
+            let v = call_fabric_or_daemon(
+                "bare_gpio",
+                serde_json::json!({ "device": dev, "pin": pin, "high": high }),
+            )?;
+            print_json(&v);
+            Ok(())
+        }
+        "mem" => {
+            let dev = require_arg(args, 1, "rustflows ctl bare mem <别名> <地址> [--len N | --write-hex HEX]")?;
+            let addr = require_arg(args, 2, "需要内存/MMIO 地址（如 0x10）")?;
+            let mut len = 16u64;
+            let mut write_hex: Option<String> = None;
+            let mut i = 3usize;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--len" => {
+                        len = require_arg(args, i + 1, "--len <字节数>")?
+                            .parse::<u64>()
+                            .map_err(|_| "无效读取长度".to_owned())?;
+                        i += 2;
+                    }
+                    "--write-hex" => {
+                        write_hex = Some(require_arg(args, i + 1, "--write-hex <十六进制>")?.to_owned());
+                        i += 2;
+                    }
+                    other => return Err(format!("未知 bare mem 参数：{other}")),
+                }
+            }
+            let v = call_fabric_or_daemon(
+                "bare_mem",
+                serde_json::json!({ "device": dev, "addr": addr, "len": len, "write_hex": write_hex }),
+            )?;
+            print_json(&v);
+            Ok(())
+        }
+        "monitor" => {
+            let dev = require_arg(args, 1, "rustflows ctl bare monitor <别名> <命令...>")?;
+            let cmd = args.get(2..).unwrap_or_default().join(" ");
+            if cmd.is_empty() {
+                return Err("请提供固件监视器命令".to_owned());
+            }
+            let v = call_fabric_or_daemon(
+                "fleet_exec",
+                serde_json::json!({ "device": dev, "command": cmd }),
+            )?;
+            print_json(&v);
+            Ok(())
+        }
+        other => Err(format!(
+            "未知 bare 子操作：{other}（支持 attach / serial / gpio / mem / monitor）"
+        )),
+    }
+}
+
+fn cmd_lease(args: &[String]) -> Result<(), String> {
+    let sub = args.first().map(String::as_str).unwrap_or("status");
+    let params = match sub {
+        "status" => serde_json::json!({ "action": "status" }),
+        "pause" => serde_json::json!({ "action": "pause_all" }),
+        "resume" => serde_json::json!({ "action": "resume_all" }),
+        "pause-device" => {
+            let dev = require_arg(args, 1, "rustflows ctl lease pause-device <设备>")?;
+            serde_json::json!({ "action": "pause_device", "device": dev })
+        }
+        "resume-device" => {
+            let dev = require_arg(args, 1, "rustflows ctl lease resume-device <设备>")?;
+            serde_json::json!({ "action": "resume_device", "device": dev })
+        }
+        other => {
+            return Err(format!(
+                "未知 lease 操作：{other}（支持 status / pause / resume / pause-device / resume-device）"
+            ));
+        }
+    };
+    let v = call_fabric_or_daemon("lease_control", params)?;
+    print_json(&v);
     Ok(())
 }
