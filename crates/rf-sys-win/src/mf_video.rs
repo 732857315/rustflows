@@ -22,6 +22,19 @@ use rf_platform_api::{EncodedVideo, PlatformError, ScreenFrame, VideoDecoder, Vi
 use windows_sys::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows_sys::core::{GUID, HRESULT, IUnknown_Vtbl};
 
+const MF_OP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
+fn join_bounded(handle: JoinHandle<()>, limit: std::time::Duration) {
+    let deadline = std::time::Instant::now() + limit;
+    while !handle.is_finished() {
+        if std::time::Instant::now() >= deadline {
+            return;
+        }
+        thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let _ = handle.join();
+}
+
 use crate::LoadedModule;
 use crate::audio::{ComGuard, ComPtr};
 
@@ -1150,7 +1163,7 @@ impl MfH264Encoder {
             })
             .map_err(|e| PlatformError::Failed(format!("启动 MF 编码线程失败：{e}")))?;
 
-        match ready_rx.recv() {
+        match ready_rx.recv_timeout(MF_OP_TIMEOUT) {
             Ok(Ok(())) => Ok(Self {
                 width,
                 height,
@@ -1158,12 +1171,13 @@ impl MfH264Encoder {
                 thread: Some(thread),
             }),
             Ok(Err(e)) => {
-                let _ = thread.join();
+                join_bounded(thread, std::time::Duration::from_millis(150));
                 Err(e)
             }
             Err(_) => {
-                let _ = thread.join();
-                Err(PlatformError::Failed("MF 编码线程未就绪".to_owned()))
+                drop(tx);
+                join_bounded(thread, std::time::Duration::from_millis(150));
+                Err(PlatformError::Failed("MF 编码线程初始化超时或未就绪".to_owned()))
             }
         }
     }
@@ -1206,8 +1220,8 @@ impl VideoEncoder for MfH264Encoder {
         })
         .map_err(|_| PlatformError::Failed("MF 编码线程已退出".to_owned()))?;
         reply_rx
-            .recv()
-            .map_err(|_| PlatformError::Failed("MF 编码线程未返回结果".to_owned()))?
+            .recv_timeout(MF_OP_TIMEOUT)
+            .map_err(|_| PlatformError::Failed("MF 编码线程响应超时或已退出".to_owned()))?
     }
 
     fn set_bitrate(&mut self, bitrate: u32) {
@@ -1221,7 +1235,7 @@ impl Drop for MfH264Encoder {
     fn drop(&mut self) {
         drop(self.tx.take());
         if let Some(t) = self.thread.take() {
-            let _ = t.join();
+            join_bounded(t, std::time::Duration::from_millis(150));
         }
     }
 }
@@ -1498,18 +1512,19 @@ impl MfH264Decoder {
             })
             .map_err(|e| PlatformError::Failed(format!("启动 MF 解码线程失败：{e}")))?;
 
-        match ready_rx.recv() {
+        match ready_rx.recv_timeout(MF_OP_TIMEOUT) {
             Ok(Ok(())) => Ok(Self {
                 tx: Some(tx),
                 thread: Some(thread),
             }),
             Ok(Err(e)) => {
-                let _ = thread.join();
+                join_bounded(thread, std::time::Duration::from_millis(150));
                 Err(e)
             }
             Err(_) => {
-                let _ = thread.join();
-                Err(PlatformError::Failed("MF 解码线程未就绪".to_owned()))
+                drop(tx);
+                join_bounded(thread, std::time::Duration::from_millis(150));
+                Err(PlatformError::Failed("MF 解码线程初始化超时或未就绪".to_owned()))
             }
         }
     }
@@ -1531,8 +1546,8 @@ impl VideoDecoder for MfH264Decoder {
         })
         .map_err(|_| PlatformError::Failed("MF 解码线程已退出".to_owned()))?;
         reply_rx
-            .recv()
-            .map_err(|_| PlatformError::Failed("MF 解码线程未返回结果".to_owned()))?
+            .recv_timeout(MF_OP_TIMEOUT)
+            .map_err(|_| PlatformError::Failed("MF 解码线程响应超时或已退出".to_owned()))?
     }
 }
 
@@ -1540,7 +1555,7 @@ impl Drop for MfH264Decoder {
     fn drop(&mut self) {
         drop(self.tx.take());
         if let Some(t) = self.thread.take() {
-            let _ = t.join();
+            join_bounded(t, std::time::Duration::from_millis(150));
         }
     }
 }

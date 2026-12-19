@@ -612,10 +612,21 @@ impl InputCapture for WinCapture {}
 
 impl Drop for WinCapture {
     fn drop(&mut self) {
-        // SAFETY: thread_id 是捕获线程的编号，该线程已建立消息队列。
-        unsafe { PostThreadMessageW(self.thread_id, WM_QUIT, 0, 0) };
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
+        let Some(t) = self.thread.take() else {
+            return;
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(400);
+        loop {
+            // SAFETY: thread_id 是捕获线程的编号，该线程已建立消息队列；重复投递防模态循环丢消息。
+            unsafe { PostThreadMessageW(self.thread_id, WM_QUIT, 0, 0) };
+            if t.is_finished() {
+                let _ = t.join();
+                return;
+            }
+            if std::time::Instant::now() >= deadline {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
         }
     }
 }

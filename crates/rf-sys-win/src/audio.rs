@@ -673,19 +673,27 @@ impl WasapiCapture {
             })
             .map_err(|e| PlatformError::Failed(format!("启动音频采集线程失败：{e}")))?;
 
-        match ready_rx.recv() {
+        match ready_rx.recv_timeout(std::time::Duration::from_secs(3)) {
             Ok(Ok(())) => Ok(Self {
                 stop,
                 queue,
                 thread: Some(thread),
             }),
             Ok(Err(e)) => {
+                stop.store(true, Ordering::Release);
                 let _ = thread.join();
                 Err(e)
             }
             Err(_) => {
-                let _ = thread.join();
-                Err(PlatformError::Failed("音频采集线程未就绪".to_owned()))
+                stop.store(true, Ordering::Release);
+                let deadline = std::time::Instant::now() + std::time::Duration::from_millis(200);
+                while !thread.is_finished() && std::time::Instant::now() < deadline {
+                    thread::sleep(std::time::Duration::from_millis(5));
+                }
+                if thread.is_finished() {
+                    let _ = thread.join();
+                }
+                Err(PlatformError::Failed("音频采集线程初始化超时或未就绪".to_owned()))
             }
         }
     }
@@ -708,7 +716,13 @@ impl Drop for WasapiCapture {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
         if let Some(t) = self.thread.take() {
-            let _ = t.join();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(200);
+            while !t.is_finished() && std::time::Instant::now() < deadline {
+                thread::sleep(std::time::Duration::from_millis(5));
+            }
+            if t.is_finished() {
+                let _ = t.join();
+            }
         }
     }
 }
@@ -858,7 +872,7 @@ impl WasapiPlayback {
             })
             .map_err(|e| PlatformError::Failed(format!("启动音频播放线程失败：{e}")))?;
 
-        match ready_rx.recv() {
+        match ready_rx.recv_timeout(std::time::Duration::from_secs(3)) {
             Ok(Ok(())) => Ok(Self {
                 stop,
                 failed,
@@ -870,8 +884,15 @@ impl WasapiPlayback {
                 Err(e)
             }
             Err(_) => {
-                let _ = thread.join();
-                Err(PlatformError::Failed("音频播放线程未就绪".to_owned()))
+                stop.store(true, Ordering::Release);
+                let deadline = std::time::Instant::now() + std::time::Duration::from_millis(200);
+                while !thread.is_finished() && std::time::Instant::now() < deadline {
+                    thread::sleep(std::time::Duration::from_millis(5));
+                }
+                if thread.is_finished() {
+                    let _ = thread.join();
+                }
+                Err(PlatformError::Failed("音频播放线程初始化超时或未就绪".to_owned()))
             }
         }
     }
@@ -902,7 +923,13 @@ impl Drop for WasapiPlayback {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
         if let Some(t) = self.thread.take() {
-            let _ = t.join();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(200);
+            while !t.is_finished() && std::time::Instant::now() < deadline {
+                thread::sleep(std::time::Duration::from_millis(5));
+            }
+            if t.is_finished() {
+                let _ = t.join();
+            }
         }
     }
 }

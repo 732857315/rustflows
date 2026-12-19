@@ -632,7 +632,13 @@ impl Drop for CaptureStream {
     fn drop(&mut self) {
         self.shared.stop.store(true, Ordering::SeqCst);
         if let Some(t) = self.thread.take() {
-            let _ = t.join();
+            let deadline = Instant::now() + Duration::from_millis(250);
+            while !t.is_finished() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(5));
+            }
+            if t.is_finished() {
+                let _ = t.join();
+            }
         }
     }
 }
@@ -870,18 +876,32 @@ pub(crate) fn start(display: u32, max_width: u32) -> Result<Box<dyn ScreenStream
             }
         })
         .map_err(|e| PlatformError::Failed(e.to_string()))?;
-    match ready_rx.recv() {
+    match ready_rx.recv_timeout(Duration::from_secs(3)) {
         Ok(Ok(())) => Ok(Box::new(CaptureStream {
             shared,
             thread: Some(thread),
         })),
         Ok(Err(e)) => {
-            let _ = thread.join();
+            shared.stop.store(true, Ordering::SeqCst);
+            let deadline = Instant::now() + Duration::from_millis(200);
+            while !thread.is_finished() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(5));
+            }
+            if thread.is_finished() {
+                let _ = thread.join();
+            }
             Err(e)
         }
         Err(_) => {
-            let _ = thread.join();
-            Err(PlatformError::Failed("采集线程未就绪".to_owned()))
+            shared.stop.store(true, Ordering::SeqCst);
+            let deadline = Instant::now() + Duration::from_millis(200);
+            while !thread.is_finished() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(5));
+            }
+            if thread.is_finished() {
+                let _ = thread.join();
+            }
+            Err(PlatformError::Failed("采集线程初始化超时或未就绪".to_owned()))
         }
     }
 }

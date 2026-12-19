@@ -155,7 +155,7 @@ impl Drop for AudioStream {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
         if let Some(t) = self.thread.take() {
-            let _ = t.join();
+            crate::agent::join_bounded(t, Duration::from_millis(300));
         }
     }
 }

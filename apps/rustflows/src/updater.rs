@@ -394,7 +394,8 @@ fn http_agent_with_redirects(
     proxy: Option<ureq::Proxy>,
 ) -> ureq::Agent {
     ureq::Agent::config_builder()
-        .timeout_connect(Some(Duration::from_secs(timeout_secs.min(6))))
+        .timeout_connect(Some(Duration::from_secs(timeout_secs.min(15))))
+        .timeout_recv_response(Some(Duration::from_secs(timeout_secs.min(20))))
         .timeout_global(Some(Duration::from_secs(timeout_secs)))
         .proxy(proxy)
         .http_status_as_error(false)
@@ -511,7 +512,7 @@ fn parse_expanded_assets_html(
 /// `release-assets.githubusercontent.com`），仅当页面为空时才快速尝试 `SHA256SUMS`。
 fn check_latest_via_web_redirect(repo: &str, current: &str) -> Result<CheckOutcome, String> {
     let latest_url = format!("https://github.com/{repo}/releases/latest");
-    let resp = http_get_with_retry_redirects_etag(&latest_url, 12, false, 0, None)
+    let resp = http_get_with_retry_redirects_etag(&latest_url, 20, false, 0, None)
         .map_err(|e| format!("无法连接 GitHub：{e}"))?;
     let status = resp.status().as_u16();
     if status == 404 {
@@ -561,7 +562,7 @@ fn check_latest_via_web_redirect(repo: &str, current: &str) -> Result<CheckOutco
     let sums_url = format!("https://github.com/{repo}/releases/download/{tag}/SHA256SUMS");
     let expanded_url = format!("https://github.com/{repo}/releases/expanded_assets/{tag}");
     let (mut raw_assets, mut digests) =
-        if let Ok(mut r) = http_get_with_retry_redirects_etag(&expanded_url, 12, false, 5, None)
+        if let Ok(mut r) = http_get_with_retry_redirects_etag(&expanded_url, 20, false, 5, None)
             && r.status().as_u16() == 200
             && let Ok(html) = r.body_mut().read_to_string()
         {
@@ -640,7 +641,7 @@ pub(crate) fn check_latest(repo: &str, current: &str) -> Result<CheckOutcome, St
     let url = format!("https://api.github.com/repos/{repo}/releases/latest");
     match http_get_with_retry_redirects_etag(
         &url,
-        12,
+        20,
         true,
         10,
         cached.as_ref().map(|(e, _)| e.as_str()),
@@ -977,12 +978,13 @@ pub(crate) fn primary_mirror_url(github_url: &str) -> String {
     }
 }
 
-/// 下载专用连接：连接与首包超时短（5s/8s 快速识别被阻断的 CDN 并切换镜像），整体时长宽松。
+/// 下载专用连接：为代理/TUN（如 Clash/mihomo 5s+ 上游握手与 GitHub 302 双跳）留足握手与首包超时，
+/// 避免在 TLS 握手 5.2s 完成前被 5s 截断；整体时长宽松（10 分钟）。
 fn download_agent_with_proxy(proxy: Option<ureq::Proxy>) -> ureq::Agent {
     ureq::Agent::config_builder()
-        .timeout_connect(Some(Duration::from_secs(5)))
-        .timeout_recv_response(Some(Duration::from_secs(8)))
-        .timeout_per_read(Some(Duration::from_secs(15)))
+        .timeout_connect(Some(Duration::from_secs(15)))
+        .timeout_recv_response(Some(Duration::from_secs(20)))
+        .timeout_per_read(Some(Duration::from_secs(30)))
         .timeout_global(Some(Duration::from_secs(600)))
         .proxy(proxy)
         .http_status_as_error(false)
@@ -1014,17 +1016,23 @@ fn fetch_text_fast(url: &str) -> Result<String, String> {
 }
 
 /// 把一个下载源的内容流式写入 `part_path`，返回实际 SHA-256（十六进制）。
-/// 若系统代理存在但连接失败，自动回退直连再试一次。
-fn fetch_to_file(url: &str, part_path: &Path) -> Result<String, String> {
-    let detected = detect_proxy();
-    let resp = match download_agent_with_proxy(detected.clone()).get(url).call() {
-        Ok(r) => r,
-        Err(first_err) if detected.is_some() => download_agent_with_proxy(None)
-            .get(url)
-            .call()
-            .map_err(|_| first_err.to_string())?,
-        Err(e) => return Err(e.to_string()),
-    };
+///
+/// - 官方 GitHub 源优先走系统代理，失败后回退直连；国内加速镜像优先直连，失败后回退代理；
+/// - 不仅在建连失败时切换，在非 200 状态码或流读取中途断开（如代理 `SSL_ERROR_SYSCALL`）时也会重试/切换；
+/// - 两者都失败时保留双边真实错误文本，便于排查。
+fn fetch_to_file_once(
+    url: &str,
+    part_path: &Path,
+    proxy: Option<ureq::Proxy>,
+    cancelled: &std::sync::atomic::AtomicBool,
+) -> Result<String, String> {
+    if cancelled.load(std::sync::atomic::Ordering::Acquire) {
+        return Err("已取消".to_owned());
+    }
+    let resp = download_agent_with_proxy(proxy)
+        .get(url)
+        .call()
+        .map_err(|e| e.to_string())?;
     let status = resp.status().as_u16();
     if status != 200 {
         return Err(format!("HTTP {status}"));
@@ -1036,7 +1044,12 @@ fn fetch_to_file(url: &str, part_path: &Path) -> Result<String, String> {
     let mut buf = [0u8; 64 * 1024];
     let mut written = 0u64;
     loop {
-        let n = reader.read(&mut buf).map_err(|e| format!("读取下载流失败：{e}"))?;
+        if cancelled.load(std::sync::atomic::Ordering::Acquire) {
+            return Err("已取消".to_owned());
+        }
+        let n = reader
+            .read(&mut buf)
+            .map_err(|e| format!("读取下载流失败：{e}"))?;
         if n == 0 {
             break;
         }
@@ -1049,6 +1062,34 @@ fn fetch_to_file(url: &str, part_path: &Path) -> Result<String, String> {
         hasher.update(&buf[..n]);
     }
     Ok(hasher.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
+fn fetch_to_file(
+    url: &str,
+    part_path: &Path,
+    prefer_direct: bool,
+    cancelled: &std::sync::atomic::AtomicBool,
+) -> Result<String, String> {
+    let detected = detect_proxy();
+    let plans: Vec<(&'static str, Option<ureq::Proxy>)> = match (detected, prefer_direct) {
+        (Some(p), true) => vec![("直连", None), ("代理", Some(p))],
+        (Some(p), false) => vec![("代理", Some(p)), ("直连", None)],
+        (None, _) => vec![("直连", None)],
+    };
+    let mut errs = Vec::new();
+    for (mode, proxy) in plans {
+        if cancelled.load(std::sync::atomic::Ordering::Acquire) {
+            return Err("已取消".to_owned());
+        }
+        match fetch_to_file_once(url, part_path, proxy, cancelled) {
+            Ok(hex) => return Ok(hex),
+            Err(e) => {
+                let _ = std::fs::remove_file(part_path);
+                errs.push(format!("{mode}:{e}"));
+            }
+        }
+    }
+    Err(errs.join(" / "))
 }
 
 /// 下载匹配当前平台的更新资产，并强制校验 SHA-256。
@@ -1079,46 +1120,78 @@ pub(crate) fn download_release(info: &ReleaseInfo, dest_dir: &Path) -> Result<Do
         find_expected_sha256(&text, &filename)
     });
 
-    let mut sources = vec![asset.download_url.clone()];
+    let mut sources: Vec<(String, String, bool)> =
+        vec![("GitHub".to_owned(), asset.download_url.clone(), false)];
     if expected_hash.is_some() {
-        sources.extend(
-            DOWNLOAD_MIRRORS
-                .iter()
-                .map(|m| format!("{m}{}", asset.download_url)),
-        );
+        for m in DOWNLOAD_MIRRORS {
+            let host = m
+                .trim_start_matches("https://")
+                .trim_start_matches("http://")
+                .trim_end_matches('/');
+            sources.push((host.to_owned(), format!("{m}{}", asset.download_url), true));
+        }
     }
 
-    let part_path = dest_dir.join(format!("{filename}.part"));
     let final_path = dest_dir.join(&filename);
     let mut errors = Vec::new();
-    for (idx, url) in sources.iter().enumerate() {
-        let label = if idx == 0 { "GitHub" } else { "镜像" };
-        let actual_hex = match fetch_to_file(url, &part_path) {
-            Ok(hex) => hex,
-            Err(e) => {
-                let _ = std::fs::remove_file(&part_path);
-                errors.push(format!("{label}：{e}"));
-                continue;
+    // 分批并发竞速（每批最多 2 路）：第一批同时竞速官方 GitHub（代理优先）与首选镜像（直连优先），
+    // 先通过 SHA-256 校验者立即胜出并取消其余下载；若均失败再竞速后续镜像。
+    for (batch_idx, batch) in sources.chunks(2).enumerate() {
+        let won = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::channel();
+        for (slot, (label, url, prefer_direct)) in batch.iter().enumerate() {
+            let idx = batch_idx * 2 + slot;
+            let part_path = dest_dir.join(format!("{filename}.part.{idx}"));
+            let label = label.clone();
+            let url = url.clone();
+            let prefer_direct = *prefer_direct;
+            let expected = expected_hash.clone();
+            let won = std::sync::Arc::clone(&won);
+            let tx = tx.clone();
+            let _ = std::thread::Builder::new()
+                .name(format!("rf-dl-{idx}"))
+                .spawn(move || {
+                    let res = match fetch_to_file(&url, &part_path, prefer_direct, &won) {
+                        Ok(actual_hex) => match &expected {
+                            Some(exp) if *exp != actual_hex => {
+                                let _ = std::fs::remove_file(&part_path);
+                                Err(format!("{label}：SHA-256 不一致，已丢弃"))
+                            }
+                            Some(_) => Ok((part_path, actual_hex, true)),
+                            None => Ok((part_path, actual_hex, false)),
+                        },
+                        Err(e) => {
+                            let _ = std::fs::remove_file(&part_path);
+                            Err(format!("{label}：{e}"))
+                        }
+                    };
+                    let _ = tx.send(res);
+                });
+        }
+        drop(tx);
+        for outcome in rx {
+            match outcome {
+                Ok((part_path, actual_hex, verified)) => {
+                    if !won.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                        std::fs::rename(&part_path, &final_path).map_err(|e| {
+                            let _ = std::fs::remove_file(&part_path);
+                            format!("保存更新包失败：{e}")
+                        })?;
+                        return Ok(DownloadResult {
+                            path: final_path,
+                            sha256: actual_hex,
+                            verified_against_checksums: verified,
+                        });
+                    }
+                    let _ = std::fs::remove_file(&part_path);
+                }
+                Err(e) => {
+                    if !won.load(std::sync::atomic::Ordering::Acquire) {
+                        errors.push(e);
+                    }
+                }
             }
-        };
-        let verified = match &expected_hash {
-            Some(exp) if *exp != actual_hex => {
-                let _ = std::fs::remove_file(&part_path);
-                errors.push(format!("{label}：SHA-256 不一致，已丢弃"));
-                continue;
-            }
-            Some(_) => true,
-            None => false,
-        };
-        std::fs::rename(&part_path, &final_path).map_err(|e| {
-            let _ = std::fs::remove_file(&part_path);
-            format!("保存更新包失败：{e}")
-        })?;
-        return Ok(DownloadResult {
-            path: final_path,
-            sha256: actual_hex,
-            verified_against_checksums: verified,
-        });
+        }
     }
     Err(format!("下载更新包失败（{}）", errors.join("；")))
 }
@@ -1334,8 +1407,13 @@ pub(crate) fn stage_binary_replacement(
         let _ = std::fs::remove_file(&staged_bin);
         return Err(format!("替换新版本失败，已恢复旧版本：{e}"));
     }
+    // macOS 上必须在 `codesign --deep` 之前移除 `Contents/MacOS/rustflows.old`（Unix 允许删除仍在运行
+    // 的旧可执行文件，新进程启动不受影响），避免旧备份被封入新签名导致下次清理后签名校验失效。
     #[cfg(target_os = "macos")]
-    refresh_macos_app_bundle(&current_exe, tag);
+    {
+        let _ = std::fs::remove_file(&backup_bin);
+        refresh_macos_app_bundle(&current_exe, tag);
+    }
     Ok(current_exe)
 }
 
@@ -1496,7 +1574,11 @@ pub(crate) fn updates_dir(data_dir: &Path) -> PathBuf {
         if let Some(home) = std::env::var_os(var).map(PathBuf::from) {
             let dl = home.join("Downloads");
             if dl.is_dir() {
-                return dl.join("RustFlows").join("updates");
+                let cand = dl.join("RustFlows").join("updates");
+                // macOS 上 `~/Downloads` 受 TCC 保护，若被拒或不可写则自动回退到应用专属 `data_dir/updates`。
+                if std::fs::create_dir_all(&cand).is_ok() {
+                    return cand;
+                }
             }
         }
     }

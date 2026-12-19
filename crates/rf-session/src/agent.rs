@@ -91,16 +91,42 @@ struct ListenerHandle {
     threads: Vec<JoinHandle<()>>,
 }
 
+/// 在有限时间内等待后台线程结束；若底层驱动/COM 调用卡死则放弃 `join` 并分离线程，
+/// 防止断开会话或退出重启时把 GUI 主线程永久锁死。
+pub(crate) fn join_bounded(handle: JoinHandle<()>, limit: Duration) {
+    let deadline = Instant::now() + limit;
+    while !handle.is_finished() {
+        if Instant::now() >= deadline {
+            return;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    let _ = handle.join();
+}
+
+/// 将可能阻塞的会话流/句柄交给后台守护线程异步回收（先已在调用方发出关闭信号）。
+fn drop_async<T: Send + 'static>(value: T) {
+    let _ = thread::Builder::new()
+        .name("rf-drop".to_owned())
+        .spawn(move || drop(value));
+}
+
 impl Drop for ListenerHandle {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
         // 连接一次自己，唤醒阻塞在 accept 上的线程。
-        let _ = TcpStream::connect(SocketAddr::from(([127, 0, 0, 1], self.addr.port())));
+        let _ = TcpStream::connect_timeout(
+            &SocketAddr::from(([127, 0, 0, 1], self.addr.port())),
+            Duration::from_millis(300),
+        );
         if self.has_v6 {
-            let _ = TcpStream::connect(SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], self.addr.port())));
+            let _ = TcpStream::connect_timeout(
+                &SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], self.addr.port())),
+                Duration::from_millis(300),
+            );
         }
         for t in self.threads.drain(..) {
-            let _ = t.join();
+            join_bounded(t, Duration::from_millis(400));
         }
     }
 }
@@ -546,16 +572,19 @@ impl Agent {
             do_sleep = trigger_sleep && conn.active && conn.sleep_on_disconnect;
             conn.privacy_enabled = false;
             conn.session.close(CloseReason::LocalDisconnect);
-            conn.view = None;
-            conn.ssh = None;
-            conn.shell = None;
-            conn.audio = None;
+            let old = (
+                conn.view.take(),
+                conn.ssh.take(),
+                conn.shell.take(),
+                conn.audio.take(),
+            );
+            drop_async(old);
         }
         self.drain_outputs(None, trigger_sleep);
         if let Some(mut conn) = self.conn.take() {
             conn.injector = None;
-            conn.view = None;
             conn.link.close();
+            drop_async(conn);
         }
         if restore_privacy {
             #[cfg(not(test))]
@@ -572,18 +601,21 @@ impl Agent {
         if let Some(conn) = &mut self.conn {
             restore_privacy = conn.privacy_enabled;
             conn.privacy_enabled = false;
-            conn.view = None;
-            conn.ssh = None;
-            conn.shell = None;
-            conn.audio = None;
+            let old = (
+                conn.view.take(),
+                conn.ssh.take(),
+                conn.shell.take(),
+                conn.audio.take(),
+            );
+            drop_async(old);
             conn.lost = Some("同一设备重新连接，已替换旧会话".to_owned());
             conn.session.transport_lost();
         }
         self.drain_outputs(Some(platform), false);
         if let Some(mut conn) = self.conn.take() {
             conn.injector = None;
-            conn.view = None;
             conn.link.close();
+            drop_async(conn);
         }
         if restore_privacy {
             let _ = platform.set_privacy_screen(false);
@@ -780,8 +812,8 @@ impl Agent {
                                     if let Some(a) = &conn.audio {
                                         a.set_enabled(true);
                                     }
-                                } else {
-                                    conn.audio = None;
+                                } else if let Some(a) = conn.audio.take() {
+                                    drop_async(a);
                                 }
                             }
                         } else if is_system_ctl_message(&payload) {
@@ -1185,11 +1217,11 @@ impl Agent {
                     && conn.sleep_on_disconnect
                     && reason != CloseReason::LocalDisconnect;
                 conn.privacy_enabled = false;
-                // 先释放所有按住按键与推流，再关闭屏幕，避免末尾松键事件瞬间把屏幕再次唤醒。
+                // 先同步释放输入注入器（立刻松开所有按住按键），其余流/ConPTY 交给后台异步回收，
+                // 避免 DXGI / MF / WASAPI / ConPTY 关闭卡顿冻结主界面。
                 conn.injector = None;
-                conn.view = None;
-                conn.ssh = None;
                 conn.link.close();
+                drop_async(conn);
                 if restore_privacy {
                     if let Some(p) = platform {
                         let _ = p.set_privacy_screen(false);

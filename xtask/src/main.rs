@@ -10,6 +10,7 @@
 //! cargo xtask dist [平台...]                           生成各平台的实际产物到 dist/
 //! cargo xtask tools                                    安装交叉链接工具（zig、cargo-zigbuild）
 //! cargo xtask invariants                               检查架构不变量
+//! cargo xtask bench                                    运行无 criterion 的 release 性能基准
 //! ```
 //!
 //! 所有外部命令都以参数数组启动，不经过 shell（README §11.5）。
@@ -187,6 +188,7 @@ const USAGE: &str = "\
   cargo xtask dist [平台...]
   cargo xtask tools
   cargo xtask invariants
+  cargo xtask bench
 
 平台：macos windows linux linux-headless android quest ios（check 不指定时检查全部）
   --all-arch   检查该平台的全部架构，默认只检查第一个
@@ -202,6 +204,7 @@ fn main() -> ExitCode {
         Some("dist") => dist::dist(rest),
         Some("tools") => tools::install(),
         Some("invariants") => invariants(),
+        Some("bench") => bench(),
         _ => {
             eprintln!("{USAGE}");
             ExitCode::from(2)
@@ -650,6 +653,28 @@ fn forbid(label: &str, args: &[&str], forbidden: &[&str]) -> bool {
         let names: Vec<&str> = hits.iter().map(|s| s.as_str()).collect();
         eprintln!("[失败] {label}：出现了 {}", names.join(", "));
         false
+    }
+}
+
+fn bench() -> ExitCode {
+    let mut cmd = cargo();
+    cmd.args([
+        "test",
+        "--release",
+        "-p",
+        "rf-codec",
+        "-p",
+        "rf-link",
+        "--test",
+        "bench",
+        "--",
+        "--ignored",
+        "--nocapture",
+    ]);
+    if run(&mut cmd) {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
     }
 }
 

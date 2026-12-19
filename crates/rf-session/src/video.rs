@@ -410,7 +410,7 @@ impl Drop for ScreenVideoStream {
         self.controls.stop.store(true, Ordering::SeqCst);
         self.controls.notify();
         if let Some(t) = self.thread.take() {
-            let _ = t.join();
+            crate::agent::join_bounded(t, Duration::from_millis(300));
         }
     }
 }

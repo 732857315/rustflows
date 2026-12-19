@@ -18,6 +18,8 @@ pub const MAX_CLIPBOARD_BYTES: usize = 900 * 1024;
 /// 单次 PNG 图片剪贴板同步的最大字节数（16 MiB，超出单帧上限时自动分片）。
 pub const MAX_CLIPBOARD_PNG_BYTES: usize = 16 * 1024 * 1024;
 const PNG_CHUNK_SIZE: usize = 768 * 1024;
+/// 单张分片 PNG 允许的最大分片数（16 MiB / 768 KiB = 22，留足兼容余量并阻止恶意 `total=65535` 放大分配）。
+const MAX_PNG_CHUNKS: u16 = 256;
 /// 两次检查本机剪贴板之间的最短间隔。
 const POLL: Duration = Duration::from_millis(400);
 
@@ -212,7 +214,7 @@ impl ClipboardSync {
                 let index = u16::from_be_bytes([body[4], body[5]]);
                 let total = u16::from_be_bytes([body[6], body[7]]);
                 let data = &body[8..];
-                if total == 0 || index >= total || data.is_empty() {
+                if total == 0 || total > MAX_PNG_CHUNKS || index >= total || data.is_empty() {
                     return false;
                 }
                 let reset = self
@@ -262,7 +264,11 @@ impl ClipboardSync {
     }
 
     fn apply_png(&mut self, platform: &dyn PlatformBackend, png: &[u8]) -> bool {
-        if png.is_empty() || png.len() > MAX_CLIPBOARD_PNG_BYTES {
+        const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+        if png.len() < PNG_SIGNATURE.len()
+            || png.len() > MAX_CLIPBOARD_PNG_BYTES
+            || !png.starts_with(PNG_SIGNATURE)
+        {
             return false;
         }
         let digest = Sha256Digest::of(png);
