@@ -1,31 +1,37 @@
-//! 屏幕采集（GDI）。
+//! 屏幕采集（优先 DXGI 1.2 Desktop Duplication，异常或隐私防窥启用时透明回退 GDI）。
 //!
-//! - 在独立线程中约每秒 30 次把显示器画面复制到内存位图（需要时缩小到 `max_width`），并画上鼠标指针；
-//! - 画面与上一帧完全相同时不产出新帧，静止的桌面不占用编码与带宽；
-//! - 显示器分辨率或位置改变后自动按新尺寸重建；
-//! - 已知限制：安全桌面（锁屏、UAC 确认框）不属于用户桌面，普通进程采集到的是旧画面或黑屏。
+//! - 在独立线程中采集目标显示器并按需缩小到 `max_width`，再叠加鼠标指针；
+//! - DXGI 路径在画面与光标均无更新时由 `DXGI_ERROR_WAIT_TIMEOUT` 直接跳过，零额外 CPU 开销；
+//! - 画面与上一帧完全相同时不产出新帧，静止桌面不占用编码与带宽；
+//! - 隐私防窥开启时主动切回 GDI，避免与 DWM 隐私黑屏自检冲突；关闭或显示器变更后自动重试 DXGI；
+//! - 已知限制：安全桌面（锁屏、UAC 确认框）不属于用户桌面，普通进程会触发访问丢失或采集黑屏。
 
+use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use rf_platform_api::{PlatformError, ScreenFrame, ScreenStream};
 use windows_sys::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleDC, CreateDIBSection,
-    DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, HALFTONE, HBITMAP, HDC, HGDIOBJ, ReleaseDC,
-    SRCCOPY, SelectObject, SetBrushOrgEx, SetStretchBltMode, StretchBlt,
+    BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleDC, CreateDIBSection,
+    DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetObjectW, HALFTONE, HBITMAP, HDC, HGDIOBJ,
+    ReleaseDC, SRCCOPY, SelectObject, SetBrushOrgEx, SetStretchBltMode, StretchBlt,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CURSOR_SHOWING, CURSORINFO, DI_NORMAL, DrawIconEx, GetCursorInfo, GetIconInfo,
-    GetSystemMetrics, ICONINFO, SM_CXCURSOR, SM_CYCURSOR,
+    GetSystemMetrics, HCURSOR, ICONINFO, SM_CXCURSOR, SM_CYCURSOR,
 };
 
 use crate::convert::output_size;
 use crate::display;
+use crate::dxgi::{AcquireStatus, DxgiGrabber};
 use crate::layout::Monitor;
 
 const INTERVAL: Duration = Duration::from_millis(16);
+const DXGI_TIMEOUT_MS: u32 = 16;
+const DXGI_RETRY_INTERVAL: Duration = Duration::from_secs(5);
+const MAX_CURSOR_DIM: i32 = 256;
 
 /// 屏幕设备上下文与内存位图。只在创建它的采集线程中使用。
 struct Grabber {
@@ -46,7 +52,7 @@ impl Grabber {
         let fail = |what: &str| PlatformError::Failed(format!("无法采集屏幕：{what}"));
         let (width, height) = output_size(source.width, source.height, max_width);
         // SAFETY: 取整个屏幕的设备上下文；在 Drop 中释放。
-        let screen = unsafe { GetDC(std::ptr::null_mut()) };
+        let screen = unsafe { GetDC(ptr::null_mut()) };
         if screen.is_null() {
             return Err(fail("GetDC"));
         }
@@ -54,41 +60,16 @@ impl Grabber {
         let memory = unsafe { CreateCompatibleDC(screen) };
         if memory.is_null() {
             // SAFETY: screen 由 GetDC 取得，尚未释放。
-            unsafe { ReleaseDC(std::ptr::null_mut(), screen) };
+            unsafe { ReleaseDC(ptr::null_mut(), screen) };
             return Err(fail("CreateCompatibleDC"));
         }
-        let info = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: width,
-                // 负高度：自上而下的行顺序，与 ScreenFrame 一致。
-                biHeight: -height,
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB,
-                ..BITMAPINFOHEADER::default()
-            },
-            ..BITMAPINFO::default()
-        };
-        let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
-        // SAFETY: info 描述 32 位自上而下位图；bits 接收系统分配的像素内存，随位图释放。
-        let bitmap = unsafe {
-            CreateDIBSection(
-                memory,
-                &info,
-                DIB_RGB_COLORS,
-                &mut bits,
-                std::ptr::null_mut(),
-                0,
-            )
-        };
-        if bitmap.is_null() || bits.is_null() {
+        let Some((bitmap, bits)) = create_top_down_dib(memory, width, height) else {
             // SAFETY: memory 由 CreateCompatibleDC 创建，尚未删除。
             unsafe { DeleteDC(memory) };
             // SAFETY: screen 由 GetDC 取得，尚未释放。
-            unsafe { ReleaseDC(std::ptr::null_mut(), screen) };
+            unsafe { ReleaseDC(ptr::null_mut(), screen) };
             return Err(fail("CreateDIBSection"));
-        }
+        };
         // SAFETY: 两者有效；返回值是之前选入的对象，在 Drop 中选回。
         let previous = unsafe { SelectObject(memory, bitmap) };
         Ok(Self {
@@ -96,7 +77,7 @@ impl Grabber {
             memory,
             bitmap,
             previous,
-            bits: bits.cast(),
+            bits,
             source,
             width,
             height,
@@ -128,7 +109,7 @@ impl Grabber {
             // SAFETY: memory 有效；HALFTONE 缩小时画质更好。
             unsafe { SetStretchBltMode(self.memory, HALFTONE) };
             // SAFETY: 设置 HALFTONE 后文档要求重设画刷原点。
-            unsafe { SetBrushOrgEx(self.memory, 0, 0, std::ptr::null_mut()) };
+            unsafe { SetBrushOrgEx(self.memory, 0, 0, ptr::null_mut()) };
             // SAFETY: 两个设备上下文有效，目标区域在位图范围内。
             unsafe {
                 StretchBlt(
@@ -154,36 +135,18 @@ impl Grabber {
     }
 
     fn draw_cursor(&mut self) {
-        let mut ci = CURSORINFO {
-            cbSize: std::mem::size_of::<CURSORINFO>() as u32,
-            ..CURSORINFO::default()
-        };
-        // SAFETY: ci 大小已设置。
-        if unsafe { GetCursorInfo(&mut ci) } == 0
-            || (ci.flags & CURSOR_SHOWING == 0 && !crate::privacy::cursor_hidden())
-            || ci.hCursor.is_null()
-        {
+        let Some(ci) = active_cursor_info() else {
             return;
-        }
+        };
         let cursor_key = ci.hCursor as isize;
         let (raw_hot_x, raw_hot_y) = match self.cursor_hotspot {
             Some((key, hx, hy)) if key == cursor_key => (hx, hy),
             _ => {
-                let mut icon = ICONINFO::default();
-                // SAFETY: hCursor 是系统返回的当前指针；成功时 icon 中的两个位图归调用方所有。
-                if unsafe { GetIconInfo(ci.hCursor, &mut icon) } == 0 {
+                let Some(metrics) = query_cursor_metrics(ci.hCursor) else {
                     return;
-                }
-                for b in [icon.hbmMask, icon.hbmColor] {
-                    if !b.is_null() {
-                        // SAFETY: GetIconInfo 创建的位图由调用方删除。
-                        unsafe { DeleteObject(b) };
-                    }
-                }
-                let hx = icon.xHotspot as i32;
-                let hy = icon.yHotspot as i32;
-                self.cursor_hotspot = Some((cursor_key, hx, hy));
-                (hx, hy)
+                };
+                self.cursor_hotspot = Some((cursor_key, metrics.hot_x, metrics.hot_y));
+                (metrics.hot_x, metrics.hot_y)
             }
         };
         let m = self.source;
@@ -200,10 +163,7 @@ impl Grabber {
         let (draw_w, draw_h) = if (self.width, self.height) == (m.width, m.height) {
             (0, 0)
         } else {
-            // SAFETY: SM_CXCURSOR 是只读系统指标。
-            let base_w = unsafe { GetSystemMetrics(SM_CXCURSOR) }.max(16);
-            // SAFETY: SM_CYCURSOR 是只读系统指标。
-            let base_h = unsafe { GetSystemMetrics(SM_CYCURSOR) }.max(16);
+            let (base_w, base_h) = system_cursor_size();
             (
                 (f64::from(base_w) * sx).round().max(8.0) as i32,
                 (f64::from(base_h) * sy).round().max(8.0) as i32,
@@ -219,7 +179,7 @@ impl Grabber {
                 draw_w,
                 draw_h,
                 0,
-                std::ptr::null_mut(),
+                ptr::null_mut(),
                 DI_NORMAL,
             )
         };
@@ -235,18 +195,7 @@ impl Grabber {
 
     /// 仅当画面变化时复制到新帧缓冲区（GPU 渲染与截图均强制不透明 alpha，省去每帧 200 万像素逐点循环）。
     fn copy_opaque_frame(&self, previous: &mut Vec<u8>) -> Option<ScreenFrame> {
-        let src = self.raw_slice();
-        if src == previous.as_slice() {
-            return None;
-        }
-        previous.resize(src.len(), 0);
-        previous.copy_from_slice(src);
-        Some(ScreenFrame {
-            width: self.width as u32,
-            height: self.height as u32,
-            stride: self.width as usize * 4,
-            data: src.to_vec(),
-        })
+        dedup_frame(self.raw_slice(), self.width, self.height, previous)
     }
 }
 
@@ -259,8 +208,314 @@ impl Drop for Grabber {
         // SAFETY: memory 由 CreateCompatibleDC 创建。
         unsafe { DeleteDC(self.memory) };
         // SAFETY: screen 由 GetDC(NULL) 取得。
-        unsafe { ReleaseDC(std::ptr::null_mut(), self.screen) };
+        unsafe { ReleaseDC(ptr::null_mut(), self.screen) };
     }
+}
+
+#[derive(Clone, Copy)]
+struct CursorMetrics {
+    hot_x: i32,
+    hot_y: i32,
+    width: i32,
+    height: i32,
+}
+
+/// 面向 DXGI 帧的小尺寸临时 DIB 光标叠加器（仅拷贝光标矩形区域，保留 XOR/Alpha 细节）。
+struct CursorOverlay {
+    memory: HDC,
+    bitmap: HBITMAP,
+    previous: HGDIOBJ,
+    bits: *mut u8,
+    cap_w: i32,
+    cap_h: i32,
+    cached: Option<(isize, CursorMetrics)>,
+}
+
+impl CursorOverlay {
+    fn new() -> Self {
+        Self {
+            memory: ptr::null_mut(),
+            bitmap: ptr::null_mut(),
+            previous: ptr::null_mut(),
+            bits: ptr::null_mut(),
+            cap_w: 0,
+            cap_h: 0,
+            cached: None,
+        }
+    }
+
+    fn ensure_surface(&mut self, min_w: i32, min_h: i32) -> bool {
+        if !self.bits.is_null() && self.cap_w >= min_w && self.cap_h >= min_h {
+            return true;
+        }
+        let target_w = min_w.clamp(64, MAX_CURSOR_DIM).max(self.cap_w);
+        let target_h = min_h.clamp(64, MAX_CURSOR_DIM).max(self.cap_h);
+        if self.memory.is_null() {
+            // SAFETY: 传入 null 创建与当前屏幕兼容的内存设备上下文；在 Drop 中删除。
+            self.memory = unsafe { CreateCompatibleDC(ptr::null_mut()) };
+            if self.memory.is_null() {
+                return false;
+            }
+        }
+        let Some((bitmap, bits)) = create_top_down_dib(self.memory, target_w, target_h) else {
+            return false;
+        };
+        if !self.bitmap.is_null() {
+            // SAFETY: 选回先前对象后才能删除旧位图。
+            unsafe { SelectObject(self.memory, self.previous) };
+            // SAFETY: 旧位图已不再被选入。
+            unsafe { DeleteObject(self.bitmap) };
+        }
+        // SAFETY: 两者有效；记录先前对象以便释放时选回。
+        self.previous = unsafe { SelectObject(self.memory, bitmap) };
+        self.bitmap = bitmap;
+        self.bits = bits;
+        self.cap_w = target_w;
+        self.cap_h = target_h;
+        true
+    }
+
+    fn draw_onto(&mut self, buf: &mut [u8], width: i32, height: i32, source: Monitor) {
+        if width <= 0 || height <= 0 || source.width <= 0 || source.height <= 0 {
+            return;
+        }
+        let Some(ci) = active_cursor_info() else {
+            return;
+        };
+        let key = ci.hCursor as isize;
+        let metrics = match self.cached {
+            Some((k, m)) if k == key => m,
+            _ => {
+                let Some(m) = query_cursor_metrics(ci.hCursor) else {
+                    return;
+                };
+                self.cached = Some((key, m));
+                m
+            }
+        };
+        let sx = f64::from(width) / f64::from(source.width);
+        let sy = f64::from(height) / f64::from(source.height);
+        let (draw_w, draw_h) = if (width, height) == (source.width, source.height) {
+            (
+                metrics.width.clamp(1, MAX_CURSOR_DIM),
+                metrics.height.clamp(1, MAX_CURSOR_DIM),
+            )
+        } else {
+            (
+                (f64::from(metrics.width) * sx).round().clamp(8.0, f64::from(MAX_CURSOR_DIM))
+                    as i32,
+                (f64::from(metrics.height) * sy).round().clamp(8.0, f64::from(MAX_CURSOR_DIM))
+                    as i32,
+            )
+        };
+        let hot_x = (f64::from(metrics.hot_x) * sx).round() as i32;
+        let hot_y = (f64::from(metrics.hot_y) * sy).round() as i32;
+        let x = (f64::from(ci.ptScreenPos.x - source.x) * sx).round() as i32 - hot_x;
+        let y = (f64::from(ci.ptScreenPos.y - source.y) * sy).round() as i32 - hot_y;
+
+        let x0 = x.max(0);
+        let y0 = y.max(0);
+        let x1 = (x + draw_w).min(width);
+        let y1 = (y + draw_h).min(height);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let pw = x1 - x0;
+        let ph = y1 - y0;
+        if !self.ensure_surface(pw, ph) {
+            return;
+        }
+
+        let frame_stride = width as usize * 4;
+        let scratch_stride = self.cap_w as usize * 4;
+        let scratch_len = scratch_stride * self.cap_h as usize;
+        if buf.len() < frame_stride * height as usize {
+            return;
+        }
+        let patch_bytes = pw as usize * 4;
+        {
+            // SAFETY: `bits` 指向 `cap_w × cap_h × 4` 字节的 DIB 内存，仅本线程独占访问。
+            let scratch = unsafe { std::slice::from_raw_parts_mut(self.bits, scratch_len) };
+            for row in 0..ph as usize {
+                let src_off = (y0 as usize + row) * frame_stride + x0 as usize * 4;
+                let dst_off = row * scratch_stride;
+                scratch[dst_off..dst_off + patch_bytes]
+                    .copy_from_slice(&buf[src_off..src_off + patch_bytes]);
+            }
+        }
+        // SAFETY: `memory` 与 `hCursor` 均有效，GDI 自动裁剪超出位图边界的区域。
+        let drawn = unsafe {
+            DrawIconEx(
+                self.memory,
+                x - x0,
+                y - y0,
+                ci.hCursor,
+                draw_w,
+                draw_h,
+                0,
+                ptr::null_mut(),
+                DI_NORMAL,
+            )
+        };
+        if drawn == 0 {
+            return;
+        }
+        // SAFETY: `DrawIconEx` 在内存 DIB 上同步完成，`bits` 在本线程可读且无并发写入。
+        let scratch = unsafe { std::slice::from_raw_parts(self.bits, scratch_len) };
+        for row in 0..ph as usize {
+            let src_off = row * scratch_stride;
+            let dst_off = (y0 as usize + row) * frame_stride + x0 as usize * 4;
+            let s_row = &scratch[src_off..src_off + patch_bytes];
+            let d_row = &mut buf[dst_off..dst_off + patch_bytes];
+            for (d_px, s_px) in d_row.chunks_exact_mut(4).zip(s_row.chunks_exact(4)) {
+                d_px[0] = s_px[0];
+                d_px[1] = s_px[1];
+                d_px[2] = s_px[2];
+                d_px[3] = 0xFF;
+            }
+        }
+    }
+}
+
+impl Drop for CursorOverlay {
+    fn drop(&mut self) {
+        if !self.bitmap.is_null() {
+            // SAFETY: 选回旧对象后才能删除位图。
+            unsafe { SelectObject(self.memory, self.previous) };
+            // SAFETY: `bitmap` 由 `CreateDIBSection` 创建且已不再被选入。
+            unsafe { DeleteObject(self.bitmap) };
+        }
+        if !self.memory.is_null() {
+            // SAFETY: `memory` 由 `CreateCompatibleDC` 创建。
+            unsafe { DeleteDC(self.memory) };
+        }
+    }
+}
+
+fn create_top_down_dib(memory: HDC, width: i32, height: i32) -> Option<(HBITMAP, *mut u8)> {
+    let info = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: width,
+            // 负高度：自上而下的行顺序，与 ScreenFrame 一致。
+            biHeight: -height,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB,
+            ..BITMAPINFOHEADER::default()
+        },
+        ..BITMAPINFO::default()
+    };
+    let mut bits: *mut core::ffi::c_void = ptr::null_mut();
+    // SAFETY: info 描述 32 位自上而下位图；bits 接收系统分配的像素内存，随位图释放。
+    let bitmap = unsafe {
+        CreateDIBSection(memory, &info, DIB_RGB_COLORS, &mut bits, ptr::null_mut(), 0)
+    };
+    if bitmap.is_null() || bits.is_null() {
+        None
+    } else {
+        Some((bitmap, bits.cast()))
+    }
+}
+
+fn active_cursor_info() -> Option<CURSORINFO> {
+    let mut ci = CURSORINFO {
+        cbSize: std::mem::size_of::<CURSORINFO>() as u32,
+        ..CURSORINFO::default()
+    };
+    // SAFETY: ci 大小已设置。
+    if unsafe { GetCursorInfo(&mut ci) } == 0
+        || (ci.flags & CURSOR_SHOWING == 0 && !crate::privacy::cursor_hidden())
+        || ci.hCursor.is_null()
+    {
+        return None;
+    }
+    Some(ci)
+}
+
+fn system_cursor_size() -> (i32, i32) {
+    // SAFETY: SM_CXCURSOR 是只读系统指标。
+    let w = unsafe { GetSystemMetrics(SM_CXCURSOR) }.max(16);
+    // SAFETY: SM_CYCURSOR 是只读系统指标。
+    let h = unsafe { GetSystemMetrics(SM_CYCURSOR) }.max(16);
+    (w, h)
+}
+
+fn query_cursor_metrics(cursor: HCURSOR) -> Option<CursorMetrics> {
+    let mut icon = ICONINFO::default();
+    // SAFETY: `cursor` 是系统返回的当前指针；成功时 icon 中的位图归调用方所有。
+    if unsafe { GetIconInfo(cursor, &mut icon) } == 0 {
+        return None;
+    }
+    let (mut width, mut height) = system_cursor_size();
+    let probe = if !icon.hbmColor.is_null() {
+        (icon.hbmColor, false)
+    } else {
+        (icon.hbmMask, true)
+    };
+    if !probe.0.is_null() {
+        let mut bmp = BITMAP::default();
+        // SAFETY: `probe.0` 为有效 `HBITMAP`，`bmp` 大小正确。
+        let got = unsafe {
+            GetObjectW(
+                probe.0,
+                std::mem::size_of::<BITMAP>() as i32,
+                (&raw mut bmp).cast(),
+            )
+        };
+        if got > 0 && bmp.bmWidth > 0 && bmp.bmHeight != 0 {
+            width = bmp.bmWidth;
+            let raw_h = bmp.bmHeight.abs();
+            height = if probe.1 { (raw_h / 2).max(1) } else { raw_h };
+        }
+    }
+    for b in [icon.hbmMask, icon.hbmColor] {
+        if !b.is_null() {
+            // SAFETY: GetIconInfo 创建的位图由调用方删除。
+            unsafe { DeleteObject(b) };
+        }
+    }
+    Some(CursorMetrics {
+        hot_x: icon.xHotspot as i32,
+        hot_y: icon.yHotspot as i32,
+        width: width.clamp(1, MAX_CURSOR_DIM),
+        height: height.clamp(1, MAX_CURSOR_DIM),
+    })
+}
+
+fn dedup_frame(src: &[u8], width: i32, height: i32, previous: &mut Vec<u8>) -> Option<ScreenFrame> {
+    if src == previous.as_slice() {
+        return None;
+    }
+    previous.resize(src.len(), 0);
+    previous.copy_from_slice(src);
+    Some(ScreenFrame {
+        width: width as u32,
+        height: height as u32,
+        stride: width as usize * 4,
+        data: src.to_vec(),
+    })
+}
+
+enum CaptureBackend {
+    Dxgi(DxgiGrabber),
+    Gdi(Grabber),
+}
+
+fn open_backend(
+    source: Monitor,
+    max_width: u32,
+    privacy_on: bool,
+    dxgi_retry_at: &mut Option<Instant>,
+) -> Result<CaptureBackend, PlatformError> {
+    if !privacy_on && dxgi_retry_at.is_none_or(|t| Instant::now() >= t) {
+        if let Ok(dxgi) = DxgiGrabber::new(source, max_width) {
+            *dxgi_retry_at = None;
+            return Ok(CaptureBackend::Dxgi(dxgi));
+        }
+        *dxgi_retry_at = Some(Instant::now() + DXGI_RETRY_INTERVAL);
+    }
+    Grabber::new(source, max_width).map(CaptureBackend::Gdi)
 }
 
 struct Shared {
@@ -268,23 +523,29 @@ struct Shared {
     frame: Mutex<Option<ScreenFrame>>,
 }
 
+impl Shared {
+    fn publish(&self, frame: ScreenFrame) {
+        *self.frame.lock().unwrap_or_else(PoisonError::into_inner) = Some(frame);
+    }
+}
+
 /// 正在采集的显示器。
-pub(crate) struct GdiStream {
+pub(crate) struct CaptureStream {
     shared: Arc<Shared>,
     thread: Option<JoinHandle<()>>,
 }
 
-impl ScreenStream for GdiStream {
+impl ScreenStream for CaptureStream {
     fn latest(&mut self) -> Option<ScreenFrame> {
         self.shared
             .frame
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or_else(PoisonError::into_inner)
             .take()
     }
 }
 
-impl Drop for GdiStream {
+impl Drop for CaptureStream {
     fn drop(&mut self) {
         self.shared.stop.store(true, Ordering::SeqCst);
         if let Some(t) = self.thread.take() {
@@ -297,29 +558,99 @@ fn find(display: u32) -> Option<Monitor> {
     display::layout().monitor(display).copied()
 }
 
-fn run(shared: &Shared, display: u32, max_width: u32, mut grabber: Grabber) {
+fn run(
+    shared: &Shared,
+    display: u32,
+    max_width: u32,
+    mut source: Monitor,
+    initial: CaptureBackend,
+    mut dxgi_retry_at: Option<Instant>,
+) {
+    let mut backend = Some(initial);
+    let mut cursor = CursorOverlay::new();
+    let mut work_buf: Vec<u8> = Vec::new();
     let mut previous: Vec<u8> = Vec::new();
     let mut checked = Instant::now();
+    let mut was_privacy = crate::privacy::is_active();
+
     while !shared.stop.load(Ordering::SeqCst) {
         let started = Instant::now();
+        let privacy_on = crate::privacy::is_active();
+        if privacy_on {
+            if matches!(backend, Some(CaptureBackend::Dxgi(_))) {
+                drop(backend.take());
+                previous.clear();
+                backend = Grabber::new(source, max_width).ok().map(CaptureBackend::Gdi);
+            }
+            was_privacy = true;
+        } else if was_privacy {
+            was_privacy = false;
+            dxgi_retry_at = Some(Instant::now());
+        }
+
         // 每两秒检查一次显示器是否改变了分辨率或位置。
         if checked.elapsed() > Duration::from_secs(2) {
             checked = Instant::now();
             if let Some(m) = find(display)
-                && m != grabber.source
-                && let Ok(g) = Grabber::new(m, max_width)
+                && m != source
             {
-                grabber = g;
+                source = m;
                 previous.clear();
+                drop(backend.take());
+                dxgi_retry_at = None;
+                backend = open_backend(source, max_width, privacy_on, &mut dxgi_retry_at).ok();
             }
         }
-        if grabber.grab()
-            && let Some(frame) = grabber.copy_opaque_frame(&mut previous)
+
+        // 若当前处于 GDI 回退且重试间隔已到，尝试切回 DXGI。
+        if !privacy_on
+            && matches!(backend, Some(CaptureBackend::Gdi(_)))
+            && dxgi_retry_at.is_some_and(|t| Instant::now() >= t)
         {
-            *shared
-                .frame
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(frame);
+            match DxgiGrabber::new(source, max_width) {
+                Ok(dxgi) => {
+                    backend = Some(CaptureBackend::Dxgi(dxgi));
+                    dxgi_retry_at = None;
+                    previous.clear();
+                }
+                Err(_) => {
+                    dxgi_retry_at = Some(Instant::now() + DXGI_RETRY_INTERVAL);
+                }
+            }
+        }
+
+        match backend.as_mut() {
+            Some(CaptureBackend::Dxgi(dxgi)) => match dxgi.acquire(DXGI_TIMEOUT_MS, &mut work_buf) {
+                AcquireStatus::Timeout => continue,
+                AcquireStatus::Lost => {
+                    drop(backend.take());
+                    dxgi_retry_at = Some(Instant::now() + DXGI_RETRY_INTERVAL);
+                    backend = Grabber::new(source, max_width).ok().map(CaptureBackend::Gdi);
+                    continue;
+                }
+                AcquireStatus::Frame => {
+                    let (w, h) = (dxgi.width(), dxgi.height());
+                    cursor.draw_onto(&mut work_buf, w, h, source);
+                    if let Some(frame) = dedup_frame(&work_buf, w, h, &mut previous) {
+                        shared.publish(frame);
+                    }
+                }
+            },
+            Some(CaptureBackend::Gdi(gdi)) => {
+                if gdi.grab()
+                    && let Some(frame) = gdi.copy_opaque_frame(&mut previous)
+                {
+                    shared.publish(frame);
+                }
+            }
+            None => {
+                thread::sleep(Duration::from_millis(50));
+                if let Some(m) = find(display) {
+                    source = m;
+                }
+                backend = open_backend(source, max_width, privacy_on, &mut dxgi_retry_at).ok();
+                continue;
+            }
         }
         thread::sleep(INTERVAL.saturating_sub(started.elapsed()));
     }
@@ -334,21 +665,25 @@ pub(crate) fn start(display: u32, max_width: u32) -> Result<Box<dyn ScreenStream
     });
     let s = shared.clone();
     let (ready_tx, ready_rx) = mpsc::channel();
-    // GDI 对象属于创建它的线程，所以在采集线程中创建，并把结果告诉调用方。
+    // DXGI/GDI 对象均在采集线程中创建与销毁，并把结果告诉调用方。
     let thread = thread::Builder::new()
         .name("rf-win-capture".to_owned())
-        .spawn(move || match Grabber::new(source, max_width) {
-            Ok(g) => {
-                let _ = ready_tx.send(Ok(()));
-                run(&s, display, max_width, g);
-            }
-            Err(e) => {
-                let _ = ready_tx.send(Err(e));
+        .spawn(move || {
+            let mut dxgi_retry_at = None;
+            let privacy_on = crate::privacy::is_active();
+            match open_backend(source, max_width, privacy_on, &mut dxgi_retry_at) {
+                Ok(b) => {
+                    let _ = ready_tx.send(Ok(()));
+                    run(&s, display, max_width, source, b, dxgi_retry_at);
+                }
+                Err(e) => {
+                    let _ = ready_tx.send(Err(e));
+                }
             }
         })
         .map_err(|e| PlatformError::Failed(e.to_string()))?;
     match ready_rx.recv() {
-        Ok(Ok(())) => Ok(Box::new(GdiStream {
+        Ok(Ok(())) => Ok(Box::new(CaptureStream {
             shared,
             thread: Some(thread),
         })),
@@ -356,6 +691,9 @@ pub(crate) fn start(display: u32, max_width: u32) -> Result<Box<dyn ScreenStream
             let _ = thread.join();
             Err(e)
         }
-        Err(_) => Err(PlatformError::Failed("采集线程未就绪".to_owned())),
+        Err(_) => {
+            let _ = thread.join();
+            Err(PlatformError::Failed("采集线程未就绪".to_owned()))
+        }
     }
 }

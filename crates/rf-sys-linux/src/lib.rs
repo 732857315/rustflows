@@ -9,6 +9,8 @@ pub mod convert;
 pub mod keymap;
 
 #[cfg(target_os = "linux")]
+mod audio;
+#[cfg(target_os = "linux")]
 mod clipboard;
 #[cfg(all(target_os = "linux", not(target_env = "musl")))]
 mod x11;
@@ -22,12 +24,12 @@ mod backend {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use rf_platform_api::{
-        AudioVolume, BackendCapabilities, BackendInfo, CaptureHandler, DisplayDesc, InputCapture,
-        InputInjector, LocalKeymapSpec, Permission, PermissionState, PlatformError, ScreenStream,
-        SystemAction,
+        AudioCapture, AudioPlayback, AudioVolume, BackendCapabilities, BackendInfo, CaptureHandler,
+        DisplayDesc, InputCapture, InputInjector, LocalKeymapSpec, Permission, PermissionState,
+        PlatformError, ScreenStream, SystemAction,
     };
 
-    use crate::clipboard;
+    use crate::{audio, clipboard};
 
     static PRIVACY_ACTIVE: AtomicBool = AtomicBool::new(false);
     static LOCAL_KEYMAP_APPLIED: AtomicBool = AtomicBool::new(false);
@@ -209,6 +211,8 @@ mod backend {
                         terminal: true,
                         file_transfer: true,
                         privacy_screen: has_x11,
+                        audio_capture: audio::capture_available(),
+                        audio_playback: audio::playback_available(),
                         ..BackendCapabilities::NONE
                     },
                 }
@@ -221,6 +225,8 @@ mod backend {
                     capabilities: BackendCapabilities {
                         terminal: false,
                         file_transfer: true,
+                        audio_capture: audio::capture_available(),
+                        audio_playback: audio::playback_available(),
                         ..BackendCapabilities::NONE
                     },
                 }
@@ -490,6 +496,14 @@ mod backend {
                 percent: clamped.unwrap_or(0),
                 muted: muted.unwrap_or(false),
             }))
+        }
+
+        fn audio_capture(&self) -> Result<Box<dyn AudioCapture>, PlatformError> {
+            Ok(Box::new(audio::LinuxAudioCapture::start()?))
+        }
+
+        fn audio_playback(&self) -> Result<Box<dyn AudioPlayback>, PlatformError> {
+            Ok(Box::new(audio::LinuxAudioPlayback::start()?))
         }
     }
 }

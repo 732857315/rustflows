@@ -641,7 +641,8 @@ fn parse_bool(v: &str) -> Result<bool, String> {
 }
 
 fn print_settings(s: &RemoteSettingsSnapshot) {
-    println!("设备：{} ({}) v{}", s.device_name, s.os_label, s.version);
+    let ver = s.version.trim_start_matches('v');
+    println!("设备：{} ({}) v{ver}", s.device_name, s.os_label);
     println!("可远程修改：{}", if s.writable { "是" } else { "否" });
     if !s.deny_reason.is_empty() {
         println!("原因：{}", s.deny_reason);
@@ -1779,6 +1780,7 @@ fn cmd_put(args: &[String]) -> Result<(), String> {
     if !local.is_file() {
         return Err(format!("本地文件不存在：{}", local.display()));
     }
+    let total_size = std::fs::metadata(&local).map(|m| m.len()).unwrap_or(0);
     let remote_dir = args.get(2).map(String::as_str);
     let mut ctl = CtlSession::connect(
         peer,
@@ -1829,7 +1831,7 @@ fn cmd_put(args: &[String]) -> Result<(), String> {
             }
         }
         if all_done {
-            println!("已上传：{}（{}）", local.display(), format_size(last_sent));
+            println!("已上传：{}（{}）", local.display(), format_size(total_size.max(last_sent)));
             ctl.close();
             return Ok(());
         }

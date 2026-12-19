@@ -154,6 +154,7 @@ pub fn run_agent(opts: AgentCliOptions) -> Result<(), RunError> {
         .with(Capability::ClipboardOut)
         .with(Capability::FileIn)
         .with(Capability::FileOut)
+        .with(Capability::Audio)
         .with(Capability::Terminal)
         .with(Capability::DeviceAdmin);
     if caps.inject_keyboard && caps.inject_pointer {

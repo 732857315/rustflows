@@ -18,13 +18,13 @@ use rf_plugin::{VideoInput, VideoSurface};
 use rf_proto::msg::{CloseReason, control_message::Body as Control};
 use rf_proto::{Capability, CapabilitySet};
 use rf_session::{
-    ClipboardSync, FileBrowserMsg, FileReceiver, KeymapConfig, Outbox, PeerKeys, RemoteDirListing,
-    RemoteSettingsMsg, RemoteSettingsPatch, RemoteSettingsSnapshot, Screen, SystemCtlMsg,
-    close_text, decode_file_browser, decode_remote_settings, decode_system_ctl, encode_delete_req,
-    encode_download_req, encode_list_req, encode_mkdir_req, encode_remote_settings_get,
-    encode_remote_settings_update, encode_rename_req, encode_set_upload_dir, encode_system_ctl,
-    is_clipboard_message, is_file_ack, is_file_browser_message, is_remote_settings_message,
-    is_system_ctl_message, wire,
+    AudioSink, ClipboardSync, FileBrowserMsg, FileReceiver, KeymapConfig, Outbox, PeerKeys,
+    RemoteDirListing, RemoteSettingsMsg, RemoteSettingsPatch, RemoteSettingsSnapshot, Screen,
+    SystemCtlMsg, close_text, decode_file_browser, decode_remote_settings, decode_system_ctl,
+    encode_audio_set, encode_delete_req, encode_download_req, encode_list_req, encode_mkdir_req,
+    encode_remote_settings_get, encode_remote_settings_update, encode_rename_req,
+    encode_set_upload_dir, encode_system_ctl, is_clipboard_message, is_file_ack,
+    is_file_browser_message, is_remote_settings_message, is_system_ctl_message, wire,
 };
 
 use crate::stream::{
@@ -110,6 +110,8 @@ pub(crate) struct Viewer {
     pub(crate) peer_privacy_active: bool,
     /// 当前会话解除控制后是否自动熄灭被控端屏幕。
     pub(crate) peer_sleep_on_disconnect: bool,
+    /// 远端实时音频播放接收器（默认关闭，用户点击工具栏「声音」后开启）。
+    pub(crate) audio: AudioSink,
     /// 被控端屏幕采集失败提示（如 macOS 缺少「屏幕录制」权限）。
     pub(crate) capture_error: Option<String>,
 }
@@ -147,7 +149,8 @@ impl Viewer {
                     .with(Capability::ClipboardIn)
                     .with(Capability::ClipboardOut)
                     .with(Capability::FileIn)
-                    .with(Capability::FileOut),
+                    .with(Capability::FileOut)
+                    .with(Capability::Audio),
             ),
             0,
         );
@@ -205,6 +208,7 @@ impl Viewer {
             peer_privacy_supported: false,
             peer_privacy_active: false,
             peer_sleep_on_disconnect: false,
+            audio: AudioSink::new(),
             capture_error: None,
         };
         v.pump();
@@ -257,6 +261,7 @@ impl Viewer {
                 ControllerOutput::Closed { reason } => {
                     self.active = false;
                     self.awaiting_consent = false;
+                    self.audio.set_enabled(false);
                     self.release_video_memory();
                     self.closed = Some(match &self.lost {
                         Some(d) if reason == CloseReason::TransportLost => format!("连接中断：{d}"),
@@ -432,6 +437,14 @@ impl Viewer {
                             .map(|s| s.id);
                     }
                     self.displays = screens;
+                }
+            }
+            LinkEvent::Frame {
+                kind: ChannelKind::Audio,
+                payload,
+            } => {
+                if self.active && self.granted.contains(Capability::Audio) {
+                    self.audio.on_frame(platform, &payload);
                 }
             }
             LinkEvent::Frame { .. } => {}
@@ -1069,8 +1082,20 @@ impl Viewer {
         self.buttons = 0;
     }
 
+    /// 开启或关闭远端实时声音播放（向被控端发送 `RFAUC` 控制消息）。
+    pub(crate) fn set_audio_enabled(&mut self, on: bool) {
+        self.audio.set_enabled(on);
+        if self.active && self.granted.contains(Capability::Audio) {
+            let _ = self.link.send(ChannelKind::Data, encode_audio_set(on));
+        }
+    }
+
     /// 主动断开。
     pub(crate) fn disconnect(&mut self) {
+        if self.audio.is_enabled() {
+            let _ = self.link.send(ChannelKind::Data, encode_audio_set(false));
+        }
+        self.audio.set_enabled(false);
         self.release_all();
         self.release_video_memory();
         self.session.close(CloseReason::LocalDisconnect);

@@ -68,6 +68,7 @@ const TOGGLE_FIT: ActionId = ActionId("desktop-fit");
 const TOGGLE_READONLY: ActionId = ActionId("desktop-readonly");
 const CYCLE_QUALITY: ActionId = ActionId("desktop-quality");
 const TOGGLE_MORE: ActionId = ActionId("desktop-more");
+const TOGGLE_AUDIO: ActionId = ActionId("desktop-audio");
 const SEND_CAD: ActionId = ActionId("desktop-send-cad");
 const SEND_LOCK: ActionId = ActionId("desktop-send-lock");
 const SEND_SLEEP: ActionId = ActionId("desktop-send-sleep");
@@ -288,6 +289,7 @@ const AGENT: AgentOptions = AgentOptions {
         .with(Capability::ClipboardOut)
         .with(Capability::FileIn)
         .with(Capability::FileOut)
+        .with(Capability::Audio)
         .with(Capability::Terminal)
         .with(Capability::DeviceAdmin),
     required: Capability::View,
@@ -1961,6 +1963,13 @@ impl DesktopPlugin {
                         .with_active(v.peer_privacy_active),
                     );
                 }
+                if v.granted.contains(Capability::Audio) {
+                    let on = v.audio.is_enabled();
+                    actions.push(
+                        ToolbarAction::new(if on { "声音开" } else { "声音" }, TOGGLE_AUDIO)
+                            .with_active(on),
+                    );
+                }
                 if v.can_browse_files() {
                     actions.push(
                         ToolbarAction::new("文件", TOGGLE_FILES).with_active(v.files_open),
@@ -2274,6 +2283,21 @@ impl Plugin for DesktopPlugin {
                 if let Some(v) = self.current_viewer_mut() {
                     let q = v.cycle_quality();
                     self.bus.toast(format!("已切换远程画质：{}", q.label()));
+                }
+            }
+            TOGGLE_AUDIO => {
+                if let Some(v) = self.current_viewer_mut() {
+                    if !v.granted.contains(Capability::Audio) {
+                        self.bus.toast("远端尚未升级至 v0.6.0 或未授予音频权限");
+                    } else {
+                        let next = !v.audio.is_enabled();
+                        v.set_audio_enabled(next);
+                        self.bus.toast(if next {
+                            "已开启远端实时声音（支持 Windows 环回与 Linux PipeWire/PulseAudio）"
+                        } else {
+                            "已关闭远端声音"
+                        });
+                    }
                 }
             }
             TOGGLE_MORE => {

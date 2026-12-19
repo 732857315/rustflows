@@ -4,9 +4,10 @@
 //! 非 macos 目标上编译为空库。
 //!
 //! 已实现：键鼠注入（CGEventPost）、全局键鼠捕获与拦截（CGEventTap）、光标定位与冻结、
-//! 屏幕采集（CGDisplayStream）、H.264 硬件编解码（VideoToolbox）、权限查询。
+//! 屏幕采集（CGDisplayStream）、H.264 硬件编解码（VideoToolbox）、音频播放（AudioToolbox AudioQueue）、权限查询。
 #![cfg(target_os = "macos")]
 
+mod audio;
 mod clipboard;
 mod ffi;
 mod icon;
@@ -21,9 +22,9 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use rf_platform_api::{
-    AudioVolume, BackendCapabilities, BackendInfo, CaptureHandler, DisplayDesc, InputCapture,
-    InputInjector, LocalKeymapSpec, Permission, PermissionState, PlatformError, ScreenRect,
-    ScreenStream, SystemAction, VideoDecoder, VideoEncoder,
+    AudioPlayback, AudioVolume, BackendCapabilities, BackendInfo, CaptureHandler, DisplayDesc,
+    InputCapture, InputInjector, LocalKeymapSpec, Permission, PermissionState, PlatformError,
+    ScreenRect, ScreenStream, SystemAction, VideoDecoder, VideoEncoder,
 };
 
 static LOCAL_KEYMAP_APPLIED: AtomicBool = AtomicBool::new(false);
@@ -41,7 +42,7 @@ pub fn configure_overlay_window(title: &str, order_front: bool) {
     icon::configure_overlay_window(title, order_front);
 }
 
-/// 平台层是否已完整实现（采集与编解码尚未接入，因此为 false）。
+/// 平台层是否已完整实现（系统音频环回采集需 CoreAudio Process Tap / ScreenCaptureKit 音频，且手势注入尚未接入，因此为 false）。
 pub const IMPLEMENTED: bool = false;
 
 /// 后端信息与已实现的能力。
@@ -58,6 +59,8 @@ pub const INFO: BackendInfo = BackendInfo {
         terminal: true,
         file_transfer: true,
         privacy_screen: true,
+        audio_capture: false,
+        audio_playback: true,
         ..BackendCapabilities::NONE
     },
 };
@@ -365,5 +368,9 @@ impl rf_platform_api::PlatformBackend for Backend {
             percent: clamped.unwrap_or(0),
             muted: muted.unwrap_or(false),
         }))
+    }
+
+    fn audio_playback(&self) -> Result<Box<dyn AudioPlayback>, PlatformError> {
+        Ok(Box::new(audio::MacAudioPlayback::new()?))
     }
 }

@@ -2,9 +2,11 @@
 //!
 //! 平台 unsafe 集中在本 crate，需维护所有权、线程、回调和生命周期说明（README §3、§5.2）。
 //!
-//! 已实现：显示器枚举（每显示器 DPI 感知，物理像素换算为逻辑点）、屏幕采集（GDI）、
-//! 键鼠注入（SendInput，按扫描码）、全局键鼠捕获与拦截（低级钩子）、光标定位、剪贴板文字。
-//! 尚未实现：H.264 硬件编解码（Media Foundation）；远程桌面在 Windows 上使用图块编码。
+//! 已实现：显示器枚举（每显示器 DPI 感知，物理像素换算为逻辑点）、屏幕采集（优先 DXGI 1.2
+//! Desktop Duplication，异常或隐私防窥时回退 GDI）、H.264 编解码（Media Foundation）、
+//! 音频环回采集与低延迟播放（WASAPI）、系统音量控制、键鼠注入（SendInput，按扫描码）、
+//! 全局键鼠捕获与拦截（低级钩子）、光标定位、剪贴板文字/图片。
+//! 尚未实现：Milestone 3 的 SYSTEM 系统服务（锁屏/UAC 交互）与真机实测。
 //!
 //! 与系统 API 无关的部分（键码表、坐标换算、换行与滚轮换算）在所有目标上编译并测试；
 //! 调用系统 API 的部分只在 Windows 上编译。
@@ -20,7 +22,11 @@ mod clipboard;
 #[cfg(target_os = "windows")]
 mod display;
 #[cfg(target_os = "windows")]
+mod dxgi;
+#[cfg(target_os = "windows")]
 mod input;
+#[cfg(target_os = "windows")]
+mod mf_video;
 #[cfg(target_os = "windows")]
 mod privacy;
 #[cfg(target_os = "windows")]
@@ -81,27 +87,72 @@ pub fn relaunch_as_admin() -> Result<(), String> {
 }
 
 #[cfg(target_os = "windows")]
+pub(crate) struct LoadedModule(windows_sys::Win32::Foundation::HMODULE);
+
+#[cfg(target_os = "windows")]
+impl LoadedModule {
+    pub(crate) fn load(name: &str) -> Result<Self, String> {
+        use windows_sys::Win32::System::LibraryLoader::LoadLibraryW;
+
+        let name_w: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+        // SAFETY: `name_w` 是以 NUL 结尾的有效 UTF-16 模块名，在调用期间保持存活。
+        let handle = unsafe { LoadLibraryW(name_w.as_ptr()) };
+        if handle.is_null() {
+            Err(format!("无法加载 {name}：{}", std::io::Error::last_os_error()))
+        } else {
+            Ok(Self(handle))
+        }
+    }
+
+    /// # Safety
+    /// 调用方必须保证 `symbol` 对应的导出函数签名与 `T`（函数指针类型）及调用约定完全一致，
+    /// 且返回的指针仅在本模块尚未卸载期间调用。
+    pub(crate) unsafe fn get_symbol<T: Copy>(&self, symbol: &std::ffi::CStr) -> Result<T, String> {
+        use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
+
+        const { assert!(std::mem::size_of::<T>() == std::mem::size_of::<usize>()) };
+        // SAFETY: `self.0` 为有效模块句柄，`symbol` 为以 NUL 结尾的 ASCII 字符串。
+        let Some(raw) = (unsafe { GetProcAddress(self.0, symbol.as_ptr().cast::<u8>()) }) else {
+            return Err(format!("未找到导出符号 {}", symbol.to_string_lossy()));
+        };
+        // SAFETY: `T` 与 `FARPROC` 等宽，且调用方保证了签名与调用约定一致。
+        Ok(unsafe { std::mem::transmute_copy(&raw) })
+    }
+
+    /// 放弃卸载，保持系统 DLL 常驻进程以维持函数指针的 `'static` 有效性。
+    pub(crate) fn leak(self) {
+        std::mem::forget(self);
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for LoadedModule {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` 是由 `LoadLibraryW` 成功加载的模块句柄，仅在此释放一次。
+        let _ = unsafe { windows_sys::Win32::Foundation::FreeLibrary(self.0) };
+    }
+}
+
+#[cfg(target_os = "windows")]
 mod backend {
     use std::os::windows::process::CommandExt;
     use std::process::{Command, Stdio};
 
     use rf_platform_api::{
-        AudioVolume, BackendCapabilities, BackendInfo, CaptureHandler, DisplayDesc, InputCapture,
-        InputInjector, LocalKeymapSpec, Permission, PermissionState, PlatformError, ScreenStream,
-        SystemAction,
+        AudioCapture, AudioPlayback, AudioVolume, BackendCapabilities, BackendInfo, CaptureHandler,
+        DisplayDesc, InputCapture, InputInjector, LocalKeymapSpec, Permission, PermissionState,
+        PlatformError, ScreenStream, SystemAction, VideoDecoder, VideoEncoder,
     };
-    use windows_sys::Win32::Foundation::{FreeLibrary, HMODULE};
-    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
     use windows_sys::Win32::System::Power::SetSuspendState;
     use windows_sys::Win32::System::Shutdown::LockWorkStation;
     use windows_sys::core::BOOL;
 
-    use crate::{audio, clipboard, display, input, privacy, screen};
+    use crate::{LoadedModule, audio, clipboard, display, input, mf_video, privacy, screen};
 
     /// 后端名称。
     pub const NAME: &str = "rf-sys-win";
 
-    /// 平台层是否已完整实现（H.264 编解码尚未接入，因此为 false）。
+    /// 平台层是否已完整实现（DXGI/MF H.264/WASAPI 已实现，待 Milestone 3 SYSTEM 服务与实测后置 true）。
     pub const IMPLEMENTED: bool = false;
 
     /// 后端信息与已实现的能力。
@@ -110,12 +161,16 @@ mod backend {
         implemented: IMPLEMENTED,
         capabilities: BackendCapabilities {
             capture: true,
+            hardware_encode: true,
+            hardware_decode: true,
             inject_keyboard: true,
             inject_pointer: true,
             global_input_capture: true,
             terminal: true,
             file_transfer: true,
             privacy_screen: true,
+            audio_capture: true,
+            audio_playback: true,
             ..BackendCapabilities::NONE
         },
     };
@@ -157,6 +212,22 @@ mod backend {
 
         fn set_clipboard_png(&self, png: &[u8]) -> Result<(), PlatformError> {
             clipboard::set_png(png)
+        }
+
+        fn h264_encoder(
+            &self,
+            width: u32,
+            height: u32,
+            fps: u32,
+            bitrate: u32,
+        ) -> Result<Box<dyn VideoEncoder>, PlatformError> {
+            Ok(Box::new(mf_video::MfH264Encoder::new(
+                width, height, fps, bitrate,
+            )?))
+        }
+
+        fn h264_decoder(&self) -> Result<Box<dyn VideoDecoder>, PlatformError> {
+            Ok(Box::new(mf_video::MfH264Decoder::new()?))
         }
 
         fn screen_stream(
@@ -226,20 +297,19 @@ mod backend {
         ) -> Result<AudioVolume, PlatformError> {
             audio::set_system_volume(percent, muted)
         }
+
+        fn audio_capture(&self) -> Result<Box<dyn AudioCapture>, PlatformError> {
+            audio::start_capture()
+        }
+
+        fn audio_playback(&self) -> Result<Box<dyn AudioPlayback>, PlatformError> {
+            audio::start_playback()
+        }
     }
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     const SAS_UNAVAILABLE: &str =
         "触发 Ctrl+Alt+Del 需要 Windows 系统服务（SYSTEM）并开启 SoftwareSASGeneration 组策略";
-
-    struct LoadedModule(HMODULE);
-
-    impl Drop for LoadedModule {
-        fn drop(&mut self) {
-            // SAFETY: self.0 是由 LoadLibraryW 成功加载的模块句柄，仅在此释放一次。
-            let _ = unsafe { FreeLibrary(self.0) };
-        }
-    }
 
     fn perform_system_action(action: SystemAction) -> Result<(), PlatformError> {
         match action {
@@ -333,21 +403,12 @@ mod backend {
         if !is_software_sas_enabled() {
             return Err(PlatformError::Failed(SAS_UNAVAILABLE.to_owned()));
         }
-        let dll_w: Vec<u16> = "sas.dll\0".encode_utf16().collect();
-        // SAFETY: dll_w 是以 NUL 结尾的有效 UTF-16 模块名，在调用期间保持存活。
-        let handle = unsafe { LoadLibraryW(dll_w.as_ptr()) };
-        if handle.is_null() {
-            return Err(PlatformError::Failed(SAS_UNAVAILABLE.to_owned()));
-        }
-        let module = LoadedModule(handle);
-        // SAFETY: module.0 为有效模块句柄，符号名为以 NUL 结尾的 ASCII 字符串。
-        let Some(raw) = (unsafe { GetProcAddress(module.0, c"SendSAS".as_ptr().cast::<u8>()) })
-        else {
-            return Err(PlatformError::Failed(SAS_UNAVAILABLE.to_owned()));
-        };
+        let module =
+            LoadedModule::load("sas.dll").map_err(|_| PlatformError::Failed(SAS_UNAVAILABLE.to_owned()))?;
         type SendSasFn = unsafe extern "system" fn(BOOL);
         // SAFETY: `SendSAS` 导出签名为 `void WINAPI SendSAS(BOOL AsUser)`，与 `FARPROC` 等宽。
-        let send_sas: SendSasFn = unsafe { std::mem::transmute_copy(&raw) };
+        let send_sas: SendSasFn = unsafe { module.get_symbol(c"SendSAS") }
+            .map_err(|_| PlatformError::Failed(SAS_UNAVAILABLE.to_owned()))?;
         // SAFETY: send_sas 来自仍处于加载状态的 sas.dll；传入 0 表示以服务身份触发 SAS。
         unsafe { send_sas(0) };
         drop(module);

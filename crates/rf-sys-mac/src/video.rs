@@ -542,6 +542,19 @@ impl VideoEncoder for VtEncoder {
             }),
         })
     }
+
+    fn set_bitrate(&mut self, bitrate: u32) {
+        let rate = i64::from(bitrate.max(100_000));
+        let rate_num = number(NUMBER_SINT64, (&raw const rate).cast());
+        if rate_num.is_null() {
+            return;
+        }
+        // SAFETY: 读取 VideoToolbox 导出的常量。
+        let key = unsafe { kVTCompressionPropertyKey_AverageBitRate };
+        // SAFETY: session 在整个 VtEncoder 生命周期内有效，key 为 VideoToolbox 常量，rate_num 为有效 CFNumber。
+        unsafe { VTSessionSetProperty(self.session, key, rate_num) };
+        release(rate_num);
+    }
 }
 
 impl Drop for VtEncoder {

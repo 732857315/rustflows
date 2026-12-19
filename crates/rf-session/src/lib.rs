@@ -7,7 +7,9 @@
 //! - [`ClipboardSync`]、[`Outbox`]、[`FileReceiver`]：会话中的剪贴板同步与文件传输。
 
 mod agent;
+mod audio;
 pub mod autostart;
+mod bitrate;
 mod clipboard;
 mod connect;
 mod file_browser;
@@ -25,6 +27,13 @@ pub mod video;
 pub mod wire;
 
 pub use agent::{Agent, AgentConn, AgentOptions, ViewStarter, ViewStream};
+pub use audio::{
+    AudioSink, decode_audio_frame, decode_audio_set, encode_audio_frame, encode_audio_set,
+    is_audio_frame,
+};
+pub use bitrate::{
+    BitrateChange, BitrateConfig, BitrateEstimator, BitrateUpdate, CongestionSample,
+};
 pub use clipboard::{
     ClipboardSync, MAX_CLIPBOARD_BYTES, MAX_CLIPBOARD_PNG_BYTES, encode_clipboard_text,
     is_clipboard_message,

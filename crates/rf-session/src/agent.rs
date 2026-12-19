@@ -26,6 +26,7 @@ use rf_proto::{Capability, CapabilitySet};
 
 use crate::clipboard::{ClipboardSync, is_clipboard_message};
 use crate::close_text;
+use crate::audio::{AudioStream, decode_audio_set};
 use crate::file_browser::{
     FileBrowserMsg, OP_DELETE_REQ, OP_MKDIR_REQ, OP_RENAME_REQ, OP_SET_UPLOAD_DIR,
     decode_file_browser, delete_local, encode_list_resp, encode_op_resp, is_file_browser_message,
@@ -140,6 +141,8 @@ pub struct AgentConn {
     ssh: Option<AgentSshForwarder>,
     /// 内置受控远程命令行（PTY 交互与单次命令执行，仅同账号且开启 `allow_remote_shell` 时启用）。
     shell: Option<AgentShellHub>,
+    /// 实时系统音频环回推流器（按需在收到 `encode_audio_set(true)` 且授予 `Audio` 时启用）。
+    audio: Option<AudioStream>,
     /// 本会话是否开启了本机「隐私黑屏防窥」。
     pub privacy_enabled: bool,
     /// 本会话结束（远端解除控制）后是否自动熄灭本机物理屏幕。
@@ -546,6 +549,7 @@ impl Agent {
             conn.view = None;
             conn.ssh = None;
             conn.shell = None;
+            conn.audio = None;
         }
         self.drain_outputs(None, trigger_sleep);
         if let Some(mut conn) = self.conn.take() {
@@ -571,6 +575,7 @@ impl Agent {
             conn.view = None;
             conn.ssh = None;
             conn.shell = None;
+            conn.audio = None;
             conn.lost = Some("同一设备重新连接，已替换旧会话".to_owned());
             conn.session.transport_lost();
         }
@@ -653,6 +658,7 @@ impl Agent {
                 outbox: Outbox::default(),
                 ssh: None,
                 shell: None,
+                audio: None,
                 privacy_enabled: false,
                 sleep_on_disconnect: false,
             });
@@ -763,6 +769,19 @@ impl Agent {
                                         let _ = conn.link.send(ChannelKind::Data, resp);
                                     }
                                     FileBrowserMsg::ListResp(_) | FileBrowserMsg::OpResp { .. } => {}
+                                }
+                            }
+                        } else if let Some(on) = decode_audio_set(&payload) {
+                            if conn.active && conn.granted.contains(Capability::Audio) {
+                                if on {
+                                    if conn.audio.is_none() {
+                                        conn.audio = AudioStream::start(Arc::clone(&conn.link));
+                                    }
+                                    if let Some(a) = &conn.audio {
+                                        a.set_enabled(true);
+                                    }
+                                } else {
+                                    conn.audio = None;
                                 }
                             }
                         } else if is_system_ctl_message(&payload) {

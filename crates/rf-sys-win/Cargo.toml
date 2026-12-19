@@ -11,6 +11,7 @@ rf-platform-api.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
 png.workspace = true
+rf-codec.workspace = true
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",

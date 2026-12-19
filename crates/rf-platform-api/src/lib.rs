@@ -116,6 +116,8 @@ pub struct BackendCapabilities {
     pub terminal: bool,
     pub file_transfer: bool,
     pub privacy_screen: bool,
+    pub audio_capture: bool,
+    pub audio_playback: bool,
 }
 
 impl BackendCapabilities {
@@ -130,6 +132,8 @@ impl BackendCapabilities {
         terminal: false,
         file_transfer: false,
         privacy_screen: false,
+        audio_capture: false,
+        audio_playback: false,
     };
 }
 
@@ -322,12 +326,54 @@ pub trait VideoEncoder: Send {
         frame: &ScreenFrame,
         force_keyframe: bool,
     ) -> Result<Option<EncodedVideo>, PlatformError>;
+
+    /// 动态调整目标平均码率（bit/s）；不支持热调整的后端可忽略。
+    fn set_bitrate(&mut self, _bitrate: u32) {}
 }
 
 /// 视频解码器。输入 Annex B 字节流，输出 BGRA 画面（紧凑排列）。
 pub trait VideoDecoder: Send {
     /// 解码；还没有可显示的画面（例如尚未收到关键帧）时返回 None。
     fn decode(&mut self, annex_b: &[u8]) -> Result<Option<ScreenFrame>, PlatformError>;
+}
+
+/// 标准远程音频采样率（48 kHz）。
+pub const AUDIO_SAMPLE_RATE: u32 = 48_000;
+/// 标准远程音频声道数（立体声）。
+pub const AUDIO_CHANNELS: u16 = 2;
+/// 单帧远程音频的每声道样本数（20 ms @ 48 kHz = 960 帧）。
+pub const AUDIO_FRAME_SAMPLES: usize = 960;
+
+/// 音频流格式描述（交错 `i16` PCM）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct AudioFormat {
+    pub sample_rate: u32,
+    pub channels: u16,
+}
+
+impl Default for AudioFormat {
+    fn default() -> Self {
+        Self {
+            sample_rate: AUDIO_SAMPLE_RATE,
+            channels: AUDIO_CHANNELS,
+        }
+    }
+}
+
+/// 持续采集系统输出（环回）或音频流。丢弃即停止。
+pub trait AudioCapture: Send {
+    /// 采集格式（默认 48 kHz 立体声）。
+    fn format(&self) -> AudioFormat {
+        AudioFormat::default()
+    }
+    /// 取出下一帧交错 `i16` PCM；暂无新数据时返回 `None`（不应长期阻塞）。
+    fn next_frame(&mut self) -> Option<Vec<i16>>;
+}
+
+/// 实时播放交错 `i16` PCM 音频流。丢弃即停止。
+pub trait AudioPlayback: Send {
+    /// 写入一帧交错 `i16` PCM 样本（48 kHz 立体声）；内部缓冲满时应丢弃最旧数据以避免延迟累积。
+    fn write_pcm(&mut self, samples: &[i16]) -> Result<(), PlatformError>;
 }
 
 /// 设备外形。
@@ -594,6 +640,16 @@ pub trait PlatformBackend {
         _percent: Option<u8>,
         _muted: Option<bool>,
     ) -> Result<AudioVolume, PlatformError> {
+        Err(PlatformError::Unsupported)
+    }
+
+    /// 打开系统输出环回音频采集（48 kHz 立体声 `i16` PCM）。
+    fn audio_capture(&self) -> Result<Box<dyn AudioCapture>, PlatformError> {
+        Err(PlatformError::Unsupported)
+    }
+
+    /// 打开低延迟音频播放输出（48 kHz 立体声 `i16` PCM）。
+    fn audio_playback(&self) -> Result<Box<dyn AudioPlayback>, PlatformError> {
         Err(PlatformError::Unsupported)
     }
 }

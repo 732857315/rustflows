@@ -20,6 +20,7 @@ use rf_platform::{
     VideoEncoder,
 };
 
+use crate::bitrate::{BitrateConfig, BitrateEstimator, CongestionSample};
 use crate::{Screen, ViewStream};
 
 /// 采集一块显示器：显示器编号与最大宽度。
@@ -460,6 +461,11 @@ fn bitrate(width: u32, height: u32) -> u32 {
 struct H264State {
     encoder: Box<dyn VideoEncoder>,
     size: (u32, u32),
+    quality: QualityMode,
+    estimator: BitrateEstimator,
+    window_start: Instant,
+    sent_frames: u32,
+    congested_frames: u32,
 }
 
 fn run(link: &Link, controls: &Controls, media: &Media) {
@@ -582,10 +588,16 @@ fn run(link: &Link, controls: &Controls, media: &Media) {
             }
             if want_h264 {
                 if link.bulk_backlog() >= MAX_BACKLOG {
+                    if let Some(state) = &mut h264 {
+                        state.congested_frames = state.congested_frames.saturating_add(1);
+                    }
                     thread::sleep(POLL_BACKLOG);
                     continue;
                 }
-                if h264.as_ref().is_none_or(|s| s.size != (f.width, f.height)) {
+                if h264
+                    .as_ref()
+                    .is_none_or(|s| s.size != (f.width, f.height) || s.quality != quality)
+                {
                     h264 = None;
                     // 走硬件 H.264 时不再需要 8MB+ 的软件图块参考帧，立即归还内存。
                     tiles.release_memory();
@@ -600,9 +612,26 @@ fn run(link: &Link, controls: &Controls, media: &Media) {
                         };
                         match make(f.width, f.height, FPS, rate) {
                             Ok(encoder) => {
+                                let est = BitrateEstimator::new(BitrateConfig {
+                                    min_bps: (rate / 4).max(500_000),
+                                    max_bps: rate,
+                                    initial_bps: rate,
+                                    increase_bps: (rate / 10).max(250_000),
+                                    decrease_percent: 25,
+                                    decrease_after: 1,
+                                    loss_high_ppm: 60_000,
+                                    loss_low_ppm: 10_000,
+                                    target_rtt_ms: 120,
+                                    good_samples_to_increase: 3,
+                                });
                                 h264 = Some(H264State {
                                     encoder,
                                     size: (f.width, f.height),
+                                    quality,
+                                    estimator: est,
+                                    window_start: Instant::now(),
+                                    sent_frames: 0,
+                                    congested_frames: 0,
                                 });
                                 need_key = true;
                             }
@@ -615,10 +644,12 @@ fn run(link: &Link, controls: &Controls, media: &Media) {
                         Ok(Some(e)) => {
                             let packet = encode_h264(f.width, f.height, e.keyframe, &e.data);
                             if link.send(ChannelKind::Video, packet).is_ok() {
+                                state.sent_frames = state.sent_frames.saturating_add(1);
                                 if e.keyframe {
                                     need_key = false;
                                 }
                             } else {
+                                state.congested_frames = state.congested_frames.saturating_add(1);
                                 need_key = true;
                             }
                         }
@@ -628,6 +659,24 @@ fn run(link: &Link, controls: &Controls, media: &Media) {
                             h264_failed = true;
                             tiles.reset();
                         }
+                    }
+                    if let Some(state) = &mut h264
+                        && state.window_start.elapsed() >= Duration::from_secs(1)
+                    {
+                        let total = state.sent_frames.saturating_add(state.congested_frames);
+                        if total > 0 {
+                            let loss_ppm = (u64::from(state.congested_frames) * 1_000_000
+                                / u64::from(total)) as u32;
+                            let upd = state
+                                .estimator
+                                .on_sample(CongestionSample::clamped(loss_ppm, 40));
+                            if upd.changed() {
+                                state.encoder.set_bitrate(upd.target_bps);
+                            }
+                        }
+                        state.window_start = Instant::now();
+                        state.sent_frames = 0;
+                        state.congested_frames = 0;
                     }
                     pending = false;
                 }
