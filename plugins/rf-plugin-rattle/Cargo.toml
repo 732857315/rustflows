@@ -1,0 +1,16 @@
+[package]
+name = "rf-plugin-rattle"
+description = "RustFlows Rattle 强兼容插件：跨后端编译运行 .rt/.rs、AnTT 契约保护、Bazel 双向互操作与沙盒协处理器"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+rf-plugin.workspace = true
+rf-rattle.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

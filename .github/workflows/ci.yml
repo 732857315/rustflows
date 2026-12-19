@@ -41,14 +41,16 @@ jobs:
           cargo check -p rustflows \
             --target x86_64-unknown-linux-musl \
             --no-default-features \
-            --features agent,server,cli,plugin-diagnostics,plugin-desktop,plugin-kvm,plugin-terminal,plugin-transfer
+            --features agent,server,cli,plugin-diagnostics,plugin-desktop,plugin-kvm,plugin-rattle,plugin-terminal,plugin-transfer
       - name: Check bare-metal #![no_std] & WASM builds (rf-bare)
         run: |
           cargo check -p rf-bare --target thumbv7em-none-eabihf
           cargo check -p rf-bare --target riscv32imc-unknown-none-elf
           cargo check -p rf-bare --target wasm32-unknown-unknown
-      - name: Self-test binary
-        run: cargo run -p rustflows -- selftest
+      - name: Self-test binary (core + Rattle cross-backend)
+        run: |
+          cargo run -p rustflows -- selftest
+          cargo run -p rustflows -- rattle selftest
 
   macos:
     name: macOS (Clippy, Tests, Mobile Targets & Release Check)
@@ -67,8 +69,10 @@ jobs:
         run: cargo test --workspace
       - name: Cross-platform check (macOS / iOS / Android / Quest)
         run: cargo xtask check macos ios android quest
-      - name: Self-test binary
-        run: cargo run -p rustflows -- selftest
+      - name: Self-test binary (core + Rattle cross-backend)
+        run: |
+          cargo run -p rustflows -- selftest
+          cargo run -p rustflows -- rattle selftest
 
   windows:
     name: Windows (Clippy, Tests & Self-Test)
@@ -83,5 +87,7 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Workspace tests
         run: cargo test --workspace
-      - name: Self-test binary
-        run: cargo run -p rustflows -- selftest
+      - name: Self-test binary (core + Rattle cross-backend)
+        run: |
+          cargo run -p rustflows -- selftest
+          cargo run -p rustflows -- rattle selftest

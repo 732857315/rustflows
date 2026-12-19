@@ -28,7 +28,8 @@ RustFlows 是一个使用 Rust（edition 2024 / Rust 1.96+）编写的跨平台�
 - **隐私黑屏防窥与系统操作**：支持被控时自动黑屏隐藏物理屏、解除控制后自动熄屏、远程音量读取/调节/静音，以及锁屏/睡眠/重启/关机/`Ctrl+Alt+Del`（`RFSY`，重启/关机仅限同账号，`CAD` 在 Windows 需已安装 `SYSTEM` 服务）；本机随时可按 `Ctrl+Alt+Esc`（Windows）或 `Control+Option+Esc`（macOS）紧急解除黑屏。
 - **跨平台多标签终端（内置 `pty://` + SSH）**：桌面端支持内置受控远程 PTY（`RFSH`，Windows ConPTY / Unix PTY，自动响应 `ESC[6n]` DSR 查询并支持在未开启时一键「远程开启并重连」）、系统 OpenSSH 直连、`user@rf://` 加密隧道与 `~/.ssh/config` 扫描；**Android / Meta Quest / iOS** 同步支持 `pty://` 与内置纯 Rust `russh` `0.54`（`ring` 后端、交互密码认证与严格 SHA-256 TOFU `known_hosts`）。
 - **远程控制命令行、常驻守护与多设备编排（`ctl` / `daemon` / `fabric`）**：支持全局 `--profile <名称>` / `--data-dir <目录>` 同机多实例完全隔离与 `agent --listen` / `--listen-range` 多端口多会话并发（共享单一输入租约）；`rustflows daemon` 维护常驻加密连接池与带 Bearer 令牌的本地 JSON-RPC 2.0 控制总线（毫秒级复用）；内置端到端加密多路复用正向/反向端口转发（`RFTN` `-L/-R`）与远端 Chrome/Edge/WebView `browser cdp` 调试探测；支持 `fabric.toml` / JSON 声明式组合多台电脑、手机、Quest 3 与裸机板卡。
-- **内置 MCP Server 与 AI / SI / 人类三方协同（`rustflows mcp`）**：原生提供 stdio 与 Streamable HTTP MCP 服务端（19 个调试、测试、编程、浏览、裸机与编排 Tool），支持最小权限设备/能力范围与 TTL 租约、操作审计环形日志，以及人类随时一键全局或单设备接管暂停。
+- **内置 MCP Server 与 AI / SI / 人类三方协同（`rustflows mcp`）**：原生提供 stdio 与 Streamable HTTP MCP 服务端（24 个调试、测试、编程、浏览、裸机、Rattle 强兼容与编排 Tool），支持最小权限设备/能力范围与 TTL 租约、操作审计环形日志，以及人类随时一键全局或单设备接管暂停。
+- **Rattle 语言跨后端强兼容插件（`rf-rattle` + `rf-plugin-rattle`）**：在不修改 Anthropic Rattle（`.rt` / `.rs` Rust 方言）源码的前提下，将 `#![dialect(Rust)]`、`#[total]`、`#[never_panics]`、`#[derive(Drop)]`、`ghost`/`proof`/`impl Model`、`requires`/`ensures`/`always` 契约、`std::io::{Errno, read, write}` 与 `fn main() -> u8` 强兼容转译并通过 LLVM 编译运行到 macOS / Windows / Linux / ARM64 / RISC-V / ARM Cortex-M / WASM；自动将可判定 AnTT 契约降级为运行期断言或 `#[cfg(kani)]` 证明义务，并支持反向导出官方 `MODULE.bazel` + `BUILD.bazel` + `specs/Lib.antt`、经 `--remote <Linux设备>` 借用 RustFlows 送往远端 x86-64 Linux 节点做真实形式化证明，以及超时保护的沙盒协处理器调用。
 - **无操作系统裸机与纯硬件支持（`rf-bare` + `rustflows bridge`）**：新增 `#![no_std]` 零堆分配、零 `unsafe`、零系统时钟依赖的 `rf-bare` 协议核心（COBS + CRC32C 成帧 + X25519 1-RTT 双向认证 + ChaCha20-Poly1305 AEAD），支持 ARM Cortex-M（`thumbv7em-none-eabihf`）、RISC-V（`riscv32imc-unknown-none-elf`）与 WebAssembly（`wasm32-unknown-unknown`），提供串口/控制台、GPIO、原始 USB-HID、MMIO 读写、单色 OLED 帧缓冲与无 POSIX 固件监视器；内置 CH9329 纯硬件 USB-HID 编码器，可零软件控制 BIOS / UEFI / 无操作系统主机。
 - **16 MiB 剪贴板同步与文件传输**：双向同步纯文本与最大 16 MiB PNG 图片（自动 768 KiB 分片、单次分片上限 256 片防放大分配、严格校验 8 字节 PNG 魔数、双向防回声）；文件拖入分块传输并逐块 + 整文件 SHA-256 校验。
 - **智能路由与零服务器跨公网互联**：默认传输为 **TLS 1.3 + 公钥指纹（SPKI SHA-256）固定**（禁用 0-RTT 与会话恢复，兼容 `v0.4–v1.0`），由 `rf-route`（`PathRouter`、`SessionRouter`、迟滞/冷却与 `MigrationGuard`）按优先级与策略排序：
@@ -124,6 +125,15 @@ rustflows ctl fleet-exec local,MSI2024 -- uname -a
 # 无操作系统裸机桥接（#![no_std] 零堆分配 rf-bare / CH9329 BIOS 硬件键鼠）与工作台编排
 rustflows bridge --virtual-board esp32-s3 --bare-listen 127.0.0.1:47910
 rustflows fabric ./fabric.toml run
+
+# Rattle 强兼容插件（跨后端编译运行 .rt/.rs、契约防线、裸机交叉编译、反向导出 Bazel 与远端证明）
+rustflows rattle info
+rustflows rattle selftest
+rustflows rattle run ./main.rt --contracts check
+rustflows rattle build ./bare_cobs.rt --no-std --target thumbv7em-none-eabihf -o cobs.rlib
+rustflows rattle audit ./crates/rf-bare
+rustflows rattle export-bazel ./crates/rf-bare -o ./out-bazel
+rustflows rattle verify ./main.rt --remote linux-x64-box
 ```
 
 ## 平台支持与验证状态
@@ -171,6 +181,7 @@ rustflows/
 ├── crates/
 │   ├── rf-bare/                # 无操作系统裸机与 WASM 的 #![no_std] 零分配协议核心 + CH9329 HID（sans-IO）
 │   ├── rf-fabric/              # 多设备常驻连接池、AI/SI 权限租约与接管、fabric.toml 编排、视觉对比与 CDP（零 UI）
+│   ├── rf-rattle/              # Anthropic Rattle 跨后端强兼容引擎（.rt 转译、AnTT 契约降级、Bazel 导出与沙盒运行，零 UI）
 │   ├── rf-proto/               # 线格式、能力、版本协商与分帧上限（sans-IO）
 │   ├── rf-core/                # 会话状态机、授权、输入租约与看门狗（sans-IO）
 │   ├── rf-input/               # USB HID、按键账本与输入路由（sans-IO）
@@ -199,6 +210,7 @@ rustflows/
 │   ├── rf-plugin-kvm/          # 设备中心、软件 KVM、统一键位、账号策略与配对二维码设置
 │   ├── rf-plugin-terminal/     # 多标签终端（桌面 PTY/OpenSSH + 移动 PTY/russh）
 │   ├── rf-plugin-transfer/     # 剪贴板与文件接收设置
+│   ├── rf-plugin-rattle/       # Rattle 语言跨后端强兼容设置页与 `rustflows rattle` 子命令
 │   └── rf-plugin-diagnostics/  # 协议核心自检（selftest）与诊断页
 ├── packaging/                  # macOS Universal DMG、Windows Inno Setup、Linux .deb 与 Android Java/Quest/iOS 打包模板
 └── xtask/                      # 多平台编译预设、交叉检查、打包、不变量校验与基准测试
@@ -206,7 +218,7 @@ rustflows/
 
 ## 安全与工程不变量
 
-1. **纯逻辑隔离（20 项不变量）**：`rf-bare`、`rf-proto`、`rf-core`、`rf-input`、`rf-kvm`、`rf-codec`、`rf-terminal`、`rf-ssh`、`rf-transfer`、`rf-route`、`rf-account`、`rf-crypto-policy`、`rf-git-control` 与 `rf-platform-api` 共 14 个 crate 禁止 `unsafe`，且不依赖异步运行时、网络库、UI 或平台层；`rf-fabric` 不链接 UI 与 Tokio；`rf-terminal` 不反向依赖 `rf-ssh`；`linux-headless` 不链接 UI；移动预设不含 `server` / `cli`（由 `cargo xtask invariants` 强制校验）。
+1. **纯逻辑隔离（21 项不变量）**：`rf-bare`、`rf-proto`、`rf-core`、`rf-input`、`rf-kvm`、`rf-codec`、`rf-terminal`、`rf-ssh`、`rf-transfer`、`rf-route`、`rf-account`、`rf-crypto-policy`、`rf-git-control` 与 `rf-platform-api` 共 14 个 crate 禁止 `unsafe`，且不依赖异步运行时、网络库、UI 或平台层；`rf-fabric` 与 `rf-rattle` 不链接 UI 与 Tokio；`rf-terminal` 不反向依赖 `rf-ssh`；`linux-headless` 不链接 UI；移动预设不含 `server` / `cli`（由 `cargo xtask invariants` 强制校验）。
 2. **零信任传输**：禁止 0-RTT、禁止静默 TOFU、禁止明文回退；已知设备强制校验完整 SPKI SHA-256 指纹，首次连接核对 6 位验证码 / SAS 短认证码；中继只转发密文。
 3. **凭据不入库**：设备私钥默认以 `0600` 文件保存在本机（可选迁入 macOS Keychain / Linux Secret Service / Windows DPAPI），访问令牌与中继口令永不写入 Git 仓库或日志。
 4. **许可证审计**：[deny.toml](deny.toml) 仅允许 `Apache-2.0`、`Apache-2.0 WITH LLVM-exception`、`MIT`、`BSD-2-Clause`、`BSD-3-Clause`、`ISC`、`Unicode-3.0`、`Zlib`，以及 `IJG`（`jpeg-encoder 0.7.1`）与 `CDLA-Permissive-2.0`（`webpki-roots 1.0.12`）。全部 475 个外部依赖已通过 `cargo metadata` 严格 SPDX 解析校验，无 GPL/AGPL/LGPL，无缺失许可证。

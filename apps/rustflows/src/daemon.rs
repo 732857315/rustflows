@@ -512,6 +512,134 @@ pub(crate) fn dispatch_tool(
                 )),
             }
         }
+        "rattle_info" => {
+            serde_json::to_value(rf_rattle::ToolchainStatus::detect()).map_err(|e| e.to_string())
+        }
+        "rattle_transpile" => {
+            let contracts = params
+                .get("contracts")
+                .and_then(|v| v.as_str())
+                .and_then(rf_rattle::ContractMode::parse)
+                .unwrap_or(rf_rattle::ContractMode::RuntimeChecks);
+            let no_std = params
+                .get("no_std")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let opts = rf_rattle::TranspileOptions {
+                contracts,
+                no_std,
+                wrap_main_u8: !no_std,
+                source_name: params
+                    .get("path")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned),
+                is_crate_root: true,
+            };
+            let src = if let Some(inline) = params.get("source").and_then(|v| v.as_str()) {
+                inline.to_owned()
+            } else if let Some(path) = params.get("path").and_then(|v| v.as_str()) {
+                std::fs::read_to_string(path).map_err(|e| format!("读取 {path} 失败：{e}"))?
+            } else {
+                return Err("请提供 source（Rattle 源码文本）或 path（.rt 文件路径）".to_owned());
+            };
+            let out = rf_rattle::transpile_source(&src, &opts);
+            serde_json::to_value(out).map_err(|e| e.to_string())
+        }
+        "rattle_run" => {
+            pool.leases().authorize(lease_id, kind, "local", "exec")?;
+            let contracts = params
+                .get("contracts")
+                .and_then(|v| v.as_str())
+                .and_then(rf_rattle::ContractMode::parse)
+                .unwrap_or(rf_rattle::ContractMode::RuntimeChecks);
+            let release = params
+                .get("release")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let timeout_ms = params
+                .get("timeout_ms")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(15_000);
+            let stdin = params
+                .get("stdin")
+                .and_then(|v| v.as_str())
+                .map(|s| s.as_bytes().to_vec())
+                .unwrap_or_default();
+            let args = extract_str_vec(params, "args");
+
+            let mut temp_file: Option<PathBuf> = None;
+            let input_path = if let Some(inline) = params.get("source").and_then(|v| v.as_str()) {
+                let nanos = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                let tmp = std::env::temp_dir()
+                    .join(format!("rf-mcp-rattle-{}-{nanos}.rt", std::process::id()));
+                std::fs::write(&tmp, inline).map_err(|e| format!("写入临时 .rt 失败：{e}"))?;
+                temp_file = Some(tmp.clone());
+                tmp
+            } else if let Some(path) = params.get("path").and_then(|v| v.as_str()) {
+                PathBuf::from(path)
+            } else {
+                return Err("请提供 source（Rattle 源码文本）或 path（.rt 文件/目录）".to_owned());
+            };
+
+            let mut req = rf_rattle::RunRequest::new(input_path);
+            req.contracts = contracts;
+            req.release = release;
+            req.args = args;
+            req.stdin = stdin;
+            req.timeout_ms = timeout_ms;
+            let res = rf_rattle::run_rattle(&req).map_err(|e| e.to_string());
+            if let Some(tmp) = temp_file {
+                let _ = std::fs::remove_file(tmp);
+            }
+            let rep = res?;
+            pool.leases().record_audit(
+                actor,
+                kind,
+                "local",
+                "rattle_run",
+                rep.success,
+                rep.build_ms + rep.run_ms,
+                format!("exit={:?} contracts={}/{}", rep.exit_code, rep.lowered_contracts, rep.total_contracts),
+            );
+            serde_json::to_value(rep).map_err(|e| e.to_string())
+        }
+        "rattle_audit" => {
+            if let Some(inline) = params.get("source").and_then(|v| v.as_str()) {
+                let name = params
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("inline.rt");
+                let rep = rf_rattle::audit_source(name, inline);
+                serde_json::to_value(rep).map_err(|e| e.to_string())
+            } else {
+                let path = req_str(params, "path")?;
+                let rep = rf_rattle::audit_path(Path::new(path)).map_err(|e| e.to_string())?;
+                serde_json::to_value(rep).map_err(|e| e.to_string())
+            }
+        }
+        "rattle_export_bazel" => {
+            pool.leases().authorize(lease_id, kind, "local", "fs")?;
+            let path = req_str(params, "path")?;
+            let output_dir = req_str(params, "output_dir")?;
+            let opts = rf_rattle::BazelExportOptions {
+                crate_name: params
+                    .get("crate_name")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned),
+                rattle_local_path: params
+                    .get("rattle_path")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned),
+                force_binary: None,
+                include_o3_target: true,
+            };
+            let rep = rf_rattle::export_bazel_workspace(Path::new(path), Path::new(output_dir), &opts)
+                .map_err(|e| e.to_string())?;
+            serde_json::to_value(rep).map_err(|e| e.to_string())
+        }
         other => Err(format!("未知控制方法：{other}")),
     }
 }

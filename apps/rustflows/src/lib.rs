@@ -258,6 +258,10 @@ fn build_host(publish_self: bool) -> Result<Host, HostError> {
     {
         builder = builder.plugin(rf_plugin_diagnostics::plugin());
     }
+    #[cfg(feature = "plugin-rattle")]
+    {
+        builder = builder.plugin(rf_plugin_rattle::plugin());
+    }
     builder = builder.plugin(system::plugin(data_dir(), bus));
     let mut host = builder.build()?;
     host.start()?;

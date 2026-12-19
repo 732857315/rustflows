@@ -229,7 +229,7 @@ impl McpRuntime {
     }
 }
 
-/// 全部 19 个面向调试、测试、编程、浏览、裸机硬件与多设备编排的 MCP Tool 定义。
+/// 全部面向调试、测试、编程、浏览、裸机硬件、Rattle 强兼容与多设备编排的 MCP Tool 定义。
 pub(crate) fn tool_definitions() -> serde_json::Value {
     serde_json::json!([
         {
@@ -492,6 +492,65 @@ pub(crate) fn tool_definitions() -> serde_json::Value {
                     "lease_id": { "type": "string" },
                     "audit_limit": { "type": "integer" }
                 }
+            }
+        },
+        {
+            "name": "rattle_info",
+            "description": "探测本机 Rattle（rattle/bazel/antt）与跨后端 LLVM（rustc/kani/裸机与 WASM 目标）工具链能力。",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "rattle_transpile",
+            "description": "将 Rattle（.rt/.rs）源码强兼容转译为全后端标准 Rust（Edition 2024），提取 AnTT 契约并可选降级为运行期断言或 Kani 证明义务。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "source": { "type": "string", "description": "内联 .rt 源码文本（与 path 二选一）" },
+                    "path": { "type": "string", "description": "本地 .rt/.rs 文件路径" },
+                    "contracts": { "type": "string", "enum": ["check", "erase", "kani"] },
+                    "no_std": { "type": "boolean" }
+                }
+            }
+        },
+        {
+            "name": "rattle_run",
+            "description": "跨后端编译并在本机直接执行 Rattle（.rt）源码或目录（自动启用 AnTT 契约防线并上报是否触发违约拦截）。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "source": { "type": "string", "description": "内联 .rt 源码文本（与 path 二选一）" },
+                    "path": { "type": "string", "description": "本地 .rt 文件或项目目录" },
+                    "contracts": { "type": "string", "enum": ["check", "erase", "kani"] },
+                    "args": { "type": "array", "items": { "type": "string" } },
+                    "stdin": { "type": "string" },
+                    "timeout_ms": { "type": "integer" }
+                }
+            }
+        },
+        {
+            "name": "rattle_audit",
+            "description": "审计 .rt/.rs 文件或 crate 目录的 Rattle 方言兼容度、契约覆盖率、ghost 项与 unsafe/FFI 证明阻断风险。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "source": { "type": "string" },
+                    "name": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "rattle_export_bazel",
+            "description": "将 Rust crate 或 .rt 源码反向导出为 anthropics/rattle 官方格式 Bazel 模块（MODULE.bazel + BUILD.bazel + specs/Lib.antt）。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "output_dir": { "type": "string" },
+                    "crate_name": { "type": "string" },
+                    "rattle_path": { "type": "string" }
+                },
+                "required": ["path", "output_dir"]
             }
         }
     ])
@@ -770,7 +829,30 @@ mod tests {
             }))
             .unwrap();
         let tools = list["result"]["tools"].as_array().unwrap();
-        assert!(tools.len() >= 19);
+        assert!(tools.len() >= 24);
+
+        let rt_transpile = rt
+            .handle_message(&serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 21,
+                "method": "tools/call",
+                "params": {
+                    "name": "rattle_transpile",
+                    "arguments": {
+                        "source": "#![total]\nfn inc(x: u32) -> u32\n requires { x < 100 }\n ensures { result ≡ x + 1 }\n{ x + 1 }",
+                        "contracts": "check"
+                    }
+                }
+            }))
+            .unwrap();
+        assert_eq!(rt_transpile["result"]["isError"], false);
+        assert_eq!(
+            rt_transpile["result"]["structuredContent"]["contracts"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
 
         let attach = rt
             .handle_message(&serde_json::json!({

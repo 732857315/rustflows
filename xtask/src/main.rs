@@ -61,6 +61,7 @@ const DESKTOP: &[&str] = &[
     "plugin-diagnostics",
     "plugin-desktop",
     "plugin-kvm",
+    "plugin-rattle",
     "plugin-terminal",
     "plugin-transfer",
 ];
@@ -98,6 +99,7 @@ const PLATFORMS: &[Platform] = &[
             "plugin-diagnostics",
             "plugin-desktop",
             "plugin-kvm",
+            "plugin-rattle",
             "plugin-terminal",
             "plugin-transfer",
         ],
@@ -120,6 +122,7 @@ const PLATFORMS: &[Platform] = &[
             "plugin-diagnostics",
             "plugin-desktop",
             "plugin-kvm",
+            "plugin-rattle",
             "plugin-terminal",
             "plugin-transfer",
         ],
@@ -139,6 +142,7 @@ const PLATFORMS: &[Platform] = &[
             "plugin-diagnostics",
             "plugin-desktop",
             "plugin-kvm",
+            "plugin-rattle",
             "plugin-terminal",
             "plugin-transfer",
         ],
@@ -154,6 +158,7 @@ const PLATFORMS: &[Platform] = &[
             "plugin-diagnostics",
             "plugin-desktop",
             "plugin-kvm",
+            "plugin-rattle",
             "plugin-terminal",
             "plugin-transfer",
         ],
@@ -173,6 +178,7 @@ const PLATFORMS: &[Platform] = &[
             "plugin-diagnostics",
             "plugin-desktop",
             "plugin-kvm",
+            "plugin-rattle",
             "plugin-terminal",
             "plugin-transfer",
         ],
@@ -722,6 +728,12 @@ fn invariants() -> ExitCode {
         &["rf-ui", "winit", "wgpu", "glyphon", "tokio", "async-std"],
     );
 
+    ok &= forbid(
+        "rf-rattle 不依赖 UI、平台层与 Tokio",
+        &["-p", "rf-rattle"],
+        &["rf-ui", "winit", "wgpu", "glyphon", "tokio", "async-std", "rf-platform", "rf-sys-"],
+    );
+
     ok &= forbid("rf-terminal 不反向依赖 rf-ssh", &["-p", "rf-terminal"], &["rf-ssh"]);
 
     // 不变量 2：不含控制端的编译配置不链接任何 UI。
@@ -777,6 +789,7 @@ mod tests {
                 "plugin-diagnostics",
                 "plugin-desktop",
                 "plugin-kvm",
+                "plugin-rattle",
                 "plugin-terminal",
                 "plugin-transfer",
             ] {

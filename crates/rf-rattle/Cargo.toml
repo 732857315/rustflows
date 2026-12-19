@@ -1,0 +1,15 @@
+[package]
+name = "rf-rattle"
+description = "Rattle 语言跨后端强兼容引擎：.rt 词法转译、AnTT 契约降级（运行期检查/Kani）、Bazel 双向互操作与多目标编译运行"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

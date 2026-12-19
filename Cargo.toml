@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*", "plugins/*", "apps/*", "xtask"]
 
 [workspace.package]
-version = "1.1.0"
+version = "1.2.0"
 edition = "2024"
 rust-version = "1.96"
 publish = false
@@ -31,6 +31,7 @@ zeroize = { version = "1.8.2", default-features = false }
 # 项目内部 crate
 rf-bare = { path = "crates/rf-bare" }
 rf-fabric = { path = "crates/rf-fabric" }
+rf-rattle = { path = "crates/rf-rattle" }
 rf-proto = { path = "crates/rf-proto" }
 rf-core = { path = "crates/rf-core" }
 rf-input = { path = "crates/rf-input" }
@@ -63,6 +64,7 @@ rf-git-control = { path = "crates/rf-git-control" }
 rf-plugin-desktop = { path = "plugins/rf-plugin-desktop" }
 rf-plugin-diagnostics = { path = "plugins/rf-plugin-diagnostics" }
 rf-plugin-kvm = { path = "plugins/rf-plugin-kvm" }
+rf-plugin-rattle = { path = "plugins/rf-plugin-rattle" }
 rf-plugin-terminal = { path = "plugins/rf-plugin-terminal" }
 rf-plugin-transfer = { path = "plugins/rf-plugin-transfer" }
 

@@ -28,6 +28,7 @@ default = [
     "plugin-diagnostics",
     "plugin-desktop",
     "plugin-kvm",
+    "plugin-rattle",
     "plugin-terminal",
     "plugin-transfer",
 ]
@@ -38,7 +39,7 @@ agent = ["dep:rf-link", "dep:rf-personal", "dep:rf-proto"]
 # Rendezvous 与 Relay 服务器。
 server = ["dep:rf-link"]
 # 命令行入口与管理子命令（仅桌面 / 无图形服务端，零 UI 依赖）。
-cli = ["dep:png", "dep:rf-bare", "dep:rf-codec", "dep:rf-core", "dep:rf-fabric", "dep:rf-input", "dep:rf-link", "dep:rf-personal", "dep:rf-proto"]
+cli = ["dep:png", "dep:rf-bare", "dep:rf-codec", "dep:rf-core", "dep:rf-fabric", "dep:rf-input", "dep:rf-link", "dep:rf-personal", "dep:rf-proto", "dep:rf-rattle"]
 
 # 插件（README §3.3）：在编译期选择，各平台预设见 xtask。
 # 诊断与自检。
@@ -47,6 +48,8 @@ plugin-diagnostics = ["dep:rf-plugin-diagnostics"]
 plugin-desktop = ["dep:rf-plugin-desktop", "dep:rf-personal"]
 # 软件 KVM（不支持 iOS）。
 plugin-kvm = ["dep:rf-plugin-kvm", "dep:rf-personal"]
+# Rattle 语言跨后端强兼容与形式化验证桥接。
+plugin-rattle = ["dep:rf-plugin-rattle"]
 # SSH 终端。
 plugin-terminal = ["dep:rf-plugin-terminal"]
 # 剪贴板与文件。
@@ -69,12 +72,14 @@ rf-proto = { workspace = true, optional = true }
 rf-core = { workspace = true, optional = true }
 rf-bare = { workspace = true, features = ["std"], optional = true }
 rf-fabric = { workspace = true, optional = true }
+rf-rattle = { workspace = true, optional = true }
 rf-codec = { workspace = true, optional = true }
 rf-input = { workspace = true, optional = true }
 png = { workspace = true, optional = true }
 rf-plugin-desktop = { workspace = true, optional = true }
 rf-plugin-diagnostics = { workspace = true, optional = true }
 rf-plugin-kvm = { workspace = true, optional = true }
+rf-plugin-rattle = { workspace = true, optional = true }
 rf-personal = { workspace = true, optional = true }
 rf-plugin-terminal = { workspace = true, optional = true }
 rf-plugin-transfer = { workspace = true, optional = true }
