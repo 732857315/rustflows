@@ -982,6 +982,52 @@ impl Personal {
         }
     }
 
+    /// 返回全部本人账号（非共享仓库）中缓存的其他设备记录（含本机旧指纹与同机重复旧记录），
+    /// 供「设置 → 账号」的设备清理管理与 `ctl devices` 使用。
+    pub fn own_devices(&self) -> Vec<DeviceRecord> {
+        let s = self.lock();
+        let mut devices: BTreeMap<String, DeviceRecord> = BTreeMap::new();
+        for acc in s.cache.accounts.values().filter(|a| !a.shared) {
+            for (fp, (_, rec)) in &acc.devices {
+                if *fp != s.me.fingerprint {
+                    match devices.get_mut(fp) {
+                        Some(existing) => merge_device_record(existing, rec),
+                        None => {
+                            devices.insert(fp.clone(), rec.clone());
+                        }
+                    }
+                }
+            }
+        }
+        let mut out: Vec<DeviceRecord> = devices.into_values().collect();
+        out.sort_by(|a, b| a.name.cmp(&b.name).then(a.fingerprint.cmp(&b.fingerprint)));
+        out
+    }
+
+    /// 识别本人账号中的全部过期影子记录（返回 `(设备记录, 原因标签)`）：
+    /// - `"本机旧记录"`：与当前本机同名、同系统且共享同一非回环局域网 IPv4；
+    /// - `"重复旧记录"`：与本人账号内另一台更新/服务更完整的远端同机记录同名、同系统、同拥有者且共享非回环局域网 IPv4。
+    pub fn stale_shadow_devices(&self) -> Vec<(DeviceRecord, &'static str)> {
+        let me = self.me();
+        let own = self.own_devices();
+        let mut out = Vec::new();
+        let mut non_local: Vec<DeviceRecord> = Vec::new();
+        for rec in own {
+            if is_local_host_shadow(&rec, &me) {
+                out.push((rec, "本机旧记录"));
+            } else {
+                non_local.push(rec);
+            }
+        }
+        let shadow_fps = remote_host_shadow_fingerprints(&non_local);
+        for rec in non_local {
+            if shadow_fps.contains(&rec.fingerprint) {
+                out.push((rec, "重复旧记录"));
+            }
+        }
+        out
+    }
+
     /// 判断一条设备记录是否是当前电脑的旧指纹残留影子（本人账号中与本机同名、同系统且共享
     /// 同一非回环局域网 IPv4，通常由重装、密钥轮换或本地测试代理遗留）。
     pub fn is_local_host_shadow(&self, rec: &DeviceRecord) -> bool {
@@ -997,13 +1043,19 @@ impl Personal {
         is_local_host_shadow(rec, &s.me)
     }
 
-    /// 返回适合界面展示的对端设备列表：在 [`Personal::view`] 基础上过滤本机旧指纹残留影子，
-    /// 避免“设备 / 键鼠共享 / 远程桌面 / 终端”页出现重复的当前电脑卡片。
+    /// 返回适合界面展示的对端设备列表：在 [`Personal::view`] 基础上同时过滤：
+    /// 1. 本机旧指纹残留影子；
+    /// 2. 本人账号中其他物理主机因重装/轮换密钥留下的同机重复旧记录（保留服务最完整、时间戳最新的主记录）。
     pub fn visible_peers(&self) -> Vec<DeviceRecord> {
         let view = self.view();
+        let stale: HashSet<String> = self
+            .stale_shadow_devices()
+            .into_iter()
+            .map(|(d, _)| d.fingerprint)
+            .collect();
         view.devices
             .into_iter()
-            .filter(|d| !self.is_local_host_shadow(d))
+            .filter(|d| !stale.contains(&d.fingerprint))
             .collect()
     }
 
@@ -2323,6 +2375,19 @@ fn issue_hub_loop(state: Arc<Mutex<State>>, cv: Arc<Condvar>) {
     }
 }
 
+fn shares_non_loopback_ipv4(a: &[String], b: &[String]) -> bool {
+    a.iter().any(|addr| {
+        addr.parse::<std::net::IpAddr>()
+            .ok()
+            .is_some_and(|ip| match ip {
+                std::net::IpAddr::V4(v4) if !v4.is_loopback() && !v4.is_unspecified() => {
+                    b.iter().any(|other| other == addr)
+                }
+                _ => false,
+            })
+    })
+}
+
 fn is_local_host_shadow(rec: &DeviceRecord, me: &DeviceRecord) -> bool {
     if rec.fingerprint == me.fingerprint {
         return false;
@@ -2330,14 +2395,50 @@ fn is_local_host_shadow(rec: &DeviceRecord, me: &DeviceRecord) -> bool {
     if rec.name.trim().is_empty() || rec.name != me.name || rec.os != me.os {
         return false;
     }
-    rec.addrs.iter().any(|a| {
-        a.parse::<std::net::IpAddr>().ok().is_some_and(|ip| match ip {
-            std::net::IpAddr::V4(v4) if !v4.is_loopback() && !v4.is_unspecified() => {
-                me.addrs.iter().any(|m| m == a)
+    shares_non_loopback_ipv4(&rec.addrs, &me.addrs)
+}
+
+fn device_service_score(rec: &DeviceRecord) -> u8 {
+    let mut score = 0u8;
+    if rec.services.contains_key("desktop") {
+        score += 4;
+    }
+    if rec.services.contains_key("kvm") {
+        score += 2;
+    }
+    if rec.services.contains_key("terminal") {
+        score += 1;
+    }
+    score
+}
+
+/// 在本人账号的一组非本机记录中识别“同一物理远端主机”的重复旧指纹影子：
+/// 当两条记录同名、同系统、同拥有者且共享同一非回环局域网 IPv4 时，保留服务最完整、时间戳最新的主记录，
+/// 其余标记为重复旧记录。
+fn remote_host_shadow_fingerprints(records: &[DeviceRecord]) -> HashSet<String> {
+    let mut shadows = HashSet::new();
+    for i in 0..records.len() {
+        for j in (i + 1)..records.len() {
+            let a = &records[i];
+            let b = &records[j];
+            if a.name.trim().is_empty()
+                || a.name != b.name
+                || a.os != b.os
+                || a.owner != b.owner
+                || !shares_non_loopback_ipv4(&a.addrs, &b.addrs)
+            {
+                continue;
             }
-            _ => false,
-        })
-    })
+            let key_a = (device_service_score(a), a.updated, a.fingerprint.as_str());
+            let key_b = (device_service_score(b), b.updated, b.fingerprint.as_str());
+            if key_a >= key_b {
+                shadows.insert(b.fingerprint.clone());
+            } else {
+                shadows.insert(a.fingerprint.clone());
+            }
+        }
+    }
+    shadows
 }
 
 fn remove_device_cmd(

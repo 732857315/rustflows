@@ -17,12 +17,76 @@ const MAX_ETAG_ENTRIES: usize = 64;
 
 pub(crate) fn agent() -> ureq::Agent {
     ureq::Agent::config_builder()
+        .timeout_connect(Some(Duration::from_secs(8)))
         .timeout_global(Some(Duration::from_secs(20)))
         .proxy(ureq::Proxy::try_from_env())
         .http_status_as_error(false)
         .user_agent(USER_AGENT)
         .build()
         .into()
+}
+
+fn fresh_retry_agent(api_base: &str) -> ureq::Agent {
+    let is_loopback = api_base.starts_with("http://127.0.0.1")
+        || api_base.starts_with("http://localhost")
+        || api_base.starts_with("http://[::1]");
+    let mut cfg = ureq::Agent::config_builder()
+        .timeout_connect(Some(Duration::from_secs(8)))
+        .timeout_global(Some(Duration::from_secs(20)))
+        .http_status_as_error(false)
+        .user_agent(USER_AGENT);
+    if !is_loopback {
+        cfg = cfg.proxy(ureq::Proxy::try_from_env());
+    }
+    cfg.build().into()
+}
+
+/// 判断是否属于代理空闲断链 / TLS EOF / 连接重置等可安全重试的瞬态传输错误。
+fn is_transient_transport_error(err: &ureq::Error) -> bool {
+    use std::io::ErrorKind;
+    match err {
+        ureq::Error::Io(io_err) => matches!(
+            io_err.kind(),
+            ErrorKind::UnexpectedEof
+                | ErrorKind::ConnectionReset
+                | ErrorKind::ConnectionAborted
+                | ErrorKind::BrokenPipe
+                | ErrorKind::TimedOut
+                | ErrorKind::Interrupted
+                | ErrorKind::WouldBlock
+        ),
+        ureq::Error::ConnectionFailed | ureq::Error::Timeout(_) | ureq::Error::Tls(_) => true,
+        other => {
+            let msg = other.to_string().to_ascii_lowercase();
+            msg.contains("unexpected end of file")
+                || msg.contains("connection reset")
+                || msg.contains("broken pipe")
+        }
+    }
+}
+
+/// 执行带瞬态传输错误自动重试的 HTTP 请求：首轮复用长连接池，
+/// 若遇到代理/NAT 静默断开导致的 EOF 或连接重置，立即用全新连接重试最多 2 次。
+fn run_with_retry<F>(api_base: &str, primary: &ureq::Agent, mut f: F) -> Result<ureq::http::Response<ureq::Body>, ureq::Error>
+where
+    F: FnMut(&ureq::Agent) -> Result<ureq::http::Response<ureq::Body>, ureq::Error>,
+{
+    let delays_ms = [150u64, 350u64];
+    let mut last_err = match f(primary) {
+        Ok(resp) => return Ok(resp),
+        Err(e) if is_transient_transport_error(&e) => e,
+        Err(e) => return Err(e),
+    };
+    for delay in delays_ms {
+        std::thread::sleep(Duration::from_millis(delay));
+        let fresh = fresh_retry_agent(api_base);
+        match f(&fresh) {
+            Ok(resp) => return Ok(resp),
+            Err(e) if is_transient_transport_error(&e) => last_err = e,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last_err)
 }
 
 pub(crate) fn net(e: ureq::Error) -> ProviderError {
@@ -260,29 +324,30 @@ impl HttpRepo {
             obj.insert("access_token".to_owned(), Value::String(self.token.clone()));
         }
         let json = "application/json";
-        let result = match (method, body) {
-            (Method::Get, _) => self.auth(self.agent.get(&url)).call(),
-            (Method::Delete, None) => self.auth(self.agent.delete(&url)).call(),
+        let body_str = body.as_ref().map(ToString::to_string);
+        let result = run_with_retry(&self.api_base, &self.agent, |agent| match (&method, &body_str) {
+            (Method::Get, _) => self.auth(agent.get(&url)).call(),
+            (Method::Delete, None) => self.auth(agent.delete(&url)).call(),
             (Method::Delete, Some(b)) => self
-                .auth(self.agent.delete(&url).force_send_body())
+                .auth(agent.delete(&url).force_send_body())
                 .header("Content-Type", json)
-                .send(b.to_string()),
+                .send(b.as_str()),
             (Method::Post, Some(b)) => self
-                .auth(self.agent.post(&url))
+                .auth(agent.post(&url))
                 .header("Content-Type", json)
-                .send(b.to_string()),
+                .send(b.as_str()),
             (Method::Put, Some(b)) => self
-                .auth(self.agent.put(&url))
+                .auth(agent.put(&url))
                 .header("Content-Type", json)
-                .send(b.to_string()),
+                .send(b.as_str()),
             (Method::Patch, Some(b)) => self
-                .auth(self.agent.patch(&url))
+                .auth(agent.patch(&url))
                 .header("Content-Type", json)
-                .send(b.to_string()),
+                .send(b.as_str()),
             (Method::Post | Method::Put | Method::Patch, None) => {
-                return Err(ProviderError::Service("缺少请求内容".to_owned()));
+                Err(ureq::Error::Other("缺少请求内容".to_owned().into()))
             }
-        };
+        });
         let mut resp = result.map_err(net)?;
         let status = resp.status().as_u16();
         let text = resp
@@ -310,11 +375,14 @@ impl HttpRepo {
             .unwrap_or_else(PoisonError::into_inner)
             .get(&url)
             .cloned();
-        let mut req = self.auth(self.agent.get(&url));
-        if let Some((etag, _)) = &cached {
-            req = req.header("If-None-Match", etag);
-        }
-        let mut resp = req.call().map_err(net)?;
+        let mut resp = run_with_retry(&self.api_base, &self.agent, |agent| {
+            let mut req = self.auth(agent.get(&url));
+            if let Some((etag, _)) = &cached {
+                req = req.header("If-None-Match", etag);
+            }
+            req.call()
+        })
+        .map_err(net)?;
         let status = resp.status().as_u16();
         if status == 304
             && let Some((_, value)) = cached
@@ -1048,6 +1116,47 @@ mod tests {
 
         let second = repo.list_open_issues("alice", "rustflows-account").expect("second 304");
         assert_eq!(second, first);
+        server.join().expect("join server");
+    }
+
+    #[test]
+    fn transient_eof_from_proxy_is_retried_transparently() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = std::thread::spawn(move || {
+            // 第一次连接直接关闭（模拟代理空闲断链导致的 UnexpectedEof），第二次正常响应 200。
+            let (first, _) = listener.accept().expect("accept 1");
+            drop(first);
+
+            let (mut second, _) = listener.accept().expect("accept 2");
+            let mut buf = [0u8; 4096];
+            let _ = second.read(&mut buf);
+            let body = r#"[{"number":9,"title":"ok","body":"recovered"}]"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            second.write_all(resp.as_bytes()).expect("write 200");
+        });
+
+        let mut repo = HttpRepo::with_base(
+            Provider::Gitea,
+            Some(&format!("http://{addr}")),
+            "tok".to_owned(),
+        );
+        repo.agent = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .build()
+            .into();
+
+        let issues = repo
+            .list_open_issues("alice", "rustflows-account")
+            .expect("遇到首次 EOF 后应自动重试并成功");
+        assert_eq!(issues.len(), 1);
+        assert_eq!(issues[0].number, "9");
         server.join().expect("join server");
     }
 }

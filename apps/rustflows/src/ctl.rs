@@ -314,13 +314,18 @@ fn cmd_devices(args: &[String]) -> Result<(), String> {
     } else {
         vec![None; view.devices.len()]
     };
+    let shadow_reasons: std::collections::HashMap<String, &'static str> = personal
+        .stale_shadow_devices()
+        .into_iter()
+        .map(|(d, r)| (d.fingerprint, r))
+        .collect();
     println!(
         "{:<18} {:<10} {:<10} {:<14} 地址 / 端口",
         "名称", "状态", "系统", "指纹"
     );
     for (dev, online) in view.devices.iter().zip(statuses) {
-        let state = if personal.is_local_host_shadow(dev) {
-            "本机旧记录"
+        let state = if let Some(reason) = shadow_reasons.get(&dev.fingerprint) {
+            *reason
         } else {
             match online {
                 Some(true) => "在线",

@@ -724,9 +724,21 @@ fn local_host_shadow_is_hidden_in_visible_peers_and_removable() {
         name: "MSI2024".to_owned(),
         os: "Windows".to_owned(),
         addrs: vec!["192.168.88.20".to_owned()],
-        services: BTreeMap::from([("desktop".to_owned(), 47802)]),
+        services: BTreeMap::from([("desktop".to_owned(), 47802), ("kvm".to_owned(), 47801)]),
         relay: None,
         updated: 1_797_678_471,
+    };
+    let remote_shadow_fp =
+        "4dbb054b1a550e5a2080897933bc0f5c00123131c5b0bad4df06a7fdbec79ad8".to_owned();
+    let remote_shadow_peer = DeviceRecord {
+        fingerprint: remote_shadow_fp.clone(),
+        owner: Some("alice".to_owned()),
+        name: "MSI2024".to_owned(),
+        os: "Windows".to_owned(),
+        addrs: vec!["192.168.88.20".to_owned()],
+        services: BTreeMap::from([("kvm".to_owned(), 47931)]),
+        relay: None,
+        updated: 1_797_678_400,
     };
 
     {
@@ -735,6 +747,7 @@ fn local_host_shadow_is_hidden_in_visible_peers_and_removable() {
             (&shadow_fp, &shadow_rec, "sha-shadow"),
             (&profile_fp, &profile_rec, "sha-profile"),
             (&peer_fp, &real_peer, "sha-peer"),
+            (&remote_shadow_fp, &remote_shadow_peer, "sha-remote-shadow"),
         ] {
             files.insert(
                 format!("alice/{REPO}/{DEVICES_DIR}/{fp_hex}.json"),
@@ -744,11 +757,17 @@ fn local_host_shadow_is_hidden_in_visible_peers_and_removable() {
     }
 
     sync(&a);
-    // 底层 view() 仍保留全部远端记录，但界面层 visible_peers() 必须自动屏蔽本机旧指纹影子，同时保留命名 profile 和其他设备。
-    assert_eq!(a.view().devices.len(), 3);
+    // 底层 view() 仍保留全部远端记录，但界面层 visible_peers() 必须自动屏蔽本机旧指纹影子与远端同机重复影子，
+    // 同时保留命名 profile 和主设备记录。
+    assert_eq!(a.view().devices.len(), 4);
     assert!(a.is_local_host_shadow(&shadow_rec));
     assert!(!a.is_local_host_shadow(&profile_rec));
     assert!(!a.is_local_host_shadow(&real_peer));
+
+    let shadows = a.stale_shadow_devices();
+    assert_eq!(shadows.len(), 2);
+    assert!(shadows.iter().any(|(d, r)| d.fingerprint == shadow_fp && *r == "本机旧记录"));
+    assert!(shadows.iter().any(|(d, r)| d.fingerprint == remote_shadow_fp && *r == "重复旧记录"));
 
     let visible: Vec<String> = a
         .visible_peers()
@@ -757,6 +776,7 @@ fn local_host_shadow_is_hidden_in_visible_peers_and_removable() {
         .collect();
     assert_eq!(visible.len(), 2);
     assert!(!visible.contains(&shadow_fp));
+    assert!(!visible.contains(&remote_shadow_fp));
     assert!(visible.contains(&profile_fp));
     assert!(visible.contains(&peer_fp));
 

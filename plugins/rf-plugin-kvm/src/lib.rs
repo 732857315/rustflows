@@ -2600,7 +2600,8 @@ impl Plugin for KvmPlugin {
             FORGET_GITHUB, FORGET_GITLAB, KM_CAPS_CTRL, KM_CAPS_ESC, KM_CAPS_NATIVE,
             KM_INVERT_WHEEL, KM_LOCAL_EXTRAS, KM_LOCAL_MAC_ALT, KM_LOCAL_MAC_GUI,
             KM_LOCAL_NATIVE, KM_LOCAL_WIN, KM_PROFILE_AUTO, KM_PROFILE_MAC, KM_PROFILE_NATIVE,
-            KM_PROFILE_WIN, KM_SWAP_ALT_GUI, REMOVE_ACCOUNT, REMOVE_SHARED_REPO, ROTATE_IDENTITY,
+            KM_PROFILE_WIN, KM_SWAP_ALT_GUI, PRUNE_SHADOW_DEVICES, REMOVE_ACCOUNT,
+            REMOVE_ACCOUNT_DEVICE, REMOVE_SHARED_REPO, ROTATE_IDENTITY,
             SAVE_RELAY, TOGGLE_ACCOUNT, TOGGLE_ADD_ACCOUNT, TOGGLE_AUTO, TOGGLE_PAIR_QR,
             TOGGLE_SHARE, TOGGLE_SWAP, USE_CODEBERG, USE_CUSTOM_GITEA, USE_CUSTOM_GITLAB,
             USE_GITEE, USE_GITHUB, USE_GITLAB,
@@ -2648,6 +2649,53 @@ impl Plugin for KvmPlugin {
                 p.remove_shared_repo(&sr.owner, &sr.repo);
                 self.bus
                     .toast(format!("已移除共享仓库 {}/{}", sr.owner, sr.repo));
+            }
+            return;
+        }
+        if let Some(idx) = REMOVE_ACCOUNT_DEVICE.iter().position(|a| *a == action) {
+            let dev = self
+                .personal
+                .as_ref()
+                .and_then(|p| p.own_devices().get(idx).cloned());
+            if let Some(dev) = dev
+                && self.arm_or_confirm(
+                    action,
+                    &format!("防误触：再次点击「确认移除?」从账号目录永久删除「{}」", dev.name),
+                )
+                && let Some(p) = &self.personal
+            {
+                match p.remove_device(&dev.fingerprint) {
+                    Ok(_) => self.bus.toast(format!("已从账号目录移除设备「{}」", dev.name)),
+                    Err(e) => self.bus.toast(format!("移除设备失败：{e}")),
+                }
+            }
+            return;
+        }
+        if action == PRUNE_SHADOW_DEVICES {
+            let shadows = self
+                .personal
+                .as_ref()
+                .map(|p| p.stale_shadow_devices())
+                .unwrap_or_default();
+            if shadows.is_empty() {
+                self.bus.toast("当前没有可清理的旧/重复设备记录");
+                return;
+            }
+            if self.arm_or_confirm(
+                action,
+                &format!(
+                    "防误触：再次点击「确认一键清理?」从全部 Git 账号删除 {} 条旧/重复记录",
+                    shadows.len()
+                ),
+            ) && let Some(p) = &self.personal
+            {
+                let mut ok = 0usize;
+                for (dev, _) in shadows {
+                    if p.remove_device(&dev.fingerprint).is_ok() {
+                        ok += 1;
+                    }
+                }
+                self.bus.toast(format!("正在清理 {ok} 条旧/重复设备记录…"));
             }
             return;
         }

@@ -103,6 +103,43 @@ pub(crate) const REMOVE_SHARED_REPO: [ActionId; 16] = [
     ActionId("kvm-shared-repo-rm-14"),
     ActionId("kvm-shared-repo-rm-15"),
 ];
+/// 设置：一键清理账号中的本机旧记录与同机重复旧记录。
+pub(crate) const PRUNE_SHADOW_DEVICES: ActionId = ActionId("kvm-prune-shadow-devices");
+/// 设置：从本人全部 Git 账号目录永久移除单台旧/退役设备记录。
+pub(crate) const REMOVE_ACCOUNT_DEVICE: [ActionId; 32] = [
+    ActionId("kvm-rm-dev-0"),
+    ActionId("kvm-rm-dev-1"),
+    ActionId("kvm-rm-dev-2"),
+    ActionId("kvm-rm-dev-3"),
+    ActionId("kvm-rm-dev-4"),
+    ActionId("kvm-rm-dev-5"),
+    ActionId("kvm-rm-dev-6"),
+    ActionId("kvm-rm-dev-7"),
+    ActionId("kvm-rm-dev-8"),
+    ActionId("kvm-rm-dev-9"),
+    ActionId("kvm-rm-dev-10"),
+    ActionId("kvm-rm-dev-11"),
+    ActionId("kvm-rm-dev-12"),
+    ActionId("kvm-rm-dev-13"),
+    ActionId("kvm-rm-dev-14"),
+    ActionId("kvm-rm-dev-15"),
+    ActionId("kvm-rm-dev-16"),
+    ActionId("kvm-rm-dev-17"),
+    ActionId("kvm-rm-dev-18"),
+    ActionId("kvm-rm-dev-19"),
+    ActionId("kvm-rm-dev-20"),
+    ActionId("kvm-rm-dev-21"),
+    ActionId("kvm-rm-dev-22"),
+    ActionId("kvm-rm-dev-23"),
+    ActionId("kvm-rm-dev-24"),
+    ActionId("kvm-rm-dev-25"),
+    ActionId("kvm-rm-dev-26"),
+    ActionId("kvm-rm-dev-27"),
+    ActionId("kvm-rm-dev-28"),
+    ActionId("kvm-rm-dev-29"),
+    ActionId("kvm-rm-dev-30"),
+    ActionId("kvm-rm-dev-31"),
+];
 /// 设置：设备身份、配对二维码与密钥轮换。
 pub(crate) const TOGGLE_PAIR_QR: ActionId = ActionId("kvm-toggle-pair-qr");
 pub(crate) const COPY_PAIR_URI: ActionId = ActionId("kvm-copy-pair-uri");
@@ -2004,6 +2041,82 @@ impl KvmPlugin {
                             })
                             .collect();
                         account = account.list_rows(repo_rows);
+                    }
+
+                    // 账号设备目录管理：展示本人账号内的全部设备记录，自动标记旧/重复影子并支持一键或逐台永久清理。
+                    let own_devs = self
+                        .personal
+                        .as_ref()
+                        .map(|p| p.own_devices())
+                        .unwrap_or_default();
+                    let shadow_map: std::collections::HashMap<String, &'static str> = self
+                        .personal
+                        .as_ref()
+                        .map(|p| {
+                            p.stale_shadow_devices()
+                                .into_iter()
+                                .map(|(d, reason)| (d.fingerprint, reason))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    if !own_devs.is_empty() {
+                        account = account.section(format!(
+                            "账号设备记录管理（{} 台，可清理退役或重复记录）",
+                            own_devs.len()
+                        ));
+                        if !shadow_map.is_empty() {
+                            account = account.toolbar(
+                                vec![Badge::new(
+                                    format!("检测到 {} 条旧/重复记录（首页已自动隐藏）", shadow_map.len()),
+                                    Tone::Warning,
+                                )],
+                                vec![ToolbarAction::danger(
+                                    if self.is_armed(PRUNE_SHADOW_DEVICES) {
+                                        "确认一键清理?".to_owned()
+                                    } else {
+                                        format!("一键清理 {} 条旧记录", shadow_map.len())
+                                    },
+                                    PRUNE_SHADOW_DEVICES,
+                                )],
+                            );
+                        }
+                        let dev_rows: Vec<ListRow> = own_devs
+                            .iter()
+                            .take(REMOVE_ACCOUNT_DEVICE.len())
+                            .enumerate()
+                            .map(|(i, d)| {
+                                let short_fp: String = d
+                                    .fingerprint
+                                    .chars()
+                                    .take(12)
+                                    .collect::<String>()
+                                    .to_ascii_uppercase();
+                                let ip_part = rf_personal::preferred_peer_addr(&d.addrs)
+                                    .unwrap_or_else(|| "仅跨网".to_owned());
+                                let (badge_text, badge_tone) = match shadow_map.get(&d.fingerprint)
+                                {
+                                    Some(reason) => (*reason, Tone::Warning),
+                                    None => ("已同步", Tone::Neutral),
+                                };
+                                let rm_act = REMOVE_ACCOUNT_DEVICE[i];
+                                ListRow {
+                                    title: d.name.clone(),
+                                    detail: format!("{} · {ip_part} · 指纹 {short_fp}", d.os),
+                                    badge: Some(Badge::new(badge_text, badge_tone)),
+                                    actions: vec![(
+                                        if self.is_armed(rm_act) {
+                                            "确认移除?"
+                                        } else {
+                                            "移除"
+                                        }
+                                        .to_owned(),
+                                        rm_act,
+                                        false,
+                                    )],
+                                }
+                            })
+                            .collect();
+                        account = account.list_rows(dev_rows);
                     }
                 }
                 if let Some(e) = &v.error
