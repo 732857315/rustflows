@@ -715,17 +715,21 @@ impl Host {
 
     pub fn tick(&mut self, now_ms: u64) {
         if self.started {
-            for plugin in &mut self.plugins {
+            for (idx, plugin) in self.plugins.iter_mut().enumerate() {
+                rf_ui_core::set_hang_breadcrumb(u8::try_from(idx + 1).unwrap_or(u8::MAX));
                 plugin.tick(now_ms);
             }
+            rf_ui_core::set_hang_breadcrumb(0);
         }
     }
 
     pub fn stop(&mut self) {
         if self.started {
-            for plugin in self.plugins.iter_mut().rev() {
+            for (idx, plugin) in self.plugins.iter_mut().enumerate().rev() {
+                rf_ui_core::set_hang_breadcrumb(u8::try_from(100 + idx + 1).unwrap_or(u8::MAX));
                 plugin.stop();
             }
+            rf_ui_core::set_hang_breadcrumb(0);
             self.started = false;
         }
     }

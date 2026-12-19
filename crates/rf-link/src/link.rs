@@ -76,7 +76,9 @@ impl StreamControl for TcpControl {
     }
 
     fn write_close_bytes(&self, data: &[u8]) {
-        let _ = (&self.0).write_all(data);
+        // 限定极短写超时，避免半开/满缓冲 TCP 在关闭阶段阻塞线程。
+        let _ = self.0.set_write_timeout(Some(Duration::from_millis(20)));
+        let _ = (&self.0).write(data);
     }
 }
 
@@ -1019,25 +1021,41 @@ impl Link {
         self.inbound.lock().ok()?.recv_timeout(timeout).ok()
     }
 
-    /// 关闭连接：尽量发送 TLS close_notify，然后断开。
+    /// 关闭连接：非阻塞尝试发送 TLS close_notify，然后断开，绝不在 GUI 主线程阻塞等待 socket 写出或锁。
     pub fn close(&self) {
         if self.shared.closed.swap(true, Ordering::SeqCst) {
             // 已由读写线程标记关闭：仍确保底层传输断开。
             self.control.shutdown();
             return;
         }
-        if let Ok(mut conn) = self.shared.conn.lock() {
+        let wire = if let Ok(mut conn) = self.shared.conn.try_lock() {
             conn.send_close_notify();
-            let mut wire = Vec::new();
+            let mut buf = Vec::new();
             while conn.wants_write() {
-                if conn.write_tls(&mut wire).is_err() {
+                if conn.write_tls(&mut buf).is_err() {
                     break;
                 }
             }
-            self.control.write_close_bytes(&wire);
-        }
+            buf
+        } else {
+            Vec::new()
+        };
         self.shared.ready.notify_all();
-        self.control.shutdown();
+        if wire.is_empty() {
+            self.control.shutdown();
+            return;
+        }
+        let control = self.control.clone();
+        if thread::Builder::new()
+            .name("rf-link-close".to_owned())
+            .spawn(move || {
+                control.write_close_bytes(&wire);
+                control.shutdown();
+            })
+            .is_err()
+        {
+            self.control.shutdown();
+        }
     }
 }
 

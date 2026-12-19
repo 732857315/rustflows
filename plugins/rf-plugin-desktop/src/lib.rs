@@ -1145,8 +1145,17 @@ impl DesktopPlugin {
         let p = platform();
         let mut closed_indices = Vec::new();
         for (idx, v) in self.viewers.iter_mut().enumerate() {
+            let tick_started = Instant::now();
+            let mut processed = 0usize;
             while let Some(event) = v.link().try_recv() {
                 v.on_link(event, &p);
+                processed += 1;
+                if processed >= 4 && tick_started.elapsed() >= Duration::from_millis(40) {
+                    if let Some(w) = &self.waker {
+                        w();
+                    }
+                    break;
+                }
             }
             v.tick(&p);
             if v.active

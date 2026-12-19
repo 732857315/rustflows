@@ -92,7 +92,13 @@ impl Drop for InstanceGuard {
             let _ = TcpStream::connect_timeout(&addr, Duration::from_millis(100));
         }
         if let Some(handle) = self.thread.take() {
-            let _ = handle.join();
+            let deadline = std::time::Instant::now() + Duration::from_millis(250);
+            while !handle.is_finished() && std::time::Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(5));
+            }
+            if handle.is_finished() {
+                let _ = handle.join();
+            }
         }
         if self._lock.is_some() {
             let _ = std::fs::remove_file(&self.wake_path);

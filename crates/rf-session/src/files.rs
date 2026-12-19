@@ -117,7 +117,7 @@ impl Drop for Outgoing {
     fn drop(&mut self) {
         self.cancel.store(true, Ordering::SeqCst);
         if let Some(t) = self.thread.take() {
-            let _ = t.join();
+            crate::agent::join_bounded(t, Duration::from_millis(250));
         }
     }
 }

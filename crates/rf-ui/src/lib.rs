@@ -15,6 +15,7 @@ mod scene;
 mod snapshot;
 mod text;
 mod theme;
+mod watchdog;
 
 pub use snapshot::{Snapshot, SnapshotOptions, snapshot_png};
 
@@ -93,7 +94,8 @@ fn run_loop_zoomed(
             pending_tx.store(false, std::sync::atomic::Ordering::Release);
         }
     }));
-    let mut app = app::App::new(host, wake_pending);
+    let _watchdog = watchdog::Watchdog::start(host.version());
+    let mut app = app::App::new(host, wake_pending, _watchdog.handle());
     app.zoom = zoom.clamp(0.5, 3.0);
     event_loop.run_app(&mut app)?;
     app.error.map_or(Ok(()), Err)

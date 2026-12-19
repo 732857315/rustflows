@@ -1264,7 +1264,21 @@ pub(crate) fn set_local_keymap(
             unsafe { PostThreadMessageW(tid, WM_QUIT, 0, 0) };
         }
         if let Some(handle) = guard.take() {
-            let _ = handle.join();
+            let deadline = Instant::now() + Duration::from_millis(300);
+            loop {
+                if tid != 0 {
+                    // SAFETY: tid 为存活的本机键位钩子线程编号；重复投递防模态循环丢失 WM_QUIT。
+                    unsafe { PostThreadMessageW(tid, WM_QUIT, 0, 0) };
+                }
+                if handle.is_finished() {
+                    let _ = handle.join();
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
         }
         return Ok(());
     }

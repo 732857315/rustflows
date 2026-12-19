@@ -111,6 +111,15 @@ fn drop_async<T: Send + 'static>(value: T) {
         .spawn(move || drop(value));
 }
 
+fn drop_conn_async(conn: AgentConn) {
+    let _ = thread::Builder::new()
+        .name("rf-drop".to_owned())
+        .spawn(move || {
+            conn.link.close();
+            drop(conn);
+        });
+}
+
 impl Drop for ListenerHandle {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
@@ -583,8 +592,7 @@ impl Agent {
         self.drain_outputs(None, trigger_sleep);
         if let Some(mut conn) = self.conn.take() {
             conn.injector = None;
-            conn.link.close();
-            drop_async(conn);
+            drop_conn_async(conn);
         }
         if restore_privacy {
             #[cfg(not(test))]
@@ -614,8 +622,7 @@ impl Agent {
         self.drain_outputs(Some(platform), false);
         if let Some(mut conn) = self.conn.take() {
             conn.injector = None;
-            conn.link.close();
-            drop_async(conn);
+            drop_conn_async(conn);
         }
         if restore_privacy {
             let _ = platform.set_privacy_screen(false);
@@ -646,7 +653,7 @@ impl Agent {
         }
         for link in arrived {
             if link.is_closed() {
-                link.close();
+                drop_async(link);
                 continue;
             }
             if let Some(existing) = &self.conn {
@@ -655,8 +662,8 @@ impl Agent {
                     // 先安全释放旧会话按键与输入租约，再立即接管新连接，防止被控端永久卡在「被控中」。
                     self.preempt_current(platform);
                 } else {
-                    // 已有其他控制端：严格保持单控制端独占，直接关闭新的连接。
-                    link.close();
+                    // 已有其他控制端：严格保持单控制端独占，异步关闭新的连接避免阻塞主线程。
+                    drop_async(link);
                     continue;
                 }
             }
@@ -1217,11 +1224,10 @@ impl Agent {
                     && conn.sleep_on_disconnect
                     && reason != CloseReason::LocalDisconnect;
                 conn.privacy_enabled = false;
-                // 先同步释放输入注入器（立刻松开所有按住按键），其余流/ConPTY 交给后台异步回收，
-                // 避免 DXGI / MF / WASAPI / ConPTY 关闭卡顿冻结主界面。
+                // 先同步释放输入注入器（立刻松开所有按住按键），其余流/ConPTY 与连接关闭交给后台异步回收，
+                // 避免 DXGI / MF / WASAPI / ConPTY / TCP 关闭卡顿冻结主界面。
                 conn.injector = None;
-                conn.link.close();
-                drop_async(conn);
+                drop_conn_async(conn);
                 if restore_privacy {
                     if let Some(p) = platform {
                         let _ = p.set_privacy_screen(false);

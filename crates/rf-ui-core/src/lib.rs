@@ -22,6 +22,19 @@ pub struct FieldId(pub &'static str);
 /// 插件有新内容要显示时调用，唤醒界面重绘。可以从任意线程调用。
 pub type Waker = std::sync::Arc<dyn Fn() + Send + Sync>;
 
+/// 无锁卡死诊断面包屑（记录当前主线程正在执行的插件序号或子阶段，0 表示未标记）。
+static HANG_BREADCRUMB: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// 更新当前主线程执行的插件/子阶段面包屑（供 UI 看门狗在卡顿日志中定位）。
+pub fn set_hang_breadcrumb(tag: u8) {
+    HANG_BREADCRUMB.store(tag, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// 读取最近一次写入的主线程面包屑。
+pub fn hang_breadcrumb() -> u8 {
+    HANG_BREADCRUMB.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// 终端中一段相同样式的文字。颜色为 sRGB；`None` 表示使用界面主题的默认颜色。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TermRun {

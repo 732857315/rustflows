@@ -1449,8 +1449,22 @@ impl KvmPlugin {
         } else {
             self.video_decoder.sync_reset(video_dir.reset_gen);
             if video_dir.want_video {
+                let decode_started = Instant::now();
+                let mut decoded_any = false;
+                let mut truncated = false;
                 for payload in video_frames {
+                    if decoded_any && decode_started.elapsed() >= Duration::from_millis(60) {
+                        truncated = true;
+                        break;
+                    }
                     self.video_decoder.on_video_frame(&payload, &link);
+                    decoded_any = true;
+                }
+                if truncated {
+                    let _ = link.send(
+                        rf_link::ChannelKind::Data,
+                        rf_session::video::encode_keyframe_request(),
+                    );
                 }
             }
         }

@@ -946,22 +946,38 @@ fn hr_err(scope: &str, what: &str, hr: HRESULT) -> PlatformError {
     PlatformError::Failed(format!("{scope}失败（{what}: 0x{:08X}）", hr as u32))
 }
 
+fn run_volume_op<T: Send + 'static>(
+    f: impl FnOnce() -> Result<T, PlatformError> + Send + 'static,
+) -> Result<T, PlatformError> {
+    let (tx, rx) = mpsc::channel();
+    thread::Builder::new()
+        .name("rf-win-vol".to_owned())
+        .spawn(move || {
+            let _ = tx.send(f());
+        })
+        .map_err(|e| PlatformError::Failed(format!("启动音量控制线程失败：{e}")))?;
+    rx.recv_timeout(Duration::from_secs(2))
+        .map_err(|_| PlatformError::Failed("系统音量接口响应超时".to_owned()))?
+}
+
 pub(crate) fn system_volume() -> Option<AudioVolume> {
-    EndpointVolume::open().ok()?.read().ok()
+    run_volume_op(|| EndpointVolume::open()?.read()).ok()
 }
 
 pub(crate) fn set_system_volume(
     percent: Option<u8>,
     muted: Option<bool>,
 ) -> Result<AudioVolume, PlatformError> {
-    let endpoint = EndpointVolume::open()?;
-    if let Some(p) = percent {
-        endpoint.set_percent(p)?;
-    }
-    if let Some(m) = muted {
-        endpoint.set_muted(m)?;
-    }
-    endpoint.read()
+    run_volume_op(move || {
+        let endpoint = EndpointVolume::open()?;
+        if let Some(p) = percent {
+            endpoint.set_percent(p)?;
+        }
+        if let Some(m) = muted {
+            endpoint.set_muted(m)?;
+        }
+        endpoint.read()
+    })
 }
 
 pub(crate) fn start_capture() -> Result<Box<dyn AudioCapture>, PlatformError> {

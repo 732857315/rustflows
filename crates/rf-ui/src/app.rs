@@ -31,6 +31,7 @@ use crate::render::{RenderTarget, Renderer};
 use crate::scene::{self, DragArea, Focus, Frame, Hit, Rect, VideoArea};
 use crate::text::TextEngine;
 use crate::theme::{Theme, ThemeMode};
+use crate::watchdog::{Phase, WatchdogHandle};
 
 /// 触摸移动超过该逻辑距离后视为滚动。
 const TOUCH_SLOP: f32 = 10.0;
@@ -46,6 +47,8 @@ const WHEEL_LINE: f32 = 48.0;
 const RETRY_DELAY: Duration = Duration::from_millis(250);
 /// 空闲轮询间隔（所有网络包与插件变化均通过 Waker 毫秒级唤醒，空闲仅需低频驱动定时器）。
 const TICK_INTERVAL: Duration = Duration::from_millis(200);
+/// 高频网络/键鼠唤醒时，限制 `host.view(page)` 全量视图比对最高约 60Hz（`host.tick` 仍零延迟执行）。
+const VIEW_SYNC_INTERVAL: Duration = Duration::from_millis(16);
 /// 远程无缝切屏叠加窗隐藏超过该时长后释放其 GPU 视频纹理，归还显存（保留 2 分钟使来回越边零黑框零延迟）。
 const OVERLAY_VRAM_TTL: Duration = Duration::from_secs(120);
 /// 远程无缝切屏叠加窗标题（供 macOS/Windows 平台后端在主线程定位窗口并提升层级）。
@@ -274,7 +277,7 @@ impl Gfx {
                     .unwrap_or(wgpu::CompositeAlphaMode::Auto)
             },
             view_formats: Vec::new(),
-            desired_maximum_frame_latency: 1,
+            desired_maximum_frame_latency: 2,
             color_space: wgpu::SurfaceColorSpace::Auto,
         };
         let minimized = size.width == 0 || size.height == 0;
@@ -395,11 +398,18 @@ pub(crate) struct App {
     pub(crate) zoom: f32,
     wake_pending: Arc<AtomicBool>,
     next_tick: Instant,
+    last_view_sync: Option<Instant>,
+    view_dirty: bool,
+    watchdog: WatchdogHandle,
     pub(crate) error: Option<UiError>,
 }
 
 impl App {
-    pub(crate) fn new(host: Box<dyn UiHost>, wake_pending: Arc<AtomicBool>) -> Self {
+    pub(crate) fn new(
+        host: Box<dyn UiHost>,
+        wake_pending: Arc<AtomicBool>,
+        watchdog: WatchdogHandle,
+    ) -> Self {
         let state = AppState::new(host.as_ref());
         let now = Instant::now();
         Self {
@@ -448,12 +458,17 @@ impl App {
             zoom: 1.0,
             wake_pending,
             next_tick: now + TICK_INTERVAL,
+            last_view_sync: None,
+            view_dirty: true,
+            watchdog,
             error: None,
         }
     }
 
     fn request_redraw(&mut self) {
         self.pending_view = None;
+        self.last_view_sync = None;
+        self.view_dirty = false;
         if let Some(g) = &self.gfx {
             g.window.request_redraw();
         }
@@ -498,6 +513,7 @@ impl App {
     }
 
     fn sync_overlay(&mut self, event_loop: &ActiveEventLoop) {
+        let _guard = self.watchdog.enter(Phase::SyncOverlay);
         let next = self.host.remote_overlay();
         let changed = self
             .overlay
@@ -867,18 +883,35 @@ impl App {
     }
 
     /// 驱动插件；仅在窗口可见且未被全屏无缝切屏覆盖、且当前页面内容变化时重绘。
-    fn tick_host(&mut self) {
+    fn tick_host(&mut self, force_view: bool) {
         let elapsed = self.clock_start.elapsed().as_millis().min(u64::MAX as u128) as u64;
-        self.host.tick(elapsed);
+        {
+            let _guard = self.watchdog.enter(Phase::TickHost);
+            self.host.tick(elapsed);
+        }
         let overlay_covering = self.overlay_gfx.as_ref().is_some_and(|og| og.visible);
         let visible = !overlay_covering && self.gfx.as_ref().is_some_and(|g| !g.minimized);
         if visible
             && let Some(page) = self.state.current().map(|p| p.id)
         {
-            let after = self.host.view(page);
-            if after != self.last_view {
-                self.request_redraw();
-                self.pending_view = Some((page, after));
+            let due = force_view
+                || self
+                    .last_view_sync
+                    .is_none_or(|t| t.elapsed() >= VIEW_SYNC_INTERVAL);
+            if due {
+                self.last_view_sync = Some(Instant::now());
+                self.view_dirty = false;
+                let after = {
+                    let _guard = self.watchdog.enter(Phase::HostView);
+                    self.host.view(page)
+                };
+                if after != self.last_view {
+                    self.request_redraw();
+                    self.last_view_sync = Some(Instant::now());
+                    self.pending_view = Some((page, after));
+                }
+            } else {
+                self.view_dirty = true;
             }
         }
         if let Some(msg) = self.host.take_toast() {
@@ -1359,56 +1392,65 @@ impl App {
             self.terminal_size_sent = scene.terminal_size;
         }
 
-        let surface_texture = match g.surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(t) => t,
-            // 窗口尚未显示（macOS 在窗口可见前报告 Occluded）或暂时取不到帧：
-            // 不忙等，稍后重试一次；窗口变为可见时 Occluded(false) 也会触发重画。
-            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
-                self.retry_at = Some(Instant::now() + RETRY_DELAY);
-                event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + RETRY_DELAY));
-                return;
-            }
-            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Suboptimal(_) => {
-                g.surface.configure(&g.device, &g.config);
-                g.window.request_redraw();
-                return;
-            }
-            wgpu::CurrentSurfaceTexture::Lost => {
-                match g.instance.create_surface(g.window.clone()) {
-                    Ok(surface) => {
-                        g.surface = surface;
-                        g.surface.configure(&g.device, &g.config);
-                        g.window.request_redraw();
-                    }
-                    Err(e) => {
-                        self.error = Some(e.into());
-                        event_loop.exit();
-                    }
+        let surface_texture = {
+            let _guard = self.watchdog.enter(Phase::RedrawGetTexture);
+            match g.surface.get_current_texture() {
+                wgpu::CurrentSurfaceTexture::Success(t) => t,
+                // 窗口尚未显示（macOS 在窗口可见前报告 Occluded）或暂时取不到帧：
+                // 不忙等，稍后重试一次；窗口变为可见时 Occluded(false) 也会触发重画。
+                wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
+                    self.retry_at = Some(Instant::now() + RETRY_DELAY);
+                    event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + RETRY_DELAY));
+                    return;
                 }
-                return;
-            }
-            wgpu::CurrentSurfaceTexture::Validation => {
-                self.error = Some(UiError::Surface("validation error".to_owned()));
-                event_loop.exit();
-                return;
+                wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Suboptimal(_) => {
+                    g.surface.configure(&g.device, &g.config);
+                    g.window.request_redraw();
+                    return;
+                }
+                wgpu::CurrentSurfaceTexture::Lost => {
+                    match g.instance.create_surface(g.window.clone()) {
+                        Ok(surface) => {
+                            g.surface = surface;
+                            g.surface.configure(&g.device, &g.config);
+                            g.window.request_redraw();
+                        }
+                        Err(e) => {
+                            self.error = Some(e.into());
+                            event_loop.exit();
+                        }
+                    }
+                    return;
+                }
+                wgpu::CurrentSurfaceTexture::Validation => {
+                    self.error = Some(UiError::Surface("validation error".to_owned()));
+                    event_loop.exit();
+                    return;
+                }
             }
         };
         let view = surface_texture
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
-        let result = g.renderer.render(
-            &g.device,
-            &g.queue,
-            RenderTarget {
-                view: &view,
-                width: g.config.width,
-                height: g.config.height,
-            },
-            &scene,
-            &mut self.text,
-        );
-        g.window.pre_present_notify();
-        g.queue.present(surface_texture);
+        let result = {
+            let _guard = self.watchdog.enter(Phase::RedrawRender);
+            g.renderer.render(
+                &g.device,
+                &g.queue,
+                RenderTarget {
+                    view: &view,
+                    width: g.config.width,
+                    height: g.config.height,
+                },
+                &scene,
+                &mut self.text,
+            )
+        };
+        {
+            let _guard = self.watchdog.enter(Phase::RedrawPresent);
+            g.window.pre_present_notify();
+            g.queue.present(surface_texture);
+        }
         self.hits = scene.hits;
         self.focus_areas = scene.focus_areas;
         self.drag_areas = scene.drag_areas;
@@ -1750,6 +1792,7 @@ impl App {
 
 impl ApplicationHandler<Wake> for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        let _guard = self.watchdog.enter(Phase::Resumed);
         if self.gfx.is_some() {
             return;
         }
@@ -1766,8 +1809,11 @@ impl ApplicationHandler<Wake> for App {
                     self.redraw(event_loop);
                     #[cfg(target_os = "windows")]
                     if let Some(g) = &self.gfx {
-                        // 等待 GPU 完成首帧光栅化后再显示窗口，确保 DWM 首次合成即看到完整界面。
-                        let _ = g.device.poll(wgpu::PollType::wait_indefinitely());
+                        // 有界等待 GPU 完成首帧光栅化（最多 250ms），绝不在驱动异常时永久锁死启动。
+                        let _ = g.device.poll(wgpu::PollType::Wait {
+                            submission_index: None,
+                            timeout: Some(Duration::from_millis(250)),
+                        });
                     }
                     if let Some(g) = &self.gfx {
                         g.window.set_visible(true);
@@ -1788,34 +1834,54 @@ impl ApplicationHandler<Wake> for App {
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, _event: Wake) {
+        let _guard = self.watchdog.enter(Phase::UserEvent);
         self.wake_pending.store(false, Ordering::Release);
-        self.tick_host();
+        self.tick_host(false);
         self.sync_overlay(event_loop);
         if self.host.should_exit() {
             event_loop.exit();
+            return;
+        }
+        if self.view_dirty {
+            let next_view = self
+                .last_view_sync
+                .map_or_else(Instant::now, |t| t + VIEW_SYNC_INTERVAL);
+            event_loop.set_control_flow(ControlFlow::WaitUntil(next_view));
         }
     }
 
     fn new_events(&mut self, event_loop: &ActiveEventLoop, _cause: StartCause) {
         let now = Instant::now();
         self.check_video_long_press();
-        if now >= self.next_tick {
-            self.tick_host();
+        let view_due = self.view_dirty
+            && self
+                .last_view_sync
+                .is_none_or(|t| t.elapsed() >= VIEW_SYNC_INTERVAL);
+        if now >= self.next_tick || view_due {
+            self.tick_host(true);
             self.sync_overlay(event_loop);
             if self.host.should_exit() {
                 event_loop.exit();
                 return;
             }
-            self.next_tick = now + TICK_INTERVAL;
+            if now >= self.next_tick {
+                self.next_tick = now + TICK_INTERVAL;
+            }
         }
         if self.retry_at.is_some_and(|retry| now >= retry) {
             self.retry_at = None;
             self.request_redraw();
         }
-        let wake = self
+        let mut wake = self
             .retry_at
             .map(|retry| retry.min(self.next_tick))
             .unwrap_or(self.next_tick);
+        if self.view_dirty {
+            let next_view = self
+                .last_view_sync
+                .map_or(now, |t| t + VIEW_SYNC_INTERVAL);
+            wake = wake.min(next_view);
+        }
         event_loop.set_control_flow(ControlFlow::WaitUntil(wake));
     }
 
@@ -1826,6 +1892,7 @@ impl ApplicationHandler<Wake> for App {
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        let _guard = self.watchdog.enter(Phase::WindowEvent);
         if self.overlay_gfx.as_ref().is_some_and(|og| og.window.id() == id) {
             match event {
                 WindowEvent::Resized(size) => {
@@ -1878,12 +1945,7 @@ impl ApplicationHandler<Wake> for App {
                     None => (false, false),
                 };
                 if changed && visible {
-                    #[cfg(target_os = "windows")]
-                    {
-                        // Windows 交换链重建后会清空为黑帧；立即重绘一帧避免启动 DPI 调整或缩放时露出黑边。
-                        self.redraw(event_loop);
-                    }
-                    #[cfg(not(target_os = "windows"))]
+                    // 仅请求异步重绘，避免在 Windows WM_SIZE 回调内同步调用 wgpu swapchain 重入死锁。
                     self.request_redraw();
                 }
             }

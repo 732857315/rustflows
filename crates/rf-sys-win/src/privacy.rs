@@ -685,6 +685,24 @@ fn curtain_thread(ready: mpsc::Sender<Result<(), PlatformError>>) {
     MAG_HANDLE.with(|m| *m.borrow_mut() = None);
 }
 
+fn join_privacy_thread(handle: thread::JoinHandle<()>, tid: u32) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(300);
+    loop {
+        if tid != 0 {
+            // SAFETY: tid 为当前存活的隐私幕布线程编号；重复投递防模态循环丢失 WM_QUIT。
+            unsafe { PostThreadMessageW(tid, WM_QUIT, 0, 0) };
+        }
+        if handle.is_finished() {
+            let _ = handle.join();
+            return;
+        }
+        if std::time::Instant::now() >= deadline {
+            return;
+        }
+        thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
 /// 开启或关闭本机隐私黑屏防窥。
 pub(crate) fn set_privacy_screen(enabled: bool) -> Result<(), PlatformError> {
     let mut guard = PRIVACY_WORKER
@@ -697,7 +715,7 @@ pub(crate) fn set_privacy_screen(enabled: bool) -> Result<(), PlatformError> {
             unsafe { PostThreadMessageW(tid, WM_QUIT, 0, 0) };
         }
         if let Some(handle) = guard.take() {
-            let _ = handle.join();
+            join_privacy_thread(handle, tid);
         }
         PRIVACY_ACTIVE.store(false, Ordering::Release);
         return Ok(());
@@ -707,24 +725,27 @@ pub(crate) fn set_privacy_screen(enabled: bool) -> Result<(), PlatformError> {
     }
     // 若先前被本机紧急热键退出，先回收旧线程句柄。
     if let Some(handle) = guard.take() {
-        let _ = handle.join();
+        let tid = PRIVACY_THREAD_ID.load(Ordering::Acquire);
+        join_privacy_thread(handle, tid);
     }
     let (tx, rx) = mpsc::channel();
     let handle = thread::Builder::new()
         .name("rf-win-privacy".to_owned())
         .spawn(move || curtain_thread(tx))
         .map_err(|e| PlatformError::Failed(e.to_string()))?;
-    match rx.recv() {
+    match rx.recv_timeout(std::time::Duration::from_secs(3)) {
         Ok(Ok(())) => {
             *guard = Some(handle);
             Ok(())
         }
         Ok(Err(e)) => {
-            let _ = handle.join();
+            join_privacy_thread(handle, 0);
             Err(e)
         }
         Err(_) => {
-            let _ = handle.join();
+            let tid = PRIVACY_THREAD_ID.load(Ordering::Acquire);
+            join_privacy_thread(handle, tid);
+            PRIVACY_ACTIVE.store(false, Ordering::Release);
             Err(PlatformError::Failed("隐私黑屏线程未就绪".to_owned()))
         }
     }

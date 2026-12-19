@@ -106,6 +106,9 @@ struct SystemPlugin {
     /// macOS 权限缓存 `(ScreenCapture, Accessibility)`，避免每次 `settings_sections()` 都做 XPC 查询。
     cached_mac_perms: (bool, bool),
     perms_checked_ms: Option<u64>,
+    /// Windows 系统服务状态缓存，避免每次 `settings_sections()` 都同步发起 SCM RPC（OpenSCManagerW）。
+    cached_win_service: rf_platform::ServiceStatus,
+    win_service_checked_ms: Option<u64>,
     check_rx: Option<mpsc::Receiver<Result<CheckOutcome, String>>>,
     download_rx: Option<mpsc::Receiver<DownloadOutcome>>,
 }
@@ -142,6 +145,8 @@ pub(crate) fn plugin(data_dir: PathBuf, bus: AppBus) -> Box<dyn Plugin> {
         silent_check: false,
         cached_mac_perms: read_mac_perms(),
         perms_checked_ms: None,
+        cached_win_service: rf_platform::service_status(),
+        win_service_checked_ms: None,
         check_rx: None,
         download_rx: None,
     })
@@ -678,6 +683,14 @@ impl Plugin for SystemPlugin {
             self.perms_checked_ms = Some(now_ms);
             self.cached_mac_perms = read_mac_perms();
         }
+        if cfg!(target_os = "windows")
+            && self
+                .win_service_checked_ms
+                .is_none_or(|t| now_ms.saturating_sub(t) >= 3_000)
+        {
+            self.win_service_checked_ms = Some(now_ms);
+            self.cached_win_service = rf_platform::service_status();
+        }
         // 首次真实启动应用时清理上次更新残留并默认开启开机自动启动；
         // 注意：单元测试与离屏 snapshot 不设置 waker，不会改动本机注册表/LaunchAgents 或自动重启。
         if !self.auto_checked && self.waker.is_some() {
@@ -791,7 +804,7 @@ impl Plugin for SystemPlugin {
                 }
             }
             if cfg!(target_os = "windows") {
-                let st = rf_platform::service_status();
+                let st = self.cached_win_service;
                 let (svc_label, svc_tone) = if st.running {
                     ("系统服务：运行中（支持锁屏/UAC）", Tone::Positive)
                 } else if st.installed {
@@ -860,7 +873,9 @@ impl Plugin for SystemPlugin {
                 Err(e) => self.bus.toast(e),
             },
             INSTALL_SERVICE => {
+                self.win_service_checked_ms = None;
                 let st = rf_platform::service_status();
+                self.cached_win_service = st;
                 if st.elevated {
                     match rf_platform::install_service(Some(&self.data_dir)) {
                         Ok(()) => self.bus.toast("已安装并启动 RustFlows Windows 系统服务"),
@@ -878,7 +893,9 @@ impl Plugin for SystemPlugin {
                 }
             }
             UNINSTALL_SERVICE => {
+                self.win_service_checked_ms = None;
                 let st = rf_platform::service_status();
+                self.cached_win_service = st;
                 if st.elevated {
                     match rf_platform::uninstall_service() {
                         Ok(()) => self.bus.toast("已停止并卸载 RustFlows Windows 系统服务"),

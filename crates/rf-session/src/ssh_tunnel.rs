@@ -128,7 +128,7 @@ impl Drop for AgentSshForwarder {
         self.stop.store(true, Ordering::SeqCst);
         let _ = self.tcp.shutdown(Shutdown::Both);
         if let Some(t) = self.reader.take() {
-            let _ = t.join();
+            crate::agent::join_bounded(t, Duration::from_millis(250));
         }
     }
 }
@@ -251,9 +251,9 @@ impl Drop for LocalSshProxy {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
         self.link.close();
-        let _ = TcpStream::connect(self.local_addr);
+        let _ = TcpStream::connect_timeout(&self.local_addr, Duration::from_millis(100));
         if let Some(t) = self.worker.take() {
-            let _ = t.join();
+            crate::agent::join_bounded(t, Duration::from_millis(250));
         }
     }
 }

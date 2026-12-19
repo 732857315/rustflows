@@ -1958,9 +1958,10 @@ fn sync_one(
             (login.clone(), REPO.to_owned(), Some(login))
         }
     };
+    let current_addrs = lan_addresses();
     let (me, previous, publish_self) = {
         let mut s = lock();
-        s.me.addrs = lan_addresses();
+        s.me.addrs = current_addrs;
         let mut mine_rec = s.me.clone();
         mine_rec.owner = my_login;
         let prev = s
