@@ -345,6 +345,11 @@ struct KvmPlugin {
     restore_checked: bool,
     pending_locked_restore: bool,
     reconnect: Option<ReconnectTarget>,
+    /// 刚完成 TCP/TLS 重连但尚未通过协议握手的重连上下文：若对端仍在重启收尾阶段关闭握手，则继续重试。
+    handshake_reconnect: Option<ReconnectTarget>,
+    /// 最近一次观测到的被控端已注入事件计数与时间戳（用于判断远端是否正积极键鼠操控）。
+    last_agent_injected: u64,
+    last_agent_input_at: Option<Instant>,
     /// 正在进行的 Git 平台登录向导与快捷令牌输入。
     pub(crate) git_login: Option<GitLoginFlow>,
     pub(crate) quick_login_token: String,
@@ -472,6 +477,9 @@ pub fn plugin_with_bus(
         restore_checked: false,
         pending_locked_restore: false,
         reconnect: None,
+        handshake_reconnect: None,
+        last_agent_injected: 0,
+        last_agent_input_at: None,
         git_login: None,
         quick_login_token: String::new(),
         data_dir: data_dir.clone(),
@@ -1286,6 +1294,7 @@ impl KvmPlugin {
     /// 先停止全局捕获（不能持有控制端锁），再断开。
     fn disconnect(&mut self) {
         self.reconnect = None;
+        self.handshake_reconnect = None;
         self.pending_locked_restore = false;
         self.remote_settings_open = false;
         self.clipboard = None;
@@ -1310,6 +1319,7 @@ impl KvmPlugin {
                     if let Some(r) = &reconnected {
                         self.pending_locked_restore = r.locked;
                     }
+                    self.handshake_reconnect = reconnected.clone();
                     let peer_fp = link.peer_fingerprint();
                     let peer_label = self.peer_label(peer_fp, link.remote_addr().ip().to_string());
                     let local = local_screens(&platform());
@@ -1409,7 +1419,7 @@ impl KvmPlugin {
                 other => control_events.push(other),
             }
         }
-        let (active, locked, closed, peer, remote_addr, path_kind, clip_work, video_dir) = {
+        let (active, ever_active, locked, closed, peer, remote_addr, path_kind, clip_work, video_dir) = {
             let Ok(mut c) = core.lock() else {
                 return;
             };
@@ -1418,6 +1428,10 @@ impl KvmPlugin {
                 c.on_link(event, &p);
             }
             c.tick();
+            // 协议层 Close 帧或心跳超时不会触发 LinkEvent::Closed，必须在此主动归还本机指针与键鼠捕获。
+            if c.closed.is_some() {
+                c.return_local(&p);
+            }
             if let Some(screens) = polled_local {
                 c.set_local(screens);
             }
@@ -1431,6 +1445,7 @@ impl KvmPlugin {
             let video_dir = c.take_video_directive();
             (
                 c.active,
+                c.ever_active,
                 c.is_locked(),
                 c.closed.clone(),
                 c.link().peer_fingerprint(),
@@ -1470,6 +1485,9 @@ impl KvmPlugin {
                 }
             }
         }
+        if active {
+            self.handshake_reconnect = None;
+        }
         // 对方同意后记住这个地址上的设备，以后连接自动核对。
         if active
             && let Some(addr) = self.session_addr.take()
@@ -1484,10 +1502,9 @@ impl KvmPlugin {
             self.connected_peer_hex = None;
             self.core = None;
             self.ctl_message = None;
-            if active
-                && rf_session::restore::should_auto_reconnect(&reason)
-                && self.reconnect.is_none()
-            {
+            let prior_reconnect = self.handshake_reconnect.take();
+            let can_retry = rf_session::restore::should_auto_reconnect(&reason);
+            if ever_active && can_retry && self.reconnect.is_none() {
                 let direct_addr = if path_kind == PathKind::Direct
                     && !remote_addr.ip().is_unspecified()
                     && remote_addr.port() != 0
@@ -1508,6 +1525,13 @@ impl KvmPlugin {
                 self.bus.toast(format!(
                     "键鼠共享「{label}」中断（可能正在更新重启），2 秒后自动重连…"
                 ));
+            } else if can_retry
+                && self.reconnect.is_none()
+                && let Some(mut prev) = prior_reconnect
+                && prev.attempt < RECONNECT_MAX_ATTEMPTS
+            {
+                prev.next_at = Instant::now() + Self::reconnect_delay(prev.attempt);
+                self.reconnect = Some(prev);
             } else {
                 self.bus.toast(reason);
             }
@@ -2423,6 +2447,35 @@ impl Plugin for KvmPlugin {
         self.update_probe(now_ms);
         rf_plugin::set_hang_breadcrumb(29);
         self.controller_tick(now_ms);
+        let kvm_controlling = self
+            .core
+            .as_ref()
+            .is_some_and(|core| core.lock().ok().is_some_and(|c| c.active && c.remote_active()));
+        self.bus
+            .set_remote_busy(rf_plugin::BUSY_KVM_CONTROL, kvm_controlling);
+        let agent_injected = self
+            .agent
+            .conn
+            .as_ref()
+            .filter(|c| c.active)
+            .map(|c| c.injected);
+        let agent_busy = match agent_injected {
+            Some(count) => {
+                if count != self.last_agent_injected {
+                    self.last_agent_injected = count;
+                    self.last_agent_input_at = Some(Instant::now());
+                }
+                self.last_agent_input_at
+                    .is_some_and(|t| t.elapsed() < Duration::from_secs(8))
+            }
+            None => {
+                self.last_agent_injected = 0;
+                self.last_agent_input_at = None;
+                false
+            }
+        };
+        self.bus
+            .set_remote_busy(rf_plugin::BUSY_KVM_AGENT, agent_busy);
     }
 
     fn set_waker(&mut self, waker: Waker) {
@@ -2904,6 +2957,8 @@ impl Plugin for KvmPlugin {
     }
 
     fn stop(&mut self) {
+        self.bus.set_remote_busy(rf_plugin::BUSY_KVM_CONTROL, false);
+        self.bus.set_remote_busy(rf_plugin::BUSY_KVM_AGENT, false);
         if self.bus.is_update_restarting() {
             self.save_update_restore_state();
         }
@@ -3434,6 +3489,9 @@ mod tests {
             restore_checked: false,
             pending_locked_restore: false,
             reconnect: None,
+            handshake_reconnect: None,
+            last_agent_injected: 0,
+            last_agent_input_at: None,
             git_login: None,
             quick_login_token: String::new(),
             data_dir: base.clone(),
@@ -3750,7 +3808,53 @@ mod tests {
             );
         }
 
-        shared.lock().unwrap().disconnect(&mock);
+        // 6. 模拟对端更新重启（优雅关闭）：即使 active 变为 false，ever_active 仍保持 true 供自动重连，
+        //    且原子 remote_active 标志立即清零、锁争用时绝不再吞本机输入。
+        {
+            let mut c = shared.lock().unwrap();
+            assert!(c.ever_active);
+            let _ = c.on_input(
+                rf_platform::CapturedInput::PointerMove {
+                    x: 999.0,
+                    y: 300.0,
+                    dx: 20,
+                    dy: 0,
+                },
+                &mock,
+            );
+            assert!(c.remote_active());
+        }
         agent.stop();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut closed = false;
+        while Instant::now() < deadline {
+            let link = shared.lock().unwrap().link_arc();
+            while let Some(ev) = link.try_recv() {
+                shared.lock().unwrap().on_link(ev, &mock);
+            }
+            shared.lock().unwrap().tick();
+            if shared.lock().unwrap().closed.is_some() {
+                shared.lock().unwrap().return_local(&mock);
+                closed = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(closed, "对端关闭后控制端应收到关闭事件");
+        {
+            let c = shared.lock().unwrap();
+            assert!(!c.active);
+            assert!(c.ever_active);
+            assert_eq!(
+                dispatch.handle(
+                    rf_platform::CapturedInput::Key {
+                        usage: 0x04,
+                        pressed: true,
+                    },
+                    &mock,
+                ),
+                CaptureVerdict::Pass
+            );
+        }
     }
 }

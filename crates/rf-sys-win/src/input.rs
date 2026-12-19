@@ -654,6 +654,8 @@ impl InputCapture for WinCapture {}
 
 impl Drop for WinCapture {
     fn drop(&mut self) {
+        // 立即解除冻结标志，避免在等待钩子线程退出（最长 400ms）期间继续吞掉本机键鼠输入。
+        FROZEN.store(false, Ordering::SeqCst);
         let Some(t) = self.thread.take() else {
             return;
         };

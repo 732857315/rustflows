@@ -384,6 +384,8 @@ pub(crate) struct ControllerCore {
     /// 最近一次跨设备切换的时间，用于过滤系统 warp 后的合成尖峰位移并防止边缘回弹乒乓。
     last_switch: Option<Instant>,
     pub(crate) active: bool,
+    /// 会话是否曾进入激活态（用于区分“已连接后因对端更新重启断开”与“握手未通过即关闭”）。
+    pub(crate) ever_active: bool,
     pub(crate) awaiting_consent: bool,
     pub(crate) closed: Option<String>,
     pub(crate) forwarded: u64,
@@ -488,6 +490,7 @@ impl ControllerCore {
             pending_inputs: None,
             last_switch: None,
             active: false,
+            ever_active: false,
             awaiting_consent: false,
             closed: None,
             forwarded: 0,
@@ -781,6 +784,9 @@ impl ControllerCore {
                     self.awaiting_consent = false;
                     self.granted = granted;
                     self.active = granted.contains(Capability::Input);
+                    if self.active {
+                        self.ever_active = true;
+                    }
                     if !self.active {
                         self.closed = Some("对方没有授予键鼠控制权限".to_owned());
                     } else if granted.contains(Capability::View) {
@@ -803,6 +809,7 @@ impl ControllerCore {
                 }
                 ControllerOutput::Closed { reason } => {
                     self.active = false;
+                    self.remote_active_flag.store(false, Ordering::Release);
                     self.awaiting_consent = false;
                     self.closed = Some(match &self.lost {
                         Some(detail) if reason == CloseReason::TransportLost => {

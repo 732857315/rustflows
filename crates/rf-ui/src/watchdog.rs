@@ -13,6 +13,11 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const STALL_THRESHOLDS_MS: [u64; 3] = [3_000, 10_000, 30_000];
+#[cfg(target_os = "windows")]
+const LOOP_STALL_THRESHOLDS_MS: [u64; 3] = [5_000, 15_000, 45_000];
+/// 忽略超过 120 秒的单次心跳间隔，避免系统休眠/睡眠唤醒误报。
+#[cfg(target_os = "windows")]
+const LOOP_SLEEP_CUTOFF_MS: u64 = 120_000;
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,6 +74,7 @@ struct State {
     epoch: Instant,
     phase: AtomicU8,
     entered_ms: AtomicU64,
+    last_beat_ms: AtomicU64,
     seq: AtomicU64,
     stop: AtomicBool,
 }
@@ -106,6 +112,12 @@ impl Drop for PhaseGuard {
 }
 
 impl WatchdogHandle {
+    pub(crate) fn beat(&self) {
+        self.state
+            .last_beat_ms
+            .store(self.state.now_ms().max(1), Ordering::Relaxed);
+    }
+
     pub(crate) fn enter(&self, phase: Phase) -> PhaseGuard {
         let now = self.state.now_ms();
         let prev_phase = self.state.phase.swap(phase as u8, Ordering::AcqRel);
@@ -125,6 +137,7 @@ impl Watchdog {
             epoch: Instant::now(),
             phase: AtomicU8::new(Phase::Idle as u8),
             entered_ms: AtomicU64::new(0),
+            last_beat_ms: AtomicU64::new(0),
             seq: AtomicU64::new(0),
             stop: AtomicBool::new(false),
         });
@@ -212,6 +225,8 @@ fn unix_secs() -> u64 {
 
 fn monitor_loop(state: &State, version: &str) {
     let mut stalled_seq: Option<(u64, u8, usize)> = None;
+    #[cfg(target_os = "windows")]
+    let mut loop_stall: Option<(u64, usize)> = None;
     while !state.stop.load(Ordering::Acquire) {
         thread::sleep(POLL_INTERVAL);
         if state.stop.load(Ordering::Acquire) {
@@ -230,7 +245,46 @@ fn monitor_loop(state: &State, version: &str) {
                     Phase::from_u8(prev_phase).name()
                 ));
             }
+            #[cfg(target_os = "windows")]
+            {
+                let beat = state.last_beat_ms.load(Ordering::Relaxed);
+                let silent = if beat > 0 {
+                    state.now_ms().saturating_sub(beat)
+                } else {
+                    0
+                };
+                if (5_000..LOOP_SLEEP_CUTOFF_MS).contains(&silent) {
+                    let level = LOOP_STALL_THRESHOLDS_MS
+                        .iter()
+                        .filter(|&&t| silent >= t)
+                        .count();
+                    let should_log = match loop_stall {
+                        Some((b, prev)) if b == beat => level > prev,
+                        _ => true,
+                    };
+                    if should_log {
+                        append_line(&format!(
+                            "[unix={}] {version} GUI_LOOP_STALL {}ms phase=idle beat={} seq={}",
+                            unix_secs(),
+                            silent,
+                            beat,
+                            seq
+                        ));
+                        loop_stall = Some((beat, level));
+                    }
+                } else if loop_stall.take().is_some() {
+                    append_line(&format!(
+                        "[unix={}] {version} GUI_LOOP_RECOVERED beat={}",
+                        unix_secs(),
+                        beat
+                    ));
+                }
+            }
             continue;
+        }
+        #[cfg(target_os = "windows")]
+        {
+            loop_stall = None;
         }
 
         let elapsed = state.now_ms().saturating_sub(entered);

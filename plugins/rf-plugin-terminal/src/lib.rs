@@ -1456,6 +1456,11 @@ impl Plugin for TerminalPlugin {
                 self.connect_rf_pty_inner(dest, false);
             }
         }
+        let running = self
+            .sessions
+            .iter()
+            .any(|s| s.session.state == session::State::Running);
+        self.bus.set_remote_busy(rf_plugin::BUSY_TERMINAL, running);
     }
 
     fn wants_attention(&mut self) -> bool {
@@ -1467,6 +1472,7 @@ impl Plugin for TerminalPlugin {
     }
 
     fn stop(&mut self) {
+        self.bus.set_remote_busy(rf_plugin::BUSY_TERMINAL, false);
         if self.bus.is_update_restarting()
             && let Some(dir) = &self.data_dir
         {

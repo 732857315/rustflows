@@ -1085,7 +1085,8 @@ impl DesktopPlugin {
                 Ok(Ok(link)) => {
                     self.session_addr = Some(pending.addr.clone()).filter(|a| !a.is_empty());
                     self.connecting = None;
-                    let was_reconnect = self.reconnect.take().is_some();
+                    let reconnected = self.reconnect.take();
+                    let was_reconnect = reconnected.is_some();
                     let peer_fp = link.peer_fingerprint();
                     let peer_ip = link.remote_addr().ip().to_string();
                     let peer_name = self.peer_name(peer_fp, peer_ip);
@@ -1100,6 +1101,7 @@ impl DesktopPlugin {
                         downloads_dir(&self.data_dir),
                     );
                     viewer.read_only = prefs.default_view_only;
+                    viewer.reconnect_attempt = reconnected.map(|r| r.attempt);
                     self.viewers.push(viewer);
                     self.active_viewer = self.viewers.len() - 1;
                     if self.viewers.len() > 1 {
@@ -1182,21 +1184,36 @@ impl DesktopPlugin {
                 None
             };
             let label = self.peer_name(fp, remote.ip().to_string());
-            if v.active
-                && rf_session::restore::should_auto_reconnect(&reason)
-                && self.reconnect.is_none()
-            {
-                self.reconnect = Some(ReconnectTarget {
-                    fp: Some(fp),
-                    addr: direct_addr,
-                    label: label.clone(),
-                    attempt: 0,
-                    next_at: Instant::now() + Self::reconnect_delay(0),
-                });
-                self.message = None;
-                self.bus.toast(format!(
-                    "「{label}」连接中断（可能正在更新重启），2 秒后自动重连…"
-                ));
+            let can_retry = rf_session::restore::should_auto_reconnect(&reason);
+            let retry_attempt = if v.ever_active && can_retry {
+                Some(0)
+            } else if can_retry {
+                v.reconnect_attempt.filter(|&a| a < RECONNECT_MAX_ATTEMPTS)
+            } else {
+                None
+            };
+            if let Some(attempt) = retry_attempt {
+                if self.reconnect.is_none() {
+                    self.reconnect = Some(ReconnectTarget {
+                        fp: Some(fp),
+                        addr: direct_addr,
+                        label: label.clone(),
+                        attempt,
+                        next_at: Instant::now() + Self::reconnect_delay(attempt),
+                    });
+                    self.message = None;
+                    if v.ever_active {
+                        self.bus.toast(format!(
+                            "「{label}」连接中断（可能正在更新重启），2 秒后自动重连…"
+                        ));
+                    }
+                } else if !self
+                    .pending_restore
+                    .iter()
+                    .any(|(existing, _)| *existing == Some(fp))
+                {
+                    self.pending_restore.push_back((Some(fp), direct_addr));
+                }
             } else {
                 self.message = Some(reason);
             }
@@ -2972,6 +2989,11 @@ impl Plugin for DesktopPlugin {
                 self.bus.toast(msg);
             }
         }
+        self.bus
+            .set_remote_busy(rf_plugin::BUSY_DESKTOP_VIEWER, !self.viewers.is_empty());
+        let agent_active = self.agent.conn.as_ref().is_some_and(|c| c.active);
+        self.bus
+            .set_remote_busy(rf_plugin::BUSY_DESKTOP_AGENT, agent_active);
     }
 
     fn set_waker(&mut self, waker: Waker) {
@@ -3140,6 +3162,10 @@ impl Plugin for DesktopPlugin {
     }
 
     fn stop(&mut self) {
+        self.bus
+            .set_remote_busy(rf_plugin::BUSY_DESKTOP_VIEWER, false);
+        self.bus
+            .set_remote_busy(rf_plugin::BUSY_DESKTOP_AGENT, false);
         if self.bus.is_update_restarting() {
             self.save_update_restore_state();
         }

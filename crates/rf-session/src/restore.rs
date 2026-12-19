@@ -67,7 +67,11 @@ pub fn save_lines(data_dir: &Path, name: &str, lines: &[String]) {
     })()
     .is_ok();
     if write_ok {
-        let _ = std::fs::rename(&tmp, &path);
+        #[cfg(target_os = "windows")]
+        let _ = std::fs::remove_file(&path);
+        if std::fs::rename(&tmp, &path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
     } else {
         let _ = std::fs::remove_file(&tmp);
     }
@@ -162,6 +166,17 @@ mod tests {
         std::fs::write(&path, "saved_unix=100\nfp=abcd\n").unwrap();
         assert!(take_lines(&dir, "kvm").is_none(), "过期恢复快照必须丢弃");
         assert!(!path.exists(), "过期文件应已清理");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_lines_overwrites_existing_snapshot() {
+        let dir = std::env::temp_dir().join(format!("rf-restore-ow-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        save_lines(&dir, "kvm", &["peer=old".into()]);
+        save_lines(&dir, "kvm", &["peer=new".into()]);
+        let got = take_lines(&dir, "kvm").expect("覆写后应可读");
+        assert_eq!(got, vec!["peer=new".to_owned()]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

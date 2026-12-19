@@ -15,8 +15,9 @@
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::io::{self, Write};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
 
 pub use rf_platform::Os;
 pub use rf_proto::{Capability, CapabilitySet};
@@ -28,6 +29,27 @@ pub use rf_ui_core::{
 };
 
 type DesktopLaunch = (Option<String>, Option<String>);
+
+/// 远程控制活跃位标志：软件 KVM 当前正把输入路由到远端设备。
+pub const BUSY_KVM_CONTROL: u32 = 1 << 0;
+/// 远程控制活跃位标志：本机软件 KVM 被控端近期刚收到远端输入。
+pub const BUSY_KVM_AGENT: u32 = 1 << 1;
+/// 远程控制活跃位标志：远程桌面窗口正在查看/控制远端设备。
+pub const BUSY_DESKTOP_VIEWER: u32 = 1 << 2;
+/// 远程控制活跃位标志：本机远程桌面被控端有活跃会话（含远程查看、终端或文件传输）。
+pub const BUSY_DESKTOP_AGENT: u32 = 1 << 3;
+/// 远程控制活跃位标志：内置远程终端有运行中的会话。
+pub const BUSY_TERMINAL: u32 = 1 << 4;
+
+fn monotonic_ms() -> u64 {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    EPOCH
+        .get_or_init(Instant::now)
+        .elapsed()
+        .as_millis()
+        .min(u128::from(u64::MAX - 1)) as u64
+        + 1
+}
 
 /// 跨插件启动总线与浮动提示（Toast）通道，在宿主与各插件之间共享。
 #[derive(Clone, Default)]
@@ -44,6 +66,8 @@ pub struct AppBus {
     device_online: Arc<Mutex<HashMap<String, bool>>>,
     update_available: Arc<Mutex<Option<(String, String)>>>,
     open_settings_tab: Arc<Mutex<Option<&'static str>>>,
+    remote_busy_mask: Arc<AtomicU32>,
+    last_remote_busy_ms: Arc<AtomicU64>,
 }
 
 impl std::fmt::Debug for AppBus {
@@ -181,6 +205,34 @@ impl AppBus {
     /// 取出并清除“恢复并置前窗口”请求。
     pub fn take_window_focus(&self) -> bool {
         self.focus_requested.swap(false, Ordering::SeqCst)
+    }
+
+    /// 无锁更新某类远程控制活跃位（`BUSY_*`）；用于阻止自动更新在操控中途强行重启。
+    pub fn set_remote_busy(&self, bit: u32, active: bool) {
+        if active {
+            self.remote_busy_mask.fetch_or(bit, Ordering::AcqRel);
+            self.last_remote_busy_ms
+                .store(monotonic_ms(), Ordering::Release);
+        } else {
+            let prev = self.remote_busy_mask.fetch_and(!bit, Ordering::AcqRel);
+            if prev & bit != 0 {
+                self.last_remote_busy_ms
+                    .store(monotonic_ms(), Ordering::Release);
+            }
+        }
+    }
+
+    /// 当前是否正处于远程控制活跃态，或刚结束尚未超过 `cooldown` 冷却期。
+    pub fn is_remote_busy(&self, cooldown: Duration) -> bool {
+        if self.remote_busy_mask.load(Ordering::Acquire) != 0 {
+            return true;
+        }
+        let last = self.last_remote_busy_ms.load(Ordering::Acquire);
+        if last == 0 || cooldown.is_zero() {
+            return false;
+        }
+        let limit = cooldown.as_millis().min(u128::from(u64::MAX)) as u64;
+        monotonic_ms().saturating_sub(last) < limit
     }
 
     /// 更新局域网/直连设备在线状态表（由 KVM 后台探测器同步，供远程桌面等插件复用）。
@@ -1399,5 +1451,19 @@ mod tests {
         host.tick(1);
         host.stop();
         assert_eq!(log.lock().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn remote_busy_flags_and_cooldown() {
+        let bus = AppBus::new();
+        assert!(!bus.is_remote_busy(Duration::from_secs(8)));
+        bus.set_remote_busy(BUSY_KVM_CONTROL, true);
+        bus.set_remote_busy(BUSY_TERMINAL, true);
+        assert!(bus.is_remote_busy(Duration::ZERO));
+        bus.set_remote_busy(BUSY_KVM_CONTROL, false);
+        assert!(bus.is_remote_busy(Duration::ZERO));
+        bus.set_remote_busy(BUSY_TERMINAL, false);
+        assert!(!bus.is_remote_busy(Duration::ZERO));
+        assert!(bus.is_remote_busy(Duration::from_secs(8)));
     }
 }

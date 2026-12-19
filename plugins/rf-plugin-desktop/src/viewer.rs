@@ -61,6 +61,10 @@ pub(crate) struct Viewer {
     pub(crate) displays: Vec<Screen>,
     pub(crate) display: Option<u32>,
     pub(crate) active: bool,
+    /// 会话是否曾进入激活态（用于区分“已连接后因对端更新重启断开”与“握手未通过即关闭”）。
+    pub(crate) ever_active: bool,
+    /// 若本会话来自自动重连且尚未激活，记录已尝试次数以便对端仍在重启时继续重试。
+    pub(crate) reconnect_attempt: Option<u32>,
     pub(crate) awaiting_consent: bool,
     pub(crate) granted: CapabilitySet,
     pub(crate) closed: Option<String>,
@@ -172,6 +176,8 @@ impl Viewer {
             displays: Vec::new(),
             display: None,
             active: false,
+            ever_active: false,
+            reconnect_attempt: None,
             awaiting_consent: false,
             granted: CapabilitySet::EMPTY,
             closed: None,
@@ -239,6 +245,8 @@ impl Viewer {
                     self.granted = granted;
                     self.active = granted.contains(Capability::View);
                     if self.active {
+                        self.ever_active = true;
+                        self.reconnect_attempt = None;
                         // 告诉对方本机能解码的格式（兼容 RFT1、支持 RFT2 智能混合，有硬件解码器时优先 H.264）。
                         let caps = if self.h264_factory.is_some() {
                             CAP_TILES | CAP_TILES_V2 | CAP_H264

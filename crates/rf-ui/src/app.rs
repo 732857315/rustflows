@@ -1871,6 +1871,7 @@ impl App {
 
 impl ApplicationHandler<Wake> for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        self.watchdog.beat();
         let _guard = self.watchdog.enter(Phase::Resumed);
         if self.gfx.is_some() {
             return;
@@ -1914,6 +1915,7 @@ impl ApplicationHandler<Wake> for App {
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, _event: Wake) {
+        self.watchdog.beat();
         let _guard = self.watchdog.enter(Phase::UserEvent);
         self.wake_pending.store(false, Ordering::Release);
         self.tick_host(false);
@@ -1931,6 +1933,7 @@ impl ApplicationHandler<Wake> for App {
     }
 
     fn new_events(&mut self, event_loop: &ActiveEventLoop, _cause: StartCause) {
+        self.watchdog.beat();
         let now = Instant::now();
         self.check_video_long_press();
         let view_due = self.view_dirty
@@ -1974,6 +1977,7 @@ impl ApplicationHandler<Wake> for App {
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        self.watchdog.beat();
         let _guard = self.watchdog.enter(Phase::WindowEvent);
         if self.overlay_gfx.as_ref().is_some_and(|og| og.window.id() == id) {
             match event {
