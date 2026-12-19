@@ -10,14 +10,17 @@ publish.workspace = true
 rf-platform-api.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
+png.workspace = true
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
+    "Win32_System_Com",
     "Win32_System_Console",
     "Win32_System_DataExchange",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
     "Win32_System_Power",
+    "Win32_System_Shutdown",
     "Win32_System_Threading",
     "Win32_UI_Accessibility",
     "Win32_UI_HiDpi",

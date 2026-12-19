@@ -18,6 +18,8 @@ pub struct Prefs {
     pub keymap: KeymapConfig,
     /// 允许同一 Git 账号下的本人设备在连接后远程查看与修改本机设置（默认关闭，需本机显式开启）。
     pub allow_remote_settings: bool,
+    /// 允许同一 Git 账号下的本人设备免 SSH 打开内置远程命令行或执行受控命令（默认关闭，需本机显式开启）。
+    pub allow_remote_shell: bool,
     /// 远程桌面新连接默认以只读保护模式打开，需手动解锁后才转发键鼠。
     pub default_view_only: bool,
     /// 软件 KVM 越过屏幕边缘时的防误触停顿时间（毫秒，默认 0ms 即时切换）。
@@ -44,6 +46,7 @@ impl Default for Prefs {
             swap_shortcut_keys: true,
             keymap: KeymapConfig::default(),
             allow_remote_settings: false,
+            allow_remote_shell: false,
             default_view_only: false,
             kvm_edge_dwell_ms: 0,
             kvm_pointer_scale: 100,
@@ -95,6 +98,7 @@ impl Prefs {
                 }
                 "keymap_local_apply_extras" => p.keymap.local_apply_extras = val == "1",
                 "allow_remote_settings" => p.allow_remote_settings = val == "1",
+                "allow_remote_shell" => p.allow_remote_shell = val == "1",
                 "default_view_only" => p.default_view_only = val == "1",
                 "kvm_edge_dwell_ms" => {
                     if let Ok(ms) = val.parse::<u32>() {
@@ -147,7 +151,7 @@ impl Prefs {
         let b = |v: bool| if v { 1 } else { 0 };
         let clean = |s: &str| s.replace(['\r', '\n'], "");
         let content = format!(
-            "clipboard={}\nreceive_files={}\nswap_shortcut_keys={}\nkeymap_profile={}\nkeymap_swap_alt_gui={}\nkeymap_caps_lock={}\nkeymap_invert_wheel={}\nkeymap_local_style={}\nkeymap_local_apply_extras={}\nallow_remote_settings={}\ndefault_view_only={}\nkvm_edge_dwell_ms={}\nkvm_pointer_scale={}\nkvm_remote_screen={}\nprivacy_screen_on_remote={}\nsleep_display_on_disconnect={}\nrelay={}\nrelay_token={}\n",
+            "clipboard={}\nreceive_files={}\nswap_shortcut_keys={}\nkeymap_profile={}\nkeymap_swap_alt_gui={}\nkeymap_caps_lock={}\nkeymap_invert_wheel={}\nkeymap_local_style={}\nkeymap_local_apply_extras={}\nallow_remote_settings={}\nallow_remote_shell={}\ndefault_view_only={}\nkvm_edge_dwell_ms={}\nkvm_pointer_scale={}\nkvm_remote_screen={}\nprivacy_screen_on_remote={}\nsleep_display_on_disconnect={}\nrelay={}\nrelay_token={}\n",
             b(self.clipboard),
             b(self.receive_files),
             b(self.swap_shortcut_keys),
@@ -158,6 +162,7 @@ impl Prefs {
             self.keymap.local_style.as_str(),
             b(self.keymap.local_apply_extras),
             b(self.allow_remote_settings),
+            b(self.allow_remote_shell),
             b(self.default_view_only),
             self.kvm_edge_dwell_ms.min(1000),
             self.kvm_pointer_scale.clamp(50, 200),
@@ -201,6 +206,7 @@ mod tests {
                 local_apply_extras: true,
             },
             allow_remote_settings: true,
+            allow_remote_shell: true,
             default_view_only: true,
             kvm_edge_dwell_ms: 250,
             kvm_pointer_scale: 80,

@@ -14,6 +14,8 @@ pub mod keymap;
 pub mod layout;
 
 #[cfg(target_os = "windows")]
+mod audio;
+#[cfg(target_os = "windows")]
 mod clipboard;
 #[cfg(target_os = "windows")]
 mod display;
@@ -80,12 +82,21 @@ pub fn relaunch_as_admin() -> Result<(), String> {
 
 #[cfg(target_os = "windows")]
 mod backend {
-    use rf_platform_api::{
-        BackendCapabilities, BackendInfo, CaptureHandler, DisplayDesc, InputCapture, InputInjector,
-        LocalKeymapSpec, Permission, PermissionState, PlatformError, ScreenStream,
-    };
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
 
-    use crate::{clipboard, display, input, privacy, screen};
+    use rf_platform_api::{
+        AudioVolume, BackendCapabilities, BackendInfo, CaptureHandler, DisplayDesc, InputCapture,
+        InputInjector, LocalKeymapSpec, Permission, PermissionState, PlatformError, ScreenStream,
+        SystemAction,
+    };
+    use windows_sys::Win32::Foundation::{FreeLibrary, HMODULE};
+    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    use windows_sys::Win32::System::Power::SetSuspendState;
+    use windows_sys::Win32::System::Shutdown::LockWorkStation;
+    use windows_sys::core::BOOL;
+
+    use crate::{audio, clipboard, display, input, privacy, screen};
 
     /// 后端名称。
     pub const NAME: &str = "rf-sys-win";
@@ -140,6 +151,14 @@ mod backend {
             clipboard::set_text(text)
         }
 
+        fn clipboard_png(&self) -> Option<Vec<u8>> {
+            clipboard::png()
+        }
+
+        fn set_clipboard_png(&self, png: &[u8]) -> Result<(), PlatformError> {
+            clipboard::set_png(png)
+        }
+
         fn screen_stream(
             &self,
             display: u32,
@@ -191,5 +210,147 @@ mod backend {
         fn set_local_keymap(&self, spec: LocalKeymapSpec) -> Result<(), PlatformError> {
             input::set_local_keymap(spec)
         }
+
+        fn perform_system_action(&self, action: SystemAction) -> Result<(), PlatformError> {
+            perform_system_action(action)
+        }
+
+        fn system_volume(&self) -> Option<AudioVolume> {
+            audio::system_volume()
+        }
+
+        fn set_system_volume(
+            &self,
+            percent: Option<u8>,
+            muted: Option<bool>,
+        ) -> Result<AudioVolume, PlatformError> {
+            audio::set_system_volume(percent, muted)
+        }
+    }
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const SAS_UNAVAILABLE: &str =
+        "触发 Ctrl+Alt+Del 需要 Windows 系统服务（SYSTEM）并开启 SoftwareSASGeneration 组策略";
+
+    struct LoadedModule(HMODULE);
+
+    impl Drop for LoadedModule {
+        fn drop(&mut self) {
+            // SAFETY: self.0 是由 LoadLibraryW 成功加载的模块句柄，仅在此释放一次。
+            let _ = unsafe { FreeLibrary(self.0) };
+        }
+    }
+
+    fn perform_system_action(action: SystemAction) -> Result<(), PlatformError> {
+        match action {
+            SystemAction::LockScreen => {
+                // SAFETY: LockWorkStation 无参数，仅请求锁定当前交互式会话。
+                if unsafe { LockWorkStation() } != 0 {
+                    Ok(())
+                } else {
+                    Err(PlatformError::Failed(format!(
+                        "锁屏失败：{}",
+                        std::io::Error::last_os_error()
+                    )))
+                }
+            }
+            SystemAction::Sleep => {
+                // SAFETY: SetSuspendState(false, false, false) 等价于 C 侧 (0, 0, 0)，请求进入睡眠状态。
+                if unsafe { SetSuspendState(false, false, false) } {
+                    Ok(())
+                } else {
+                    Err(PlatformError::Failed(format!(
+                        "进入睡眠失败：{}",
+                        std::io::Error::last_os_error()
+                    )))
+                }
+            }
+            SystemAction::Reboot => run_shutdown(&["/r", "/t", "0"], "重启"),
+            SystemAction::Shutdown => run_shutdown(&["/s", "/t", "0"], "关机"),
+            SystemAction::SendSas => send_sas(),
+        }
+    }
+
+    fn run_shutdown(args: &[&str], label: &str) -> Result<(), PlatformError> {
+        let status = Command::new("shutdown.exe")
+            .args(args)
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map_err(|e| PlatformError::Failed(format!("{label}失败：{e}")))?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(PlatformError::Failed(format!(
+                "{label}失败：shutdown.exe 退出状态 {status}"
+            )))
+        }
+    }
+
+    fn is_software_sas_enabled() -> bool {
+        let Ok(output) = Command::new("reg.exe")
+            .args([
+                "query",
+                r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System",
+                "/v",
+                "SoftwareSASGeneration",
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .output()
+        else {
+            return false;
+        };
+        if !output.status.success() {
+            return false;
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        stdout.lines().any(|line| {
+            let mut parts = line.split_whitespace();
+            let (Some(name), Some(_kind), Some(raw_val)) =
+                (parts.next(), parts.next(), parts.next())
+            else {
+                return false;
+            };
+            if !name.eq_ignore_ascii_case("SoftwareSASGeneration") {
+                return false;
+            }
+            let parsed = if let Some(hex) = raw_val
+                .strip_prefix("0x")
+                .or_else(|| raw_val.strip_prefix("0X"))
+            {
+                u32::from_str_radix(hex, 16).ok()
+            } else {
+                raw_val.parse::<u32>().ok()
+            };
+            matches!(parsed, Some(1 | 3))
+        })
+    }
+
+    fn send_sas() -> Result<(), PlatformError> {
+        if !is_software_sas_enabled() {
+            return Err(PlatformError::Failed(SAS_UNAVAILABLE.to_owned()));
+        }
+        let dll_w: Vec<u16> = "sas.dll\0".encode_utf16().collect();
+        // SAFETY: dll_w 是以 NUL 结尾的有效 UTF-16 模块名，在调用期间保持存活。
+        let handle = unsafe { LoadLibraryW(dll_w.as_ptr()) };
+        if handle.is_null() {
+            return Err(PlatformError::Failed(SAS_UNAVAILABLE.to_owned()));
+        }
+        let module = LoadedModule(handle);
+        // SAFETY: module.0 为有效模块句柄，符号名为以 NUL 结尾的 ASCII 字符串。
+        let Some(raw) = (unsafe { GetProcAddress(module.0, c"SendSAS".as_ptr().cast::<u8>()) })
+        else {
+            return Err(PlatformError::Failed(SAS_UNAVAILABLE.to_owned()));
+        };
+        type SendSasFn = unsafe extern "system" fn(BOOL);
+        // SAFETY: `SendSAS` 导出签名为 `void WINAPI SendSAS(BOOL AsUser)`，与 `FARPROC` 等宽。
+        let send_sas: SendSasFn = unsafe { std::mem::transmute_copy(&raw) };
+        // SAFETY: send_sas 来自仍处于加载状态的 sas.dll；传入 0 表示以服务身份触发 SAS。
+        unsafe { send_sas(0) };
+        drop(module);
+        Ok(())
     }
 }

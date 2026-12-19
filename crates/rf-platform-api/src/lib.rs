@@ -150,6 +150,56 @@ impl BackendInfo {
     }
 }
 
+/// 受控系统级电源与会话操作（由已认证控制端经 `RFSY` 消息触发，调用真实系统 API 而非模拟按键）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum SystemAction {
+    /// 锁定当前用户会话屏幕（Windows `LockWorkStation` / macOS `CGSession` / Linux `loginctl`）。
+    LockScreen = 1,
+    /// 让系统进入睡眠/挂起状态。
+    Sleep = 2,
+    /// 重启计算机。
+    Reboot = 3,
+    /// 关闭计算机。
+    Shutdown = 4,
+    /// 触发安全注意序列 `Ctrl+Alt+Del`（Windows 需 `SendSAS` + 系统服务/策略，其他平台不支持）。
+    SendSas = 5,
+}
+
+impl SystemAction {
+    /// 从线格式字节解码。
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            1 => Some(Self::LockScreen),
+            2 => Some(Self::Sleep),
+            3 => Some(Self::Reboot),
+            4 => Some(Self::Shutdown),
+            5 => Some(Self::SendSas),
+            _ => None,
+        }
+    }
+
+    /// 面向用户的中文名称。
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::LockScreen => "锁屏",
+            Self::Sleep => "休眠",
+            Self::Reboot => "重启",
+            Self::Shutdown => "关机",
+            Self::SendSas => "Ctrl+Alt+Del",
+        }
+    }
+}
+
+/// 系统主输出音量状态（0..=100 与是否静音）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct AudioVolume {
+    /// 主音量百分比（`0..=100`）。
+    pub percent: u8,
+    /// 是否处于静音状态。
+    pub muted: bool,
+}
+
 /// 显示器在全局坐标中的矩形（逻辑点，左上角为原点）。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ScreenRect {
@@ -412,6 +462,16 @@ pub trait PlatformBackend {
         Err(PlatformError::Unsupported)
     }
 
+    /// 读取剪贴板中的 PNG 图片字节（若剪贴板为其他图片格式如 DIB/TIFF，后端可按需转换）。
+    fn clipboard_png(&self) -> Option<Vec<u8>> {
+        None
+    }
+
+    /// 把 PNG 图片字节放入剪贴板。
+    fn set_clipboard_png(&self, _png: &[u8]) -> Result<(), PlatformError> {
+        Err(PlatformError::Unsupported)
+    }
+
     /// H.264 编码器（尺寸、帧率、平均码率 bit/s）。
     fn h264_encoder(
         &self,
@@ -515,6 +575,25 @@ pub trait PlatformBackend {
     /// - Windows：通过独立 `WH_KEYBOARD_LL` 低级钩子在本地操作时改写（远控期间自动让路，退出即卸载）；
     /// - Linux X11：通过 `setxkbmap -option` 生效；Wayland 与移动端返回 `Unsupported`。
     fn set_local_keymap(&self, _spec: LocalKeymapSpec) -> Result<(), PlatformError> {
+        Err(PlatformError::Unsupported)
+    }
+
+    /// 执行受控系统级操作（锁屏、休眠、重启、关机、安全注意序列 `Ctrl+Alt+Del`）。
+    fn perform_system_action(&self, _action: SystemAction) -> Result<(), PlatformError> {
+        Err(PlatformError::Unsupported)
+    }
+
+    /// 读取系统默认输出设备的主音量与静音状态。
+    fn system_volume(&self) -> Option<AudioVolume> {
+        None
+    }
+
+    /// 修改系统默认输出设备的主音量百分比（`0..=100`）和/或静音状态，返回更新后的状态。
+    fn set_system_volume(
+        &self,
+        _percent: Option<u8>,
+        _muted: Option<bool>,
+    ) -> Result<AudioVolume, PlatformError> {
         Err(PlatformError::Unsupported)
     }
 }

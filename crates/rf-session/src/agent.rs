@@ -20,14 +20,16 @@ use rf_link::{
     ChannelKind, Fingerprint, Identity, Link, LinkEvent, Listener, PathKind, RelayService,
     RelayStandby, Waker,
 };
-use rf_platform::{InputInjector, Os, PlatformBackend};
+use rf_platform::{AudioVolume, InputInjector, Os, PlatformBackend, SystemAction};
 use rf_proto::msg::CloseReason;
 use rf_proto::{Capability, CapabilitySet};
 
 use crate::clipboard::{ClipboardSync, is_clipboard_message};
 use crate::close_text;
 use crate::file_browser::{
-    FileBrowserMsg, decode_file_browser, encode_list_resp, is_file_browser_message, list_local_dir,
+    FileBrowserMsg, OP_DELETE_REQ, OP_MKDIR_REQ, OP_RENAME_REQ, OP_SET_UPLOAD_DIR,
+    decode_file_browser, delete_local, encode_list_resp, encode_op_resp, is_file_browser_message,
+    list_local_dir, mkdir_local, rename_local,
 };
 use crate::files::{FileReceiver, Outbox};
 use crate::prefs::Prefs;
@@ -37,7 +39,11 @@ use crate::remote_settings::{
     is_remote_settings_message,
 };
 use crate::screen::{Screen, local_screens};
+use crate::shell::{AgentShellHub, decode_shell, is_shell_message};
 use crate::ssh_tunnel::{AgentSshForwarder, LoopbackAddr};
+use crate::system_ctl::{
+    SystemCtlMsg, decode_system_ctl, encode_system_ctl, is_system_ctl_message,
+};
 use crate::video::{
     decode_privacy_set, decode_sleep_on_disconnect_set, encode_privacy_state,
     encode_sleep_on_disconnect_state,
@@ -132,6 +138,8 @@ pub struct AgentConn {
     outbox: Outbox,
     /// 受限回环 SSH 转发器（授予 `SshForward` 且配置了回环目标时）。
     ssh: Option<AgentSshForwarder>,
+    /// 内置受控远程命令行（PTY 交互与单次命令执行，仅同账号且开启 `allow_remote_shell` 时启用）。
+    shell: Option<AgentShellHub>,
     /// 本会话是否开启了本机「隐私黑屏防窥」。
     pub privacy_enabled: bool,
     /// 本会话结束（远端解除控制）后是否自动熄灭本机物理屏幕。
@@ -459,6 +467,19 @@ impl Agent {
         if self.ssh_forward.is_none() {
             granted = granted.without(Capability::SshForward);
         }
+        // 内置受控命令行（PTY / ctl exec）：仅同账号本人设备且本机显式开启 allow_remote_shell 时授予。
+        let allow_shell = cfg!(any(
+            target_os = "macos",
+            target_os = "linux",
+            target_os = "windows"
+        )) && conn.same_account
+            && prefs.as_ref().is_some_and(|p| p.allow_remote_shell);
+        if !allow_shell {
+            granted = granted.without(Capability::Terminal);
+        }
+        if !conn.same_account {
+            granted = granted.without(Capability::DeviceAdmin);
+        }
         if granted.contains(Capability::Input) {
             match platform.input_injector() {
                 Ok(i) => conn.injector = Some(i),
@@ -524,6 +545,7 @@ impl Agent {
             conn.session.close(CloseReason::LocalDisconnect);
             conn.view = None;
             conn.ssh = None;
+            conn.shell = None;
         }
         self.drain_outputs(None, trigger_sleep);
         if let Some(mut conn) = self.conn.take() {
@@ -548,6 +570,7 @@ impl Agent {
             conn.privacy_enabled = false;
             conn.view = None;
             conn.ssh = None;
+            conn.shell = None;
             conn.lost = Some("同一设备重新连接，已替换旧会话".to_owned());
             conn.session.transport_lost();
         }
@@ -629,6 +652,7 @@ impl Agent {
                 files: None,
                 outbox: Outbox::default(),
                 ssh: None,
+                shell: None,
                 privacy_enabled: false,
                 sleep_on_disconnect: false,
             });
@@ -667,25 +691,193 @@ impl Agent {
                                 c.apply(platform, &payload);
                             }
                         } else if is_file_browser_message(&payload) {
-                            if conn.granted.contains(Capability::FileOut)
+                            if conn.active
                                 && let Some(msg) = decode_file_browser(&payload)
                             {
                                 match msg {
                                     FileBrowserMsg::ListReq(path) => {
-                                        let listing = list_local_dir(&path);
-                                        let _ = conn.link.send(
-                                            ChannelKind::Data,
-                                            encode_list_resp(&listing),
-                                        );
-                                    }
-                                    FileBrowserMsg::DownloadReq(path) => {
-                                        let p = std::path::PathBuf::from(path);
-                                        if p.is_file() {
-                                            let _ = conn.outbox.send(conn.link.clone(), &p);
+                                        if conn.granted.contains(Capability::FileOut) {
+                                            let listing = list_local_dir(&path);
+                                            let _ = conn.link.send(
+                                                ChannelKind::Data,
+                                                encode_list_resp(&listing),
+                                            );
                                         }
                                     }
-                                    FileBrowserMsg::ListResp(_) => {}
+                                    FileBrowserMsg::DownloadReq(path) => {
+                                        if conn.granted.contains(Capability::FileOut) {
+                                            let p = std::path::PathBuf::from(path);
+                                            if p.is_file() {
+                                                let _ = conn.outbox.send(conn.link.clone(), &p);
+                                            }
+                                        }
+                                    }
+                                    FileBrowserMsg::SetUploadDir(path) => {
+                                        let resp = if !conn.granted.contains(Capability::FileIn) {
+                                            encode_op_resp(false, OP_SET_UPLOAD_DIR, "对方未允许写入文件")
+                                        } else if let Some(rx) = &mut conn.files {
+                                            match rx.set_target_dir(&path) {
+                                                Ok(p) => encode_op_resp(
+                                                    true,
+                                                    OP_SET_UPLOAD_DIR,
+                                                    &format!("上传目录已设为：{}", p.display()),
+                                                ),
+                                                Err(e) => encode_op_resp(false, OP_SET_UPLOAD_DIR, &e),
+                                            }
+                                        } else {
+                                            encode_op_resp(false, OP_SET_UPLOAD_DIR, "未启用文件接收目录")
+                                        };
+                                        let _ = conn.link.send(ChannelKind::Data, resp);
+                                    }
+                                    FileBrowserMsg::MkdirReq(path) => {
+                                        let resp = if !conn.granted.contains(Capability::FileIn) {
+                                            encode_op_resp(false, OP_MKDIR_REQ, "对方未允许写入文件")
+                                        } else {
+                                            match mkdir_local(&path) {
+                                                Ok(m) => encode_op_resp(true, OP_MKDIR_REQ, &m),
+                                                Err(e) => encode_op_resp(false, OP_MKDIR_REQ, &e),
+                                            }
+                                        };
+                                        let _ = conn.link.send(ChannelKind::Data, resp);
+                                    }
+                                    FileBrowserMsg::DeleteReq(path) => {
+                                        let resp = if !conn.granted.contains(Capability::FileIn) {
+                                            encode_op_resp(false, OP_DELETE_REQ, "对方未允许写入文件")
+                                        } else {
+                                            match delete_local(&path) {
+                                                Ok(m) => encode_op_resp(true, OP_DELETE_REQ, &m),
+                                                Err(e) => encode_op_resp(false, OP_DELETE_REQ, &e),
+                                            }
+                                        };
+                                        let _ = conn.link.send(ChannelKind::Data, resp);
+                                    }
+                                    FileBrowserMsg::RenameReq { from, to } => {
+                                        let resp = if !conn.granted.contains(Capability::FileIn) {
+                                            encode_op_resp(false, OP_RENAME_REQ, "对方未允许写入文件")
+                                        } else {
+                                            match rename_local(&from, &to) {
+                                                Ok(m) => encode_op_resp(true, OP_RENAME_REQ, &m),
+                                                Err(e) => encode_op_resp(false, OP_RENAME_REQ, &e),
+                                            }
+                                        };
+                                        let _ = conn.link.send(ChannelKind::Data, resp);
+                                    }
+                                    FileBrowserMsg::ListResp(_) | FileBrowserMsg::OpResp { .. } => {}
                                 }
+                            }
+                        } else if is_system_ctl_message(&payload) {
+                            if conn.active
+                                && let Some(msg) = decode_system_ctl(&payload)
+                            {
+                                let resp = match msg {
+                                    SystemCtlMsg::ActionReq(action) => {
+                                        let power_op = matches!(
+                                            action,
+                                            SystemAction::Reboot | SystemAction::Shutdown
+                                        );
+                                        if !conn.granted.contains(Capability::Input) {
+                                            SystemCtlMsg::ActionResp {
+                                                action,
+                                                ok: false,
+                                                message: "当前会话未授予输入控制权限".to_owned(),
+                                            }
+                                        } else if power_op && !conn.same_account {
+                                            SystemCtlMsg::ActionResp {
+                                                action,
+                                                ok: false,
+                                                message: "仅同一账号的本人设备可执行重启或关机"
+                                                    .to_owned(),
+                                            }
+                                        } else {
+                                            match platform.perform_system_action(action) {
+                                                Ok(()) => SystemCtlMsg::ActionResp {
+                                                    action,
+                                                    ok: true,
+                                                    message: format!("已执行：{}", action.label()),
+                                                },
+                                                Err(e) => SystemCtlMsg::ActionResp {
+                                                    action,
+                                                    ok: false,
+                                                    message: format!(
+                                                        "{}失败：{e}",
+                                                        action.label()
+                                                    ),
+                                                },
+                                            }
+                                        }
+                                    }
+                                    SystemCtlMsg::VolumeGetReq => match platform.system_volume() {
+                                        Some(volume) => SystemCtlMsg::VolumeResp {
+                                            ok: true,
+                                            volume,
+                                            message: String::new(),
+                                        },
+                                        None => SystemCtlMsg::VolumeResp {
+                                            ok: false,
+                                            volume: AudioVolume::default(),
+                                            message: "当前系统不支持读取主音量".to_owned(),
+                                        },
+                                    },
+                                    SystemCtlMsg::VolumeSetReq { percent, muted } => {
+                                        if !conn.granted.contains(Capability::Input)
+                                            && !conn.granted.contains(Capability::Audio)
+                                        {
+                                            SystemCtlMsg::VolumeResp {
+                                                ok: false,
+                                                volume: AudioVolume::default(),
+                                                message: "当前会话未授予音量控制权限".to_owned(),
+                                            }
+                                        } else {
+                                            match platform.set_system_volume(percent, muted) {
+                                                Ok(volume) => SystemCtlMsg::VolumeResp {
+                                                    ok: true,
+                                                    volume,
+                                                    message: String::new(),
+                                                },
+                                                Err(e) => SystemCtlMsg::VolumeResp {
+                                                    ok: false,
+                                                    volume: AudioVolume::default(),
+                                                    message: format!("调整音量失败：{e}"),
+                                                },
+                                            }
+                                        }
+                                    }
+                                    SystemCtlMsg::InfoReq => {
+                                        let info = platform.info();
+                                        let prefs = self
+                                            .prefs_path
+                                            .as_deref()
+                                            .map(Prefs::load)
+                                            .unwrap_or_default();
+                                        let name = self
+                                            .remote_settings_host
+                                            .as_deref()
+                                            .map(RemoteSettingsHost::device_name)
+                                            .unwrap_or_default();
+                                        let esc = |s: &str| {
+                                            s.replace('\\', "\\\\").replace('"', "\\\"")
+                                        };
+                                        let json = format!(
+                                            r#"{{"version":"{}","os":"{}","name":"{}","backend":"{}","terminal_granted":{},"allow_remote_shell":{},"allow_remote_settings":{},"privacy_active":{},"displays":{}}}"#,
+                                            env!("CARGO_PKG_VERSION"),
+                                            Os::current().id(),
+                                            esc(&name),
+                                            esc(info.name),
+                                            conn.granted.contains(Capability::Terminal),
+                                            prefs.allow_remote_shell,
+                                            prefs.allow_remote_settings,
+                                            conn.privacy_enabled,
+                                            conn.displays.len(),
+                                        );
+                                        SystemCtlMsg::InfoResp(json)
+                                    }
+                                    SystemCtlMsg::ActionResp { .. }
+                                    | SystemCtlMsg::VolumeResp { .. }
+                                    | SystemCtlMsg::InfoResp(_) => continue,
+                                };
+                                let _ = conn
+                                    .link
+                                    .send(ChannelKind::Data, encode_system_ctl(&resp));
                             }
                         } else if is_remote_settings_message(&payload) {
                             if conn.active
@@ -784,6 +976,14 @@ impl Agent {
                             && let Some(fwd) = &mut conn.ssh
                         {
                             fwd.on_bytes(&payload);
+                        } else if conn.granted.contains(Capability::Terminal)
+                            && is_shell_message(&payload)
+                            && let Some(msg) = decode_shell(&payload)
+                        {
+                            let hub = conn
+                                .shell
+                                .get_or_insert_with(|| AgentShellHub::new(conn.link.clone()));
+                            hub.on_message(msg);
                         }
                     }
                     LinkEvent::Frame { .. } => {}
@@ -807,9 +1007,10 @@ impl Agent {
             if conn.active
                 && conn.granted.contains(Capability::ClipboardOut)
                 && let Some(c) = &mut conn.clipboard
-                && let Some(msg) = c.poll(platform)
             {
-                let _ = conn.link.send(ChannelKind::Data, msg);
+                for msg in c.poll_frames(platform) {
+                    let _ = conn.link.send(ChannelKind::Data, msg);
+                }
             }
             if conn.active
                 && conn.privacy_enabled

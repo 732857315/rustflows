@@ -28,6 +28,8 @@ compile_error!("至少需要启用一个角色：controller、agent 或 server")
 
 #[cfg(all(feature = "agent", not(any(target_os = "android", target_os = "ios"))))]
 mod agent;
+#[cfg(all(feature = "cli", not(any(target_os = "android", target_os = "ios"))))]
+mod ctl;
 #[cfg(any(target_os = "android", target_os = "ios"))]
 pub mod ffi;
 #[cfg(all(feature = "controller", not(any(target_os = "android", target_os = "ios"))))]
@@ -45,6 +47,8 @@ use rf_platform::{AgentInput, Os};
 
 #[cfg(all(feature = "agent", not(any(target_os = "android", target_os = "ios"))))]
 pub use agent::{AgentCliOptions, DEFAULT_AGENT_PORT, run_agent};
+#[cfg(all(feature = "cli", not(any(target_os = "android", target_os = "ios"))))]
+pub use ctl::run_ctl;
 pub use rf_plugin::{CommandOutcome, CommandSpec, Host, HostError, Manifest, Maturity};
 #[cfg(feature = "server")]
 pub use server::{ServerOptions, run_server};
@@ -56,6 +60,7 @@ pub const RESERVED_COMMANDS: &[&str] = &[
     "controller",
     "agent",
     "server",
+    "ctl",
     "info",
     "snapshot",
     "help",

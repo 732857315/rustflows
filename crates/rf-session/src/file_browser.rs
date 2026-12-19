@@ -13,6 +13,15 @@ const MAGIC: &[u8; 4] = b"RFFB";
 const OP_LIST_REQ: u8 = 1;
 const OP_LIST_RESP: u8 = 2;
 const OP_DOWNLOAD_REQ: u8 = 3;
+/// 设置后续上传的目标目录（空字符串恢复默认下载目录）。
+pub const OP_SET_UPLOAD_DIR: u8 = 4;
+/// 创建远端目录。
+pub const OP_MKDIR_REQ: u8 = 5;
+/// 删除远端文件或目录（禁止删除根目录与盘符）。
+pub const OP_DELETE_REQ: u8 = 6;
+/// 重命名或移动远端文件/目录。
+pub const OP_RENAME_REQ: u8 = 7;
+const OP_OP_RESP: u8 = 8;
 const MAX_ENTRIES: usize = 200;
 /// Windows 盘符根目录哨兵路径：在 `C:\` 点“上一级”时切换到该视图列举全部可用磁盘驱动器。
 const WIN_DRIVES_SENTINEL: &str = "__DRIVES__";
@@ -50,6 +59,16 @@ pub enum FileBrowserMsg {
     ListResp(RemoteDirListing),
     /// 请求下载指定完整路径的单个普通文件。
     DownloadReq(String),
+    /// 设置后续上传文件的目标目录（空字符串恢复默认下载目录）。
+    SetUploadDir(String),
+    /// 请求创建目录。
+    MkdirReq(String),
+    /// 请求删除文件或目录。
+    DeleteReq(String),
+    /// 请求重命名或移动文件/目录。
+    RenameReq { from: String, to: String },
+    /// 写操作结果响应（`op` 对应 `OP_SET_UPLOAD_DIR` 等常量）。
+    OpResp { ok: bool, op: u8, message: String },
 }
 
 /// 判断数据通道载荷是否属于远端文件浏览器。
@@ -91,6 +110,54 @@ pub fn encode_download_req(path: &str) -> Vec<u8> {
     out
 }
 
+/// 编码设置上传目标目录请求（空字符串恢复默认目录）。
+pub fn encode_set_upload_dir(path: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(8 + path.len());
+    out.extend_from_slice(MAGIC);
+    out.push(OP_SET_UPLOAD_DIR);
+    push_str(&mut out, path);
+    out
+}
+
+/// 编码新建目录请求。
+pub fn encode_mkdir_req(path: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(8 + path.len());
+    out.extend_from_slice(MAGIC);
+    out.push(OP_MKDIR_REQ);
+    push_str(&mut out, path);
+    out
+}
+
+/// 编码删除文件或目录请求。
+pub fn encode_delete_req(path: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(8 + path.len());
+    out.extend_from_slice(MAGIC);
+    out.push(OP_DELETE_REQ);
+    push_str(&mut out, path);
+    out
+}
+
+/// 编码重命名/移动请求。
+pub fn encode_rename_req(from: &str, to: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(12 + from.len() + to.len());
+    out.extend_from_slice(MAGIC);
+    out.push(OP_RENAME_REQ);
+    push_str(&mut out, from);
+    push_str(&mut out, to);
+    out
+}
+
+/// 编码文件写操作结果响应。
+pub fn encode_op_resp(ok: bool, op: u8, message: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(10 + message.len());
+    out.extend_from_slice(MAGIC);
+    out.push(OP_OP_RESP);
+    out.push(u8::from(ok));
+    out.push(op);
+    push_str(&mut out, message);
+    out
+}
+
 /// 编码目录列表响应。
 pub fn encode_list_resp(listing: &RemoteDirListing) -> Vec<u8> {
     let mut out = Vec::with_capacity(256);
@@ -120,6 +187,32 @@ pub fn decode_file_browser(payload: &[u8]) -> Option<FileBrowserMsg> {
         OP_DOWNLOAD_REQ => Some(FileBrowserMsg::DownloadReq(
             read_str(body, &mut pos)?.to_owned(),
         )),
+        OP_SET_UPLOAD_DIR => Some(FileBrowserMsg::SetUploadDir(
+            read_str(body, &mut pos)?.to_owned(),
+        )),
+        OP_MKDIR_REQ => Some(FileBrowserMsg::MkdirReq(
+            read_str(body, &mut pos)?.to_owned(),
+        )),
+        OP_DELETE_REQ => Some(FileBrowserMsg::DeleteReq(
+            read_str(body, &mut pos)?.to_owned(),
+        )),
+        OP_RENAME_REQ => {
+            let from = read_str(body, &mut pos)?.to_owned();
+            let to = read_str(body, &mut pos)?.to_owned();
+            Some(FileBrowserMsg::RenameReq { from, to })
+        }
+        OP_OP_RESP => {
+            let ok = *body.get(pos)? != 0;
+            pos += 1;
+            let req_op = *body.get(pos)?;
+            pos += 1;
+            let message = read_str(body, &mut pos)?.to_owned();
+            Some(FileBrowserMsg::OpResp {
+                ok,
+                op: req_op,
+                message,
+            })
+        }
         OP_LIST_RESP => {
             let ok = *body.get(pos)? != 0;
             pos += 1;
@@ -296,6 +389,56 @@ pub fn join_remote_path(dir: &str, name: &str) -> String {
     }
 }
 
+/// 判断路径是否为根目录、盘符根目录或空路径（禁止误删/重命名）。
+fn is_protected_root(raw: &str) -> bool {
+    let s = raw.trim();
+    if s.is_empty() || s == WIN_DRIVES_SENTINEL || s == "/" || s == "\\" || s == "." || s == ".." {
+        return true;
+    }
+    let b = s.as_bytes();
+    if b.len() <= 3 && b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+        return b.len() == 2 || b[2] == b'\\' || b[2] == b'/';
+    }
+    std::path::Path::new(s).parent().is_none()
+}
+
+/// 在本机创建目录（含缺失父目录）。
+pub fn mkdir_local(path: &str) -> Result<String, String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() || trimmed == WIN_DRIVES_SENTINEL {
+        return Err("目录路径不能为空".to_owned());
+    }
+    std::fs::create_dir_all(trimmed).map_err(|e| format!("创建目录失败：{e}"))?;
+    Ok(format!("已创建目录：{trimmed}"))
+}
+
+/// 在本机删除文件或目录（拒绝根目录与盘符根目录）。
+pub fn delete_local(path: &str) -> Result<String, String> {
+    let trimmed = path.trim();
+    if is_protected_root(trimmed) {
+        return Err("安全保护：禁止删除空路径或根目录".to_owned());
+    }
+    let p = std::path::Path::new(trimmed);
+    let meta = std::fs::symlink_metadata(p).map_err(|e| format!("路径不存在：{e}"))?;
+    if meta.is_dir() && !meta.file_type().is_symlink() {
+        std::fs::remove_dir_all(p).map_err(|e| format!("删除目录失败：{e}"))?;
+    } else {
+        std::fs::remove_file(p).map_err(|e| format!("删除文件失败：{e}"))?;
+    }
+    Ok(format!("已删除：{trimmed}"))
+}
+
+/// 在本机重命名或移动文件/目录。
+pub fn rename_local(from: &str, to: &str) -> Result<String, String> {
+    let f = from.trim();
+    let t = to.trim();
+    if is_protected_root(f) || is_protected_root(t) {
+        return Err("安全保护：源路径或目标路径无效".to_owned());
+    }
+    std::fs::rename(f, t).map_err(|e| format!("重命名失败：{e}"))?;
+    Ok(format!("已重命名为：{t}"))
+}
+
 /// 人类可读的文件大小格式。
 pub fn format_size(bytes: u64) -> String {
     const KB: u64 = 1024;
@@ -384,5 +527,56 @@ mod tests {
         assert_eq!(join_remote_path(WIN_DRIVES_SENTINEL, r"D:\"), r"D:\");
         assert_eq!(join_remote_path("/Users/admin", "Desktop"), "/Users/admin/Desktop");
         assert_eq!(join_remote_path("/", "tmp"), "/tmp");
+    }
+
+    #[test]
+    fn mkdir_rename_delete_and_root_protection() {
+        assert!(delete_local("/").is_err());
+        assert!(delete_local("").is_err());
+        #[cfg(target_os = "windows")]
+        assert!(delete_local(r"C:\").is_err());
+
+        let base = std::env::temp_dir().join(format!("rf-fb-ops-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let dir_a = base.join("alpha");
+        let dir_b = base.join("beta");
+        assert!(mkdir_local(&dir_a.to_string_lossy()).is_ok());
+        assert!(dir_a.is_dir());
+        assert!(rename_local(&dir_a.to_string_lossy(), &dir_b.to_string_lossy()).is_ok());
+        assert!(!dir_a.exists() && dir_b.is_dir());
+        let file = dir_b.join("note.txt");
+        std::fs::write(&file, b"ok").unwrap();
+        assert!(delete_local(&file.to_string_lossy()).is_ok());
+        assert!(!file.exists());
+        assert!(delete_local(&base.to_string_lossy()).is_ok());
+        assert!(!base.exists());
+
+        assert_eq!(
+            decode_file_browser(&encode_set_upload_dir("/tmp/in")),
+            Some(FileBrowserMsg::SetUploadDir("/tmp/in".to_owned()))
+        );
+        assert_eq!(
+            decode_file_browser(&encode_mkdir_req("/tmp/new")),
+            Some(FileBrowserMsg::MkdirReq("/tmp/new".to_owned()))
+        );
+        assert_eq!(
+            decode_file_browser(&encode_delete_req("/tmp/old")),
+            Some(FileBrowserMsg::DeleteReq("/tmp/old".to_owned()))
+        );
+        assert_eq!(
+            decode_file_browser(&encode_rename_req("/tmp/a", "/tmp/b")),
+            Some(FileBrowserMsg::RenameReq {
+                from: "/tmp/a".to_owned(),
+                to: "/tmp/b".to_owned(),
+            })
+        );
+        assert_eq!(
+            decode_file_browser(&encode_op_resp(true, OP_MKDIR_REQ, "ok")),
+            Some(FileBrowserMsg::OpResp {
+                ok: true,
+                op: OP_MKDIR_REQ,
+                message: "ok".to_owned(),
+            })
+        );
     }
 }

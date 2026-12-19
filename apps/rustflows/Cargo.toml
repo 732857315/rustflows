@@ -37,8 +37,8 @@ controller = ["dep:rf-ui-core", "dep:rf-ui"]
 agent = ["dep:rf-link", "dep:rf-personal", "dep:rf-proto"]
 # Rendezvous 与 Relay 服务器。
 server = ["dep:rf-link"]
-# 命令行入口与管理子命令（仅桌面）。
-cli = []
+# 命令行入口与管理子命令（仅桌面 / 无图形服务端，零 UI 依赖）。
+cli = ["dep:png", "dep:rf-codec", "dep:rf-core", "dep:rf-input", "dep:rf-link", "dep:rf-personal", "dep:rf-proto"]
 
 # 插件（README §3.3）：在编译期选择，各平台预设见 xtask。
 # 诊断与自检。
@@ -65,6 +65,10 @@ rf-ui-core = { workspace = true, optional = true }
 rf-ui = { workspace = true, optional = true }
 rf-link = { workspace = true, optional = true }
 rf-proto = { workspace = true, optional = true }
+rf-core = { workspace = true, optional = true }
+rf-codec = { workspace = true, optional = true }
+rf-input = { workspace = true, optional = true }
+png = { workspace = true, optional = true }
 rf-plugin-desktop = { workspace = true, optional = true }
 rf-plugin-diagnostics = { workspace = true, optional = true }
 rf-plugin-kvm = { workspace = true, optional = true }

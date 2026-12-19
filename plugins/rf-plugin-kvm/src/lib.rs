@@ -386,7 +386,9 @@ const AGENT: AgentOptions = AgentOptions {
         .with(Capability::View)
         .with(Capability::ClipboardIn)
         .with(Capability::ClipboardOut)
-        .with(Capability::FileIn),
+        .with(Capability::FileIn)
+        .with(Capability::Terminal)
+        .with(Capability::DeviceAdmin),
     required: Capability::Input,
     thread_name: "rf-kvm-listen",
 };

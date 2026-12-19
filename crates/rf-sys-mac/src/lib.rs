@@ -16,12 +16,14 @@ mod privacy;
 mod screen;
 mod video;
 
+use std::path::Path;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use rf_platform_api::{
-    BackendCapabilities, BackendInfo, CaptureHandler, DisplayDesc, InputCapture, InputInjector,
-    LocalKeymapSpec, Permission, PermissionState, PlatformError, ScreenRect, ScreenStream,
-    VideoDecoder, VideoEncoder,
+    AudioVolume, BackendCapabilities, BackendInfo, CaptureHandler, DisplayDesc, InputCapture,
+    InputInjector, LocalKeymapSpec, Permission, PermissionState, PlatformError, ScreenRect,
+    ScreenStream, SystemAction, VideoDecoder, VideoEncoder,
 };
 
 static LOCAL_KEYMAP_APPLIED: AtomicBool = AtomicBool::new(false);
@@ -53,6 +55,8 @@ pub const INFO: BackendInfo = BackendInfo {
         inject_keyboard: true,
         inject_pointer: true,
         global_input_capture: true,
+        terminal: true,
+        file_transfer: true,
         privacy_screen: true,
         ..BackendCapabilities::NONE
     },
@@ -61,6 +65,24 @@ pub const INFO: BackendInfo = BackendInfo {
 /// macOS 后端。
 #[derive(Debug, Default)]
 pub struct Backend;
+
+fn run_cmd(program: &str, args: &[&str], action: &str) -> Result<(), PlatformError> {
+    let out = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| PlatformError::Failed(format!("无法执行{action}：{e}")))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        Err(PlatformError::Failed(if err.is_empty() {
+            format!("{action}失败")
+        } else {
+            format!("{action}失败：{err}")
+        }))
+    }
+}
 
 fn granted(ok: bool) -> PermissionState {
     if ok {
@@ -152,6 +174,14 @@ impl rf_platform_api::PlatformBackend for Backend {
         clipboard::set_text(text)
     }
 
+    fn clipboard_png(&self) -> Option<Vec<u8>> {
+        clipboard::png()
+    }
+
+    fn set_clipboard_png(&self, png: &[u8]) -> Result<(), PlatformError> {
+        clipboard::set_png(png)
+    }
+
     fn h264_encoder(
         &self,
         width: u32,
@@ -227,5 +257,113 @@ impl rf_platform_api::PlatformBackend for Backend {
                 format!("hidutil 失败：{err}")
             }))
         }
+    }
+
+    fn perform_system_action(&self, action: SystemAction) -> Result<(), PlatformError> {
+        const CG_SESSION: &str =
+            "/System/Library/CoreServices/Menu Extras/User.menu/Contents/Resources/CGSession";
+        match action {
+            SystemAction::LockScreen => {
+                if Path::new(CG_SESSION).exists() {
+                    run_cmd(CG_SESSION, &["-suspend"], "锁屏")
+                } else {
+                    run_cmd(
+                        "/usr/bin/osascript",
+                        &[
+                            "-e",
+                            r#"tell application "System Events" to keystroke "q" using {control down, command down}"#,
+                        ],
+                        "锁屏",
+                    )
+                }
+            }
+            SystemAction::Sleep => run_cmd("/usr/bin/pmset", &["sleepnow"], "休眠"),
+            SystemAction::Reboot => run_cmd(
+                "/usr/bin/osascript",
+                &["-e", r#"tell application "System Events" to restart"#],
+                "重启",
+            ),
+            SystemAction::Shutdown => run_cmd(
+                "/usr/bin/osascript",
+                &["-e", r#"tell application "System Events" to shut down"#],
+                "关机",
+            ),
+            SystemAction::SendSas => Err(PlatformError::Unsupported),
+        }
+    }
+
+    fn system_volume(&self) -> Option<AudioVolume> {
+        let out = Command::new("/usr/bin/osascript")
+            .args([
+                "-e",
+                "set s to get volume settings",
+                "-e",
+                "set v to output volume of s",
+                "-e",
+                "if v is missing value then return \"missing\"",
+                "-e",
+                "set m to output muted of s",
+                "-e",
+                "if m is missing value then return (v as text) & \",false\"",
+                "-e",
+                "return (v as text) & \",\" & (m as text)",
+            ])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let text = String::from_utf8(out.stdout).ok()?;
+        let (vol_s, mute_s) = text.trim().split_once(',')?;
+        let percent = vol_s.trim().parse::<u8>().ok()?.min(100);
+        let muted = match mute_s.trim() {
+            "true" => true,
+            "false" => false,
+            _ => return None,
+        };
+        Some(AudioVolume { percent, muted })
+    }
+
+    fn set_system_volume(
+        &self,
+        percent: Option<u8>,
+        muted: Option<bool>,
+    ) -> Result<AudioVolume, PlatformError> {
+        let clamped = percent.map(|p| p.min(100));
+        let mut scripts: Vec<String> = Vec::new();
+        if let Some(p) = clamped {
+            scripts.push(format!("set volume output volume {p}"));
+        }
+        if let Some(m) = muted {
+            scripts.push(if m {
+                "set volume output muted true".to_owned()
+            } else {
+                "set volume output muted false".to_owned()
+            });
+        }
+        if !scripts.is_empty() {
+            let mut cmd = Command::new("/usr/bin/osascript");
+            cmd.stdin(Stdio::null());
+            for s in &scripts {
+                cmd.args(["-e", s]);
+            }
+            let out = cmd
+                .output()
+                .map_err(|e| PlatformError::Failed(format!("无法调用 osascript：{e}")))?;
+            if !out.status.success() {
+                let err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+                return Err(PlatformError::Failed(if err.is_empty() {
+                    "设置系统音量失败".to_owned()
+                } else {
+                    format!("设置系统音量失败：{err}")
+                }));
+            }
+        }
+        Ok(self.system_volume().unwrap_or(AudioVolume {
+            percent: clamped.unwrap_or(0),
+            muted: muted.unwrap_or(false),
+        }))
     }
 }

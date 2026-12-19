@@ -809,7 +809,7 @@ impl ControllerCore {
             } if is_clipboard_message(&payload) => {
                 if self.granted.contains(Capability::ClipboardOut) {
                     // 仅保留最新几条并移到锁外应用，绝不在全局键盘钩子共享锁内阻塞等待 OpenClipboard/NSPasteboard。
-                    if self.incoming_clipboard.len() >= 4 {
+                    if self.incoming_clipboard.len() >= 32 {
                         self.incoming_clipboard.remove(0);
                     }
                     self.incoming_clipboard.push(payload);
@@ -1241,9 +1241,9 @@ pub(crate) fn sync_clipboard(
             c.apply(platform, &payload);
         }
     }
-    if granted.contains(Capability::ClipboardIn)
-        && let Some(msg) = c.poll(platform)
-    {
-        let _ = link.send(ChannelKind::Data, msg);
+    if granted.contains(Capability::ClipboardIn) {
+        for msg in c.poll_frames(platform) {
+            let _ = link.send(ChannelKind::Data, msg);
+        }
     }
 }

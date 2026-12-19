@@ -8,10 +8,10 @@
 //! 平台层是否已经实现，见 [`backend_implemented`]。
 
 pub use rf_platform_api::{
-    BackendCapabilities, BackendInfo, CaptureHandler, CaptureVerdict, CapturedInput, DeviceProfile,
-    DisplayDesc, EncodedVideo, FormFactor, InputCapture, InputInjector, LocalKeymapSpec, Permission,
-    PermissionState, PlatformBackend, PlatformError, ScreenFrame, ScreenRect, ScreenStream,
-    VideoDecoder, VideoEncoder,
+    AudioVolume, BackendCapabilities, BackendInfo, CaptureHandler, CaptureVerdict, CapturedInput,
+    DeviceProfile, DisplayDesc, EncodedVideo, FormFactor, InputCapture, InputInjector,
+    LocalKeymapSpec, Permission, PermissionState, PlatformBackend, PlatformError, ScreenFrame,
+    ScreenRect, ScreenStream, SystemAction, VideoDecoder, VideoEncoder,
 };
 use rf_proto::{Capability, CapabilitySet};
 

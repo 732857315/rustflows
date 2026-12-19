@@ -18,11 +18,13 @@ pub use backend::*;
 
 #[cfg(target_os = "linux")]
 mod backend {
+    use std::process::{Command, Stdio};
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use rf_platform_api::{
-        BackendCapabilities, BackendInfo, CaptureHandler, DisplayDesc, InputCapture, InputInjector,
-        LocalKeymapSpec, Permission, PermissionState, PlatformError, ScreenStream,
+        AudioVolume, BackendCapabilities, BackendInfo, CaptureHandler, DisplayDesc, InputCapture,
+        InputInjector, LocalKeymapSpec, Permission, PermissionState, PlatformError, ScreenStream,
+        SystemAction,
     };
 
     use crate::clipboard;
@@ -45,6 +47,8 @@ mod backend {
             inject_keyboard: cfg!(not(target_env = "musl")),
             inject_pointer: cfg!(not(target_env = "musl")),
             global_input_capture: cfg!(not(target_env = "musl")),
+            terminal: cfg!(not(target_env = "musl")),
+            file_transfer: true,
             privacy_screen: cfg!(not(target_env = "musl")),
             ..BackendCapabilities::NONE
         },
@@ -53,6 +57,141 @@ mod backend {
     /// Linux 后端。
     #[derive(Debug, Default)]
     pub struct Backend;
+
+    fn run_action(program: &str, args: &[&str], action: &str) -> Result<(), PlatformError> {
+        let out = Command::new(program)
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|e| PlatformError::Failed(format!("无法调用 {program} 执行{action}：{e}")))?;
+        if out.status.success() {
+            Ok(())
+        } else {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+            Err(PlatformError::Failed(if err.is_empty() {
+                format!("{action}失败（{program} 返回非零状态）")
+            } else {
+                format!("{action}失败：{err}")
+            }))
+        }
+    }
+
+    fn run_stdout(program: &str, args: &[&str]) -> Option<String> {
+        let out = Command::new(program)
+            .args(args)
+            .env("LC_ALL", "C")
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+
+    fn run_ok(program: &str, args: &[&str]) -> bool {
+        Command::new(program)
+            .args(args)
+            .env("LC_ALL", "C")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+
+    fn parse_first_percent(s: &str) -> Option<u8> {
+        let (before, _) = s.split_once('%')?;
+        let digits = before.rsplit(|c: char| !c.is_ascii_digit()).next()?;
+        let val: u32 = digits.parse().ok()?;
+        Some(val.min(100) as u8)
+    }
+
+    fn wpctl_get() -> Option<AudioVolume> {
+        let out = run_stdout("wpctl", &["get-volume", "@DEFAULT_AUDIO_SINK@"])?;
+        let rest = out.trim().strip_prefix("Volume:")?;
+        let val: f64 = rest.split_whitespace().next()?.parse().ok()?;
+        if !val.is_finite() || val < 0.0 {
+            return None;
+        }
+        let percent = (val * 100.0).round().clamp(0.0, 100.0) as u8;
+        let muted = rest.contains("[MUTED]");
+        Some(AudioVolume { percent, muted })
+    }
+
+    fn wpctl_set(percent: Option<u8>, muted: Option<bool>) -> bool {
+        if let Some(p) = percent {
+            let arg = format!("{p}%");
+            if !run_ok("wpctl", &["set-volume", "@DEFAULT_AUDIO_SINK@", &arg]) {
+                return false;
+            }
+        }
+        if let Some(m) = muted
+            && !run_ok(
+                "wpctl",
+                &[
+                    "set-mute",
+                    "@DEFAULT_AUDIO_SINK@",
+                    if m { "1" } else { "0" },
+                ],
+            )
+        {
+            return false;
+        }
+        true
+    }
+
+    fn pactl_get() -> Option<AudioVolume> {
+        let out = run_stdout("pactl", &["get-sink-volume", "@DEFAULT_SINK@"])?;
+        let percent = parse_first_percent(&out)?;
+        let muted = run_stdout("pactl", &["get-sink-mute", "@DEFAULT_SINK@"])
+            .and_then(|s| s.trim().strip_prefix("Mute:").map(|v| v.trim() == "yes"))
+            .unwrap_or(false);
+        Some(AudioVolume { percent, muted })
+    }
+
+    fn pactl_set(percent: Option<u8>, muted: Option<bool>) -> bool {
+        if let Some(p) = percent {
+            let arg = format!("{p}%");
+            if !run_ok("pactl", &["set-sink-volume", "@DEFAULT_SINK@", &arg]) {
+                return false;
+            }
+        }
+        if let Some(m) = muted
+            && !run_ok(
+                "pactl",
+                &["set-sink-mute", "@DEFAULT_SINK@", if m { "1" } else { "0" }],
+            )
+        {
+            return false;
+        }
+        true
+    }
+
+    fn amixer_get() -> Option<AudioVolume> {
+        let out = run_stdout("amixer", &["get", "Master"])?;
+        let percent = parse_first_percent(&out)?;
+        let muted = out.contains("[off]") && !out.contains("[on]");
+        Some(AudioVolume { percent, muted })
+    }
+
+    fn amixer_set(percent: Option<u8>, muted: Option<bool>) -> bool {
+        if let Some(p) = percent {
+            let arg = format!("{p}%");
+            if !run_ok("amixer", &["set", "Master", &arg]) {
+                return false;
+            }
+        }
+        if let Some(m) = muted
+            && !run_ok(
+                "amixer",
+                &["set", "Master", if m { "mute" } else { "unmute" }],
+            )
+        {
+            return false;
+        }
+        true
+    }
 
     impl rf_platform_api::PlatformBackend for Backend {
         fn info(&self) -> BackendInfo {
@@ -67,6 +206,8 @@ mod backend {
                         inject_keyboard: has_x11 && has_xtest,
                         inject_pointer: has_x11 && has_xtest,
                         global_input_capture: has_x11,
+                        terminal: true,
+                        file_transfer: true,
                         privacy_screen: has_x11,
                         ..BackendCapabilities::NONE
                     },
@@ -74,7 +215,15 @@ mod backend {
             }
             #[cfg(target_env = "musl")]
             {
-                BackendInfo::unimplemented(NAME)
+                BackendInfo {
+                    name: NAME,
+                    implemented: IMPLEMENTED,
+                    capabilities: BackendCapabilities {
+                        terminal: false,
+                        file_transfer: true,
+                        ..BackendCapabilities::NONE
+                    },
+                }
             }
         }
 
@@ -172,6 +321,14 @@ mod backend {
 
         fn set_clipboard_text(&self, text: &str) -> Result<(), PlatformError> {
             clipboard::set_text(text)
+        }
+
+        fn clipboard_png(&self) -> Option<Vec<u8>> {
+            clipboard::png()
+        }
+
+        fn set_clipboard_png(&self, png: &[u8]) -> Result<(), PlatformError> {
+            clipboard::set_png(png)
         }
 
         fn set_privacy_screen(&self, enabled: bool) -> Result<(), PlatformError> {
@@ -291,6 +448,48 @@ mod backend {
                     "无法通过 setxkbmap 应用本机键位（仅支持 X11 会话）".to_owned(),
                 ))
             }
+        }
+
+        fn perform_system_action(&self, action: SystemAction) -> Result<(), PlatformError> {
+            match action {
+                SystemAction::LockScreen => run_action("loginctl", &["lock-session"], "锁屏")
+                    .or_else(|_| run_action("xdg-screensaver", &["lock"], "锁屏")),
+                SystemAction::Sleep => run_action("systemctl", &["suspend"], "休眠"),
+                SystemAction::Reboot => run_action("systemctl", &["reboot"], "重启"),
+                SystemAction::Shutdown => run_action("systemctl", &["poweroff"], "关机"),
+                SystemAction::SendSas => Err(PlatformError::Unsupported),
+            }
+        }
+
+        fn system_volume(&self) -> Option<AudioVolume> {
+            wpctl_get().or_else(pactl_get).or_else(amixer_get)
+        }
+
+        fn set_system_volume(
+            &self,
+            percent: Option<u8>,
+            muted: Option<bool>,
+        ) -> Result<AudioVolume, PlatformError> {
+            if percent.is_none() && muted.is_none() {
+                return self.system_volume().ok_or_else(|| {
+                    PlatformError::Failed(
+                        "无法读取系统音量（未检测到可用的 wpctl、pactl 或 amixer）".to_owned(),
+                    )
+                });
+            }
+            let clamped = percent.map(|p| p.min(100));
+            let ok = wpctl_set(clamped, muted)
+                || pactl_set(clamped, muted)
+                || amixer_set(clamped, muted);
+            if !ok {
+                return Err(PlatformError::Failed(
+                    "无法设置系统音量（未检测到可用的 wpctl、pactl 或 amixer）".to_owned(),
+                ));
+            }
+            Ok(self.system_volume().unwrap_or(AudioVolume {
+                percent: clamped.unwrap_or(0),
+                muted: muted.unwrap_or(false),
+            }))
         }
     }
 }

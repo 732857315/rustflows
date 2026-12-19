@@ -13,16 +13,18 @@ use rf_codec::tiles::TileDecoder;
 use rf_core::{ControllerOutput, ControllerSession};
 use rf_input::{DisplayId, HidUsage, InputEvent, MouseButton};
 use rf_link::{ChannelKind, Link, LinkEvent};
-use rf_platform::PlatformBackend;
+use rf_platform::{AudioVolume, PlatformBackend, SystemAction};
 use rf_plugin::{VideoInput, VideoSurface};
 use rf_proto::msg::{CloseReason, control_message::Body as Control};
 use rf_proto::{Capability, CapabilitySet};
 use rf_session::{
     ClipboardSync, FileBrowserMsg, FileReceiver, KeymapConfig, Outbox, PeerKeys, RemoteDirListing,
-    RemoteSettingsMsg, RemoteSettingsPatch, RemoteSettingsSnapshot, Screen, close_text,
-    decode_file_browser, decode_remote_settings, encode_download_req, encode_list_req,
-    encode_remote_settings_get, encode_remote_settings_update, is_clipboard_message, is_file_ack,
-    is_file_browser_message, is_remote_settings_message, wire,
+    RemoteSettingsMsg, RemoteSettingsPatch, RemoteSettingsSnapshot, Screen, SystemCtlMsg,
+    close_text, decode_file_browser, decode_remote_settings, decode_system_ctl, encode_delete_req,
+    encode_download_req, encode_list_req, encode_mkdir_req, encode_remote_settings_get,
+    encode_remote_settings_update, encode_rename_req, encode_set_upload_dir, encode_system_ctl,
+    is_clipboard_message, is_file_ack, is_file_browser_message, is_remote_settings_message,
+    is_system_ctl_message, wire,
 };
 
 use crate::stream::{
@@ -87,6 +89,13 @@ pub(crate) struct Viewer {
     /// 远端文件浏览器是否展开及当前列举结果。
     pub(crate) files_open: bool,
     pub(crate) remote_dir: Option<RemoteDirListing>,
+    pub(crate) file_mkdir_draft: String,
+    pub(crate) file_rename_from: Option<String>,
+    pub(crate) file_rename_draft: String,
+    pub(crate) file_op_feedback: Option<(bool, String)>,
+    /// 远端系统操作反馈与主音量状态。
+    pub(crate) sys_feedback: Option<(bool, String)>,
+    pub(crate) peer_volume: Option<AudioVolume>,
     /// 远端设备设置管理面板是否展开、最新快照与修改反馈。
     pub(crate) settings_open: bool,
     pub(crate) remote_settings: Option<RemoteSettingsSnapshot>,
@@ -180,6 +189,12 @@ impl Viewer {
             fit: true,
             files_open: false,
             remote_dir: None,
+            file_mkdir_draft: String::new(),
+            file_rename_from: None,
+            file_rename_draft: String::new(),
+            file_op_feedback: None,
+            sys_feedback: None,
+            peer_volume: None,
             settings_open: false,
             remote_settings: None,
             remote_settings_relay: String::new(),
@@ -302,10 +317,41 @@ impl Viewer {
                 kind: ChannelKind::Data,
                 payload,
             } if is_file_browser_message(&payload) => {
-                if let Some(FileBrowserMsg::ListResp(listing)) = decode_file_browser(&payload) {
-                    self.remote_dir = Some(listing);
+                match decode_file_browser(&payload) {
+                    Some(FileBrowserMsg::ListResp(listing)) => {
+                        self.remote_dir = Some(listing);
+                    }
+                    Some(FileBrowserMsg::OpResp { ok, message, .. }) => {
+                        self.file_op_feedback = Some((ok, message));
+                        if ok
+                            && let Some(path) = self.remote_dir.as_ref().map(|d| d.path.clone())
+                        {
+                            self.request_dir(&path);
+                        }
+                    }
+                    _ => {}
                 }
             }
+            LinkEvent::Frame {
+                kind: ChannelKind::Data,
+                payload,
+            } if is_system_ctl_message(&payload) => match decode_system_ctl(&payload) {
+                Some(SystemCtlMsg::ActionResp { ok, message, .. }) => {
+                    self.sys_feedback = Some((ok, message));
+                }
+                Some(SystemCtlMsg::VolumeResp {
+                    ok,
+                    volume,
+                    message,
+                }) => {
+                    if ok {
+                        self.peer_volume = Some(volume);
+                    } else if !message.is_empty() {
+                        self.sys_feedback = Some((false, message));
+                    }
+                }
+                _ => {}
+            },
             LinkEvent::Frame {
                 kind: ChannelKind::Data,
                 payload,
@@ -508,9 +554,10 @@ impl Viewer {
         }
         if self.granted.contains(Capability::ClipboardIn)
             && let Some(c) = &mut self.clipboard
-            && let Some(msg) = c.poll(platform)
         {
-            let _ = self.link.send(ChannelKind::Data, msg);
+            for msg in c.poll_frames(platform) {
+                let _ = self.link.send(ChannelKind::Data, msg);
+            }
         }
     }
 
@@ -541,6 +588,67 @@ impl Viewer {
             .is_ok()
     }
 
+    /// 设置远端后续上传的目标目录（空字符串恢复默认下载目录）。
+    pub(crate) fn set_upload_dir(&mut self, dir: &str) {
+        if self.can_send_files() {
+            let _ = self.link.send(ChannelKind::Data, encode_set_upload_dir(dir));
+        }
+    }
+
+    /// 请求在远端创建目录。
+    pub(crate) fn request_mkdir(&mut self, full_path: &str) {
+        if self.can_send_files() {
+            let _ = self.link.send(ChannelKind::Data, encode_mkdir_req(full_path));
+        }
+    }
+
+    /// 请求删除远端文件或目录。
+    pub(crate) fn request_delete(&mut self, full_path: &str) {
+        if self.can_send_files() {
+            let _ = self.link.send(ChannelKind::Data, encode_delete_req(full_path));
+        }
+    }
+
+    /// 请求重命名或移动远端文件/目录。
+    pub(crate) fn request_rename(&mut self, from: &str, to: &str) {
+        if self.can_send_files() {
+            let _ = self
+                .link
+                .send(ChannelKind::Data, encode_rename_req(from, to));
+        }
+    }
+
+    /// 向远端发送真实系统级操作（`LockWorkStation` / `SendSAS` / 休眠 / 重启 / 关机），
+    /// 并由被控端通过 `RFSY` `ActionResp` 回传真实成败结果（绝不伪报成功）。
+    pub(crate) fn send_system_action(&mut self, action: SystemAction) -> bool {
+        if !self.active || self.read_only || !self.granted.contains(Capability::Input) {
+            return false;
+        }
+        self.link
+            .send(ChannelKind::Data, encode_system_ctl(&SystemCtlMsg::ActionReq(action)))
+            .is_ok()
+    }
+
+    /// 请求读取远端主输出音量。
+    pub(crate) fn request_volume(&mut self) {
+        if self.active {
+            let _ = self
+                .link
+                .send(ChannelKind::Data, encode_system_ctl(&SystemCtlMsg::VolumeGetReq));
+        }
+    }
+
+    /// 请求设置远端主输出音量百分比和/或静音状态。
+    pub(crate) fn set_remote_volume(&mut self, percent: Option<u8>, muted: Option<bool>) {
+        if !self.active || self.read_only || !self.granted.contains(Capability::Input) {
+            return;
+        }
+        let _ = self.link.send(
+            ChannelKind::Data,
+            encode_system_ctl(&SystemCtlMsg::VolumeSetReq { percent, muted }),
+        );
+    }
+
     /// 切换画质档位（智能混合 → 极清无损 → 流畅省流）并实时通知被控端。
     pub(crate) fn cycle_quality(&mut self) -> QualityMode {
         self.quality = self.quality.next();
@@ -567,60 +675,14 @@ impl Viewer {
         }
     }
 
-    /// 向远端发送 `Ctrl+Alt+Delete` 组合键（跳过跨系统 ⌘/Ctrl 互换，确保真正发送 LeftCtrl+LeftAlt+Delete）。
+    /// 向远端发送真实 `Ctrl+Alt+Delete`（`SystemAction::SendSas`）。
     pub(crate) fn send_ctrl_alt_del(&mut self) {
-        if !self.active || self.read_only || !self.granted.contains(Capability::Input) {
-            return;
-        }
-        // USB HID: LeftCtrl = 0xE0, LeftAlt = 0xE2, Delete Forward = 0x4C.
-        let Ok(del) = HidUsage::new(0x4C) else {
-            return;
-        };
-        let seq = [HidUsage::LEFT_CTRL, HidUsage::LEFT_ALT, del];
-        for usage in seq {
-            self.send_raw(InputEvent::Key {
-                usage,
-                pressed: true,
-            });
-        }
-        for usage in seq.into_iter().rev() {
-            self.send_raw(InputEvent::Key {
-                usage,
-                pressed: false,
-            });
-        }
+        let _ = self.send_system_action(SystemAction::SendSas);
     }
 
-    /// 向远端发送快捷锁屏组合键（macOS 为 `Ctrl+⌘+Q`，Windows / Linux 为 `Win+L`；跳过跨系统修饰键互换）。
+    /// 向远端发送真实锁屏指令（`SystemAction::LockScreen`）。
     pub(crate) fn send_lock_screen(&mut self) {
-        if !self.active || self.read_only || !self.granted.contains(Capability::Input) {
-            return;
-        }
-        let seq: Vec<HidUsage> = if self.keys_for_peer.peer == Some(rf_platform::Os::MacOs) {
-            // macOS 锁屏：LeftCtrl (0xE0) + LeftGUI (0xE3) + Q (0x14)。
-            let (Ok(meta), Ok(key_q)) = (HidUsage::new(0xE3), HidUsage::new(0x14)) else {
-                return;
-            };
-            vec![HidUsage::LEFT_CTRL, meta, key_q]
-        } else {
-            // Windows / Linux 锁屏：LeftGUI/Win (0xE3) + L (0x0F)。
-            let (Ok(meta), Ok(key_l)) = (HidUsage::new(0xE3), HidUsage::new(0x0F)) else {
-                return;
-            };
-            vec![meta, key_l]
-        };
-        for &usage in &seq {
-            self.send_raw(InputEvent::Key {
-                usage,
-                pressed: true,
-            });
-        }
-        for &usage in seq.iter().rev() {
-            self.send_raw(InputEvent::Key {
-                usage,
-                pressed: false,
-            });
-        }
+        let _ = self.send_system_action(SystemAction::LockScreen);
     }
 
     /// 触控 / VR 手柄单手势快捷右键（在当前光标处点击右键）。

@@ -189,6 +189,33 @@ const CONNECT_RF_DEV: [ActionId; DEV_PAGE_SIZE] = [
     ActionId("terminal-rf-dev-23"),
 ];
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+const CONNECT_RF_PTY: [ActionId; DEV_PAGE_SIZE] = [
+    ActionId("terminal-rf-pty-0"),
+    ActionId("terminal-rf-pty-1"),
+    ActionId("terminal-rf-pty-2"),
+    ActionId("terminal-rf-pty-3"),
+    ActionId("terminal-rf-pty-4"),
+    ActionId("terminal-rf-pty-5"),
+    ActionId("terminal-rf-pty-6"),
+    ActionId("terminal-rf-pty-7"),
+    ActionId("terminal-rf-pty-8"),
+    ActionId("terminal-rf-pty-9"),
+    ActionId("terminal-rf-pty-10"),
+    ActionId("terminal-rf-pty-11"),
+    ActionId("terminal-rf-pty-12"),
+    ActionId("terminal-rf-pty-13"),
+    ActionId("terminal-rf-pty-14"),
+    ActionId("terminal-rf-pty-15"),
+    ActionId("terminal-rf-pty-16"),
+    ActionId("terminal-rf-pty-17"),
+    ActionId("terminal-rf-pty-18"),
+    ActionId("terminal-rf-pty-19"),
+    ActionId("terminal-rf-pty-20"),
+    ActionId("terminal-rf-pty-21"),
+    ActionId("terminal-rf-pty-22"),
+    ActionId("terminal-rf-pty-23"),
+];
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 const TERM_DEV_SEARCH: rf_plugin::FieldId = rf_plugin::FieldId("terminal-rf-dev-search");
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 const TERM_DEV_PREV: ActionId = ActionId("terminal-rf-dev-prev");
@@ -220,6 +247,8 @@ const RUN_SNIPPET: [ActionId; 8] = [
 const MAX_TARGET_LEN: usize = 256;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 const DEFAULT_AGENT_PORT: u16 = 47803;
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+const DEFAULT_DESKTOP_PORT: u16 = 47802;
 
 /// 解析经 RustFlows 隧道转发的 SSH 目标：`[user@]rf://<地址[:端口] 或 64 位设备指纹>`。
 pub fn parse_rf_target(input: &str) -> Option<(String, String)> {
@@ -512,6 +541,13 @@ impl TerminalPlugin {
             self.connect_ssh_alias(&trimmed);
             return;
         }
+        if let Some(dest) = trimmed
+            .strip_prefix("pty://")
+            .or_else(|| trimmed.strip_prefix("shell://"))
+        {
+            self.connect_rf_pty(dest.trim());
+            return;
+        }
         if let Some((user, dest)) = parse_rf_target(&trimmed) {
             self.connect_over_rustflows(&user, &dest);
             return;
@@ -684,6 +720,151 @@ impl TerminalPlugin {
         }
     }
 
+    /// 经 RustFlows `RFSH` 内置协议直连远端受控 PTY（无需对方安装或配置 SSH 服务端）。
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    fn connect_rf_pty(&mut self, dest: &str) {
+        use rf_link::{Fingerprint, Identity, RelayService};
+        use rf_session::{
+            GitConnector, KnownPeers, Prefs, RelayTarget, connect_smart, format_host_port, host_of,
+            normalize_addr, prefs_path,
+        };
+        use std::sync::Arc;
+
+        let result = (|| -> Result<ActiveTerminal, String> {
+            let q = dest.trim();
+            if q.is_empty() {
+                return Err("请输入目标设备名、指纹或地址，例如 pty://MSI2024".to_owned());
+            }
+            let dir = self
+                .data_dir
+                .clone()
+                .ok_or_else(|| "缺少本机数据目录，无法加载设备身份".to_owned())?;
+            let id = Arc::new(
+                Identity::load_or_create(&dir.join("identity")).map_err(|e| e.to_string())?,
+            );
+            let prefs = Prefs::load(&prefs_path(&dir));
+            let lower = q.to_ascii_lowercase();
+
+            let matched_dev = self.personal.as_ref().and_then(|p| {
+                let devs = p.view().devices;
+                devs.iter()
+                    .find(|d| d.name.eq_ignore_ascii_case(q))
+                    .or_else(|| {
+                        if lower.len() >= 6 && lower.bytes().all(|b| b.is_ascii_hexdigit()) {
+                            let mut hits = devs
+                                .iter()
+                                .filter(|d| d.fingerprint.to_ascii_lowercase().starts_with(&lower));
+                            let first = hits.next();
+                            if hits.next().is_none() { first } else { None }
+                        } else {
+                            None
+                        }
+                    })
+                    .cloned()
+            });
+
+            let (label, targets, expected, relay, use_git) = if let Some(dev) = matched_dev {
+                let fp = Fingerprint::parse(&dev.fingerprint)
+                    .map_err(|e| format!("设备 {} 指纹无效：{e}", dev.name))?;
+                let port = dev
+                    .services
+                    .get("desktop")
+                    .or_else(|| dev.services.get("terminal"))
+                    .copied()
+                    .unwrap_or(DEFAULT_DESKTOP_PORT);
+                let targets = rf_personal::sort_peer_addrs(&dev.addrs)
+                    .into_iter()
+                    .filter_map(|a| format_host_port(&a, port))
+                    .collect();
+                let relay = dev
+                    .relay
+                    .as_deref()
+                    .and_then(|r| normalize_addr(r, rf_link::DEFAULT_RELAY_PORT))
+                    .or_else(|| prefs.relay_addr())
+                    .map(|addr| RelayTarget {
+                        addr,
+                        service: RelayService::Desktop,
+                        token: prefs.relay_secret(),
+                    });
+                (format!("{} (PTY)", dev.name), targets, Some(fp), relay, true)
+            } else if let Ok(fp) = Fingerprint::parse(q) {
+                let relay = prefs.relay_addr().map(|addr| RelayTarget {
+                    addr,
+                    service: RelayService::Desktop,
+                    token: prefs.relay_secret(),
+                });
+                let short = q.get(..12).unwrap_or(q);
+                (format!("{short}… (PTY)"), Vec::new(), Some(fp), relay, true)
+            } else {
+                let addr = normalize_addr(q, DEFAULT_DESKTOP_PORT)
+                    .ok_or_else(|| format!("无效的内置终端目标：{q}"))?;
+                let known = KnownPeers::load(dir.join("devices").join("known.txt"));
+                let expected = known.get(host_of(&addr));
+                (format!("{q} (PTY)"), vec![addr], expected, None, false)
+            };
+
+            let git_connector: Option<GitConnector> = if use_git && expected.is_some() {
+                self.personal.clone().map(|p| {
+                    Box::new(
+                        move |id: Arc<Identity>,
+                              fp: Fingerprint,
+                              waker: Option<Waker>,
+                              relay_opt: Option<RelayTarget>| {
+                            let relay_cb = relay_opt.map(|r| {
+                                let id2 = id.clone();
+                                let w2 = waker.clone();
+                                move || {
+                                    rf_link::connect_via_relay(
+                                        &r.addr,
+                                        fp,
+                                        r.service,
+                                        r.token.as_deref(),
+                                        &id2,
+                                        w2,
+                                    )
+                                }
+                            });
+                            p.connect_via_git("desktop", fp, &id, waker, relay_cb)
+                        },
+                    ) as GitConnector
+                })
+            } else {
+                None
+            };
+
+            let connecting = connect_smart(
+                targets,
+                relay,
+                git_connector,
+                id,
+                expected,
+                self.waker.clone(),
+                String::new(),
+            )
+            .map_err(|e| format!("发起连接失败：{e}"))?;
+            let session = session::Session::spawn_rf_shell(
+                connecting,
+                self.cols,
+                self.rows,
+                self.waker.clone(),
+            )?;
+            Ok(ActiveTerminal {
+                label,
+                target: format!("pty://{q}"),
+                path_tag: Some("内置 PTY".to_owned()),
+                session,
+                _proxy: None,
+            })
+        })();
+        match result {
+            Ok(s) => {
+                self.record_recent(&format!("pty://{dest}"));
+                self.push_session(s);
+            }
+            Err(e) => self.error = Some(e),
+        }
+    }
+
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     fn rf_terminal_devices(&self) -> Vec<rf_personal::DeviceRecord> {
         self.personal
@@ -691,7 +872,7 @@ impl TerminalPlugin {
             .map(|p| p.view().devices)
             .unwrap_or_default()
             .into_iter()
-            .filter(|d| d.services.contains_key("terminal"))
+            .filter(|d| d.services.contains_key("terminal") || d.services.contains_key("desktop"))
             .collect()
     }
 
@@ -866,7 +1047,7 @@ impl TerminalPlugin {
             TARGET,
             "",
             self.target.clone(),
-            "user@host[:端口] · ~/.ssh/config 别名 · user@rf://地址或指纹",
+            "pty://设备名 · user@host[:端口] · ~/.ssh/config 别名 · user@rf://指纹",
             "连接",
             CONNECT,
         );
@@ -921,7 +1102,7 @@ impl TerminalPlugin {
 
         if !rf_devs.is_empty() {
             let (page_devs, page, total_pages, filtered_total) = self.rf_terminal_paged();
-            view = view.section(format!("账号内的无图形 SSH 被控端（共 {} 台）", rf_devs.len()));
+            view = view.section(format!("账号内的远程终端设备（共 {} 台）", rf_devs.len()));
             if rf_devs.len() >= 5 || !self.rf_dev_search.is_empty() {
                 view = view.field(
                     TERM_DEV_SEARCH,
@@ -935,15 +1116,29 @@ impl TerminalPlugin {
                 let rows: Vec<ListRow> = page_devs
                     .iter()
                     .enumerate()
-                    .map(|(i, d)| ListRow {
-                        badge: Some(Badge::new("RustFlows 隧道", Tone::Positive)),
-                        title: d.name.clone(),
-                        detail: format!(
-                            "{} · rf://{}…",
-                            d.os,
-                            d.fingerprint.chars().take(12).collect::<String>()
-                        ),
-                        actions: vec![("加密 SSH".to_owned(), CONNECT_RF_DEV[i], true)],
+                    .map(|(i, d)| {
+                        let mut actions = Vec::new();
+                        if d.services.contains_key("desktop") {
+                            actions.push(("内置终端".to_owned(), CONNECT_RF_PTY[i], true));
+                        }
+                        if d.services.contains_key("terminal") {
+                            actions.push((
+                                "加密 SSH".to_owned(),
+                                CONNECT_RF_DEV[i],
+                                actions.is_empty(),
+                            ));
+                        }
+                        ListRow {
+                            badge: Some(Badge::new("RustFlows 隧道", Tone::Positive)),
+                            title: d.name.clone(),
+                            detail: format!(
+                                "{} · pty://{} · {}…",
+                                d.os,
+                                d.name,
+                                d.fingerprint.chars().take(12).collect::<String>()
+                            ),
+                            actions,
+                        }
                     })
                     .collect();
                 view = view.list_rows(rows);
@@ -1112,6 +1307,10 @@ impl Plugin for TerminalPlugin {
                 } else if let Some(i) = CONNECT_SSH_CFG.iter().position(|a| *a == other) {
                     if let Some(alias) = self.ssh_config_hosts.get(i).map(|h| h.alias.clone()) {
                         self.connect_ssh_alias(&alias);
+                    }
+                } else if let Some(i) = CONNECT_RF_PTY.iter().position(|a| *a == other) {
+                    if let Some(dev) = self.rf_terminal_paged().0.into_iter().nth(i) {
+                        self.connect_rf_pty(&dev.fingerprint);
                     }
                 } else if let Some(i) = CONNECT_RF_DEV.iter().position(|a| *a == other) {
                     if let Some(dev) = self.rf_terminal_paged().0.into_iter().nth(i) {

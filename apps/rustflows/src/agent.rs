@@ -152,7 +152,10 @@ pub fn run_agent(opts: AgentCliOptions) -> Result<(), RunError> {
     let mut grantable = CapabilitySet::EMPTY
         .with(Capability::ClipboardIn)
         .with(Capability::ClipboardOut)
-        .with(Capability::FileIn);
+        .with(Capability::FileIn)
+        .with(Capability::FileOut)
+        .with(Capability::Terminal)
+        .with(Capability::DeviceAdmin);
     if caps.inject_keyboard && caps.inject_pointer {
         grantable = grantable.with(Capability::Input);
     }

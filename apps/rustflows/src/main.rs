@@ -19,6 +19,8 @@ const USAGE: &str = "\
                启动独立被控端进程（无界面服务器可用）
   server [--listen 地址] [--token 口令] [--max-waiting N] [--max-sessions N]
                启动零信任密文中继与会合服务器（默认 0.0.0.0:47800）
+  ctl <子命令> [参数]
+               远程控制与自动化命令行（devices/info/exec/shell/screenshot/ls/get/put/settings 等）
   info         显示本构建的平台、角色和插件
   snapshot <输出.png> [--page 页面] [--set 输入框=值]... [--invoke 操作]...
            [--wait 毫秒] [--size 宽x高] [--scale 倍数] [--dark]
@@ -82,6 +84,7 @@ fn main() -> ExitCode {
         }
         Some("agent") => return start_agent(None, rest),
         Some("server") => return start_server(None, rest),
+        Some("ctl") => return rustflows::run_ctl(rest),
         Some("snapshot") => return snapshot(None, rest),
         Some("--version" | "-V") => {
             if let Some(extra) = rest.first() {

@@ -17,23 +17,28 @@ mod prefs;
 mod remote_settings;
 pub mod restore;
 mod screen;
+mod shell;
 mod ssh_tunnel;
+mod system_ctl;
 mod trust;
 pub mod video;
 pub mod wire;
 
 pub use agent::{Agent, AgentConn, AgentOptions, ViewStarter, ViewStream};
 pub use clipboard::{
-    ClipboardSync, MAX_CLIPBOARD_BYTES, encode_clipboard_text, is_clipboard_message,
+    ClipboardSync, MAX_CLIPBOARD_BYTES, MAX_CLIPBOARD_PNG_BYTES, encode_clipboard_text,
+    is_clipboard_message,
 };
 pub use connect::{
     Connecting, GitConnector, RelayTarget, connect_in_background, connect_smart,
     connect_with_relay, format_host_port, normalize_addr,
 };
 pub use file_browser::{
-    FileBrowserMsg, RemoteDirListing, RemoteFileEntry, decode_file_browser, default_browse_dir,
-    encode_download_req, encode_list_req, encode_list_resp, format_size, is_file_browser_message,
-    join_remote_path, list_local_dir,
+    FileBrowserMsg, OP_DELETE_REQ, OP_MKDIR_REQ, OP_RENAME_REQ, OP_SET_UPLOAD_DIR,
+    RemoteDirListing, RemoteFileEntry, decode_file_browser, default_browse_dir, delete_local,
+    encode_delete_req, encode_download_req, encode_list_req, encode_list_resp, encode_mkdir_req,
+    encode_op_resp, encode_rename_req, encode_set_upload_dir, format_size, is_file_browser_message,
+    join_remote_path, list_local_dir, mkdir_local, rename_local,
 };
 pub use files::{
     CHUNK, FileReceiver, MAX_FILE_BYTES, Outbox, Outgoing, downloads_dir, is_file_ack,
@@ -46,7 +51,11 @@ pub use remote_settings::{
     encode_remote_settings_update, encode_remote_settings_update_resp, is_remote_settings_message,
 };
 pub use screen::{Screen, local_screens};
+pub use shell::{SHELL_CHUNK_BYTES, ShellMsg, decode_shell, encode_shell, is_shell_message};
 pub use ssh_tunnel::{LocalSshProxy, LoopbackAddr};
+pub use system_ctl::{
+    SystemCtlMsg, decode_system_ctl, encode_system_ctl, is_system_ctl_message,
+};
 pub use trust::{AllowedControllers, KnownPeers, host_of};
 
 use rf_core::{AgentConfig, ControllerConfig};

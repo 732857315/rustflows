@@ -368,12 +368,14 @@ impl ChunkStorage for DiskStore {
 
 struct Receiving {
     name: String,
+    dir: PathBuf,
     transfer: FileTransfer,
     store: DiskStore,
 }
 
 /// 接收方：保存对方发来的文件。
 pub struct FileReceiver {
+    default_dir: PathBuf,
     dir: PathBuf,
     active: BTreeMap<u64, Receiving>,
     /// 已保存的文件（完整路径），最新的在后。
@@ -460,11 +462,28 @@ impl FileReceiver {
     /// 文件保存到 `dir`（不存在时创建）。
     pub fn new(dir: PathBuf) -> Self {
         Self {
+            default_dir: dir.clone(),
             dir,
             active: BTreeMap::new(),
             saved: Vec::new(),
             failed: Vec::new(),
         }
+    }
+
+    /// 修改后续新接收文件的目标目录；传空路径时恢复默认下载目录（不影响已开始的传输）。
+    pub fn set_target_dir(&mut self, path: &str) -> Result<PathBuf, String> {
+        let trimmed = path.trim();
+        if trimmed.is_empty() {
+            self.dir = self.default_dir.clone();
+            return Ok(self.dir.clone());
+        }
+        let target = PathBuf::from(trimmed);
+        if !target.is_dir() {
+            return Err(format!("目标目录不存在：{trimmed}"));
+        }
+        let canonical = target.canonicalize().unwrap_or(target);
+        self.dir = canonical.clone();
+        Ok(canonical)
     }
 
     /// 正在接收的文件：(文件名, 已收字节, 总字节)。
@@ -530,10 +549,11 @@ impl FileReceiver {
             Ok(t) => t,
             Err(e) => return self.fail(id, &name, e.to_string()),
         };
-        if let Err(e) = std::fs::create_dir_all(&self.dir) {
+        let target_dir = self.dir.clone();
+        if let Err(e) = std::fs::create_dir_all(&target_dir) {
             return self.fail(id, &name, e.to_string());
         }
-        let part = self.dir.join(format!(".{name}.{id}.part"));
+        let part = target_dir.join(format!(".{name}.{id}.part"));
         let file = match OpenOptions::new()
             .create(true)
             .write(true)
@@ -548,6 +568,7 @@ impl FileReceiver {
             id,
             Receiving {
                 name: name.clone(),
+                dir: target_dir,
                 transfer,
                 store: DiskStore {
                     file,
@@ -584,10 +605,12 @@ impl FileReceiver {
 
     fn finish(&mut self, id: u64) -> Option<Vec<u8>> {
         let r = self.active.remove(&id)?;
-        let Receiving { name, store, .. } = r;
+        let Receiving {
+            name, dir, store, ..
+        } = r;
         let DiskStore { file, path, .. } = store;
         drop(file);
-        let dest = unique_path(&self.dir, &name);
+        let dest = unique_path(&dir, &name);
         match std::fs::rename(&path, &dest) {
             Ok(()) => {
                 let saved = dest

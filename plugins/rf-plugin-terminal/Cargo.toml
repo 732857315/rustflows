@@ -14,8 +14,10 @@ rf-terminal.workspace = true
 # 伪终端与经 RustFlows 隧道的 SSH 转发只在桌面平台可用；移动平台不允许 App 启动外部进程。
 [target.'cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))'.dependencies]
 portable-pty.workspace = true
+rf-core.workspace = true
 rf-link.workspace = true
 rf-personal.workspace = true
+rf-proto.workspace = true
 rf-session.workspace = true
 
 [lints]

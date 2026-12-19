@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use rf_link::{Fingerprint, Identity, LinkError, PathKind, RelayService};
 use rf_personal::{DeviceRecord, Personal, lan_addresses};
-use rf_platform::{FormFactor, PlatformBackend};
+use rf_platform::{FormFactor, PlatformBackend, SystemAction};
 use rf_plugin::{
     ActionId, AppBus, Badge, Capability, CapabilitySet, DeviceKind, FieldId, ListRow, Manifest,
     Maturity, PageIcon, PageId, PageSpec, Plugin, TOGGLE_FULLSCREEN, TabItem, Tile, Tone,
@@ -59,6 +59,7 @@ const DROP_PEER: ActionId = ActionId("desktop-drop");
 const TOGGLE_SHARE: ActionId = ActionId("desktop-share");
 const TOGGLE_DEFAULT_VIEW_ONLY: ActionId = ActionId("desktop-default-view-only");
 const TOGGLE_ALLOW_REMOTE_SETTINGS: ActionId = ActionId("desktop-allow-remote-settings");
+const TOGGLE_ALLOW_REMOTE_SHELL: ActionId = ActionId("desktop-allow-remote-shell");
 const TOGGLE_LOCAL_PRIVACY_DEFAULT: ActionId = ActionId("desktop-local-privacy-default");
 const TOGGLE_LOCAL_SLEEP_ON_END: ActionId = ActionId("desktop-local-sleep-on-end");
 const TOGGLE_PRIVACY_SCREEN: ActionId = ActionId("desktop-privacy-screen");
@@ -69,6 +70,12 @@ const CYCLE_QUALITY: ActionId = ActionId("desktop-quality");
 const TOGGLE_MORE: ActionId = ActionId("desktop-more");
 const SEND_CAD: ActionId = ActionId("desktop-send-cad");
 const SEND_LOCK: ActionId = ActionId("desktop-send-lock");
+const SEND_SLEEP: ActionId = ActionId("desktop-send-sleep");
+const SEND_REBOOT: ActionId = ActionId("desktop-send-reboot");
+const SEND_SHUTDOWN: ActionId = ActionId("desktop-send-shutdown");
+const VOL_DOWN: ActionId = ActionId("desktop-vol-down");
+const VOL_MUTE: ActionId = ActionId("desktop-vol-mute");
+const VOL_UP: ActionId = ActionId("desktop-vol-up");
 const SEND_RIGHT_CLICK: ActionId = ActionId("desktop-send-right-click");
 const SEND_ESC: ActionId = ActionId("desktop-send-esc");
 const SEND_SUPER: ActionId = ActionId("desktop-send-super");
@@ -86,6 +93,12 @@ const TOGGLE_FILES: ActionId = ActionId("desktop-files");
 const FILES_HOME: ActionId = ActionId("desktop-files-home");
 const FILES_UP: ActionId = ActionId("desktop-files-up");
 const FILES_REFRESH: ActionId = ActionId("desktop-files-refresh");
+const FILES_MKDIR_FIELD: FieldId = FieldId("desktop-files-mkdir-field");
+const FILES_MKDIR: ActionId = ActionId("desktop-files-mkdir");
+const FILES_RENAME_FIELD: FieldId = FieldId("desktop-files-rename-field");
+const FILES_RENAME_APPLY: ActionId = ActionId("desktop-files-rename-apply");
+const FILES_RENAME_CANCEL: ActionId = ActionId("desktop-files-rename-cancel");
+const RS_TOGGLE_REMOTE_SHELL: ActionId = ActionId("desktop-rs-remote-shell");
 const TOGGLE_REMOTE_SETTINGS: ActionId = ActionId("desktop-remote-settings");
 const RS_REFRESH: ActionId = ActionId("desktop-rs-refresh");
 const RS_TOGGLE_CLIPBOARD: ActionId = ActionId("desktop-rs-clipboard");
@@ -153,6 +166,58 @@ const FILE_ENTRY: [ActionId; 24] = [
     ActionId("desktop-file-21"),
     ActionId("desktop-file-22"),
     ActionId("desktop-file-23"),
+];
+const FILE_DELETE: [ActionId; 24] = [
+    ActionId("desktop-fdel-0"),
+    ActionId("desktop-fdel-1"),
+    ActionId("desktop-fdel-2"),
+    ActionId("desktop-fdel-3"),
+    ActionId("desktop-fdel-4"),
+    ActionId("desktop-fdel-5"),
+    ActionId("desktop-fdel-6"),
+    ActionId("desktop-fdel-7"),
+    ActionId("desktop-fdel-8"),
+    ActionId("desktop-fdel-9"),
+    ActionId("desktop-fdel-10"),
+    ActionId("desktop-fdel-11"),
+    ActionId("desktop-fdel-12"),
+    ActionId("desktop-fdel-13"),
+    ActionId("desktop-fdel-14"),
+    ActionId("desktop-fdel-15"),
+    ActionId("desktop-fdel-16"),
+    ActionId("desktop-fdel-17"),
+    ActionId("desktop-fdel-18"),
+    ActionId("desktop-fdel-19"),
+    ActionId("desktop-fdel-20"),
+    ActionId("desktop-fdel-21"),
+    ActionId("desktop-fdel-22"),
+    ActionId("desktop-fdel-23"),
+];
+const FILE_RENAME: [ActionId; 24] = [
+    ActionId("desktop-fren-0"),
+    ActionId("desktop-fren-1"),
+    ActionId("desktop-fren-2"),
+    ActionId("desktop-fren-3"),
+    ActionId("desktop-fren-4"),
+    ActionId("desktop-fren-5"),
+    ActionId("desktop-fren-6"),
+    ActionId("desktop-fren-7"),
+    ActionId("desktop-fren-8"),
+    ActionId("desktop-fren-9"),
+    ActionId("desktop-fren-10"),
+    ActionId("desktop-fren-11"),
+    ActionId("desktop-fren-12"),
+    ActionId("desktop-fren-13"),
+    ActionId("desktop-fren-14"),
+    ActionId("desktop-fren-15"),
+    ActionId("desktop-fren-16"),
+    ActionId("desktop-fren-17"),
+    ActionId("desktop-fren-18"),
+    ActionId("desktop-fren-19"),
+    ActionId("desktop-fren-20"),
+    ActionId("desktop-fren-21"),
+    ActionId("desktop-fren-22"),
+    ActionId("desktop-fren-23"),
 ];
 const DEVICE_PAGE_SIZE: usize = 24;
 const VIEW_DEVICE: [ActionId; DEVICE_PAGE_SIZE] = [
@@ -222,7 +287,9 @@ const AGENT: AgentOptions = AgentOptions {
         .with(Capability::ClipboardIn)
         .with(Capability::ClipboardOut)
         .with(Capability::FileIn)
-        .with(Capability::FileOut),
+        .with(Capability::FileOut)
+        .with(Capability::Terminal)
+        .with(Capability::DeviceAdmin),
     required: Capability::View,
     thread_name: "rf-desktop-listen",
 };
@@ -1526,35 +1593,78 @@ impl DesktopPlugin {
             bar_actions.insert(1, ToolbarAction::new("上级目录", FILES_UP));
         }
         bar_actions.push(ToolbarAction::new("收起文件", TOGGLE_FILES));
-        view = view.section("远端文件管理（下载保存至 下载/RustFlows，拖入窗口即可上传）");
+        view = view.section("远端文件管理（下载保存至 下载/RustFlows；展开此面板时拖入文件将直接上传到当前目录）");
         view = view.toolbar(vec![Badge::new(cur_path, Tone::Accent)], bar_actions);
+        if v.can_send_files() && v.remote_dir.as_ref().is_some_and(|d| d.error.is_none() && d.path != "__DRIVES__") {
+            view = view.field_button_secondary(
+                FILES_MKDIR_FIELD,
+                "",
+                v.file_mkdir_draft.clone(),
+                "输入新文件夹名称…",
+                "新建文件夹",
+                FILES_MKDIR,
+            );
+        }
+        if let Some(from) = &v.file_rename_from {
+            let short = Path::new(from)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| from.clone());
+            view = view
+                .field_button(
+                    FILES_RENAME_FIELD,
+                    format!("重命名「{short}」"),
+                    v.file_rename_draft.clone(),
+                    "输入新名称…",
+                    "确认重命名",
+                    FILES_RENAME_APPLY,
+                )
+                .button("取消", FILES_RENAME_CANCEL, false);
+        }
         if let Some(dir) = &v.remote_dir {
             if let Some(err) = &dir.error {
                 view = view.notice(Tone::Negative, "无法浏览远端目录", err.clone(), None, vec![]);
             } else if dir.entries.is_empty() {
                 view = view.text("该目录为空。");
             } else {
+                let can_write = v.can_send_files() && dir.path != "__DRIVES__";
                 let rows: Vec<ListRow> = dir
                     .entries
                     .iter()
                     .take(FILE_ENTRY.len())
                     .enumerate()
-                    .map(|(i, e)| ListRow {
-                        badge: Some(Badge::new(
-                            if e.is_dir { "目录" } else { "文件" },
-                            if e.is_dir { Tone::Accent } else { Tone::Neutral },
-                        )),
-                        title: e.name.clone(),
-                        detail: if e.is_dir {
-                            "文件夹".to_owned()
-                        } else {
-                            format_size(e.size)
-                        },
-                        actions: vec![(
+                    .map(|(i, e)| {
+                        let mut actions = vec![(
                             if e.is_dir { "进入" } else { "下载" }.to_owned(),
                             FILE_ENTRY[i],
                             !e.is_dir,
-                        )],
+                        )];
+                        if can_write {
+                            actions.push(("重命名".to_owned(), FILE_RENAME[i], false));
+                            actions.push((
+                                if self.is_armed(FILE_DELETE[i]) {
+                                    "确认删除?"
+                                } else {
+                                    "删除"
+                                }
+                                .to_owned(),
+                                FILE_DELETE[i],
+                                false,
+                            ));
+                        }
+                        ListRow {
+                            badge: Some(Badge::new(
+                                if e.is_dir { "目录" } else { "文件" },
+                                if e.is_dir { Tone::Accent } else { Tone::Neutral },
+                            )),
+                            title: e.name.clone(),
+                            detail: if e.is_dir {
+                                "文件夹".to_owned()
+                            } else {
+                                format_size(e.size)
+                            },
+                            actions,
+                        }
                     })
                     .collect();
                 view = view.list_rows(rows);
@@ -1651,6 +1761,12 @@ impl DesktopPlugin {
                 "断开远程连接后自动关闭远端物理显示器，防止离开后桌面暴露",
                 snap.sleep_display_on_disconnect,
                 RS_TOGGLE_SLEEP_ON_END,
+            )
+            .toggle(
+                "远端：允许同账号远程命令行（PTY）",
+                "允许本人设备免 SSH 打开 PowerShell/Shell 或通过 rustflows ctl exec 执行命令",
+                snap.allow_remote_shell,
+                RS_TOGGLE_REMOTE_SHELL,
             );
         if let Some(auto_acc) = snap.auto_accept {
             view = view.toggle(
@@ -1948,6 +2064,29 @@ impl DesktopPlugin {
                         } else {
                             ToolbarAction::new("锁屏", SEND_LOCK)
                         });
+                        extra.push(if self.is_armed(SEND_SLEEP) {
+                            ToolbarAction::danger("确认休眠?", SEND_SLEEP)
+                        } else {
+                            ToolbarAction::new("休眠", SEND_SLEEP)
+                        });
+                        extra.push(if self.is_armed(SEND_REBOOT) {
+                            ToolbarAction::danger("确认重启?", SEND_REBOOT)
+                        } else {
+                            ToolbarAction::new("重启", SEND_REBOOT)
+                        });
+                        extra.push(if self.is_armed(SEND_SHUTDOWN) {
+                            ToolbarAction::danger("确认关机?", SEND_SHUTDOWN)
+                        } else {
+                            ToolbarAction::new("关机", SEND_SHUTDOWN)
+                        });
+                        let vol_label = match v.peer_volume {
+                            Some(vol) if vol.muted => format!("静音({}%)", vol.percent),
+                            Some(vol) => format!("音量 {}%", vol.percent),
+                            None => "静音".to_owned(),
+                        };
+                        extra.push(ToolbarAction::new("音量-", VOL_DOWN));
+                        extra.push(ToolbarAction::new(vol_label, VOL_MUTE));
+                        extra.push(ToolbarAction::new("音量+", VOL_UP));
                     }
                     extra.push(ToolbarAction::new("截图", SCREENSHOT));
                     extra.push(
@@ -2139,6 +2278,11 @@ impl Plugin for DesktopPlugin {
             }
             TOGGLE_MORE => {
                 self.more_open = !self.more_open;
+                if self.more_open
+                    && let Some(v) = self.current_viewer_mut()
+                {
+                    v.request_volume();
+                }
             }
             TOGGLE_PRIVACY_SCREEN => {
                 if let Some(v) = self.current_viewer_mut() {
@@ -2186,7 +2330,6 @@ impl Plugin for DesktopPlugin {
                     && let Some(v) = self.current_viewer_mut()
                 {
                     v.send_ctrl_alt_del();
-                    self.bus.toast("已向远端发送 Ctrl+Alt+Del");
                 }
             }
             SEND_LOCK => {
@@ -2194,7 +2337,45 @@ impl Plugin for DesktopPlugin {
                     && let Some(v) = self.current_viewer_mut()
                 {
                     v.send_lock_screen();
-                    self.bus.toast("已向远端发送锁屏快捷键");
+                }
+            }
+            SEND_SLEEP => {
+                if self.arm_or_confirm(SEND_SLEEP, "防误触：再次点击确认让远端进入休眠")
+                    && let Some(v) = self.current_viewer_mut()
+                {
+                    let _ = v.send_system_action(SystemAction::Sleep);
+                }
+            }
+            SEND_REBOOT => {
+                if self.arm_or_confirm(SEND_REBOOT, "高危操作：再次点击确认立即重启远端电脑")
+                    && let Some(v) = self.current_viewer_mut()
+                {
+                    let _ = v.send_system_action(SystemAction::Reboot);
+                }
+            }
+            SEND_SHUTDOWN => {
+                if self.arm_or_confirm(SEND_SHUTDOWN, "高危操作：再次点击确认立即关闭远端电脑")
+                    && let Some(v) = self.current_viewer_mut()
+                {
+                    let _ = v.send_system_action(SystemAction::Shutdown);
+                }
+            }
+            VOL_MUTE => {
+                if let Some(v) = self.current_viewer_mut() {
+                    let muted = v.peer_volume.is_none_or(|cur| !cur.muted);
+                    v.set_remote_volume(None, Some(muted));
+                }
+            }
+            VOL_DOWN => {
+                if let Some(v) = self.current_viewer_mut() {
+                    let cur = v.peer_volume.map_or(50, |vol| vol.percent);
+                    v.set_remote_volume(Some(cur.saturating_sub(10)), Some(false));
+                }
+            }
+            VOL_UP => {
+                if let Some(v) = self.current_viewer_mut() {
+                    let cur = v.peer_volume.map_or(50, |vol| vol.percent);
+                    v.set_remote_volume(Some(cur.saturating_add(10).min(100)), Some(false));
                 }
             }
             SEND_RIGHT_CLICK => {
@@ -2272,8 +2453,13 @@ impl Plugin for DesktopPlugin {
             TOGGLE_FILES => {
                 if let Some(v) = self.current_viewer_mut() {
                     v.files_open = !v.files_open;
-                    if v.files_open && v.remote_dir.is_none() {
-                        v.request_dir("");
+                    if v.files_open {
+                        if v.remote_dir.is_none() {
+                            v.request_dir("");
+                        }
+                    } else {
+                        v.file_rename_from = None;
+                        v.set_upload_dir("");
                     }
                 }
             }
@@ -2298,6 +2484,43 @@ impl Plugin for DesktopPlugin {
                         .map(|d| d.path.clone())
                         .unwrap_or_default();
                     v.request_dir(&path);
+                }
+            }
+            FILES_MKDIR => {
+                if let Some(v) = self.current_viewer_mut() {
+                    let name = v.file_mkdir_draft.trim().to_owned();
+                    let dir = v
+                        .remote_dir
+                        .as_ref()
+                        .map(|d| d.path.clone())
+                        .unwrap_or_default();
+                    if name.is_empty() {
+                        self.bus.toast("请输入文件夹名称");
+                    } else if !dir.is_empty() && dir != "__DRIVES__" {
+                        let full = join_remote_path(&dir, &name);
+                        v.file_mkdir_draft.clear();
+                        v.request_mkdir(&full);
+                    }
+                }
+            }
+            FILES_RENAME_APPLY => {
+                if let Some(v) = self.current_viewer_mut()
+                    && let Some(from) = v.file_rename_from.take()
+                {
+                    let new_name = v.file_rename_draft.trim().to_owned();
+                    v.file_rename_draft.clear();
+                    if new_name.is_empty() {
+                        self.bus.toast("新名称不能为空");
+                    } else if let Some(dir) = v.remote_dir.as_ref().map(|d| d.path.clone()) {
+                        let to = join_remote_path(&dir, &new_name);
+                        v.request_rename(&from, &to);
+                    }
+                }
+            }
+            FILES_RENAME_CANCEL => {
+                if let Some(v) = self.current_viewer_mut() {
+                    v.file_rename_from = None;
+                    v.file_rename_draft.clear();
                 }
             }
             COPY_LOCAL_IP => {
@@ -2393,6 +2616,19 @@ impl Plugin for DesktopPlugin {
                 {
                     v.update_remote_settings(RemoteSettingsPatch {
                         sleep_display_on_disconnect: Some(!cur),
+                        ..RemoteSettingsPatch::default()
+                    });
+                }
+            }
+            RS_TOGGLE_REMOTE_SHELL => {
+                if let Some(v) = self.current_viewer_mut()
+                    && let Some(cur) = v
+                        .remote_settings
+                        .as_ref()
+                        .map(|s| s.allow_remote_shell)
+                {
+                    v.update_remote_settings(RemoteSettingsPatch {
+                        allow_remote_shell: Some(!cur),
                         ..RemoteSettingsPatch::default()
                     });
                 }
@@ -2553,6 +2789,31 @@ impl Plugin for DesktopPlugin {
                             self.bus.toast(format!("开始下载 {name}…"));
                         }
                     }
+                } else if let Some(i) = FILE_RENAME.iter().position(|a| *a == other) {
+                    if let Some(v) = self.current_viewer_mut()
+                        && let Some((name, full)) = v.remote_dir.as_ref().and_then(|d| {
+                            let e = d.entries.get(i)?;
+                            Some((e.name.clone(), join_remote_path(&d.path, &e.name)))
+                        })
+                    {
+                        v.file_rename_from = Some(full);
+                        v.file_rename_draft = name;
+                    }
+                } else if let Some(i) = FILE_DELETE.iter().position(|a| *a == other) {
+                    let req = self.current_viewer().and_then(|v| {
+                        let d = v.remote_dir.as_ref()?;
+                        let e = d.entries.get(i)?;
+                        Some((e.name.clone(), join_remote_path(&d.path, &e.name)))
+                    });
+                    if let Some((name, full)) = req
+                        && self.arm_or_confirm(
+                            FILE_DELETE[i],
+                            &format!("高危操作：再次点击确认删除「{name}」"),
+                        )
+                        && let Some(v) = self.current_viewer_mut()
+                    {
+                        v.request_delete(&full);
+                    }
                 } else if let Some(i) = DISPLAY.iter().position(|a| *a == other)
                     && let Some(v) = self.current_viewer_mut()
                     && let Some(id) = v.displays.get(i).map(|s| s.id)
@@ -2572,6 +2833,14 @@ impl Plugin for DesktopPlugin {
             self.device_page = 0;
         } else if field == MOBILE_TEXT_FIELD {
             self.mobile_text = value.chars().take(2048).collect();
+        } else if field == FILES_MKDIR_FIELD
+            && let Some(v) = self.current_viewer_mut()
+        {
+            v.file_mkdir_draft = value.chars().take(MAX_FIELD).collect();
+        } else if field == FILES_RENAME_FIELD
+            && let Some(v) = self.current_viewer_mut()
+        {
+            v.file_rename_draft = value.chars().take(MAX_FIELD).collect();
         } else if field == RS_RELAY_FIELD
             && let Some(v) = self.current_viewer_mut()
         {
@@ -2663,6 +2932,12 @@ impl Plugin for DesktopPlugin {
             if let Some((_, msg)) = v.remote_settings_feedback.take() {
                 self.bus.toast(msg);
             }
+            if let Some((_, msg)) = v.file_op_feedback.take() {
+                self.bus.toast(msg);
+            }
+            if let Some((_, msg)) = v.sys_feedback.take() {
+                self.bus.toast(msg);
+            }
         }
     }
 
@@ -2675,6 +2950,13 @@ impl Plugin for DesktopPlugin {
             self.message = Some("连接到对方后，把文件拖到窗口中即可发送".to_owned());
             return;
         };
+        if v.files_open
+            && let Some(dir) = v.remote_dir.as_ref().map(|d| d.path.clone())
+            && !dir.is_empty()
+            && dir != "__DRIVES__"
+        {
+            v.set_upload_dir(&dir);
+        }
         for p in paths {
             if let Err(e) = v.send_file(&p) {
                 self.message = Some(format!("无法发送 {}：{e}", p.display()));
@@ -2730,6 +3012,12 @@ impl Plugin for DesktopPlugin {
                 TOGGLE_ALLOW_REMOTE_SETTINGS,
             )
             .toggle(
+                "允许同账号远程命令行（PTY）",
+                "仅本人设备可免 SSH 打开 PowerShell/Shell 或通过 rustflows ctl exec 执行命令（默认关闭）",
+                prefs.allow_remote_shell,
+                TOGGLE_ALLOW_REMOTE_SHELL,
+            )
+            .toggle(
                 "新连接默认只读保护",
                 "连入后先观看防误触，需要操作时再点击「解锁操作」",
                 prefs.default_view_only,
@@ -2759,6 +3047,19 @@ impl Plugin for DesktopPlugin {
                         "已允许同账号本人设备远程修改本机设置"
                     } else {
                         "已关闭远程修改本机设置权限"
+                    });
+                }
+            }
+            TOGGLE_ALLOW_REMOTE_SHELL => {
+                let path = prefs_path(&self.data_dir);
+                let mut prefs = Prefs::load(&path);
+                prefs.allow_remote_shell = !prefs.allow_remote_shell;
+                if prefs.save(&path).is_ok() {
+                    self.cached_prefs = prefs;
+                    self.bus.toast(if self.cached_prefs.allow_remote_shell {
+                        "已允许同账号本人设备使用内置远程命令行（对新连接生效）"
+                    } else {
+                        "已关闭内置远程命令行权限"
                     });
                 }
             }
