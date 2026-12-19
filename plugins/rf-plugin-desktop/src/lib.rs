@@ -665,7 +665,7 @@ impl DesktopPlugin {
     fn my_devices(&self) -> Vec<DeviceRecord> {
         self.personal
             .as_ref()
-            .map(|p| p.view().devices)
+            .map(|p| p.visible_peers())
             .unwrap_or_default()
             .into_iter()
             .filter(|d| d.services.contains_key("desktop"))

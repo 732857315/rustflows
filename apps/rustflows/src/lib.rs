@@ -224,6 +224,11 @@ fn build_host(publish_self: bool) -> Result<Host, HostError> {
         if let (Os::Android | Os::Ios, Some(model)) = (Os::current(), &profile.model) {
             personal.set_name(model);
         }
+        // 多实例 --profile 显式附带实例名，避免在账号目录中与主实例同名混淆。
+        if let Some(prof) = active_profile() {
+            let base_name = personal.me().name;
+            personal.set_name(&format!("{base_name} ({prof})"));
+        }
         personal
     };
     #[cfg(feature = "plugin-desktop")]

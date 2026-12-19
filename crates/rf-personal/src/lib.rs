@@ -712,6 +712,7 @@ enum Cmd {
         label: Option<String>,
     },
     RemoveAccount(String),
+    RemoveDevice(String),
     Forget(Provider),
     ForgetCustom,
 }
@@ -981,6 +982,31 @@ impl Personal {
         }
     }
 
+    /// 判断一条设备记录是否是当前电脑的旧指纹残留影子（本人账号中与本机同名、同系统且共享
+    /// 同一非回环局域网 IPv4，通常由重装、密钥轮换或本地测试代理遗留）。
+    pub fn is_local_host_shadow(&self, rec: &DeviceRecord) -> bool {
+        let s = self.lock();
+        if s.cache
+            .accounts
+            .values()
+            .filter(|a| a.shared)
+            .any(|a| a.devices.contains_key(&rec.fingerprint))
+        {
+            return false;
+        }
+        is_local_host_shadow(rec, &s.me)
+    }
+
+    /// 返回适合界面展示的对端设备列表：在 [`Personal::view`] 基础上过滤本机旧指纹残留影子，
+    /// 避免“设备 / 键鼠共享 / 远程桌面 / 终端”页出现重复的当前电脑卡片。
+    pub fn visible_peers(&self) -> Vec<DeviceRecord> {
+        let view = self.view();
+        view.devices
+            .into_iter()
+            .filter(|d| !self.is_local_host_shadow(d))
+            .collect()
+    }
+
     /// 立即同步。
     pub fn sync(&self) {
         if self.lock().settings.enabled {
@@ -1089,6 +1115,52 @@ impl Personal {
         if !key.is_empty() {
             self.send(Cmd::RemoveAccount(key.to_owned()));
         }
+    }
+
+    /// 从所有可写的本人 Git 账号仓库及本地缓存中移除指定指纹的旧/失效设备记录。
+    /// 支持完整 64 位十六进制指纹或唯一匹配的前缀（如前 12 位）。
+    pub fn remove_device(&self, fingerprint_or_prefix: &str) -> Result<String, String> {
+        let needle: String = fingerprint_or_prefix
+            .trim()
+            .chars()
+            .filter(|c| c.is_ascii_hexdigit())
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+        if needle.len() < 8 {
+            return Err("请至少提供 8 位十六进制设备指纹前缀".to_owned());
+        }
+        let target = {
+            let s = self.lock();
+            if needle.len() == 64 && valid_hex(&needle) {
+                needle
+            } else {
+                let mut matches: Vec<String> = s
+                    .cache
+                    .accounts
+                    .values()
+                    .filter(|a| !a.shared)
+                    .flat_map(|a| a.devices.keys())
+                    .filter(|fp| fp.starts_with(&needle))
+                    .cloned()
+                    .collect();
+                matches.sort();
+                matches.dedup();
+                match matches.len() {
+                    0 => return Err(format!("未在本人账号缓存中找到指纹前缀 `{needle}` 对应的设备")),
+                    1 => matches.remove(0),
+                    n => {
+                        return Err(format!(
+                            "指纹前缀 `{needle}` 匹配到 {n} 台设备，请提供更长的指纹前缀"
+                        ));
+                    }
+                }
+            }
+        };
+        if target == self.lock().me.fingerprint {
+            return Err("不能通过 remove_device 删除当前本机记录".to_owned());
+        }
+        self.send(Cmd::RemoveDevice(target.clone()));
+        Ok(target)
     }
 
     /// 不再使用某个账号：删除手动令牌并从该账号中移除本机。
@@ -1598,6 +1670,7 @@ fn worker(
                 }
             }
             Cmd::RemoveAccount(key) => remove_account_cmd(&state, &discover, &*make, &key),
+            Cmd::RemoveDevice(fp) => remove_device_cmd(&state, &discover, &*make, &fp),
             Cmd::Forget(p) => forget(&state, &discover, &*make, p),
             Cmd::ForgetCustom => forget_custom(&state, &*make),
         };
@@ -2247,6 +2320,97 @@ fn issue_hub_loop(state: Arc<Mutex<State>>, cv: Arc<Condvar>) {
 
         let s = state.lock().unwrap_or_else(PoisonError::into_inner);
         let _ = cv.wait_timeout(s, timing.issue_poll);
+    }
+}
+
+fn is_local_host_shadow(rec: &DeviceRecord, me: &DeviceRecord) -> bool {
+    if rec.fingerprint == me.fingerprint {
+        return false;
+    }
+    if rec.name.trim().is_empty() || rec.name != me.name || rec.os != me.os {
+        return false;
+    }
+    rec.addrs.iter().any(|a| {
+        a.parse::<std::net::IpAddr>().ok().is_some_and(|ip| match ip {
+            std::net::IpAddr::V4(v4) if !v4.is_loopback() && !v4.is_unspecified() => {
+                me.addrs.iter().any(|m| m == a)
+            }
+            _ => false,
+        })
+    })
+}
+
+fn remove_device_cmd(
+    state: &Arc<Mutex<State>>,
+    discover: &Arc<Mutex<Box<Discover>>>,
+    make: &MakeApi,
+    target_fp: &str,
+) -> Option<String> {
+    let lock = || state.lock().unwrap_or_else(PoisonError::into_inner);
+    let (dir, custom, slots) = {
+        let s = lock();
+        (
+            s.dir.clone(),
+            s.settings.custom.clone(),
+            s.settings.slots.clone(),
+        )
+    };
+    let filename = format!("{target_fp}.json");
+    let path = own_path(target_fp);
+    let mut errors = Vec::new();
+
+    let mut delete_from = |label: String, api: Box<dyn RepoApi>| {
+        let result = api.login().and_then(|login| {
+            let files = api.list(&login, REPO, DEVICES_DIR)?;
+            if let Some(f) = files.iter().find(|f| f.name == filename) {
+                api.delete(&login, REPO, &path, &f.sha, "移除过期设备记录")?;
+            }
+            Ok(())
+        });
+        if let Err(e) = result {
+            errors.push(format!("{label}：{e}"));
+        }
+    };
+
+    for p in Provider::ALL {
+        if let Some((token, _)) = token_for(state, discover, p) {
+            delete_from(p.label().to_owned(), make(p, None, token));
+        }
+    }
+    if let Some(c) = &custom
+        && let Some(p) = Provider::from_key(&c.provider)
+        && let Ok(token) = std::fs::read_to_string(token_path(&dir, CUSTOM_KEY))
+        && !token.trim().is_empty()
+    {
+        delete_from(
+            c.base_url.clone(),
+            make(p, Some(&c.base_url), token.trim().to_owned()),
+        );
+    }
+    for slot in &slots {
+        if let Some(p) = Provider::from_key(&slot.provider)
+            && let Ok(token) = std::fs::read_to_string(token_path(&dir, &slot.id))
+            && !token.trim().is_empty()
+        {
+            let label = slot
+                .label
+                .as_deref()
+                .or(slot.base_url.as_deref())
+                .unwrap_or(p.label())
+                .to_owned();
+            delete_from(label, make(p, slot.base_url.as_deref(), token.trim().to_owned()));
+        }
+    }
+
+    let mut s = lock();
+    for acc in s.cache.accounts.values_mut().filter(|a| !a.shared) {
+        acc.devices.remove(target_fp);
+    }
+    s.save_cache();
+    if errors.is_empty() {
+        None
+    } else {
+        Some(format!("部分通道未能移除设备：{}", errors.join("；")))
     }
 }
 

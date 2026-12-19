@@ -242,6 +242,26 @@ fn probe_device(dev: &DeviceRecord, local_v4: &[std::net::Ipv4Addr]) -> bool {
 }
 
 fn cmd_devices(args: &[String]) -> Result<(), String> {
+    if args.first().map(String::as_str) == Some("remove") {
+        let Some(target) = args.get(1) else {
+            return Err("用法：rustflows ctl devices remove <指纹前缀或完整64位指纹>".to_owned());
+        };
+        let dir = data_dir();
+        let personal = open_personal_readonly(&dir);
+        let removed_fp = personal.remove_device(target)?;
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < deadline {
+            if !personal.view().busy {
+                break;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        if let Some(err) = personal.view().error {
+            return Err(format!("移除设备 {} 出现错误：{err}", short_fp(&removed_fp)));
+        }
+        println!("已从本人账号目录与本地缓存移除设备：{}", short_fp(&removed_fp));
+        return Ok(());
+    }
     let mut sync = false;
     let mut probe = true;
     for a in args {
@@ -299,10 +319,14 @@ fn cmd_devices(args: &[String]) -> Result<(), String> {
         "名称", "状态", "系统", "指纹"
     );
     for (dev, online) in view.devices.iter().zip(statuses) {
-        let state = match online {
-            Some(true) => "在线",
-            Some(false) => "离线",
-            None => "-",
+        let state = if personal.is_local_host_shadow(dev) {
+            "本机旧记录"
+        } else {
+            match online {
+                Some(true) => "在线",
+                Some(false) => "离线",
+                None => "-",
+            }
         };
         let port = dev
             .services

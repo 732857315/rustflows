@@ -214,6 +214,10 @@ pub fn run_agent(opts: AgentCliOptions) -> Result<(), RunError> {
 
     let profile = rf_platform::device_profile();
     let personal = rf_personal::Personal::open(&dir, &profile.os_label);
+    if let Some(prof) = crate::active_profile() {
+        let base_name = personal.me().name;
+        personal.set_name(&format!("{base_name} ({prof})"));
+    }
     let backend = rf_platform::platform_backend();
     let caps = backend.info().capabilities;
 
@@ -291,15 +295,25 @@ pub fn run_agent(opts: AgentCliOptions) -> Result<(), RunError> {
         ));
     };
     let all_listening = agent.listening_addrs();
+    let loopback_only = !all_listening.is_empty()
+        && all_listening.iter().all(|a| a.ip().is_loopback())
+        && relay.is_none();
+    if loopback_only {
+        // 仅监听回环地址且未启用跨网中继的本地测试/隧道代理，绝不发布到 Git 账号设备目录，
+        // 避免在本机或其他设备上产生重复的“当前电脑”幽灵卡片。
+        personal.set_publish_self(false);
+    }
 
     if let Some(ref r) = relay {
         agent.sync_relay(identity.clone(), None, service, Some(r.clone()), relay_token);
         personal.set_relay(Some(r));
     }
-    let issue_rx = personal.register_issue_listener(service.as_str(), identity.clone(), None);
-    agent.set_external_incoming(Some(issue_rx));
-    personal.set_service(service.as_str(), Some(listening.port()));
-    personal.sync();
+    if !loopback_only {
+        let issue_rx = personal.register_issue_listener(service.as_str(), identity.clone(), None);
+        agent.set_external_incoming(Some(issue_rx));
+        personal.set_service(service.as_str(), Some(listening.port()));
+        personal.sync();
+    }
 
     eprintln!("RustFlows 独立被控端已启动");
     eprintln!("  设备指纹  {}", identity.fingerprint());

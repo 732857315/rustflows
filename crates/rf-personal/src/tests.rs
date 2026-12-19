@@ -667,3 +667,115 @@ fn scales_to_sixty_plus_devices() {
 
     let _ = std::fs::remove_dir_all(da);
 }
+
+#[test]
+fn local_host_shadow_is_hidden_in_visible_peers_and_removable() {
+    let hub = FakeHub::default();
+    let logged_in = Arc::new(AtomicBool::new(true));
+    let (a, da) = device("shadow_a", &hub, logged_in);
+    a.set_name("MyMacBook");
+    sync(&a);
+    let me = a.me();
+
+    // 若本机在测试环境中存在非回环局域网 IPv4，用其构造“同机同 IP 旧指纹影子”；
+    // 否则显式写入 `me.addrs` 以确保在无网卡 CI 沙盒也能覆盖同一路径。
+    let lan_ip = me
+        .addrs
+        .iter()
+        .find(|s| {
+            s.parse::<std::net::IpAddr>()
+                .ok()
+                .is_some_and(|ip| matches!(ip, std::net::IpAddr::V4(v4) if !v4.is_loopback()))
+        })
+        .cloned()
+        .unwrap_or_else(|| {
+            let ip = "192.168.88.10".to_owned();
+            a.lock().me.addrs = vec![ip.clone()];
+            ip
+        });
+
+    let shadow_fp = "1a88054b1a550e5a2080897933bc0f5c00123131c5b0bad4df06a7fdbec79ad8".to_owned();
+    let profile_fp = "2b99054b1a550e5a2080897933bc0f5c00123131c5b0bad4df06a7fdbec79ad8".to_owned();
+    let peer_fp = "3caa054b1a550e5a2080897933bc0f5c00123131c5b0bad4df06a7fdbec79ad8".to_owned();
+
+    let shadow_rec = DeviceRecord {
+        fingerprint: shadow_fp.clone(),
+        owner: Some("alice".to_owned()),
+        name: me.name.clone(),
+        os: me.os.clone(),
+        addrs: vec![lan_ip.clone()],
+        services: BTreeMap::from([("kvm".to_owned(), 47931)]),
+        relay: None,
+        updated: 1_797_678_469,
+    };
+    let profile_rec = DeviceRecord {
+        fingerprint: profile_fp.clone(),
+        owner: Some("alice".to_owned()),
+        name: format!("{} (lab-1)", me.name),
+        os: me.os.clone(),
+        addrs: vec![lan_ip],
+        services: BTreeMap::from([("kvm".to_owned(), 47932)]),
+        relay: None,
+        updated: 1_797_678_470,
+    };
+    let real_peer = DeviceRecord {
+        fingerprint: peer_fp.clone(),
+        owner: Some("alice".to_owned()),
+        name: "MSI2024".to_owned(),
+        os: "Windows".to_owned(),
+        addrs: vec!["192.168.88.20".to_owned()],
+        services: BTreeMap::from([("desktop".to_owned(), 47802)]),
+        relay: None,
+        updated: 1_797_678_471,
+    };
+
+    {
+        let mut files = hub.files.lock().unwrap();
+        for (fp_hex, rec, sha) in [
+            (&shadow_fp, &shadow_rec, "sha-shadow"),
+            (&profile_fp, &profile_rec, "sha-profile"),
+            (&peer_fp, &real_peer, "sha-peer"),
+        ] {
+            files.insert(
+                format!("alice/{REPO}/{DEVICES_DIR}/{fp_hex}.json"),
+                (serde_json::to_vec(rec).unwrap(), sha.to_owned()),
+            );
+        }
+    }
+
+    sync(&a);
+    // 底层 view() 仍保留全部远端记录，但界面层 visible_peers() 必须自动屏蔽本机旧指纹影子，同时保留命名 profile 和其他设备。
+    assert_eq!(a.view().devices.len(), 3);
+    assert!(a.is_local_host_shadow(&shadow_rec));
+    assert!(!a.is_local_host_shadow(&profile_rec));
+    assert!(!a.is_local_host_shadow(&real_peer));
+
+    let visible: Vec<String> = a
+        .visible_peers()
+        .into_iter()
+        .map(|d| d.fingerprint)
+        .collect();
+    assert_eq!(visible.len(), 2);
+    assert!(!visible.contains(&shadow_fp));
+    assert!(visible.contains(&profile_fp));
+    assert!(visible.contains(&peer_fp));
+
+    // 通过 remove_device 按前缀永久清理远端仓库与本地缓存。
+    let removed = a.remove_device("1a88054b1a55").expect("应匹配唯一旧指纹");
+    assert_eq!(removed, shadow_fp);
+    settle(&a);
+    assert!(
+        !hub.files
+            .lock()
+            .unwrap()
+            .contains_key(&format!("alice/{REPO}/{DEVICES_DIR}/{shadow_fp}.json"))
+    );
+    assert!(
+        !a.view()
+            .devices
+            .iter()
+            .any(|d| d.fingerprint == shadow_fp)
+    );
+
+    let _ = std::fs::remove_dir_all(da);
+}

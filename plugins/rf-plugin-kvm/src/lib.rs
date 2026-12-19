@@ -935,7 +935,7 @@ impl KvmPlugin {
         let mut devices = self
             .personal
             .as_ref()
-            .map(|p| p.view().devices)
+            .map(|p| p.visible_peers())
             .unwrap_or_default();
         let connected_to = self.connected_peer_hex.as_deref();
         devices.sort_by(|a, b| {

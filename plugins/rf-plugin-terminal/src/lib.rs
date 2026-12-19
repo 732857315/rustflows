@@ -757,7 +757,7 @@ impl TerminalPlugin {
             let lower = q.to_ascii_lowercase();
 
             let matched_dev = self.personal.as_ref().and_then(|p| {
-                let devs = p.view().devices;
+                let devs = p.visible_peers();
                 devs.iter()
                     .find(|d| d.name.eq_ignore_ascii_case(q))
                     .or_else(|| {
@@ -880,7 +880,7 @@ impl TerminalPlugin {
     fn rf_terminal_devices(&self) -> Vec<rf_personal::DeviceRecord> {
         self.personal
             .as_ref()
-            .map(|p| p.view().devices)
+            .map(|p| p.visible_peers())
             .unwrap_or_default()
             .into_iter()
             .filter(|d| d.services.contains_key("terminal") || d.services.contains_key("desktop"))
