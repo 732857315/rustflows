@@ -19,7 +19,8 @@ mod verify;
 pub use identity::{Fingerprint, Identity};
 pub use link::{
     ByteStream, Link, LinkEvent, Listener, PathKind, SplitStream, StreamControl, Waker,
-    accept_on_stream, connect, connect_on_stream, connect_with_timeout, random_id, server_config,
+    accept_on_stream, connect, connect_on_stream, connect_with_timeout, probe_peer, random_id,
+    server_config,
 };
 pub use p2p::{PunchResult, PunchRole, UdpStream, punch_udp};
 pub use relay::{

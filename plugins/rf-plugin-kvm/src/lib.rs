@@ -947,6 +947,7 @@ impl KvmPlugin {
             .all_devices()
             .into_iter()
             .filter_map(|d| {
+                let fp = Fingerprint::parse(&d.fingerprint).ok()?;
                 let port = d
                     .services
                     .get("kvm")
@@ -959,7 +960,7 @@ impl KvmPlugin {
                     .filter(|ip| probe::is_probeable_ip(*ip, &local_ips))
                     .map(|ip| std::net::SocketAddr::new(ip, port))
                     .collect();
-                (!addrs.is_empty()).then_some((d.fingerprint, addrs))
+                (!addrs.is_empty()).then_some((d.fingerprint, fp, addrs))
             })
             .collect();
         self.prober.set_targets(targets);

@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rf_proto::ChannelKind;
 use rustls::client::Resumption;
@@ -262,6 +262,71 @@ pub fn random_id() -> [u8; 8] {
     let mut out = [0u8; 8];
     let _ = provider().secure_random.fill(&mut out);
     out
+}
+
+/// 轻量级密码学在线探测：通过 1-RTT TLS 1.3 握手验证目标端口确实由持有 `expected` 私钥的
+/// RustFlows 设备监听，且**不出示客户端证书**、**不进入验证码交换与会话层**。
+///
+/// - 代理 TUN / 虚拟网卡（如 Clash / Mihomo / v2rayN）对离线 IP 秒回的假 TCP SYN-ACK 无法完成
+///   TLS 握手与指纹签名校验，必定返回 `false`；
+/// - 与其他设备共享的虚拟网卡 IP（如 VMware `192.168.84.1`）若连回本机，证书指纹不匹配，
+///   同样返回 `false`；
+/// - 被控端 `Listener::accept` 因 `client_auth_mandatory = true` 会在握手阶段直接丢弃连接，
+///   不会唤醒界面、不会弹出同意框，也不会创建任何会话。
+pub fn probe_peer(addr: SocketAddr, expected: Fingerprint, timeout: Duration) -> bool {
+    let start = Instant::now();
+    let deadline = start + timeout;
+    let connect_timeout = (timeout / 2)
+        .max(Duration::from_millis(150))
+        .min(timeout);
+    let Ok(mut tcp) = TcpStream::connect_timeout(&addr, connect_timeout) else {
+        return false;
+    };
+    let _ = tcp.set_nodelay(true);
+    let provider = provider();
+    let algorithms = provider.signature_verification_algorithms;
+    let Ok(builder) = ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+    else {
+        let _ = tcp.shutdown(Shutdown::Both);
+        return false;
+    };
+    let mut config = builder
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(ServerVerifier {
+            expected: Some(expected),
+            algorithms,
+        }))
+        .with_no_client_auth();
+    config.resumption = Resumption::disabled();
+    config.enable_early_data = false;
+    let Ok(name) = ServerName::try_from(DEVICE_NAME) else {
+        let _ = tcp.shutdown(Shutdown::Both);
+        return false;
+    };
+    let Ok(mut client) = ClientConnection::new(Arc::new(config), name.to_owned()) else {
+        let _ = tcp.shutdown(Shutdown::Both);
+        return false;
+    };
+    while client.is_handshaking() {
+        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+            let _ = tcp.shutdown(Shutdown::Both);
+            return false;
+        };
+        if rem.is_zero() {
+            let _ = tcp.shutdown(Shutdown::Both);
+            return false;
+        }
+        let _ = tcp.set_read_timeout(Some(rem));
+        let _ = tcp.set_write_timeout(Some(rem));
+        if client.complete_io(&mut tcp).is_err() {
+            let _ = tcp.shutdown(Shutdown::Both);
+            return false;
+        }
+    }
+    let matched = peer_fingerprint(client.peer_certificates()).is_ok_and(|fp| fp == expected);
+    let _ = tcp.shutdown(Shutdown::Both);
+    matched
 }
 
 /// 连接到被控端（可指定 TCP 建连超时）。
@@ -979,5 +1044,78 @@ impl Link {
 impl Drop for Link {
     fn drop(&mut self) {
         self.close();
+    }
+}
+
+#[cfg(test)]
+mod probe_tests {
+    use super::*;
+
+    #[test]
+    fn probe_peer_verifies_fingerprint_rejects_fake_tcp_and_does_not_open_session() {
+        let server_id = Identity::generate().expect("server identity");
+        let other_id = Identity::generate().expect("other identity");
+        let client_id = Identity::generate().expect("client identity");
+        let client_fp = client_id.fingerprint();
+        let listener =
+            Listener::bind(SocketAddr::from(([127, 0, 0, 1], 0)), &server_id).expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+
+        let accept_thread = thread::spawn(move || {
+            // 1. 匹配指纹的探测：被控端因缺少客户端证书必须拒绝，不返回 Link。
+            assert!(listener.accept(None).is_err());
+            // 2. 错误指纹的探测：同样必须拒绝。
+            assert!(listener.accept(None).is_err());
+            // 3. 随后的真实连接仍能正常建立。
+            let link = listener.accept(None).expect("real connect after probe");
+            assert_eq!(link.peer_fingerprint(), client_fp);
+        });
+
+        assert!(probe_peer(
+            addr,
+            server_id.fingerprint(),
+            Duration::from_secs(2)
+        ));
+        assert!(!probe_peer(
+            addr,
+            other_id.fingerprint(),
+            Duration::from_secs(2)
+        ));
+
+        let real = connect(
+            &addr.to_string(),
+            &client_id,
+            Some(server_id.fingerprint()),
+            None,
+        )
+        .expect("real client connect");
+        assert_eq!(real.peer_fingerprint(), server_id.fingerprint());
+        drop(real);
+        accept_thread.join().expect("accept thread");
+
+        // 4. 模拟代理 TUN 的假 TCP SYN-ACK（只 accept 不说 TLS）：必须在超时内返回 false。
+        let fake_tun = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).expect("fake bind");
+        let fake_addr = fake_tun.local_addr().expect("fake addr");
+        let fake_thread = thread::spawn(move || {
+            let _hold = fake_tun.accept();
+            thread::sleep(Duration::from_millis(500));
+        });
+        assert!(!probe_peer(
+            fake_addr,
+            server_id.fingerprint(),
+            Duration::from_millis(250)
+        ));
+        let _ = fake_thread.join();
+
+        // 5. 未监听端口：返回 false。
+        let closed = {
+            let l = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).expect("closed");
+            l.local_addr().expect("closed addr")
+        };
+        assert!(!probe_peer(
+            closed,
+            server_id.fingerprint(),
+            Duration::from_millis(300)
+        ));
     }
 }
