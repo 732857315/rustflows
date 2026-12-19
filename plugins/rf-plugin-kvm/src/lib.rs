@@ -216,6 +216,7 @@ pub(crate) const SNAP_TOP: ActionId = ActionId("kvm-snap-top");
 pub(crate) const SNAP_BOTTOM: ActionId = ActionId("kvm-snap-bottom");
 pub(crate) const CYCLE_SCALE: ActionId = ActionId("kvm-cycle-scale");
 pub(crate) const OPEN_KVM_PAGE: ActionId = ActionId("kvm-open-studio");
+pub(crate) const OPEN_UPDATE_PAGE: ActionId = ActionId("kvm-open-update");
 pub(crate) const TOGGLE_REMOTE_SETTINGS: ActionId = ActionId("kvm-remote-settings");
 pub(crate) const RS_REFRESH: ActionId = ActionId("kvm-rs-refresh");
 pub(crate) const RS_TOGGLE_CLIPBOARD: ActionId = ActionId("kvm-rs-clipboard");
@@ -1829,6 +1830,7 @@ impl Plugin for KvmPlugin {
                 self.connect(true);
             }
             OPEN_KVM_PAGE => self.bus.select_page(KVM_PAGE),
+            OPEN_UPDATE_PAGE => self.bus.open_update_page(),
             CYCLE_SCALE => self.cycle_pointer_scale(),
             TOGGLE_REMOTE_SCREEN => self.toggle_remote_screen(),
             TOGGLE_PRIVACY_SCREEN => {

@@ -1,7 +1,7 @@
 //! 系统维护内置插件：开机自动启动（macOS/Windows/Linux）与 GitHub Releases 版本更新。
 //!
 //! - 不单独占用侧边栏导航；
-//! - 向「设置 → 常规与共享」贡献开机自动启动与静默后台被控模式开关；
+//! - 向「设置 → 常规」贡献开机自动启动与静默后台被控模式开关；
 //! - 向「设置 → 关于」顶部贡献 GitHub 版本检查、更新日志、SHA-256 校验下载与发布页跳转；
 //! - 提供命令行子命令 `rustflows check-update`，无图形服务器同样可用。
 
@@ -42,6 +42,7 @@ const DOWNLOAD_UPDATE: ActionId = ActionId("sys-update-download");
 const APPLY_UPDATE: ActionId = ActionId("sys-update-apply");
 const OPEN_RELEASE_URL: ActionId = ActionId("sys-update-open-url");
 const OPEN_DOWNLOAD_URL: ActionId = ActionId("sys-update-open-dl");
+const OPEN_MIRROR_DOWNLOAD_URL: ActionId = ActionId("sys-update-open-mirror");
 const COPY_DOWNLOAD_URL: ActionId = ActionId("sys-update-copy-url");
 const OPEN_UPDATES_DIR: ActionId = ActionId("sys-update-open-dir");
 
@@ -49,8 +50,10 @@ fn is_mobile_sandbox() -> bool {
     cfg!(any(target_os = "android", target_os = "ios"))
 }
 
-/// 长期运行设备后台周期静默检查间隔（30 分钟）。
-const AUTO_CHECK_INTERVAL_MS: u64 = 30 * 60 * 1000;
+/// 长期运行设备后台周期静默检查间隔（5 分钟；配合 ETag 304 几乎不消耗 API 限额）。
+const AUTO_CHECK_INTERVAL_MS: u64 = 5 * 60 * 1000;
+/// 上一次检查或下载失败后的快速重试间隔（60 秒，应对刚开机联网或网络瞬断）。
+const RETRY_CHECK_INTERVAL_MS: u64 = 60 * 1000;
 
 #[derive(Debug, Default)]
 enum UpdateState {
@@ -95,6 +98,8 @@ struct SystemPlugin {
     auto_checked: bool,
     last_check_ms: u64,
     auto_failed_tag: Option<String>,
+    last_check_failed: bool,
+    last_silent_error: Option<String>,
     silent_check: bool,
     /// macOS 权限缓存 `(ScreenCapture, Accessibility)`，避免每次 `settings_sections()` 都做 XPC 查询。
     cached_mac_perms: (bool, bool),
@@ -130,6 +135,8 @@ pub(crate) fn plugin(data_dir: PathBuf, bus: AppBus) -> Box<dyn Plugin> {
         auto_checked: false,
         last_check_ms: 0,
         auto_failed_tag: None,
+        last_check_failed: false,
+        last_silent_error: None,
         silent_check: false,
         cached_mac_perms: read_mac_perms(),
         perms_checked_ms: None,
@@ -173,6 +180,8 @@ impl SystemPlugin {
         };
         let apply = auto_apply && updater::can_self_update();
         let tag = info.tag.clone();
+        self.last_silent_error = None;
+        self.bus.set_update_available(None);
         self.update_state = UpdateState::Downloading {
             info: Box::new(info.clone()),
             auto_apply: apply,
@@ -264,6 +273,8 @@ impl SystemPlugin {
             match rx.try_recv() {
                 Ok(Ok(outcome)) => {
                     self.check_rx = None;
+                    self.last_check_failed = false;
+                    self.last_silent_error = None;
                     let silent = self.silent_check;
                     match outcome {
                         CheckOutcome::Available(info) => {
@@ -277,17 +288,26 @@ impl SystemPlugin {
                             if should_auto {
                                 self.start_download(true);
                             } else {
+                                let hint = if is_mobile_sandbox() {
+                                    "当前系统不支持应用内静默替换，请点此使用镜像加速链接下载升级。"
+                                } else {
+                                    "点击前往「设置 → 关于」下载或安装更新。"
+                                };
+                                self.bus
+                                    .set_update_available(Some((tag.clone(), hint.to_owned())));
                                 self.bus
                                     .toast(format!("发现新版本 {tag}，可前往「设置 → 关于」下载更新"));
                             }
                         }
                         CheckOutcome::UpToDate { latest, .. } => {
+                            self.bus.set_update_available(None);
                             self.update_state = UpdateState::UpToDate { latest };
                             if !silent {
                                 self.bus.toast(format!("当前 v{CURRENT_VERSION} 已是最新正式版"));
                             }
                         }
                         CheckOutcome::Ahead { latest, .. } => {
+                            self.bus.set_update_available(None);
                             self.update_state = UpdateState::Ahead { latest: latest.clone() };
                             if !silent {
                                 self.bus.toast(format!(
@@ -296,6 +316,7 @@ impl SystemPlugin {
                             }
                         }
                         CheckOutcome::NoReleaseYet { .. } => {
+                            self.bus.set_update_available(None);
                             self.update_state = UpdateState::NoReleaseYet;
                             if !silent {
                                 self.bus
@@ -306,8 +327,12 @@ impl SystemPlugin {
                 }
                 Ok(Err(e)) => {
                     self.check_rx = None;
+                    self.last_check_failed = true;
                     if !self.silent_check {
+                        self.last_silent_error = None;
                         self.update_state = UpdateState::Error(e);
+                    } else {
+                        self.last_silent_error = Some(e);
                     }
                 }
                 Err(mpsc::TryRecvError::Empty) => {}
@@ -345,7 +370,12 @@ impl SystemPlugin {
                     if let Some(err) = &install_error {
                         if auto_apply {
                             self.auto_failed_tag = Some(info.tag.clone());
+                            self.last_check_failed = true;
                         }
+                        self.bus.set_update_available(Some((
+                            info.tag.clone(),
+                            format!("更新包已校验，但自动替换未完成：{err}"),
+                        )));
                         self.bus.toast(format!("更新包已校验保存，但自动替换未完成：{err}"));
                     } else {
                         let verified_hint = if res.verified_against_checksums {
@@ -366,12 +396,15 @@ impl SystemPlugin {
                     ..
                 }) => {
                     self.download_rx = None;
-                    if let UpdateState::Downloading {
-                        info,
-                        auto_apply: true,
-                    } = &self.update_state
-                    {
-                        self.auto_failed_tag = Some(info.tag.clone());
+                    self.last_check_failed = true;
+                    if let UpdateState::Downloading { info, auto_apply } = &self.update_state {
+                        if *auto_apply {
+                            self.auto_failed_tag = Some(info.tag.clone());
+                        }
+                        self.bus.set_update_available(Some((
+                            info.tag.clone(),
+                            format!("自动下载失败，1 分钟后自动重试：{e}"),
+                        )));
                     }
                     self.update_state = UpdateState::Error(e.clone());
                     self.bus.toast(format!("下载更新失败：{e}"));
@@ -390,7 +423,7 @@ impl SystemPlugin {
             UpdateState::Idle => (
                 Badge::new("正式通道", Tone::Neutral),
                 format!("RustFlows v{CURRENT_VERSION}"),
-                format!("发布源：github.com/{} · 启动与后台每 30 分钟自动检测", self.repo),
+                format!("发布源：github.com/{} · 启动与后台每 5 分钟自动检测", self.repo),
                 vec![
                     ("检查更新".to_owned(), CHECK_UPDATE, true),
                     ("发布页".to_owned(), OPEN_RELEASE_URL, false),
@@ -443,12 +476,13 @@ impl SystemPlugin {
                         } else {
                             String::new()
                         };
-                        let label = if cfg!(target_os = "android") {
-                            format!("下载新版 APK{size_suffix}")
+                        let (mirror_label, direct_label) = if cfg!(target_os = "android") {
+                            (format!("镜像下载 APK{size_suffix}"), "GitHub 直连".to_owned())
                         } else {
-                            format!("Safari 下载 IPA{size_suffix}")
+                            (format!("镜像下载 IPA{size_suffix}"), "Safari 直连".to_owned())
                         };
-                        acts.push((label, OPEN_DOWNLOAD_URL, true));
+                        acts.push((mirror_label, OPEN_MIRROR_DOWNLOAD_URL, true));
+                        acts.push((direct_label, OPEN_DOWNLOAD_URL, false));
                         acts.push(("复制链接".to_owned(), COPY_DOWNLOAD_URL, false));
                     }
                 } else if let Some(asset) = &info.asset {
@@ -535,6 +569,14 @@ impl SystemPlugin {
                 None,
                 vec![],
             );
+        } else if let Some(err) = &self.last_silent_error {
+            view = view.notice(
+                Tone::Neutral,
+                "上次后台自动检查失败（1 分钟后重试）",
+                err.clone(),
+                None,
+                vec![("立即重试".to_owned(), CHECK_UPDATE, false)],
+            );
         }
         if let UpdateState::Downloaded {
             install_error: Some(err),
@@ -570,7 +612,7 @@ impl SystemPlugin {
             .section("更新策略")
             .toggle(
                 "自动检查新版本",
-                "启动时及运行期间每 30 分钟检查一次 GitHub Releases",
+                "启动时及运行期间每 5 分钟检查一次（失败 1 分钟后重试，自动识别系统代理）",
                 self.prefs.auto_check,
                 TOGGLE_AUTO_CHECK,
             );
@@ -684,7 +726,12 @@ impl Plugin for SystemPlugin {
         } else if self.auto_checked
             && self.waker.is_some()
             && (self.prefs.auto_check || self.prefs.auto_install)
-            && now_ms.saturating_sub(self.last_check_ms) >= AUTO_CHECK_INTERVAL_MS
+            && now_ms.saturating_sub(self.last_check_ms)
+                >= if self.last_check_failed {
+                    RETRY_CHECK_INTERVAL_MS
+                } else {
+                    AUTO_CHECK_INTERVAL_MS
+                }
             && self.check_rx.is_none()
             && self.download_rx.is_none()
         {
@@ -870,6 +917,7 @@ impl Plugin for SystemPlugin {
             }
             CHECK_UPDATE => {
                 self.auto_failed_tag = None;
+                self.last_silent_error = None;
                 self.start_check(false);
             }
             DOWNLOAD_UPDATE => self.start_download(updater::can_self_update()),
@@ -884,6 +932,26 @@ impl Plugin for SystemPlugin {
                 if let Err(e) = updater::open_target(&url) {
                     let _ = rf_platform::platform_backend().set_clipboard_text(&url);
                     self.bus.toast(format!("{e}（已复制发布页链接）"));
+                }
+            }
+            OPEN_MIRROR_DOWNLOAD_URL => {
+                let raw = match &self.update_state {
+                    UpdateState::Available(i)
+                    | UpdateState::Downloading { info: i, .. }
+                    | UpdateState::Downloaded { info: i, .. } => i
+                        .asset
+                        .as_ref()
+                        .map(|a| a.download_url.clone())
+                        .unwrap_or_else(|| i.html_url.clone()),
+                    _ => format!("https://github.com/{}/releases/latest", self.repo),
+                };
+                let url = updater::primary_mirror_url(&raw);
+                match updater::open_target(&url) {
+                    Ok(()) => self.bus.toast("已通过加速镜像在系统浏览器开始下载"),
+                    Err(e) => {
+                        let _ = rf_platform::platform_backend().set_clipboard_text(&url);
+                        self.bus.toast(format!("{e}（已复制镜像链接，请粘贴到浏览器下载）"));
+                    }
                 }
             }
             OPEN_DOWNLOAD_URL => {

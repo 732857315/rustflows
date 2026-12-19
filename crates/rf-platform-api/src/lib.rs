@@ -392,6 +392,13 @@ pub trait PlatformBackend {
         Err(PlatformError::Unsupported)
     }
 
+    /// 返回当前操作系统配置的系统级 HTTP/HTTPS 代理地址（如 `http://127.0.0.1:7897`）。
+    /// 桌面端通过系统设置/环境变量读取；Android/Quest 与 iOS 在此通过原生 API 返回，
+    /// 使 GUI/移动进程在未设置 `HTTPS_PROXY` 环境变量时也能正常检查更新。
+    fn system_http_proxy(&self) -> Option<String> {
+        None
+    }
+
     /// 请求显示或隐藏系统虚拟软键盘（手机、平板与 VR/XR 头显输入文字时使用）。
     fn set_soft_keyboard(&self, _visible: bool) {}
 

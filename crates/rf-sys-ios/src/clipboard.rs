@@ -30,6 +30,11 @@ unsafe extern "C" {
     fn CFRelease(cf: *const c_void);
 }
 
+#[link(name = "CFNetwork", kind = "framework")]
+unsafe extern "C" {
+    fn CFNetworkCopySystemProxySettings() -> Id;
+}
+
 const UTF8: u32 = 0x0800_0100; // kCFStringEncodingUTF8
 
 type MsgId = unsafe extern "C" fn(Id, Sel) -> Id;
@@ -181,5 +186,88 @@ pub(crate) fn open_url(url: &str) -> Result<(), PlatformError> {
             );
         }
         Ok(())
+    })
+}
+
+fn dict_object_for_key(dict: Id, key: &str) -> Option<Id> {
+    // SAFETY: key 为有效 UTF-8 字节，返回的对象在下方由 CFRelease 释放。
+    let cf_key = unsafe {
+        CFStringCreateWithBytes(
+            std::ptr::null(),
+            key.as_ptr(),
+            key.len() as isize,
+            UTF8,
+            0,
+        )
+    };
+    if cf_key.is_null() {
+        return None;
+    }
+    let get: MsgIdId = msg();
+    // SAFETY: CFDictionaryRef 与 NSDictionary toll-free 桥接，objectForKey: 返回非拥有引用或 nil。
+    let val = unsafe { get(dict, sel(c"objectForKey:"), cf_key) };
+    // SAFETY: 释放上方创建的 CFString 键。
+    unsafe { CFRelease(cf_key.cast_const()) };
+    (!val.is_null()).then_some(val)
+}
+
+/// 读取 iOS / iPadOS 系统网络代理配置（`CFNetworkCopySystemProxySettings`）。
+pub(crate) fn system_http_proxy() -> Option<String> {
+    pooled(|| {
+        // SAFETY: 无参数 CoreFoundation 工厂函数，返回由调用方持有的 CFDictionaryRef 或 NULL。
+        let dict = unsafe { CFNetworkCopySystemProxySettings() };
+        if dict.is_null() {
+            return None;
+        }
+        let get_i64: MsgI64 = msg();
+        let get_ptr: MsgPtr = msg();
+        let mut found = None;
+        for (en_k, host_k, port_k) in [
+            ("HTTPSEnable", "HTTPSProxy", "HTTPSPort"),
+            ("HTTPEnable", "HTTPProxy", "HTTPPort"),
+        ] {
+            let Some(en_obj) = dict_object_for_key(dict, en_k) else {
+                continue;
+            };
+            // SAFETY: NSNumber 支持 integerValue。
+            let enabled = unsafe { get_i64(en_obj, sel(c"integerValue")) };
+            if enabled == 0 {
+                continue;
+            }
+            let (Some(host_obj), Some(port_obj)) = (
+                dict_object_for_key(dict, host_k),
+                dict_object_for_key(dict, port_k),
+            ) else {
+                continue;
+            };
+            // SAFETY: NSString UTF8String 返回当前自动释放池内有效的 NUL 结尾指针或 NULL。
+            let host_ptr = unsafe { get_ptr(host_obj, sel(c"UTF8String")) };
+            if host_ptr.is_null() {
+                continue;
+            }
+            // SAFETY: host_ptr 非空且以 NUL 结尾。
+            let host = unsafe { CStr::from_ptr(host_ptr) }
+                .to_string_lossy()
+                .trim()
+                .trim_matches(['[', ']'])
+                .to_owned();
+            // SAFETY: NSNumber 支持 integerValue。
+            let port_raw = unsafe { get_i64(port_obj, sel(c"integerValue")) };
+            if let Ok(port) = u16::try_from(port_raw)
+                && port > 0
+                && !host.is_empty()
+                && !host.contains(char::is_whitespace)
+            {
+                found = Some(if host.contains(':') {
+                    format!("http://[{host}]:{port}")
+                } else {
+                    format!("http://{host}:{port}")
+                });
+                break;
+            }
+        }
+        // SAFETY: 与 CFNetworkCopySystemProxySettings 成对释放。
+        unsafe { CFRelease(dict.cast_const()) };
+        found
     })
 }

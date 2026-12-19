@@ -67,5 +67,9 @@ mod backend {
         fn open_url(&self, url: &str) -> Result<(), PlatformError> {
             clipboard::open_url(url)
         }
+
+        fn system_http_proxy(&self) -> Option<String> {
+            clipboard::system_http_proxy()
+        }
     }
 }

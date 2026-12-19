@@ -5,9 +5,11 @@
 //! - 若 Release 附带 `SHA256SUMS` / `checksums.txt`，下载完成后自动校验 SHA-256，校验失败立即删除文件。
 
 use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use rf_platform::PlatformBackend;
 use serde_json::Value;
@@ -158,10 +160,243 @@ fn is_allowed_github_url(url: &str) -> bool {
         || url.starts_with("https://release-assets.githubusercontent.com/")
 }
 
-fn http_agent_with_redirects(timeout_secs: u64, max_redirects: u32) -> ureq::Agent {
+const PROXY_CACHE_TTL: Duration = Duration::from_secs(15);
+
+fn format_http_proxy_url(host: &str, port: u16) -> Option<String> {
+    if port == 0 {
+        return None;
+    }
+    let clean = host.trim().trim_matches(['"', '\'', '[', ']']);
+    if clean.is_empty() || clean.contains(char::is_whitespace) || clean.contains('/') {
+        return None;
+    }
+    if clean.contains(':') {
+        Some(format!("http://[{clean}]:{port}"))
+    } else {
+        Some(format!("http://{clean}:{port}"))
+    }
+}
+
+#[allow(dead_code)]
+fn normalize_proxy_endpoint(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_matches(['"', '\'']);
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("socks") {
+        // ureq 未启用 socks-proxy 特性，跳过纯 SOCKS 代理避免构造无效 URL。
+        return None;
+    }
+    let stripped = lower
+        .strip_prefix("https://")
+        .or_else(|| lower.strip_prefix("http://"))
+        .map(|_| trimmed.split_once("://").map_or(trimmed, |(_, rest)| rest))
+        .unwrap_or(trimmed)
+        .trim_end_matches('/');
+    let (host, port_s) = stripped.rsplit_once(':')?;
+    let port = port_s.parse::<u16>().ok()?;
+    format_http_proxy_url(host, port)
+}
+
+/// 解析 Windows 注册表 `Internet Settings\ProxyServer`：
+/// 支持 `127.0.0.1:7897`、`http://127.0.0.1:7897` 及 `http=127.0.0.1:7890;https=127.0.0.1:7891`。
+#[allow(dead_code)]
+fn parse_windows_proxy_server(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if !trimmed.contains('=') {
+        return normalize_proxy_endpoint(trimmed);
+    }
+    let mut https = None;
+    let mut http = None;
+    for part in trimmed.split(';') {
+        let Some((k, v)) = part.split_once('=') else {
+            continue;
+        };
+        match k.trim().to_ascii_lowercase().as_str() {
+            "https" => https = normalize_proxy_endpoint(v),
+            "http" => http = normalize_proxy_endpoint(v),
+            _ => {}
+        }
+    }
+    https.or(http)
+}
+
+/// 解析 macOS `scutil --proxy` 输出，优先返回 HTTPS 代理，其次 HTTP 代理。
+#[allow(dead_code)]
+fn parse_scutil_proxy(text: &str) -> Option<String> {
+    let mut map: HashMap<&str, &str> = HashMap::new();
+    for line in text.lines() {
+        let Some((k, v)) = line.split_once(':') else {
+            continue;
+        };
+        map.insert(k.trim(), v.trim());
+    }
+    for (en, hk, pk) in [
+        ("HTTPSEnable", "HTTPSProxy", "HTTPSPort"),
+        ("HTTPEnable", "HTTPProxy", "HTTPPort"),
+    ] {
+        if map.get(en).copied() == Some("1")
+            && let (Some(host), Some(port_s)) = (map.get(hk), map.get(pk))
+            && let Ok(port) = port_s.parse::<u16>()
+            && let Some(url) = format_http_proxy_url(host, port)
+        {
+            return Some(url);
+        }
+    }
+    None
+}
+
+/// 解析 Linux KDE `~/.config/kioslaverc` 中的手动 HTTP/HTTPS 代理。
+#[allow(dead_code)]
+fn parse_kioslaverc_proxy(text: &str) -> Option<String> {
+    let mut in_section = false;
+    let mut enabled = false;
+    let mut https = None;
+    let mut http = None;
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.starts_with('[') {
+            in_section = line.eq_ignore_ascii_case("[Proxy Settings]")
+                || line.to_ascii_lowercase().starts_with("[proxy settings]");
+            continue;
+        }
+        if !in_section {
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        match k.trim() {
+            "ProxyType" => enabled = v.trim() == "1",
+            "httpsProxy" => https = normalize_proxy_endpoint(&v.replace(' ', ":")),
+            "httpProxy" => http = normalize_proxy_endpoint(&v.replace(' ', ":")),
+            _ => {}
+        }
+    }
+    enabled.then(|| https.or(http)).flatten()
+}
+
+fn detect_os_proxy_url() -> Option<String> {
+    #[cfg(target_os = "windows")]
+    {
+        let out = hidden_command("reg.exe")
+            .args([
+                "query",
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings",
+            ])
+            .output()
+            .ok()?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        let mut enabled = false;
+        let mut server = None;
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("ProxyEnable") {
+                enabled = rest
+                    .split_whitespace()
+                    .last()
+                    .is_some_and(|v| v == "0x1" || v == "1");
+            } else if let Some(rest) = trimmed.strip_prefix("ProxyServer") {
+                let mut parts = rest.split_whitespace();
+                let _kind = parts.next();
+                if let Some(val) = parts.next() {
+                    server = Some(val.to_owned());
+                }
+            }
+        }
+        enabled
+            .then(|| server.as_deref().and_then(parse_windows_proxy_server))
+            .flatten()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let out = hidden_command("/usr/sbin/scutil")
+            .arg("--proxy")
+            .output()
+            .ok()?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        parse_scutil_proxy(&text)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let gset = |schema: &str, key: &str| -> Option<String> {
+            let out = hidden_command("gsettings")
+                .args(["get", schema, key])
+                .output()
+                .ok()?;
+            out.status
+                .success()
+                .then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+        };
+        if gset("org.gnome.system.proxy", "mode").as_deref() == Some("'manual'") {
+            for schema in [
+                "org.gnome.system.proxy.https",
+                "org.gnome.system.proxy.http",
+            ] {
+                if let (Some(h), Some(p)) = (gset(schema, "host"), gset(schema, "port"))
+                    && let Ok(port) = p.parse::<u16>()
+                    && let Some(url) = format_http_proxy_url(&h, port)
+                {
+                    return Some(url);
+                }
+            }
+        }
+        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from)
+            && let Ok(text) = std::fs::read_to_string(home.join(".config").join("kioslaverc"))
+            && let Some(url) = parse_kioslaverc_proxy(&text)
+        {
+            return Some(url);
+        }
+        None
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        rf_platform::platform_backend().system_http_proxy()
+    }
+    #[cfg(not(any(
+        target_os = "windows",
+        target_os = "macos",
+        target_os = "linux",
+        target_os = "android",
+        target_os = "ios"
+    )))]
+    {
+        None
+    }
+}
+
+/// 探测当前进程可用的 HTTP 代理：优先环境变量，其次操作系统系统代理（Windows/macOS/Linux/Android/Quest/iOS）。
+fn detect_proxy() -> Option<ureq::Proxy> {
+    if let Some(p) = ureq::Proxy::try_from_env() {
+        return Some(p);
+    }
+    static CACHE: Mutex<Option<(Instant, Option<String>)>> = Mutex::new(None);
+    {
+        let guard = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((at, url)) = guard.as_ref()
+            && at.elapsed() < PROXY_CACHE_TTL
+        {
+            return url.as_deref().and_then(|u| ureq::Proxy::new(u).ok());
+        }
+    }
+    let url = detect_os_proxy_url();
+    *CACHE.lock().unwrap_or_else(PoisonError::into_inner) = Some((Instant::now(), url.clone()));
+    url.as_deref().and_then(|u| ureq::Proxy::new(u).ok())
+}
+
+fn http_agent_with_redirects(
+    timeout_secs: u64,
+    max_redirects: u32,
+    proxy: Option<ureq::Proxy>,
+) -> ureq::Agent {
     ureq::Agent::config_builder()
+        .timeout_connect(Some(Duration::from_secs(timeout_secs.min(6))))
         .timeout_global(Some(Duration::from_secs(timeout_secs)))
-        .proxy(ureq::Proxy::try_from_env())
+        .proxy(proxy)
         .http_status_as_error(false)
         .max_redirects(max_redirects)
         .user_agent(format!("RustFlows/{CURRENT_VERSION}"))
@@ -169,20 +404,14 @@ fn http_agent_with_redirects(timeout_secs: u64, max_redirects: u32) -> ureq::Age
         .into()
 }
 
-/// 带短暂重试的 GET 请求，缓解本地代理/网络偶发 EOF 或 TLS 握手中断。
-fn http_get_with_retry(
-    url: &str,
-    timeout_secs: u64,
-    github_api: bool,
-) -> Result<ureq::http::Response<ureq::Body>, String> {
-    http_get_with_retry_redirects(url, timeout_secs, github_api, 10)
-}
-
-fn http_get_with_retry_redirects(
+/// 带短暂重试与代理/直连回退的 GET 请求：
+/// 优先使用检测到的环境变量/系统代理；若代理不可达（如残留失效代理），最后一次尝试自动直连。
+fn http_get_with_retry_redirects_etag(
     url: &str,
     timeout_secs: u64,
     github_api: bool,
     max_redirects: u32,
+    if_none_match: Option<&str>,
 ) -> Result<ureq::http::Response<ureq::Body>, String> {
     let mut last_err = String::new();
     let token = if github_api {
@@ -193,11 +422,16 @@ fn http_get_with_retry_redirects(
     } else {
         None
     };
-    for attempt in 0..3u8 {
+    let detected = detect_proxy();
+    let plans: Vec<Option<ureq::Proxy>> = match detected {
+        Some(p) => vec![Some(p.clone()), Some(p), None],
+        None => vec![None, None],
+    };
+    for (attempt, proxy) in plans.into_iter().enumerate() {
         if attempt > 0 {
-            std::thread::sleep(Duration::from_millis(600 * u64::from(attempt)));
+            std::thread::sleep(Duration::from_millis(450 * attempt as u64));
         }
-        let agent = http_agent_with_redirects(timeout_secs, max_redirects);
+        let agent = http_agent_with_redirects(timeout_secs, max_redirects, proxy);
         let mut req = agent.get(url);
         if github_api {
             req = req
@@ -207,6 +441,9 @@ fn http_get_with_retry_redirects(
                 req = req.header("Authorization", &format!("Bearer {}", tok.trim()));
             }
         }
+        if let Some(etag) = if_none_match {
+            req = req.header("If-None-Match", etag);
+        }
         match req.call() {
             Ok(resp) => return Ok(resp),
             Err(e) => last_err = e.to_string(),
@@ -215,11 +452,66 @@ fn http_get_with_retry_redirects(
     Err(last_err)
 }
 
-/// 免 GitHub API 限流兜底：直接通过 `github.com/{repo}/releases/latest` 的 302 跳转解析最新标签，
-/// 并从该版本的 `SHA256SUMS` 还原完整资产列表（共享代理出口 IP 匿名限流时同样 100% 可用）。
+/// 从 GitHub 官方 `releases/expanded_assets/{tag}` HTML 页面解析资产列表及可信 `sha256:` 摘要。
+/// 该页面直接托管在 `github.com`，不消耗 API 限额也不经过易被阻断的 `release-assets.githubusercontent.com`。
+fn parse_expanded_assets_html(
+    html: &str,
+    repo: &str,
+    tag: &str,
+) -> (Vec<ReleaseAsset>, HashMap<String, String>) {
+    let prefix = format!("/releases/download/{tag}/");
+    let mut assets = Vec::new();
+    let mut digests = HashMap::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut positions: Vec<(usize, String)> = Vec::new();
+    let mut cursor = 0usize;
+    while let Some(rel) = html[cursor..].find(&prefix) {
+        let abs = cursor + rel;
+        let name_start = abs + prefix.len();
+        let tail = &html[name_start..];
+        let name_end = tail
+            .find(['"', '\'', '<', '>', ' ', '?', '#'])
+            .unwrap_or(tail.len());
+        let raw_name = &tail[..name_end];
+        if let Some(name) = sanitize_filename(raw_name)
+            && !name.is_empty()
+            && seen.insert(name.clone())
+        {
+            positions.push((name_start, name));
+        }
+        cursor = name_start.saturating_add(name_end.max(1));
+    }
+    for (idx, (start, name)) in positions.iter().enumerate() {
+        let end = positions
+            .get(idx + 1)
+            .map_or(html.len(), |(next_start, _)| *next_start);
+        let slice = &html[*start..end];
+        if let Some(dp) = slice.find("sha256:") {
+            let cand = &slice[dp..];
+            if cand.len() >= 71
+                && let Some(hex) = parse_sha256_digest(&cand[..71])
+            {
+                digests.insert(name.clone(), hex);
+            }
+        }
+        let lower = name.to_ascii_lowercase();
+        if !lower.contains("sha256") && !lower.contains("checksum") {
+            assets.push(ReleaseAsset {
+                download_url: format!("https://github.com/{repo}/releases/download/{tag}/{name}"),
+                name: name.clone(),
+                size: 0,
+            });
+        }
+    }
+    (assets, digests)
+}
+
+/// 免 GitHub API 限流兜底：先通过 `github.com/{repo}/releases/latest` 的 302 跳转解析最新标签，
+/// 再从同域 `releases/expanded_assets/{tag}` 提取资产清单与官方 SHA-256 摘要（无需访问 API 或
+/// `release-assets.githubusercontent.com`），仅当页面为空时才快速尝试 `SHA256SUMS`。
 fn check_latest_via_web_redirect(repo: &str, current: &str) -> Result<CheckOutcome, String> {
     let latest_url = format!("https://github.com/{repo}/releases/latest");
-    let resp = http_get_with_retry_redirects(&latest_url, 15, false, 0)
+    let resp = http_get_with_retry_redirects_etag(&latest_url, 12, false, 0, None)
         .map_err(|e| format!("无法连接 GitHub：{e}"))?;
     let status = resp.status().as_u16();
     if status == 404 {
@@ -267,27 +559,31 @@ fn check_latest_via_web_redirect(repo: &str, current: &str) -> Result<CheckOutco
     }
 
     let sums_url = format!("https://github.com/{repo}/releases/download/{tag}/SHA256SUMS");
-    let mut raw_assets = Vec::new();
-    let mut checksums_url = None;
-    let mut sums_text = String::new();
-    if let Ok(mut r) = http_get_with_retry(&sums_url, 20, false)
-        && r.status().as_u16() == 200
-        && let Ok(text) = r.body_mut().read_to_string()
-    {
-        checksums_url = Some(sums_url);
-        raw_assets = assets_from_sha256sums(&text, repo, &tag);
-        sums_text = text;
+    let expanded_url = format!("https://github.com/{repo}/releases/expanded_assets/{tag}");
+    let (mut raw_assets, mut digests) =
+        if let Ok(mut r) = http_get_with_retry_redirects_etag(&expanded_url, 12, false, 5, None)
+            && r.status().as_u16() == 200
+            && let Ok(html) = r.body_mut().read_to_string()
+        {
+            parse_expanded_assets_html(&html, repo, &tag)
+        } else {
+            (Vec::new(), HashMap::new())
+        };
+    let mut checksums_url = Some(sums_url.clone());
+    if raw_assets.is_empty() {
+        checksums_url = None;
+        if let Ok(text) = fetch_text_fast(&sums_url) {
+            checksums_url = Some(sums_url);
+            raw_assets = assets_from_sha256sums(&text, repo, &tag);
+            for a in &raw_assets {
+                if let Some(h) = find_expected_sha256(&text, &a.name) {
+                    digests.insert(a.name.clone(), h);
+                }
+            }
+        }
     }
-    let is_headset = rf_platform::device_profile().form == rf_platform::FormFactor::Headset;
-    let asset = pick_platform_asset_for(
-        &raw_assets,
-        std::env::consts::OS,
-        std::env::consts::ARCH,
-        is_headset,
-    );
-    let asset_sha256 = asset
-        .as_ref()
-        .and_then(|a| find_expected_sha256(&sums_text, &a.name));
+    let asset = pick_current_platform_asset(&raw_assets);
+    let asset_sha256 = asset.as_ref().and_then(|a| digests.get(&a.name).cloned());
     Ok(CheckOutcome::Available(Box::new(ReleaseInfo {
         title: format!("RustFlows {tag}"),
         notes: String::new(),
@@ -327,15 +623,40 @@ fn assets_from_sha256sums(sums_text: &str, repo: &str, tag: &str) -> Vec<Release
     out
 }
 
-/// 查询 GitHub Latest Release 并与当前版本比较（API 限流时自动无缝切换至免限流跳转兜底）。
+/// 查询 GitHub Latest Release 并与当前版本比较：
+/// 使用 `ETag` 缓存（`304 Not Modified` 不消耗 API 限额），API 限流或失败时自动无缝切换至免限流跳转兜底。
 pub(crate) fn check_latest(repo: &str, current: &str) -> Result<CheckOutcome, String> {
     if !is_valid_repo(repo) {
         return Err(format!("无效的 GitHub 仓库名：{repo}"));
     }
+    static ETAG_CACHE: Mutex<Option<(String, String, String)>> = Mutex::new(None);
+    let cached = {
+        let guard = ETAG_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+        guard
+            .as_ref()
+            .filter(|(r, _, _)| r == repo)
+            .map(|(_, etag, body)| (etag.clone(), body.clone()))
+    };
     let url = format!("https://api.github.com/repos/{repo}/releases/latest");
-    match http_get_with_retry(&url, 15, true) {
+    match http_get_with_retry_redirects_etag(
+        &url,
+        12,
+        true,
+        10,
+        cached.as_ref().map(|(e, _)| e.as_str()),
+    ) {
         Ok(mut resp) => {
             let status = resp.status().as_u16();
+            if status == 304
+                && let Some((_, body)) = cached
+            {
+                return parse_release_response(&body, repo, current);
+            }
+            let etag = resp
+                .headers()
+                .get("etag")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned);
             let body = resp
                 .body_mut()
                 .read_to_string()
@@ -346,7 +667,13 @@ pub(crate) fn check_latest(repo: &str, current: &str) -> Result<CheckOutcome, St
                     repo: repo.to_owned(),
                 }),
                 403 | 429 => check_latest_via_web_redirect(repo, current),
-                200 => parse_release_response(&body, repo, current),
+                200 => {
+                    if let Some(tag_hdr) = etag {
+                        *ETAG_CACHE.lock().unwrap_or_else(PoisonError::into_inner) =
+                            Some((repo.to_owned(), tag_hdr, body.clone()));
+                    }
+                    parse_release_response(&body, repo, current)
+                }
                 _ => check_latest_via_web_redirect(repo, current)
                     .map_err(|_| format!("GitHub 返回状态码 HTTP {status}")),
             }
@@ -453,13 +780,7 @@ pub(crate) fn parse_release_response(
         }
     }
 
-    let is_headset = rf_platform::device_profile().form == rf_platform::FormFactor::Headset;
-    let asset = pick_platform_asset_for(
-        &raw_assets,
-        std::env::consts::OS,
-        std::env::consts::ARCH,
-        is_headset,
-    );
+    let asset = pick_current_platform_asset(&raw_assets);
     let asset_sha256 = asset.as_ref().and_then(|a| digests.get(&a.name).cloned());
     Ok(CheckOutcome::Available(Box::new(ReleaseInfo {
         tag,
@@ -481,12 +802,36 @@ fn parse_sha256_digest(raw: &str) -> Option<String> {
         .then(|| hex.to_ascii_lowercase())
 }
 
+fn pick_current_platform_asset(assets: &[ReleaseAsset]) -> Option<ReleaseAsset> {
+    let is_headset = rf_platform::device_profile().form == rf_platform::FormFactor::Headset;
+    let is_headless = cfg!(all(target_os = "linux", not(feature = "controller")));
+    pick_platform_asset_for_target(
+        assets,
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        is_headset,
+        is_headless,
+    )
+}
+
 /// 按当前操作系统、CPU 架构与设备外形（手机 vs Meta Quest / XR 头显）挑选最匹配的 Release 安装包。
+#[cfg(test)]
 pub(crate) fn pick_platform_asset_for(
     assets: &[ReleaseAsset],
     os: &str,
     arch: &str,
     is_headset: bool,
+) -> Option<ReleaseAsset> {
+    pick_platform_asset_for_target(assets, os, arch, is_headset, false)
+}
+
+/// 按操作系统、架构、头显形态与是否为 Linux 无图形构建挑选最匹配的 Release 资产。
+pub(crate) fn pick_platform_asset_for_target(
+    assets: &[ReleaseAsset],
+    os: &str,
+    arch: &str,
+    is_headset: bool,
+    is_headless: bool,
 ) -> Option<ReleaseAsset> {
     let os_tokens: &[&str] = match os {
         "macos" => &["macos", "darwin", "apple", "osx"],
@@ -532,13 +877,20 @@ pub(crate) fn pick_platform_asset_for(
                     score += 2;
                 }
             }
-            if os == "linux" && !n.contains("headless") {
-                if n.ends_with(".tar.gz") {
-                    score += 12;
-                } else if n.ends_with(".deb") || n.ends_with(".appimage") {
-                    score += 2;
-                } else {
-                    score += 1;
+            if os == "linux" {
+                let asset_headless = n.contains("headless");
+                if is_headless {
+                    if asset_headless {
+                        score += if n.ends_with(".tar.gz") { 16 } else { 4 };
+                    }
+                } else if !asset_headless {
+                    if n.ends_with(".tar.gz") {
+                        score += 12;
+                    } else if n.ends_with(".deb") || n.ends_with(".appimage") {
+                        score += 2;
+                    } else {
+                        score += 1;
+                    }
                 }
             }
             if os == "android" && n.ends_with(".apk") {
@@ -611,18 +963,28 @@ fn sanitize_filename(name: &str) -> Option<String> {
 /// 镜像只负责搬运字节，内容必须与官方接口给出的 SHA-256 完全一致才会被采用。
 const DOWNLOAD_MIRRORS: &[&str] = &[
     "https://gh-proxy.com/",
-    "https://ghfast.top/",
+    "https://gh-proxy.org/",
+    "https://hk.gh-proxy.com/",
     "https://ghproxy.net/",
 ];
 
-/// 下载专用连接：连接与首包超时短（快速识别被阻断的 CDN 并切换镜像），整体时长宽松（容忍慢速网络）。
-fn download_agent() -> ureq::Agent {
+/// 为 GitHub Release 直链构造首选加速镜像地址（供移动端/头显浏览器下载与失败兜底）。
+pub(crate) fn primary_mirror_url(github_url: &str) -> String {
+    if is_allowed_github_url(github_url) {
+        format!("{}{github_url}", DOWNLOAD_MIRRORS[0])
+    } else {
+        github_url.to_owned()
+    }
+}
+
+/// 下载专用连接：连接与首包超时短（5s/8s 快速识别被阻断的 CDN 并切换镜像），整体时长宽松。
+fn download_agent_with_proxy(proxy: Option<ureq::Proxy>) -> ureq::Agent {
     ureq::Agent::config_builder()
-        .timeout_connect(Some(Duration::from_secs(8)))
-        .timeout_recv_response(Some(Duration::from_secs(15)))
-        .timeout_per_read(Some(Duration::from_secs(25)))
+        .timeout_connect(Some(Duration::from_secs(5)))
+        .timeout_recv_response(Some(Duration::from_secs(8)))
+        .timeout_per_read(Some(Duration::from_secs(15)))
         .timeout_global(Some(Duration::from_secs(600)))
-        .proxy(ureq::Proxy::try_from_env())
+        .proxy(proxy)
         .http_status_as_error(false)
         .max_redirects(10)
         .user_agent(format!("RustFlows/{CURRENT_VERSION}"))
@@ -630,12 +992,39 @@ fn download_agent() -> ureq::Agent {
         .into()
 }
 
+fn fetch_text_fast(url: &str) -> Result<String, String> {
+    let plans: Vec<Option<ureq::Proxy>> = match detect_proxy() {
+        Some(p) => vec![Some(p), None],
+        None => vec![None],
+    };
+    let mut last_err = String::new();
+    for proxy in plans {
+        match download_agent_with_proxy(proxy).get(url).call() {
+            Ok(mut resp) if resp.status().as_u16() == 200 => {
+                return resp
+                    .body_mut()
+                    .read_to_string()
+                    .map_err(|e| e.to_string());
+            }
+            Ok(resp) => last_err = format!("HTTP {}", resp.status().as_u16()),
+            Err(e) => last_err = e.to_string(),
+        }
+    }
+    Err(last_err)
+}
+
 /// 把一个下载源的内容流式写入 `part_path`，返回实际 SHA-256（十六进制）。
+/// 若系统代理存在但连接失败，自动回退直连再试一次。
 fn fetch_to_file(url: &str, part_path: &Path) -> Result<String, String> {
-    let resp = download_agent()
-        .get(url)
-        .call()
-        .map_err(|e| e.to_string())?;
+    let detected = detect_proxy();
+    let resp = match download_agent_with_proxy(detected.clone()).get(url).call() {
+        Ok(r) => r,
+        Err(first_err) if detected.is_some() => download_agent_with_proxy(None)
+            .get(url)
+            .call()
+            .map_err(|_| first_err.to_string())?,
+        Err(e) => return Err(e.to_string()),
+    };
     let status = resp.status().as_u16();
     if status != 200 {
         return Err(format!("HTTP {status}"));
@@ -686,11 +1075,7 @@ pub(crate) fn download_release(info: &ReleaseInfo, dest_dir: &Path) -> Result<Do
         if !is_allowed_github_url(sums_url) {
             return None;
         }
-        let mut r = http_get_with_retry(sums_url, 15, false).ok()?;
-        if r.status().as_u16() != 200 {
-            return None;
-        }
-        let text = r.body_mut().read_to_string().ok()?;
+        let text = fetch_text_fast(sums_url).ok()?;
         find_expected_sha256(&text, &filename)
     });
 
@@ -923,7 +1308,13 @@ pub(crate) fn stage_binary_replacement(
     let backup_bin = exe_dir.join(format!("{exe_name}.old"));
     if let Err(e) = std::fs::copy(&extracted, &staged_bin) {
         let _ = std::fs::remove_dir_all(&staging);
-        return Err(format!("无法写入程序目录（可能需要写入权限）：{e}"));
+        if e.kind() == std::io::ErrorKind::PermissionDenied {
+            return Err(format!(
+                "程序目录（{}）无写入权限（如 /usr/bin 或 Program Files），请改用用户目录安装或以管理员/sudo 权限重试",
+                exe_dir.display()
+            ));
+        }
+        return Err(format!("无法写入程序目录：{e}"));
     }
     let _ = std::fs::remove_dir_all(&staging);
 
@@ -1363,5 +1754,55 @@ mod tests {
         );
         assert_eq!(parse_sha256_digest("sha1:abc"), None);
         assert_eq!(parse_sha256_digest("sha256:zz"), None);
+    }
+
+    #[test]
+    fn parses_os_proxy_configs_and_expanded_assets() {
+        assert_eq!(
+            parse_windows_proxy_server("127.0.0.1:7897").as_deref(),
+            Some("http://127.0.0.1:7897")
+        );
+        assert_eq!(
+            parse_windows_proxy_server("http=127.0.0.1:7890;https=127.0.0.1:7891;socks=127.0.0.1:7892")
+                .as_deref(),
+            Some("http://127.0.0.1:7891")
+        );
+        assert_eq!(parse_windows_proxy_server("socks=127.0.0.1:7892"), None);
+
+        let scutil = "<dictionary> {\n  HTTPEnable : 1\n  HTTPPort : 7897\n  HTTPProxy : 127.0.0.1\n  HTTPSEnable : 1\n  HTTPSPort : 7898\n  HTTPSProxy : 127.0.0.1\n}";
+        assert_eq!(
+            parse_scutil_proxy(scutil).as_deref(),
+            Some("http://127.0.0.1:7898")
+        );
+        assert_eq!(parse_scutil_proxy("HTTPEnable : 0\nHTTPPort : 7897\nHTTPProxy : 127.0.0.1"), None);
+
+        let kde = "[Proxy Settings]\nProxyType=1\nhttpsProxy=http://127.0.0.1 8080\n";
+        assert_eq!(
+            parse_kioslaverc_proxy(kde).as_deref(),
+            Some("http://127.0.0.1:8080")
+        );
+
+        let h1 = "5d839487b1dc893ccf99915714f65b0a43f519f8c6232fd000dd2b132eca803e";
+        let h2 = "53d8aa657452aecef0613f36821f1d0e7cd56b0eb17d33ac5a21bd719e4a9b29";
+        let html = format!(
+            r#"<a href="/a/b/releases/download/v1.0.0/rustflows-v1.0.0-linux-x86_64.tar.gz">bin</a><span>sha256:{h1}</span>
+               <a href="/a/b/releases/download/v1.0.0/rustflows-v1.0.0-linux-headless-x86_64.tar.gz">hl</a><span>sha256:{h2}</span>"#
+        );
+        let (assets, digests) = parse_expanded_assets_html(&html, "a/b", "v1.0.0");
+        assert_eq!(assets.len(), 2);
+        assert_eq!(digests.get("rustflows-v1.0.0-linux-headless-x86_64.tar.gz").map(String::as_str), Some(h2));
+        assert_eq!(
+            pick_platform_asset_for_target(&assets, "linux", "x86_64", false, true)
+                .unwrap()
+                .name,
+            "rustflows-v1.0.0-linux-headless-x86_64.tar.gz"
+        );
+        assert_eq!(
+            pick_platform_asset_for_target(&assets, "linux", "x86_64", false, false)
+                .unwrap()
+                .name,
+            "rustflows-v1.0.0-linux-x86_64.tar.gz"
+        );
+        assert!(primary_mirror_url("https://github.com/a/b/releases/download/v1/x").starts_with("https://gh-proxy.com/"));
     }
 }

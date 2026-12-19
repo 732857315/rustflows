@@ -77,6 +77,10 @@ mod backend {
             jni::open_url(url)
         }
 
+        fn system_http_proxy(&self) -> Option<String> {
+            jni::system_http_proxy()
+        }
+
         fn set_soft_keyboard(&self, visible: bool) {
             jni::set_soft_keyboard(visible);
         }

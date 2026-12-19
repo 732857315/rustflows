@@ -42,6 +42,8 @@ pub struct AppBus {
     focus_requested: Arc<AtomicBool>,
     waker: Arc<Mutex<Option<Waker>>>,
     device_online: Arc<Mutex<HashMap<String, bool>>>,
+    update_available: Arc<Mutex<Option<(String, String)>>>,
+    open_about_requested: Arc<AtomicBool>,
 }
 
 impl std::fmt::Debug for AppBus {
@@ -196,6 +198,33 @@ impl AppBus {
             .unwrap_or_else(PoisonError::into_inner)
             .get(fingerprint)
             .copied()
+    }
+
+    /// 设置或清除需要在首页提示的待处理更新（移动端/头显及桌面端自动替换失败时展示）。
+    pub fn set_update_available(&self, info: Option<(String, String)>) {
+        *self
+            .update_available
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = info;
+    }
+
+    /// 读取当前待处理更新提示 `(tag, detail)`。
+    pub fn update_available(&self) -> Option<(String, String)> {
+        self.update_available
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// 请求跳转到「设置 → 关于」查看或下载更新。
+    pub fn open_update_page(&self) {
+        self.open_about_requested.store(true, Ordering::SeqCst);
+        self.select_page(SETTINGS);
+    }
+
+    /// 取出并清除“打开设置关于页”请求。
+    pub fn take_open_about(&self) -> bool {
+        self.open_about_requested.swap(false, Ordering::SeqCst)
     }
 
     /// 复制文本到系统剪贴板并自动弹出浮动提示。
@@ -781,6 +810,9 @@ impl Host {
         extra_about.extend(about.blocks);
         groups.push(("关于".to_owned(), extra_about));
 
+        if self.bus.take_open_about() {
+            self.settings_tab = groups.len().saturating_sub(1);
+        }
         if self.settings_tab >= groups.len() {
             self.settings_tab = 0;
         }

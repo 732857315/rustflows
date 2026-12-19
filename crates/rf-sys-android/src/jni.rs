@@ -668,3 +668,48 @@ pub(crate) fn set_soft_keyboard(visible: bool) {
     env.delete_local(view);
     env.delete_local(imm);
 }
+
+/// 读取 Android / Meta Quest 当前 Wi-Fi 系统代理（`java.lang.System.getProperty`）。
+pub(crate) fn system_http_proxy() -> Option<String> {
+    let (env, _) = EnvGuard::attach()?;
+    let sys_cls = env.find_class(c"java/lang/System")?;
+    let Some(mid) = env.static_method_id(
+        sys_cls,
+        c"getProperty",
+        c"(Ljava/lang/String;)Ljava/lang/String;",
+    ) else {
+        env.delete_local(sys_cls);
+        return None;
+    };
+    let read_prop = |key: &str| -> Option<String> {
+        let key_js = env.new_string(key)?;
+        let val = env.call_static_obj(sys_cls, mid, &[JValue::obj(key_js)]);
+        env.delete_local(key_js);
+        let val_js = val?;
+        let text = env.read_string(val_js);
+        env.delete_local(val_js);
+        text.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
+    };
+    let mut found = None;
+    for (hk, pk) in [
+        ("https.proxyHost", "https.proxyPort"),
+        ("http.proxyHost", "http.proxyPort"),
+    ] {
+        if let (Some(host), Some(port_s)) = (read_prop(hk), read_prop(pk))
+            && let Ok(port) = port_s.parse::<u16>()
+            && port > 0
+        {
+            let clean = host.trim_matches(['[', ']']);
+            if !clean.is_empty() && !clean.contains(char::is_whitespace) {
+                found = Some(if clean.contains(':') {
+                    format!("http://[{clean}]:{port}")
+                } else {
+                    format!("http://{clean}:{port}")
+                });
+                break;
+            }
+        }
+    }
+    env.delete_local(sys_cls);
+    found
+}

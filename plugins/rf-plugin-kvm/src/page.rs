@@ -17,7 +17,7 @@ use crate::{
     CONNECT_DEVICE, COPY_LOCAL_FP, COPY_LOCAL_IP, CYCLE_SCALE, DEFAULT_PORT, DENY, DEVICE_SEARCH,
     DISCONNECT, DROP_PEER, DeviceFilter, FILTER_ALL, FILTER_ONLINE, FILTER_OWN, FILTER_SHARED,
     KVM_PAGE_NEXT, KVM_PAGE_PREV, KvmPlugin, LAUNCH_DESKTOP_ADDR, LAUNCH_DESKTOP_DEVICE,
-    LAUNCH_SSH_ADDR, LAUNCH_SSH_DEVICE, OPEN_KVM_PAGE, PAGE_NEXT, PAGE_PREV, PAGE_SIZE,
+    LAUNCH_SSH_ADDR, LAUNCH_SSH_DEVICE, OPEN_KVM_PAGE, OPEN_UPDATE_PAGE, PAGE_NEXT, PAGE_PREV, PAGE_SIZE,
     RECONNECT_MAX_ATTEMPTS, RETRY_RECONNECT_NOW, REVERIFY, RS_CYCLE_DWELL, RS_REFRESH,
     RS_RELAY_FIELD, RS_SAVE_RELAY, RS_TOGGLE_AUTO_ACCEPT, RS_TOGGLE_AUTOSTART,
     RS_TOGGLE_AUTOSTART_AGENT, RS_TOGGLE_CLIPBOARD, RS_TOGGLE_FILES, RS_TOGGLE_SWAP,
@@ -161,6 +161,15 @@ impl KvmPlugin {
         }
         view = self.incoming_notice(view);
         view = self.active_kvm_banner(view);
+        if let Some((tag, detail)) = self.bus.update_available() {
+            view = view.notice(
+                Tone::Accent,
+                format!("发现新版本 {tag}"),
+                detail,
+                None,
+                vec![("立即查看".to_owned(), OPEN_UPDATE_PAGE, true)],
+            );
+        }
         view = self.git_login_wizard(view);
         view = self.permission_notice(view);
         view = self.local_identity_bar(view);

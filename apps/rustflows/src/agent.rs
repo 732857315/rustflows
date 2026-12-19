@@ -134,6 +134,7 @@ fn short_fp(fp: Fingerprint) -> String {
 /// 启动独立被控端并常驻运行。
 pub fn run_agent(opts: AgentCliOptions) -> Result<(), RunError> {
     let dir = data_dir();
+    crate::updater::cleanup_previous_update();
     let identity = Arc::new(
         Identity::load_or_create(&dir.join("identity"))
             .map_err(|e| RunError::Agent(e.to_string()))?,
@@ -230,10 +231,91 @@ pub fn run_agent(opts: AgentCliOptions) -> Result<(), RunError> {
 
     let mut last_sync = Instant::now();
     let mut logged_active = false;
+    let update_repo = crate::updater::configured_repo();
+    let mut next_update_check = Instant::now() + Duration::from_secs(20);
+    type UpdateCheckResult = Result<Option<(std::path::PathBuf, String)>, String>;
+    let mut update_rx: Option<std::sync::mpsc::Receiver<UpdateCheckResult>> = None;
+    let mut pending_update: Option<(std::path::PathBuf, String)> = None;
     loop {
         if last_sync.elapsed() >= Duration::from_secs(300) {
             personal.sync();
             last_sync = Instant::now();
+        }
+        if crate::updater::can_self_update() && pending_update.is_none() {
+            if let Some(rx) = &update_rx {
+                match rx.try_recv() {
+                    Ok(Ok(Some((path, tag)))) => {
+                        update_rx = None;
+                        eprintln!("[update] 已下载并校验新版本 {tag}，等待空闲后自动替换重启");
+                        pending_update = Some((path, tag));
+                    }
+                    Ok(Ok(None)) => {
+                        update_rx = None;
+                        next_update_check = Instant::now() + Duration::from_secs(300);
+                    }
+                    Ok(Err(e)) => {
+                        update_rx = None;
+                        eprintln!("[update] 自动更新检查/下载失败（60 秒后重试）：{e}");
+                        next_update_check = Instant::now() + Duration::from_secs(60);
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        update_rx = None;
+                        next_update_check = Instant::now() + Duration::from_secs(60);
+                    }
+                }
+            } else if Instant::now() >= next_update_check {
+                let uprefs = crate::updater::UpdatePrefs::load(&dir);
+                if uprefs.auto_install {
+                    let repo = update_repo.clone();
+                    let dest = crate::updater::updates_dir(&dir);
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    update_rx = Some(rx);
+                    let _ = std::thread::Builder::new()
+                        .name("rf-agent-update".to_owned())
+                        .spawn(move || {
+                            let res = match crate::updater::check_latest(
+                                &repo,
+                                crate::updater::CURRENT_VERSION,
+                            ) {
+                                Ok(crate::updater::CheckOutcome::Available(info)) => {
+                                    match crate::updater::download_release(&info, &dest) {
+                                        Ok(dl) if dl.verified_against_checksums => {
+                                            Ok(Some((dl.path, info.tag)))
+                                        }
+                                        Ok(_) => Err("缺少官方 SHA-256 校验，已跳过".to_owned()),
+                                        Err(e) => Err(e),
+                                    }
+                                }
+                                Ok(_) => Ok(None),
+                                Err(e) => Err(e),
+                            };
+                            let _ = tx.send(res);
+                        });
+                } else {
+                    next_update_check = Instant::now() + Duration::from_secs(300);
+                }
+            }
+        }
+        if agent.conn.is_none()
+            && let Some((archive, tag)) = pending_update.take()
+        {
+            match crate::updater::stage_binary_replacement(&archive, true, &tag) {
+                Ok(exe) => {
+                    eprintln!("[update] 已替换可执行文件为 {tag}，正在优雅重启独立被控端…");
+                    personal.unregister_issue_listener(service.as_str());
+                    agent.stop();
+                    drop(agent);
+                    if let Err(e) = crate::updater::spawn_restarted_self(&exe) {
+                        return Err(RunError::Agent(e));
+                    }
+                    return Ok(());
+                }
+                Err(e) => {
+                    eprintln!("[update] 自动替换失败（5 分钟后重试）：{e}");
+                    next_update_check = Instant::now() + Duration::from_secs(300);
+                }
+            }
         }
         agent.tick(&backend);
 
