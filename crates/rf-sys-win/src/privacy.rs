@@ -36,10 +36,11 @@ use windows_sys::Win32::Foundation::{
     INVALID_HANDLE_VALUE, LPARAM, LRESULT, RECT, WPARAM,
 };
 use windows_sys::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLACK_BRUSH, BeginPaint, BitBlt, CreateCompatibleDC,
-    CreateDCW, CreateDIBSection, DIB_RGB_COLORS, DISPLAY_DEVICE_ACTIVE, DISPLAY_DEVICEW, DeleteDC,
-    DeleteObject, EndPaint, EnumDisplayDevicesW, EnumDisplayMonitors, FillRect, GetDC,
-    GetStockObject, HBRUSH, HDC, HMONITOR, PAINTSTRUCT, ReleaseDC, SRCCOPY, SelectObject,
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLACK_BRUSH, BeginPaint, COLORONCOLOR,
+    CreateCompatibleDC, CreateDCW, CreateDIBSection, DIB_RGB_COLORS, DISPLAY_DEVICE_ACTIVE,
+    DISPLAY_DEVICEW, DeleteDC, DeleteObject, EndPaint, EnumDisplayDevicesW, EnumDisplayMonitors,
+    FillRect, GetDC, GetStockObject, HBRUSH, HDC, HMONITOR, PAINTSTRUCT, ReleaseDC, SRCCOPY,
+    SelectObject, SetStretchBltMode, StretchBlt,
 };
 
 #[link(name = "gdi32")]
@@ -215,19 +216,13 @@ fn sample_bitblt_luma_sum() -> Option<u64> {
     }
     // SAFETY: mem 与 bmp 均有效。
     let prev = unsafe { SelectObject(mem, bmp) };
-    let mut ok_count = 0usize;
-    for gy in 0..GRID {
-        let sy = (sh * (gy * 2 + 1)) / (GRID * 2);
-        for gx in 0..GRID {
-            let sx = (sw * (gx * 2 + 1)) / (GRID * 2);
-            // SAFETY: 目标坐标 (gx, gy) 在 16×16 DIB 范围内，源坐标 (sx, sy) 在主屏范围内。
-            if unsafe { BitBlt(mem, gx, gy, 1, 1, screen, sx, sy, SRCCOPY) } != 0 {
-                ok_count += 1;
-            }
-        }
-    }
+    // 单次 StretchBlt 完成全屏 16×16 采样（~15ms），严禁 256 次逐像素 BitBlt 触发 256 次 DWM GPU 同步回读（双显卡下耗时 7.7 秒导致超时与状态乱跳）。
+    // SAFETY: mem 有效。
+    let _ = unsafe { SetStretchBltMode(mem, COLORONCOLOR) };
+    // SAFETY: 目标区域 16×16 在 DIB 范围内，源区域 sw×sh 在主屏范围内。
+    let blt_ok = unsafe { StretchBlt(mem, 0, 0, GRID, GRID, screen, 0, 0, sw, sh, SRCCOPY) } != 0;
     let mut sum = 0u64;
-    if ok_count > 0 {
+    if blt_ok {
         let byte_len = (GRID * GRID * 4) as usize;
         // SAFETY: bits 指向 CreateDIBSection 分配且尚未释放的 16×16×4 字节缓冲区。
         let px = unsafe { std::slice::from_raw_parts(bits.cast::<u8>(), byte_len) };
@@ -243,7 +238,7 @@ fn sample_bitblt_luma_sum() -> Option<u64> {
     unsafe { DeleteDC(mem) };
     // SAFETY: 释放屏幕 DC。
     unsafe { ReleaseDC(std::ptr::null_mut(), screen) };
-    (ok_count > 0).then_some(sum)
+    blt_ok.then_some(sum)
 }
 
 impl MagSession {
@@ -1023,6 +1018,10 @@ fn curtain_thread(my_gen: u64, ready: mpsc::Sender<Result<(), PlatformError>>) {
 
     // 1. 启用 Magnification 会话：独立隐藏物理硬件光标 + 探测性启用全屏颜色矩阵。
     let mag = MagSession::try_enable();
+    if PRIVACY_GEN.load(Ordering::Acquire) != my_gen {
+        drop(mag);
+        return;
+    }
     let mag_color_active = mag.as_ref().is_some_and(|m| m.color_active);
     MAG_HANDLE.with(|m| *m.borrow_mut() = mag);
 
@@ -1260,10 +1259,20 @@ pub(crate) fn set_privacy_screen(enabled: bool) -> Result<(), PlatformError> {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     if !enabled {
+        PRIVACY_GEN.fetch_add(1, Ordering::AcqRel);
         let tid = PRIVACY_THREAD_ID.load(Ordering::Acquire);
         let raw_hwnd = PRIVACY_HWND.load(Ordering::Acquire);
         if let Some(handle) = guard.take() {
             join_privacy_thread(handle, tid, raw_hwnd);
+        } else {
+            if raw_hwnd != 0 {
+                // SAFETY: raw_hwnd 为残留幕布窗口句柄，投递 WM_CLOSE 优雅销毁并触发硬件恢复。
+                unsafe { PostMessageW(raw_hwnd as HWND, WM_CLOSE, 0, 0) };
+            }
+            if tid != 0 {
+                // SAFETY: tid 为残留幕布线程编号。
+                unsafe { PostThreadMessageW(tid, WM_QUIT, 0, 0) };
+            }
         }
         PRIVACY_ACTIVE.store(false, Ordering::Release);
         MAG_EFFECT_ACTIVE.store(false, Ordering::Release);
@@ -1297,6 +1306,7 @@ pub(crate) fn set_privacy_screen(enabled: bool) -> Result<(), PlatformError> {
             Err(e)
         }
         Err(_) => {
+            PRIVACY_GEN.fetch_add(1, Ordering::AcqRel);
             let tid = PRIVACY_THREAD_ID.load(Ordering::Acquire);
             let raw_hwnd = PRIVACY_HWND.load(Ordering::Acquire);
             join_privacy_thread(handle, tid, raw_hwnd);
