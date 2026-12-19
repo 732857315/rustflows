@@ -102,7 +102,7 @@ pub fn start_agent_resilient(
     default_port: u16,
 ) -> bool {
     let restart = is_update_restart();
-    let max_attempts = if restart { 12 } else { 1 };
+    let max_attempts = if restart { 6 } else { 1 };
     for attempt in 0..max_attempts {
         if attempt > 0 {
             agent.message = None;

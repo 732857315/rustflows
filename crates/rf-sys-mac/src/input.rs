@@ -509,7 +509,7 @@ pub(crate) fn start_capture(handler: CaptureHandler) -> Result<MacCapture, Platf
             drop(state);
         })
         .map_err(|e| PlatformError::Failed(e.to_string()))?;
-    match rx.recv_timeout(Duration::from_secs(5)) {
+    match rx.recv_timeout(Duration::from_secs(2)) {
         Ok(Ok(run_loop)) => Ok(MacCapture {
             run_loop,
             thread: Some(thread),

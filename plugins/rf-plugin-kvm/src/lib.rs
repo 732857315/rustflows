@@ -1441,9 +1441,11 @@ impl KvmPlugin {
             )
         };
         // 锁外执行双向剪贴板同步与无缝切屏视频解码，彻底杜绝阻塞全局键鼠钩子。
+        rf_plugin::set_hang_breadcrumb(30);
         if let Some((clip_link, granted, incoming)) = clip_work {
             controller::sync_clipboard(&mut self.clipboard, &clip_link, granted, incoming, &p);
         }
+        rf_plugin::set_hang_breadcrumb(31);
         if video_dir.release_memory {
             self.video_decoder.release_memory();
         } else {
@@ -1512,6 +1514,7 @@ impl KvmPlugin {
             return;
         }
         if active && self.capture.is_none() {
+            rf_plugin::set_hang_breadcrumb(32);
             let mut dispatch = CaptureDispatch::new(core.clone(), self.waker.clone());
             let handler = Box::new(move |input| dispatch.handle(input, &platform()));
             match platform().capture_input(handler) {
@@ -2343,6 +2346,7 @@ impl Plugin for KvmPlugin {
     }
 
     fn tick(&mut self, now_ms: u64) {
+        rf_plugin::set_hang_breadcrumb(21);
         if std::mem::take(&mut self.auto_share) {
             self.start_sharing();
         }
@@ -2360,6 +2364,7 @@ impl Plugin for KvmPlugin {
                 self.apply_local_keymap();
             }
         }
+        rf_plugin::set_hang_breadcrumb(22);
         if self
             .env_synced_ms
             .is_none_or(|t| now_ms.saturating_sub(t) >= 4_000)
@@ -2370,6 +2375,7 @@ impl Plugin for KvmPlugin {
         if let Some(snap) = self.prober.snapshot_if_changed(&mut self.probe_version) {
             self.bus.set_device_online_map(snap);
         }
+        rf_plugin::set_hang_breadcrumb(23);
         if self
             .relay_synced_ms
             .is_none_or(|t| now_ms.saturating_sub(t) >= DISPLAY_POLL_MS)
@@ -2378,9 +2384,11 @@ impl Plugin for KvmPlugin {
             self.relay_synced_ms = Some(now_ms);
             self.sync_relay(&id);
         }
+        rf_plugin::set_hang_breadcrumb(24);
         if let Some(p) = &self.personal {
             p.sync_if_stale(ACCOUNT_SYNC);
         }
+        rf_plugin::set_hang_breadcrumb(25);
         if self.core.is_none()
             && self.connecting.is_none()
             && let Some((fp, addr)) = self.reconnect.as_mut().and_then(|r| {
@@ -2396,10 +2404,12 @@ impl Plugin for KvmPlugin {
             self.dial_reconnect_target(fp, addr);
         }
         self.poll_git_login();
+        rf_plugin::set_hang_breadcrumb(26);
         self.agent.tick(&platform());
         if let Some(rx) = self.agent.conn.as_mut().and_then(|c| c.files.as_mut()) {
             self.received.append(&mut rx.saved);
         }
+        rf_plugin::set_hang_breadcrumb(27);
         if let Some(p) = &self.personal {
             accept_own_device(&mut self.agent, p, &platform());
         }
@@ -2409,7 +2419,9 @@ impl Plugin for KvmPlugin {
         {
             self.confirm = None;
         }
+        rf_plugin::set_hang_breadcrumb(28);
         self.update_probe(now_ms);
+        rf_plugin::set_hang_breadcrumb(29);
         self.controller_tick(now_ms);
     }
 

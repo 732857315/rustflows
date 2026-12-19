@@ -24,7 +24,7 @@ pub use rf_ui_core::{
     ActionId, ArrangeScreen, ArrangeView, Badge, Block, DeviceKind, FieldId, Item, Key, KeyInput,
     ListRow, MetricCard, Modifiers, PageIcon, PageId, PageSpec, RemoteOverlay, TOGGLE_FULLSCREEN,
     TabItem, TermRun, TerminalView, Tile, Tone, ToolbarAction, ToolbarTone, UiHost, VideoGridTile,
-    VideoInput, VideoSurface, View, Waker,
+    VideoInput, VideoSurface, View, Waker, set_hang_breadcrumb,
 };
 
 type DesktopLaunch = (Option<String>, Option<String>);

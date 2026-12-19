@@ -329,10 +329,15 @@ impl Gfx {
 
     fn is_drawable(&self) -> bool {
         if self.minimized
-            || self.occluded
             || self.window.is_minimized() == Some(true)
             || self.window.is_visible() == Some(false)
         {
+            return false;
+        }
+        // macOS `windowDidChangeOcclusionState:` 在隐藏创建/切 Space/唤醒后可能漏发 `Occluded(false)`，
+        // 导致窗口长期停留在旧帧；Metal 本身已通过 `CurrentSurfaceTexture::Occluded` 安全处理遮挡。
+        #[cfg(not(target_os = "macos"))]
+        if self.occluded {
             return false;
         }
         let s = self.window.inner_size();
@@ -1378,8 +1383,9 @@ impl App {
         if let Some(g) = &mut self.gfx {
             let iconic = g.window.is_minimized() == Some(true);
             let hidden = !allow_hidden && g.window.is_visible() == Some(false);
+            let occluded = cfg!(not(target_os = "macos")) && !allow_hidden && g.occluded;
             let actual = g.window.inner_size();
-            if iconic || hidden || actual.width == 0 || actual.height == 0 || (!allow_hidden && g.occluded) {
+            if iconic || hidden || actual.width == 0 || actual.height == 0 || occluded {
                 if iconic || actual.width == 0 || actual.height == 0 {
                     g.minimized = true;
                 }
@@ -1888,7 +1894,8 @@ impl ApplicationHandler<Wake> for App {
                             timeout: Some(Duration::from_millis(250)),
                         });
                     }
-                    if let Some(g) = &self.gfx {
+                    if let Some(g) = &mut self.gfx {
+                        g.occluded = false;
                         g.window.set_visible(true);
                         g.window.focus_window();
                         g.window.request_redraw();
@@ -2012,6 +2019,23 @@ impl ApplicationHandler<Wake> for App {
             }
             return;
         }
+        // 收到任意直接交互事件（点击/移动/按键/滚轮/拖放）时，窗口必然未被完全遮挡。
+        if matches!(
+            event,
+            WindowEvent::CursorMoved { .. }
+                | WindowEvent::MouseInput { .. }
+                | WindowEvent::MouseWheel { .. }
+                | WindowEvent::KeyboardInput { .. }
+                | WindowEvent::Touch(_)
+                | WindowEvent::DroppedFile(_)
+                | WindowEvent::Focused(true)
+        ) && let Some(g) = &mut self.gfx
+        {
+            g.occluded = false;
+            if g.window.is_minimized() != Some(true) {
+                g.minimized = false;
+            }
+        }
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::Resized(size) => {
@@ -2034,11 +2058,11 @@ impl ApplicationHandler<Wake> for App {
             }
             WindowEvent::Occluded(occluded) => {
                 if let Some(g) = &mut self.gfx {
-                    g.occluded = occluded;
+                    g.occluded = occluded && cfg!(not(target_os = "macos"));
                 }
-                if occluded {
+                if occluded && cfg!(not(target_os = "macos")) {
                     self.retry_at = None;
-                } else {
+                } else if !occluded {
                     self.request_redraw();
                 }
             }

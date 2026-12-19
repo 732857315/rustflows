@@ -92,6 +92,8 @@ cat > "${APP_BUNDLE}/Contents/Info.plist" <<EOF
   <string>11.0</string>
   <key>NSHighResolutionCapable</key>
   <true/>
+  <key>NSAppSleepDisabled</key>
+  <true/>
   <key>NSSupportsAutomaticGraphicsSwitching</key>
   <true/>
   <key>NSLocalNetworkUsageDescription</key>
