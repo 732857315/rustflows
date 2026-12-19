@@ -1764,7 +1764,8 @@ fn toolbar(
     let total_actions_w: f32 = action_widths.iter().sum::<f32>()
         + gap * actions.len().saturating_sub(1) as f32;
     let right_start = x + w - pad_x - total_actions_w;
-    if !actions.is_empty() && right_start >= cx + 8.0 * s {
+    let right_aligned = !actions.is_empty() && right_start >= cx + 8.0 * s;
+    if right_aligned {
         cx = right_start;
     } else if !badges.is_empty() && !actions.is_empty() {
         cx += 6.0 * s;
@@ -1772,7 +1773,9 @@ fn toolbar(
     for (act, bw) in actions.iter().zip(action_widths) {
         let laid = b.layout(&act.label, Style::Small, None, false);
         let (lw, lh) = (laid.width, laid.height);
-        if cx > x + pad_x && cx + bw > x + w - pad_x {
+        // `right_aligned` 分支已验证整组按钮总宽能放进同一行；
+        // 用 `+ 0.5` 避免 `f32` 累加舍入误差导致最后一个按钮（如 Escape）被误判换行。
+        if !right_aligned && cx > x + pad_x && cx + bw > x + w - pad_x + 0.5 {
             cx = x + pad_x;
             cy += btn_h + gap;
         }
@@ -2270,9 +2273,40 @@ fn render_view(
                 } else {
                     value.as_str()
                 };
-                let attached = attached
-                    .as_deref()
-                    .map(|l| (l, submit.map(|a| Action::Invoke(page.id, a)), *button_primary));
+                let mut attached_btns = Vec::new();
+                let mut used_w = 0.0_f32;
+                if let Some(l) = attached.as_deref() {
+                    used_w += button_width(b, l) + 8.0 * s;
+                    attached_btns.push((
+                        l,
+                        submit.map(|a| Action::Invoke(page.id, a)),
+                        *button_primary,
+                    ));
+                }
+                let mut next = i + 1;
+                // 无标题的“输入框 + 按钮”组合（如首页快速直连）在宽屏下吸收紧随其后的按钮到同一行，
+                // 窄屏时保留足够输入宽度（>= 260dp）并自动退回下一行。
+                if !attached_btns.is_empty() && label.is_empty() {
+                    while let Some(Block::Button {
+                        label: bl,
+                        action,
+                        primary,
+                        enabled,
+                    }) = blocks.get(next)
+                    {
+                        let add_w = button_width(b, bl) + 8.0 * s;
+                        if w - (used_w + add_w) < 260.0 * s {
+                            break;
+                        }
+                        used_w += add_w;
+                        attached_btns.push((
+                            bl.as_str(),
+                            enabled.then_some(Action::Invoke(page.id, *action)),
+                            *primary,
+                        ));
+                        next += 1;
+                    }
+                }
                 y += field(
                     b,
                     f,
@@ -2281,11 +2315,13 @@ fn render_view(
                     label,
                     value,
                     placeholder,
-                    attached,
+                    &attached_btns,
                     x,
                     y,
                     w,
                 ) + gap;
+                i = next;
+                continue;
             }
             Block::Tiles(items) => {
                 y += tiles(b, f, page.id, items, x, y, w) + gap;
@@ -2394,7 +2430,7 @@ fn field(
     label: &str,
     value: &str,
     placeholder: &str,
-    attached: Option<(&str, Option<Action>, bool)>,
+    attached: &[(&str, Option<Action>, bool)],
     x: f32,
     y: f32,
     w: f32,
@@ -2408,16 +2444,20 @@ fn field(
         b.label(label, Style::Label, x, y, Some(w), th.muted) + 6.0 * s
     };
     let top = y + lh;
-    let total = if attached.is_some() {
-        w
-    } else {
+    let total = if attached.is_empty() {
         w.min(720.0 * s)
+    } else {
+        w
     };
-    let bw = attached.map_or(0.0, |(l, _, _)| button_width(b, l) + 8.0 * s);
+    let btn_gap = 8.0 * s;
+    let widths: Vec<f32> = attached.iter().map(|(l, _, _)| button_width(b, l)).collect();
+    let bw: f32 = widths.iter().map(|w1| w1 + btn_gap).sum();
     let bx = Rect::new(x, top, (total - bw).max(80.0 * s), 40.0 * s);
-    if let Some((l, a, primary)) = attached {
-        let br = Rect::new(bx.right() + 8.0 * s, top, bw - 8.0 * s, bx.h);
-        button_at(b, f, l, a, primary, false, br);
+    let mut rx = bx.right() + btn_gap;
+    for ((l, a, primary), w1) in attached.iter().zip(widths) {
+        let br = Rect::new(rx, top, w1, bx.h);
+        button_at(b, f, l, *a, *primary, false, br);
+        rx += w1 + btn_gap;
     }
     let t = s.max(1.0).round();
     let border = if focused { th.accent } else { th.border };

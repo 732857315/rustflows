@@ -18,7 +18,7 @@ use rf_plugin::{VideoInput, VideoSurface};
 use rf_proto::msg::{CloseReason, control_message::Body as Control};
 use rf_proto::{Capability, CapabilitySet};
 use rf_session::{
-    ClipboardSync, FileBrowserMsg, FileReceiver, Outbox, PeerKeys, RemoteDirListing,
+    ClipboardSync, FileBrowserMsg, FileReceiver, KeymapConfig, Outbox, PeerKeys, RemoteDirListing,
     RemoteSettingsMsg, RemoteSettingsPatch, RemoteSettingsSnapshot, Screen, close_text,
     decode_file_browser, decode_remote_settings, encode_download_req, encode_list_req,
     encode_remote_settings_get, encode_remote_settings_update, is_clipboard_message, is_file_ack,
@@ -65,7 +65,7 @@ pub(crate) struct Viewer {
     lost: Option<String>,
     /// 对方系统与快捷键适配。
     keys_for_peer: PeerKeys,
-    swap_keys: bool,
+    keymap: KeymapConfig,
     keys: BTreeSet<u16>,
     buttons: u8,
     pub(crate) frames: u64,
@@ -106,11 +106,27 @@ pub(crate) struct Viewer {
 }
 
 impl Viewer {
-    /// `swap_keys`：控制另一种系统时互换 Ctrl 与 Command（本机偏好）。
+    /// 仅测试使用的兼容构造器（以旧版 `swap_keys` 布尔值初始化统一键位配置）。
+    #[cfg(test)]
     pub(crate) fn new(
         link: Arc<Link>,
         h264: Option<DecoderFactory>,
         swap_keys: bool,
+        downloads_dir: PathBuf,
+    ) -> Self {
+        Self::with_keymap(
+            link,
+            h264,
+            KeymapConfig::from_legacy_swap(swap_keys),
+            downloads_dir,
+        )
+    }
+
+    /// 使用完整统一键位配置创建远程桌面观看会话。
+    pub(crate) fn with_keymap(
+        link: Arc<Link>,
+        h264: Option<DecoderFactory>,
+        keymap: KeymapConfig,
         downloads_dir: PathBuf,
     ) -> Self {
         let session = ControllerSession::new(
@@ -149,7 +165,7 @@ impl Viewer {
             closed: None,
             lost: None,
             keys_for_peer: PeerKeys::default(),
-            swap_keys,
+            keymap,
             keys: BTreeSet::new(),
             buttons: 0,
             frames: 0,
@@ -198,7 +214,8 @@ impl Viewer {
                     granted,
                     negotiated,
                 } => {
-                    self.keys_for_peer = PeerKeys::new(&negotiated.peer_platform, self.swap_keys);
+                    self.keys_for_peer =
+                        PeerKeys::with_config(&negotiated.peer_platform, self.keymap);
                     self.awaiting_consent = false;
                     self.granted = granted;
                     self.active = granted.contains(Capability::View);
@@ -861,6 +878,12 @@ impl Viewer {
             self.display = Some(id);
             let _ = self.link.send(ChannelKind::Data, encode_select(id));
         }
+    }
+
+    /// 热更新统一键位配置（不断开会话，已按住的键按原映射释放）。
+    pub(crate) fn set_keymap(&mut self, keymap: KeymapConfig) {
+        self.keymap = keymap;
+        self.keys_for_peer.set_config(keymap);
     }
 
     fn send(&mut self, event: InputEvent) {

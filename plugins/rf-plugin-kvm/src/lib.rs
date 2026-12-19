@@ -31,9 +31,10 @@ use rf_plugin::{
 
 use crate::controller::ControllerCore;
 use rf_session::{
-    Agent, AgentOptions, AllowedControllers, Connecting, GitConnector, KnownPeers, Prefs,
-    RelayTarget, RemoteSettingsHost, RemoteSettingsPatch, connect_in_background, connect_smart,
-    format_host_port, local_screens, normalize_addr, prefs_path,
+    Agent, AgentOptions, AllowedControllers, CapsLockMode, Connecting, GitConnector, KeymapConfig,
+    KeymapProfile, KnownPeers, LocalKeyStyle, Prefs, RelayTarget, RemoteSettingsHost,
+    RemoteSettingsPatch, connect_in_background, connect_smart, format_host_port, local_screens,
+    normalize_addr, prefs_path,
 };
 
 const SUPPORTED: bool = cfg!(any(
@@ -217,6 +218,7 @@ pub(crate) const SNAP_BOTTOM: ActionId = ActionId("kvm-snap-bottom");
 pub(crate) const CYCLE_SCALE: ActionId = ActionId("kvm-cycle-scale");
 pub(crate) const OPEN_KVM_PAGE: ActionId = ActionId("kvm-open-studio");
 pub(crate) const OPEN_UPDATE_PAGE: ActionId = ActionId("kvm-open-update");
+pub(crate) const OPEN_KEYMAP_PAGE: ActionId = ActionId("kvm-open-keymap");
 pub(crate) const TOGGLE_REMOTE_SETTINGS: ActionId = ActionId("kvm-remote-settings");
 pub(crate) const RS_REFRESH: ActionId = ActionId("kvm-rs-refresh");
 pub(crate) const RS_TOGGLE_CLIPBOARD: ActionId = ActionId("kvm-rs-clipboard");
@@ -301,7 +303,9 @@ struct KvmPlugin {
     pub(crate) cached_lan_addrs: Vec<String>,
     pub(crate) cached_local_screens: Vec<rf_session::Screen>,
     pub(crate) cached_ax_granted: bool,
-    pub(crate) cached_swap_keys: bool,
+    pub(crate) cached_keymap: KeymapConfig,
+    local_keymap_init: bool,
+    pub(crate) local_keymap_error: Option<String>,
     pub(crate) cached_dwell_ms: u32,
     pub(crate) cached_pointer_scale: u16,
     pub(crate) cached_remote_screen: bool,
@@ -435,7 +439,9 @@ pub fn plugin_with_bus(
         cached_local_screens: rf_session::local_screens(&platform()),
         cached_ax_granted: platform().permission(rf_platform::Permission::Accessibility)
             == rf_platform::PermissionState::Granted,
-        cached_swap_keys: prefs.swap_shortcut_keys,
+        cached_keymap: prefs.keymap,
+        local_keymap_init: false,
+        local_keymap_error: None,
         cached_dwell_ms: prefs.kvm_edge_dwell_ms,
         cached_pointer_scale: prefs.kvm_pointer_scale,
         cached_remote_screen: prefs.kvm_remote_screen,
@@ -725,9 +731,71 @@ impl KvmPlugin {
             p.permission(rf_platform::Permission::Accessibility) == rf_platform::PermissionState::Granted;
     }
 
+    fn apply_local_keymap(&mut self) {
+        // 仅在真实交互进程（已挂载 waker）中修改操作系统本机键位，离屏截图与单元测试绝不改动宿主键盘。
+        if self.waker.is_none() {
+            return;
+        }
+        let spec = self.cached_keymap.local_spec_for(rf_platform::Os::current());
+        match platform().set_local_keymap(spec) {
+            Ok(()) => self.local_keymap_error = None,
+            Err(rf_platform::PlatformError::Unsupported) => {
+                if !spec.is_native() {
+                    self.local_keymap_error = Some(
+                        "当前系统或图形会话不支持改写本机全局键位（如 Wayland 或移动端）；跨设备控制键位仍正常生效。"
+                            .to_owned(),
+                    );
+                } else {
+                    self.local_keymap_error = None;
+                }
+            }
+            Err(e) => {
+                self.local_keymap_error = Some(format!("应用本机键位失败：{e}"));
+            }
+        }
+    }
+
+    fn update_keymap(&mut self, mutate: impl FnOnce(&mut KeymapConfig), reapply_local: bool, toast: &str) {
+        let path = prefs_path(&self.data_dir);
+        let mut prefs = Prefs::load(&path);
+        mutate(&mut prefs.keymap);
+        prefs.swap_shortcut_keys = prefs.keymap.profile != KeymapProfile::Native;
+        match prefs.save(&path) {
+            Ok(()) => {
+                self.cached_keymap = prefs.keymap;
+                if let Some(core) = &self.core
+                    && let Ok(mut c) = core.lock()
+                {
+                    c.set_keymap(prefs.keymap);
+                }
+                if reapply_local {
+                    self.apply_local_keymap();
+                }
+                if let Some(err) = &self.local_keymap_error {
+                    self.bus.toast(err.clone());
+                } else {
+                    self.bus.toast(toast);
+                }
+            }
+            Err(e) => self.ctl_message = Some(format!("无法保存键位设置：{e}")),
+        }
+    }
+
     fn sync_relay(&mut self, id: &Arc<Identity>) {
         let prefs = Prefs::load(&prefs_path(&self.data_dir));
-        self.cached_swap_keys = prefs.swap_shortcut_keys;
+        if self.cached_keymap != prefs.keymap {
+            let local_changed = self.cached_keymap.local_spec_for(rf_platform::Os::current())
+                != prefs.keymap.local_spec_for(rf_platform::Os::current());
+            self.cached_keymap = prefs.keymap;
+            if let Some(core) = &self.core
+                && let Ok(mut c) = core.lock()
+            {
+                c.set_keymap(prefs.keymap);
+            }
+            if local_changed {
+                self.apply_local_keymap();
+            }
+        }
         self.cached_dwell_ms = prefs.kvm_edge_dwell_ms;
         self.cached_pointer_scale = prefs.kvm_pointer_scale;
         self.cached_remote_screen = prefs.kvm_remote_screen;
@@ -1189,11 +1257,11 @@ impl KvmPlugin {
                                 Some(mut core) => {
                                     let prefs =
                                         rf_session::Prefs::load(&rf_session::prefs_path(&self.data_dir));
-                                    self.cached_swap_keys = prefs.swap_shortcut_keys;
+                                    self.cached_keymap = prefs.keymap;
                                     self.cached_dwell_ms = prefs.kvm_edge_dwell_ms;
                                     self.cached_pointer_scale = prefs.kvm_pointer_scale;
                                     self.cached_remote_screen = prefs.kvm_remote_screen;
-                                    core.swap_keys = prefs.swap_shortcut_keys;
+                                    core.set_keymap(prefs.keymap);
                                     core.set_dwell_ms(u64::from(prefs.kvm_edge_dwell_ms));
                                     core.set_pointer_scale_pct(prefs.kvm_pointer_scale);
                                     core.set_waker(self.waker.clone());
@@ -1831,6 +1899,7 @@ impl Plugin for KvmPlugin {
             }
             OPEN_KVM_PAGE => self.bus.select_page(KVM_PAGE),
             OPEN_UPDATE_PAGE => self.bus.open_update_page(),
+            OPEN_KEYMAP_PAGE => self.bus.open_settings_tab("键位"),
             CYCLE_SCALE => self.cycle_pointer_scale(),
             TOGGLE_REMOTE_SCREEN => self.toggle_remote_screen(),
             TOGGLE_PRIVACY_SCREEN => {
@@ -2200,6 +2269,16 @@ impl Plugin for KvmPlugin {
             self.restore_checked = true;
             self.load_update_restore_state();
         }
+        if !self.local_keymap_init && self.waker.is_some() {
+            self.local_keymap_init = true;
+            if !self
+                .cached_keymap
+                .local_spec_for(rf_platform::Os::current())
+                .is_native()
+            {
+                self.apply_local_keymap();
+            }
+        }
         if self
             .env_synced_ms
             .is_none_or(|t| now_ms.saturating_sub(t) >= 4_000)
@@ -2332,9 +2411,12 @@ impl Plugin for KvmPlugin {
     fn settings_act(&mut self, action: ActionId) {
         use crate::page::{
             ADD_SHARED_REPO, CYCLE_DWELL, FORGET_CUSTOM, FORGET_GITEE, FORGET_GITHUB,
-            FORGET_GITLAB, REMOVE_ACCOUNT, REMOVE_SHARED_REPO, SAVE_RELAY, TOGGLE_ACCOUNT,
-            TOGGLE_ADD_ACCOUNT, TOGGLE_AUTO, TOGGLE_SHARE, TOGGLE_SWAP, USE_CODEBERG,
-            USE_CUSTOM_GITEA, USE_CUSTOM_GITLAB, USE_GITEE, USE_GITHUB, USE_GITLAB,
+            FORGET_GITLAB, KM_CAPS_CTRL, KM_CAPS_ESC, KM_CAPS_NATIVE, KM_INVERT_WHEEL,
+            KM_LOCAL_EXTRAS, KM_LOCAL_MAC_ALT, KM_LOCAL_MAC_GUI, KM_LOCAL_NATIVE, KM_LOCAL_WIN,
+            KM_PROFILE_AUTO, KM_PROFILE_MAC, KM_PROFILE_NATIVE, KM_PROFILE_WIN, KM_SWAP_ALT_GUI,
+            REMOVE_ACCOUNT, REMOVE_SHARED_REPO, SAVE_RELAY, TOGGLE_ACCOUNT, TOGGLE_ADD_ACCOUNT,
+            TOGGLE_AUTO, TOGGLE_SHARE, TOGGLE_SWAP, USE_CODEBERG, USE_CUSTOM_GITEA,
+            USE_CUSTOM_GITLAB, USE_GITEE, USE_GITHUB, USE_GITLAB,
         };
         use rf_personal::AccountProvider;
         if let Some(idx) = REMOVE_ACCOUNT.iter().position(|a| *a == action) {
@@ -2418,13 +2500,77 @@ impl Plugin for KvmPlugin {
                 }
             }
             TOGGLE_SWAP => {
-                let path = prefs_path(&self.data_dir);
-                let mut prefs = Prefs::load(&path);
-                prefs.swap_shortcut_keys = !prefs.swap_shortcut_keys;
-                match prefs.save(&path) {
-                    Ok(()) => self.cached_swap_keys = prefs.swap_shortcut_keys,
-                    Err(e) => self.ctl_message = Some(format!("无法保存设置：{e}")),
-                }
+                let next = if self.cached_keymap.profile == KeymapProfile::Native {
+                    KeymapProfile::Auto
+                } else {
+                    KeymapProfile::Native
+                };
+                self.update_keymap(
+                    |k| k.profile = next,
+                    false,
+                    if next == KeymapProfile::Auto {
+                        "已切换为跨系统智能适配键位"
+                    } else {
+                        "已切换为原生直通键位"
+                    },
+                );
+            }
+            KM_PROFILE_AUTO => self.update_keymap(|k| k.profile = KeymapProfile::Auto, false, "跨设备键位：智能适配"),
+            KM_PROFILE_MAC => self.update_keymap(|k| k.profile = KeymapProfile::Mac, false, "跨设备键位：统一 Mac 风格"),
+            KM_PROFILE_WIN => self.update_keymap(|k| k.profile = KeymapProfile::Windows, false, "跨设备键位：统一 Win 风格"),
+            KM_PROFILE_NATIVE => self.update_keymap(|k| k.profile = KeymapProfile::Native, false, "跨设备键位：原生直通"),
+            KM_SWAP_ALT_GUI => {
+                let next = !self.cached_keymap.swap_alt_gui;
+                let extras = self.cached_keymap.local_apply_extras;
+                self.update_keymap(
+                    |k| k.swap_alt_gui = next,
+                    extras,
+                    if next {
+                        "已开启 Alt/Option 与 Win/⌘ 互换"
+                    } else {
+                        "已关闭 Alt/Option 与 Win/⌘ 互换"
+                    },
+                );
+            }
+            KM_INVERT_WHEEL => {
+                let next = !self.cached_keymap.invert_wheel;
+                self.update_keymap(
+                    |k| k.invert_wheel = next,
+                    false,
+                    if next {
+                        "已开启远端滚轮方向反转"
+                    } else {
+                        "已恢复远端滚轮原生方向"
+                    },
+                );
+            }
+            KM_CAPS_NATIVE => {
+                let extras = self.cached_keymap.local_apply_extras;
+                self.update_keymap(|k| k.caps_lock = CapsLockMode::Native, extras, "Caps Lock：原生");
+            }
+            KM_CAPS_CTRL => {
+                let extras = self.cached_keymap.local_apply_extras;
+                self.update_keymap(|k| k.caps_lock = CapsLockMode::Ctrl, extras, "Caps Lock：映射为 Ctrl");
+            }
+            KM_CAPS_ESC => {
+                let extras = self.cached_keymap.local_apply_extras;
+                self.update_keymap(|k| k.caps_lock = CapsLockMode::Escape, extras, "Caps Lock：映射为 Escape");
+            }
+            KM_LOCAL_NATIVE => self.update_keymap(|k| k.local_style = LocalKeyStyle::Native, true, "本机键位已还原为系统原生"),
+            KM_LOCAL_WIN => self.update_keymap(|k| k.local_style = LocalKeyStyle::Windows, true, "本机键位已切换为 Windows 风格"),
+            KM_LOCAL_MAC_ALT => self.update_keymap(|k| k.local_style = LocalKeyStyle::MacAlt, true, "本机键位已切换为 Mac 风格（Ctrl↔Alt）"),
+            KM_LOCAL_MAC_GUI => self.update_keymap(|k| k.local_style = LocalKeyStyle::MacGui, true, "本机键位已切换为 Mac 风格（Ctrl↔Win）"),
+            KM_LOCAL_EXTRAS => {
+                let next = !self.cached_keymap.local_apply_extras;
+                self.update_keymap(
+                    |k| k.local_apply_extras = next,
+                    true,
+                    if next {
+                        "已将 Alt/⌘ 与 Caps Lock 同步应用到本机"
+                    } else {
+                        "已停止将 Alt/⌘ 与 Caps Lock 应用到本机"
+                    },
+                );
             }
             TOGGLE_REMOTE_SCREEN => self.toggle_remote_screen(),
             TOGGLE_PRIVACY_SCREEN => {
@@ -2620,6 +2766,8 @@ impl Plugin for KvmPlugin {
         if self.bus.is_update_restarting() {
             self.save_update_restore_state();
         }
+        // 退出时自动还原由本程序应用过的系统级键位映射（若从未改动过则为空操作）。
+        let _ = platform().set_local_keymap(rf_platform::LocalKeymapSpec::default());
         self.disconnect();
         self.agent.stop();
     }
@@ -3118,7 +3266,9 @@ mod tests {
             cached_lan_addrs: Vec::new(),
             cached_local_screens: Vec::new(),
             cached_ax_granted: true,
-            cached_swap_keys: true,
+            cached_keymap: KeymapConfig::default(),
+            local_keymap_init: false,
+            local_keymap_error: None,
             cached_dwell_ms: 0,
             cached_pointer_scale: 100,
             cached_remote_screen: false,

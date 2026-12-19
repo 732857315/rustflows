@@ -9,7 +9,7 @@
 
 use std::cell::RefCell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -36,7 +36,7 @@ use windows_sys::Win32::UI::Input::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
     GetCursorPos, GetMessageW, HC_ACTION, HHOOK, HWND_MESSAGE, KBDLLHOOKSTRUCT, KillTimer,
-    LLKHF_EXTENDED, LLKHF_UP, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE, PeekMessageW, PostThreadMessageW,
+    LLKHF_EXTENDED, LLKHF_INJECTED, LLKHF_UP, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE, PeekMessageW, PostThreadMessageW,
     RegisterClassW, SPI_GETMOUSESPEED, SetCursorPos, SetTimer, SetWindowsHookExW,
     SystemParametersInfoW, TranslateMessage, UnhookWindowsHookEx, UnregisterClassW, WH_KEYBOARD_LL,
     WH_MOUSE_LL, WM_APP, WM_INPUT, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
@@ -1097,5 +1097,150 @@ pub(crate) fn warp(x: f64, y: f64) -> Result<(), PlatformError> {
         Ok(())
     } else {
         Err(PlatformError::Failed("无法移动光标".to_owned()))
+    }
+}
+
+static LOCAL_KEYMAP_BITS: AtomicU8 = AtomicU8::new(0);
+static LOCAL_KEYMAP_TID: AtomicU32 = AtomicU32::new(0);
+static LOCAL_KEYMAP_THREAD: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
+
+thread_local! {
+    static LOCAL_HELD: RefCell<std::collections::HashMap<u16, u16>> =
+        RefCell::new(std::collections::HashMap::new());
+}
+
+fn inject_hid_scan(usage: u16, pressed: bool) {
+    let Some(ScanCode { code, extended }) = hid_to_scan(usage) else {
+        return;
+    };
+    let ext = if extended { KEYEVENTF_EXTENDEDKEY } else { 0 };
+    let up = if pressed { 0 } else { KEYEVENTF_KEYUP };
+    let _ = send(&[keyboard(0, code, KEYEVENTF_SCANCODE | ext | up)]);
+}
+
+unsafe extern "system" fn local_keymap_proc(
+    code: i32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let swallow = catch_unwind(AssertUnwindSafe(|| {
+        if code != HC_ACTION as i32 || FROZEN.load(Ordering::Acquire) {
+            return false;
+        }
+        // SAFETY: HC_ACTION 时 lparam 指向回调期间有效的 KBDLLHOOKSTRUCT。
+        let info = unsafe { *(lparam as *const KBDLLHOOKSTRUCT) };
+        if info.dwExtraInfo == INJECT_MARK || info.flags & LLKHF_INJECTED != 0 {
+            return false;
+        }
+        let Some(usage) =
+            hook_key_to_hid(info.vkCode, info.scanCode, info.flags & LLKHF_EXTENDED != 0)
+        else {
+            return false;
+        };
+        let pressed = info.flags & LLKHF_UP == 0;
+        let spec =
+            rf_platform_api::LocalKeymapSpec::from_bits(LOCAL_KEYMAP_BITS.load(Ordering::Acquire));
+        if pressed {
+            let existing = LOCAL_HELD.with(|m| m.borrow().get(&usage).copied());
+            let dst = existing.unwrap_or_else(|| spec.map_hid(usage));
+            if dst != usage {
+                if existing.is_none() {
+                    LOCAL_HELD.with(|m| {
+                        m.borrow_mut().insert(usage, dst);
+                    });
+                }
+                inject_hid_scan(dst, true);
+                return true;
+            }
+        } else if let Some(dst) = LOCAL_HELD.with(|m| m.borrow_mut().remove(&usage)) {
+            inject_hid_scan(dst, false);
+            return true;
+        }
+        false
+    }))
+    .unwrap_or(false);
+    if swallow {
+        return 1;
+    }
+    // SAFETY: 原样交给钩子链下一处理程序。
+    unsafe { CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam) }
+}
+
+/// 启用或停用 Windows 本机修饰键映射钩子（仅在 `!FROZEN` 本地操作时生效，退出时自动卸载并释放残留键）。
+pub(crate) fn set_local_keymap(
+    spec: rf_platform_api::LocalKeymapSpec,
+) -> Result<(), PlatformError> {
+    LOCAL_KEYMAP_BITS.store(spec.to_bits(), Ordering::Release);
+    let mut guard = LOCAL_KEYMAP_THREAD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if spec.is_native() {
+        let tid = LOCAL_KEYMAP_TID.swap(0, Ordering::AcqRel);
+        if tid != 0 {
+            // SAFETY: tid 为存活的本机键位钩子线程编号，通知其退出消息循环并卸载钩子。
+            unsafe { PostThreadMessageW(tid, WM_QUIT, 0, 0) };
+        }
+        if let Some(handle) = guard.take() {
+            let _ = handle.join();
+        }
+        return Ok(());
+    }
+    if guard.is_some() {
+        return Ok(());
+    }
+    let (tx, rx) = mpsc::channel();
+    let handle = thread::Builder::new()
+        .name("rf-win-local-keymap".to_owned())
+        .spawn(move || {
+            // SAFETY: 读取当前线程编号。
+            let tid = unsafe { GetCurrentThreadId() };
+            let mut msg = std::mem::MaybeUninit::<MSG>::zeroed();
+            // SAFETY: 确保本线程消息队列已建立后再向主线程回报 tid。
+            unsafe { PeekMessageW(msg.as_mut_ptr(), std::ptr::null_mut(), 0, 0, PM_NOREMOVE) };
+            // SAFETY: 安装进程内 WH_KEYBOARD_LL 低级键盘钩子。
+            let hook = unsafe {
+                SetWindowsHookExW(
+                    WH_KEYBOARD_LL,
+                    Some(local_keymap_proc),
+                    std::ptr::null_mut(),
+                    0,
+                )
+            };
+            if hook.is_null() {
+                let _ = tx.send(Err("无法安装 Windows 本机键位钩子".to_owned()));
+                return;
+            }
+            LOCAL_KEYMAP_TID.store(tid, Ordering::Release);
+            let _ = tx.send(Ok(()));
+            loop {
+                // SAFETY: 阻塞读取本线程消息直到收到 WM_QUIT。
+                let rc = unsafe { GetMessageW(msg.as_mut_ptr(), std::ptr::null_mut(), 0, 0) };
+                if rc <= 0 {
+                    break;
+                }
+            }
+            LOCAL_KEYMAP_TID.store(0, Ordering::Release);
+            // SAFETY: 卸载本线程安装的钩子。
+            unsafe { UnhookWindowsHookEx(hook) };
+            let leftovers: Vec<u16> =
+                LOCAL_HELD.with(|m| m.borrow_mut().drain().map(|(_, dst)| dst).collect());
+            for dst in leftovers {
+                inject_hid_scan(dst, false);
+            }
+        })
+        .map_err(|e| PlatformError::Failed(e.to_string()))?;
+    match rx.recv() {
+        Ok(Ok(())) => {
+            *guard = Some(handle);
+            Ok(())
+        }
+        Ok(Err(e)) => {
+            let _ = handle.join();
+            Err(PlatformError::Failed(e))
+        }
+        Err(_) => {
+            let _ = handle.join();
+            Err(PlatformError::Failed("本机键位钩子线程未能就绪".to_owned()))
+        }
     }
 }

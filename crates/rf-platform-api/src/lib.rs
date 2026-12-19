@@ -1,3 +1,89 @@
+/// 本机系统级修饰键映射规格（与平台无关）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LocalKeymapSpec {
+    /// 互换左右 Ctrl 与 Win / Command（如 Mac 改 Windows 风格，或 Win 改 Mac `Ctrl↔Win` 风格）。
+    pub swap_ctrl_gui: bool,
+    /// 互换左右 Ctrl 与 Alt / Option（如 Win/Linux 改 Mac `Ctrl↔Alt` 风格，避免误触开始菜单）。
+    pub swap_ctrl_alt: bool,
+    /// 互换左右 Alt / Option 与 Win / Command（外接跨平台键盘物理位置对齐）。
+    pub swap_alt_gui: bool,
+    /// Caps Lock 重映射：`0` 原生、`1` Ctrl、`2` Escape。
+    pub caps_lock: u8,
+}
+
+impl LocalKeymapSpec {
+    /// 是否为系统原生（无任何改写）。
+    pub const fn is_native(self) -> bool {
+        !self.swap_ctrl_gui && !self.swap_ctrl_alt && !self.swap_alt_gui && self.caps_lock == 0
+    }
+
+    /// 编码为紧凑字节（供低级钩子线程无锁原子读取）。
+    pub const fn to_bits(self) -> u8 {
+        (self.swap_ctrl_gui as u8)
+            | ((self.swap_ctrl_alt as u8) << 1)
+            | ((self.swap_alt_gui as u8) << 2)
+            | ((self.caps_lock & 0x03) << 3)
+    }
+
+    /// 从紧凑字节还原。
+    pub const fn from_bits(bits: u8) -> Self {
+        Self {
+            swap_ctrl_gui: bits & 1 != 0,
+            swap_ctrl_alt: bits & 2 != 0,
+            swap_alt_gui: bits & 4 != 0,
+            caps_lock: (bits >> 3) & 0x03,
+        }
+    }
+
+    /// 按固定顺序（Caps Lock → Alt↔GUI → Ctrl↔Alt → Ctrl↔GUI）映射单个物理 HID 键码。
+    pub const fn map_hid(self, usage: u16) -> u16 {
+        const CAPS: u16 = 0x39;
+        const ESC: u16 = 0x29;
+        const L_CTRL: u16 = 0xE0;
+        const L_ALT: u16 = 0xE2;
+        const L_GUI: u16 = 0xE3;
+        const R_CTRL: u16 = 0xE4;
+        const R_ALT: u16 = 0xE6;
+        const R_GUI: u16 = 0xE7;
+        let mut u = usage;
+        if u == CAPS {
+            u = match self.caps_lock {
+                1 => L_CTRL,
+                2 => ESC,
+                _ => CAPS,
+            };
+        }
+        if self.swap_alt_gui {
+            u = match u {
+                L_ALT => L_GUI,
+                L_GUI => L_ALT,
+                R_ALT => R_GUI,
+                R_GUI => R_ALT,
+                other => other,
+            };
+        }
+        if self.swap_ctrl_alt {
+            u = match u {
+                L_CTRL => L_ALT,
+                L_ALT => L_CTRL,
+                R_CTRL => R_ALT,
+                R_ALT => R_CTRL,
+                other => other,
+            };
+        }
+        if self.swap_ctrl_gui {
+            u = match u {
+                L_CTRL => L_GUI,
+                L_GUI => L_CTRL,
+                R_CTRL => R_GUI,
+                R_GUI => R_CTRL,
+                other => other,
+            };
+        }
+        u
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Permission {
     ScreenCapture,
@@ -420,6 +506,15 @@ pub trait PlatformBackend {
 
     /// 唤醒已熄灭的物理显示器（用于远端重新连接时立刻恢复帧采集）。
     fn wake_display(&self) -> Result<(), PlatformError> {
+        Err(PlatformError::Unsupported)
+    }
+
+    /// 应用或清除本机系统级修饰键映射（全部默认时还原为系统原生）。
+    ///
+    /// - macOS：通过 `hidutil property --set UserKeyMapping` 在内核 HID 层零延迟生效；
+    /// - Windows：通过独立 `WH_KEYBOARD_LL` 低级钩子在本地操作时改写（远控期间自动让路，退出即卸载）；
+    /// - Linux X11：通过 `setxkbmap -option` 生效；Wayland 与移动端返回 `Unsupported`。
+    fn set_local_keymap(&self, _spec: LocalKeymapSpec) -> Result<(), PlatformError> {
         Err(PlatformError::Unsupported)
     }
 }

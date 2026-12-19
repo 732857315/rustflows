@@ -76,7 +76,7 @@ pub fn relaunch_as_admin() -> Result<(), String> {
 mod backend {
     use rf_platform_api::{
         BackendCapabilities, BackendInfo, CaptureHandler, DisplayDesc, InputCapture, InputInjector,
-        Permission, PermissionState, PlatformError, ScreenStream,
+        LocalKeymapSpec, Permission, PermissionState, PlatformError, ScreenStream,
     };
 
     use crate::{clipboard, display, input, privacy, screen};
@@ -180,6 +180,10 @@ mod backend {
 
         fn wake_display(&self) -> Result<(), PlatformError> {
             privacy::wake_display()
+        }
+
+        fn set_local_keymap(&self, spec: LocalKeymapSpec) -> Result<(), PlatformError> {
+            input::set_local_keymap(spec)
         }
     }
 }

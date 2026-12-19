@@ -29,7 +29,7 @@ use rf_session::video::{
     encode_sleep_on_disconnect_set, local_media,
 };
 use rf_session::{
-    ClipboardSync, Outbox, PeerKeys, RemoteSettingsMsg, RemoteSettingsPatch,
+    ClipboardSync, KeymapConfig, Outbox, PeerKeys, RemoteSettingsMsg, RemoteSettingsPatch,
     RemoteSettingsSnapshot, Screen, close_text, decode_remote_settings,
     encode_remote_settings_get, encode_remote_settings_update, is_clipboard_message, is_file_ack,
     is_remote_settings_message, wire,
@@ -299,8 +299,8 @@ pub(crate) struct ControllerCore {
     pub(crate) outbox: Outbox,
     /// 对方系统与快捷键适配。
     keys_for_peer: PeerKeys,
-    /// 控制另一种系统时互换 Ctrl 与 Command（本机偏好，会话激活前设置）。
-    pub(crate) swap_keys: bool,
+    /// 统一键位配置（本机偏好，支持会话中热更新）。
+    pub(crate) keymap: KeymapConfig,
     /// 越边防误触延时（毫秒；0 为即时，120/250 为防误触）。
     dwell_ms: u64,
     /// 远端鼠标速度倍率（0.5..=2.0，默认 1.0），适配不同 DPI 鼠标与跨系统屏幕尺寸。
@@ -394,7 +394,7 @@ impl ControllerCore {
             incoming_clipboard: Vec::new(),
             outbox: Outbox::default(),
             keys_for_peer: PeerKeys::default(),
-            swap_keys: true,
+            keymap: KeymapConfig::default(),
             dwell_ms: 0,
             pointer_scale: 1.0,
             scale_rest: (0.0, 0.0),
@@ -448,6 +448,12 @@ impl ControllerCore {
     pub(crate) fn set_dwell_ms(&mut self, dwell_ms: u64) {
         self.dwell_ms = dwell_ms;
         self.rebuild();
+    }
+
+    /// 热更新统一键位配置（不断开会话，已按住的键按原映射释放）。
+    pub(crate) fn set_keymap(&mut self, keymap: KeymapConfig) {
+        self.keymap = keymap;
+        self.keys_for_peer.set_config(keymap);
     }
 
     /// 配置远端鼠标灵敏度百分比（50..=200）。
@@ -641,7 +647,8 @@ impl ControllerCore {
                     granted,
                     negotiated,
                 } => {
-                    self.keys_for_peer = PeerKeys::new(&negotiated.peer_platform, self.swap_keys);
+                    self.keys_for_peer =
+                        PeerKeys::with_config(&negotiated.peer_platform, self.keymap);
                     self.awaiting_consent = false;
                     self.granted = granted;
                     self.active = granted.contains(Capability::Input);

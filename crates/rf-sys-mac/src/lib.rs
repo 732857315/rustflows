@@ -16,11 +16,15 @@ mod privacy;
 mod screen;
 mod video;
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use rf_platform_api::{
     BackendCapabilities, BackendInfo, CaptureHandler, DisplayDesc, InputCapture, InputInjector,
-    Permission, PermissionState, PlatformError, ScreenRect, ScreenStream, VideoDecoder,
-    VideoEncoder,
+    LocalKeymapSpec, Permission, PermissionState, PlatformError, ScreenRect, ScreenStream,
+    VideoDecoder, VideoEncoder,
 };
+
+static LOCAL_KEYMAP_APPLIED: AtomicBool = AtomicBool::new(false);
 
 /// 后端名称。
 pub const NAME: &str = "rf-sys-mac";
@@ -173,5 +177,50 @@ impl rf_platform_api::PlatformBackend for Backend {
 
     fn wake_display(&self) -> Result<(), PlatformError> {
         privacy::wake_display()
+    }
+
+    fn set_local_keymap(&self, spec: LocalKeymapSpec) -> Result<(), PlatformError> {
+        if spec.is_native() {
+            if !LOCAL_KEYMAP_APPLIED.swap(false, Ordering::AcqRel) {
+                // 从未改写过本机映射，绝不覆盖用户自己的 hidutil / Karabiner 配置。
+                return Ok(());
+            }
+            let status = std::process::Command::new("/usr/bin/hidutil")
+                .args(["property", "--set", r#"{"UserKeyMapping":[]}"#])
+                .output()
+                .map_err(|e| PlatformError::Failed(format!("无法调用 hidutil：{e}")))?;
+            return if status.status.success() {
+                Ok(())
+            } else {
+                Err(PlatformError::Failed("hidutil 还原原生键位失败".to_owned()))
+            };
+        }
+        let mut pairs = Vec::new();
+        for src in [0x39u16, 0xE0, 0xE2, 0xE3, 0xE4, 0xE6, 0xE7] {
+            let dst = spec.map_hid(src);
+            if dst != src {
+                let s_hid = 0x7_0000_0000u64 | u64::from(src);
+                let d_hid = 0x7_0000_0000u64 | u64::from(dst);
+                pairs.push(format!(
+                    r#"{{"HIDKeyboardModifierMappingSrc":{s_hid},"HIDKeyboardModifierMappingDst":{d_hid}}}"#
+                ));
+            }
+        }
+        let json = format!(r#"{{"UserKeyMapping":[{}]}}"#, pairs.join(","));
+        let status = std::process::Command::new("/usr/bin/hidutil")
+            .args(["property", "--set", &json])
+            .output()
+            .map_err(|e| PlatformError::Failed(format!("无法调用 hidutil：{e}")))?;
+        if status.status.success() {
+            LOCAL_KEYMAP_APPLIED.store(true, Ordering::Release);
+            Ok(())
+        } else {
+            let err = String::from_utf8_lossy(&status.stderr).trim().to_owned();
+            Err(PlatformError::Failed(if err.is_empty() {
+                "hidutil 应用本机键位失败".to_owned()
+            } else {
+                format!("hidutil 失败：{err}")
+            }))
+        }
     }
 }

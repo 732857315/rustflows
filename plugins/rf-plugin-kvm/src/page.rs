@@ -4,20 +4,22 @@
 //! - 状态总览：4 格可交互 KPI（本机 IP 一键复制、设备指纹一键复制、键鼠共享开关、互联网络状态）；
 //! - 统一快速直连：输入 IP / 64 位指纹 / `user@host`，一键发起远程桌面、键鼠共享或 SSH；
 //! - 设备中心：支持按「全部 / 本人设备 / 共享设备」筛选，每台设备卡片内置服务标签与一键多操作；
-//! - 分类设置：拆分为「常规」「账号」「网络」三组，与宿主设置标签栏自动合并。
+//! - 分类设置：拆分为「常规」「键位」「协同」「账号」「网络」五组，与宿主设置标签栏自动合并排序。
 
-use rf_platform::{FormFactor, PlatformBackend};
+use rf_platform::{FormFactor, Os, PlatformBackend};
 use rf_plugin::{
-    ActionId, ArrangeScreen, ArrangeView, Badge, DeviceKind, FieldId, ListRow, TabItem, Tile, Tone,
-    ToolbarAction, View,
+    ActionId, ArrangeScreen, ArrangeView, Badge, DeviceKind, FieldId, Item, ListRow, TabItem, Tile,
+    Tone, ToolbarAction, View,
 };
+use rf_session::{CapsLockMode, KeymapProfile, LocalKeyStyle};
 
 use crate::{
     ADDR, ALLOW, CANCEL_RECONNECT, CANCEL_STOP_SHARE, CLEAR_SEARCH, CONFIRM_STOP_SHARE, CONNECT,
     CONNECT_DEVICE, COPY_LOCAL_FP, COPY_LOCAL_IP, CYCLE_SCALE, DEFAULT_PORT, DENY, DEVICE_SEARCH,
     DISCONNECT, DROP_PEER, DeviceFilter, FILTER_ALL, FILTER_ONLINE, FILTER_OWN, FILTER_SHARED,
     KVM_PAGE_NEXT, KVM_PAGE_PREV, KvmPlugin, LAUNCH_DESKTOP_ADDR, LAUNCH_DESKTOP_DEVICE,
-    LAUNCH_SSH_ADDR, LAUNCH_SSH_DEVICE, OPEN_KVM_PAGE, OPEN_UPDATE_PAGE, PAGE_NEXT, PAGE_PREV, PAGE_SIZE,
+    LAUNCH_SSH_ADDR, LAUNCH_SSH_DEVICE, OPEN_KEYMAP_PAGE, OPEN_KVM_PAGE, OPEN_UPDATE_PAGE,
+    PAGE_NEXT, PAGE_PREV, PAGE_SIZE,
     RECONNECT_MAX_ATTEMPTS, RETRY_RECONNECT_NOW, REVERIFY, RS_CYCLE_DWELL, RS_REFRESH,
     RS_RELAY_FIELD, RS_SAVE_RELAY, RS_TOGGLE_AUTO_ACCEPT, RS_TOGGLE_AUTOSTART,
     RS_TOGGLE_AUTOSTART_AGENT, RS_TOGGLE_CLIPBOARD, RS_TOGGLE_FILES, RS_TOGGLE_SWAP,
@@ -29,8 +31,23 @@ use crate::{
 
 /// 设置：允许其他设备连接本机。
 pub(crate) const TOGGLE_SHARE: ActionId = ActionId("kvm-share");
-/// 设置：跨系统互换 Command / Ctrl。
+/// 设置：跨系统互换 Command / Ctrl（兼容旧动作）。
 pub(crate) const TOGGLE_SWAP: ActionId = ActionId("kvm-swap-shortcut-keys");
+/// 设置：统一键位方案与精细修饰键映射。
+pub(crate) const KM_PROFILE_AUTO: ActionId = ActionId("kvm-km-auto");
+pub(crate) const KM_PROFILE_MAC: ActionId = ActionId("kvm-km-mac");
+pub(crate) const KM_PROFILE_WIN: ActionId = ActionId("kvm-km-win");
+pub(crate) const KM_PROFILE_NATIVE: ActionId = ActionId("kvm-km-native");
+pub(crate) const KM_SWAP_ALT_GUI: ActionId = ActionId("kvm-km-alt-gui");
+pub(crate) const KM_INVERT_WHEEL: ActionId = ActionId("kvm-km-wheel");
+pub(crate) const KM_CAPS_NATIVE: ActionId = ActionId("kvm-km-caps-native");
+pub(crate) const KM_CAPS_CTRL: ActionId = ActionId("kvm-km-caps-ctrl");
+pub(crate) const KM_CAPS_ESC: ActionId = ActionId("kvm-km-caps-esc");
+pub(crate) const KM_LOCAL_NATIVE: ActionId = ActionId("kvm-km-local-native");
+pub(crate) const KM_LOCAL_WIN: ActionId = ActionId("kvm-km-local-win");
+pub(crate) const KM_LOCAL_MAC_ALT: ActionId = ActionId("kvm-km-local-mac-alt");
+pub(crate) const KM_LOCAL_MAC_GUI: ActionId = ActionId("kvm-km-local-mac-gui");
+pub(crate) const KM_LOCAL_EXTRAS: ActionId = ActionId("kvm-km-local-extras");
 /// 设置：切换键鼠越边防误触延时档位（120ms / 250ms / 0ms）。
 pub(crate) const CYCLE_DWELL: ActionId = ActionId("kvm-cycle-dwell");
 /// 设置：我的设备可以直接控制本机。
@@ -244,56 +261,49 @@ impl KvmPlugin {
         view = self.permission_notice(view);
         let (mut view, connected) = self.outgoing(view);
         if !connected && self.core.is_none() && self.connecting.is_none() {
-            let sharing = self.agent.listening().is_some();
             let dwell_short = match self.cached_dwell_ms {
                 0 => "0ms",
                 1..=160 => "120ms",
                 _ => "250ms",
             };
             let scale_label = format_scale_label(self.cached_pointer_scale);
-            let badges = vec![Badge::new(
-                if sharing {
-                    "可被键鼠控制"
-                } else {
-                    "键鼠被控已暂停"
-                },
-                if sharing { Tone::Positive } else { Tone::Warning },
-            )];
-            let mut actions = vec![
-                ToolbarAction::new("无缝切屏", TOGGLE_REMOTE_SCREEN)
-                    .with_active(self.cached_remote_screen),
-                ToolbarAction::new(format!("灵敏度 {scale_label}"), CYCLE_SCALE),
-                ToolbarAction::new(format!("越边 {dwell_short}"), CYCLE_DWELL),
-            ];
-            if can_share() {
-                actions.push(ToolbarAction::new(
-                    if sharing { "暂停被控" } else { "开启被控" },
-                    TOGGLE_SHARE_QUICK,
-                ));
-            }
-            view = view.toolbar(badges, actions);
-
+            let mode_badge = if self.cached_remote_screen {
+                Badge::new("无缝切屏", Tone::Accent)
+            } else {
+                Badge::new("本地直控", Tone::Neutral)
+            };
             if let Some(preview) = self.local_preview_arrange() {
                 view = view
                     .section(if self.cached_remote_screen {
-                        "屏幕排布 · 无缝切屏模式（越边自动全屏显示对方画面）"
+                        "屏幕排布 · 越边自动全屏显示对方画面"
                     } else {
-                        "屏幕排布 · 本地直控模式（连接后可拖动调整位置）"
+                        "屏幕排布 · 连接设备后可拖动调整相对位置"
                     })
                     .arrange(preview);
             }
+            view = view.toolbar(
+                vec![mode_badge],
+                vec![
+                    ToolbarAction::new("无缝切屏", TOGGLE_REMOTE_SCREEN)
+                        .with_active(self.cached_remote_screen),
+                    ToolbarAction::new(format!("越边 {dwell_short}"), CYCLE_DWELL),
+                    ToolbarAction::new(format!("灵敏度 {scale_label}"), CYCLE_SCALE),
+                    ToolbarAction::new("键位设置", OPEN_KEYMAP_PAGE),
+                ],
+            );
+
+            view = self.kvm_devices(view);
 
             if can_control() {
-                view = view.section("快速连接").field_button(
+                view = view.section("手动连接").field_button(
                     ADDR,
                     "",
                     self.addr.clone(),
                     "输入 IP（192.168.1.20）、设备短码或 64 位指纹",
-                    "开启键鼠共享",
+                    "连接键鼠",
                     CONNECT,
                 );
             }
-            view = self.kvm_devices(view);
         }
         view
     }
@@ -422,7 +432,7 @@ impl KvmPlugin {
                 None,
             );
         }
-        view = view.section(format!("选择要跨屏共享的设备（共 {total_kvm} 台）"));
+        view = view.section(format!("选择设备（{total_kvm} 台）"));
         if total_kvm >= 5 || !self.device_search.is_empty() {
             view = view.field(
                 DEVICE_SEARCH,
@@ -440,7 +450,8 @@ impl KvmPlugin {
             );
         }
 
-        let compact = self.use_compact_list(filtered_total);
+        // 键鼠共享页默认使用紧凑单行列表，避免与「设备」首页的卡片网格重复。
+        let compact = self.compact_list.unwrap_or(true);
         if total_kvm >= 4 || total_pages > 1 {
             let start = page * PAGE_SIZE + 1;
             let end = page * PAGE_SIZE + peers.len();
@@ -487,7 +498,7 @@ impl KvmPlugin {
                         None => Some(Badge::new("待连", Tone::Accent)),
                     };
                     let actions = if can_control() {
-                        vec![("开启键鼠".to_owned(), CONNECT_DEVICE[i], true)]
+                        vec![("开启键鼠".to_owned(), CONNECT_DEVICE[i], online != Some(false))]
                     } else {
                         Vec::new()
                     };
@@ -619,12 +630,6 @@ impl KvmPlugin {
             ToolbarAction::new("复制 IP", COPY_LOCAL_IP),
             ToolbarAction::new("复制码", COPY_LOCAL_FP),
         ];
-        if can_share() {
-            actions.push(ToolbarAction::new(
-                if sharing { "暂停被控" } else { "开启被控" },
-                TOGGLE_SHARE_QUICK,
-            ));
-        }
         if self
             .personal
             .as_ref()
@@ -1568,39 +1573,152 @@ impl KvmPlugin {
         view
     }
 
-    /// 分类设置页：拆分为「常规」「账号」「网络」三组，供宿主顶部标签栏展示。
+    /// 分类设置页：拆分为「常规」「键位」「协同」「账号」「网络」，与宿主设置标签栏自动合并排序。
     pub(crate) fn settings_sections_view(&self) -> Vec<(String, View)> {
         let mut sections = Vec::new();
 
-        // 1. 常规（与远程桌面、剪贴板、系统插件的「常规」自动合并）
-        let sharing = self.agent.listening().is_some();
-        let mut general = View::new().section("键鼠共享");
+        // 1. 常规：被控开关（不加重复 section，与远程桌面的「被控与隐私」开关自动合并为同一张卡片）
         if can_share() {
-            general = general.toggle(
+            let sharing = self.agent.listening().is_some();
+            let general = View::new().toggle(
                 "允许用键鼠控制这台电脑",
                 "本人设备直连；其他设备需本机同意",
                 sharing,
                 TOGGLE_SHARE,
             );
+            sections.push(("常规".to_owned(), general));
         }
+
+        // 2. 键位：跨设备控制方案 + 实时对照表 + 修饰键/滚轮微调 + 本机输入风格
+        let km = self.cached_keymap;
+        let local_os = Os::current();
+        let wheel_desc = if km.invert_wheel { "滚轮反转" } else { "滚轮原生" };
+        let preview_items = vec![
+            Item::Field {
+                label: "控制 Win / Linux".to_owned(),
+                value: km.preview_for_peer(local_os, Os::Windows),
+            },
+            Item::Field {
+                label: "控制 macOS".to_owned(),
+                value: km.preview_for_peer(local_os, Os::MacOs),
+            },
+            Item::Field {
+                label: "滚轮与 Caps Lock".to_owned(),
+                value: format!("{wheel_desc}  ·  Caps Lock → {}", km.caps_lock.label()),
+            },
+        ];
+        let mut keymap = View::new()
+            .section("跨设备控制键位（远程桌面与键鼠共享实时生效）")
+            .toolbar(
+                vec![Badge::new(format!("当前：{}", km.profile.label()), Tone::Accent)],
+                vec![
+                    ToolbarAction::new("智能适配", KM_PROFILE_AUTO)
+                        .with_active(km.profile == KeymapProfile::Auto),
+                    ToolbarAction::new("统一 Mac", KM_PROFILE_MAC)
+                        .with_active(km.profile == KeymapProfile::Mac),
+                    ToolbarAction::new("统一 Win", KM_PROFILE_WIN)
+                        .with_active(km.profile == KeymapProfile::Windows),
+                    ToolbarAction::new("原生直通", KM_PROFILE_NATIVE)
+                        .with_active(km.profile == KeymapProfile::Native),
+                ],
+            )
+            .card(Some("实时按键映射对照"), preview_items)
+            .section("修饰键与滚轮微调")
+            .toggle(
+                "互换 Alt/Option 与 Win/⌘",
+                "外接跨平台键盘（如 Win 键盘插 Mac 或 Apple 键盘插 Win）时物理位置对齐",
+                km.swap_alt_gui,
+                KM_SWAP_ALT_GUI,
+            )
+            .toggle(
+                "反转远端垂直滚轮方向",
+                "在 Mac 自然滚动与 Windows / Linux 传统滚动之间保持一致手感",
+                km.invert_wheel,
+                KM_INVERT_WHEEL,
+            )
+            .toolbar(
+                vec![Badge::new(
+                    format!("Caps Lock：{}", km.caps_lock.label()),
+                    Tone::Neutral,
+                )],
+                vec![
+                    ToolbarAction::new("原生", KM_CAPS_NATIVE)
+                        .with_active(km.caps_lock == CapsLockMode::Native),
+                    ToolbarAction::new("Ctrl", KM_CAPS_CTRL)
+                        .with_active(km.caps_lock == CapsLockMode::Ctrl),
+                    ToolbarAction::new("Escape", KM_CAPS_ESC)
+                        .with_active(km.caps_lock == CapsLockMode::Escape),
+                ],
+            )
+            .section("本机输入风格（实时改写当前电脑键盘，退出自动还原）");
+
+        let is_desktop = matches!(local_os, Os::MacOs | Os::Windows | Os::Linux);
+        if is_desktop {
+            let mut local_actions = vec![
+                ToolbarAction::new("系统原生", KM_LOCAL_NATIVE)
+                    .with_active(km.local_style == LocalKeyStyle::Native),
+            ];
+            if local_os.is_apple() {
+                local_actions.push(
+                    ToolbarAction::new("Win 风格 (Ctrl↔⌘)", KM_LOCAL_WIN)
+                        .with_active(km.local_style == LocalKeyStyle::Windows),
+                );
+            } else {
+                local_actions.push(
+                    ToolbarAction::new("Mac (Ctrl↔Alt)", KM_LOCAL_MAC_ALT)
+                        .with_active(km.local_style == LocalKeyStyle::MacAlt),
+                );
+                local_actions.push(
+                    ToolbarAction::new("Mac (Ctrl↔Win)", KM_LOCAL_MAC_GUI)
+                        .with_active(km.local_style == LocalKeyStyle::MacGui),
+                );
+            }
+            let backend_hint = match local_os {
+                Os::MacOs => "macOS 使用系统 hidutil 内核映射，零延迟；切换回「系统原生」或退出程序即自动还原。",
+                Os::Windows => "Windows 使用低级键盘钩子（远控转发期间自动让路，不干扰跨屏）；推荐 Mac (Ctrl↔Alt) 避免误触开始菜单。",
+                _ => "Linux 使用 X11 setxkbmap；Wayland 暂不支持全局改写本机键位。",
+            };
+            keymap = keymap
+                .toolbar(
+                    vec![Badge::new(
+                        format!("本机：{}", km.local_style.label()),
+                        if km.local_style == LocalKeyStyle::Native {
+                            Tone::Neutral
+                        } else {
+                            Tone::Positive
+                        },
+                    )],
+                    local_actions,
+                )
+                .toggle(
+                    "将 Alt/⌘ 互换与 Caps Lock 同步应用到本机",
+                    "关闭时上述两项仅在控制远端电脑时生效",
+                    km.local_apply_extras,
+                    KM_LOCAL_EXTRAS,
+                )
+                .text(backend_hint);
+            if let Some(err) = &self.local_keymap_error {
+                keymap = keymap.notice(Tone::Warning, "本机键位映射未生效", err.clone(), None, vec![]);
+            }
+        } else {
+            keymap = keymap.text("当前移动/头显系统不允许应用改写本机全局键位；上方「跨设备控制键位」在控制电脑时全部正常生效。");
+        }
+        sections.push(("键位".to_owned(), keymap));
+
+        // 3. 协同（跨屏体验，与剪贴板/文件插件的「协同」自动合并）
         let dwell_label = match self.cached_dwell_ms {
             0 => "即时（0ms）",
             1..=160 => "推荐（120ms）",
             _ => "强防误触（250ms）",
         };
         let scale_label = format_scale_label(self.cached_pointer_scale);
-        general = general
+        let collab = View::new()
+            .section("键鼠共享体验")
             .toggle(
                 "默认开启远程无缝切屏",
                 "电脑不在身边时，鼠标越边自动全屏显示对方画面并继续操作",
                 self.cached_remote_screen,
                 TOGGLE_REMOTE_SCREEN,
-            )
-            .toggle(
-                "互换 ⌘ 和 Ctrl",
-                "Mac 与 Windows / Linux 之间自动映射常用快捷键",
-                self.cached_swap_keys,
-                TOGGLE_SWAP,
             )
             .toolbar(
                 vec![
@@ -1612,7 +1730,7 @@ impl KvmPlugin {
                     ToolbarAction::new("切换灵敏度", CYCLE_SCALE),
                 ],
             );
-        sections.push(("常规".to_owned(), general));
+        sections.push(("协同".to_owned(), collab));
 
         // 2. 账号（多账号 / 多平台热备故障切换 + 跨账号共享仓库）
         if let Some(personal) = &self.personal {

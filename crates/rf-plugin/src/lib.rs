@@ -43,7 +43,7 @@ pub struct AppBus {
     waker: Arc<Mutex<Option<Waker>>>,
     device_online: Arc<Mutex<HashMap<String, bool>>>,
     update_available: Arc<Mutex<Option<(String, String)>>>,
-    open_about_requested: Arc<AtomicBool>,
+    open_settings_tab: Arc<Mutex<Option<&'static str>>>,
 }
 
 impl std::fmt::Debug for AppBus {
@@ -216,15 +216,26 @@ impl AppBus {
             .clone()
     }
 
-    /// 请求跳转到「设置 → 关于」查看或下载更新。
-    pub fn open_update_page(&self) {
-        self.open_about_requested.store(true, Ordering::SeqCst);
+    /// 请求跳转到「设置」中的指定标签页（如 `"关于"`、`"键位"`）。
+    pub fn open_settings_tab(&self, title: &'static str) {
+        *self
+            .open_settings_tab
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(title);
         self.select_page(SETTINGS);
     }
 
-    /// 取出并清除“打开设置关于页”请求。
-    pub fn take_open_about(&self) -> bool {
-        self.open_about_requested.swap(false, Ordering::SeqCst)
+    /// 请求跳转到「设置 → 关于」查看或下载更新。
+    pub fn open_update_page(&self) {
+        self.open_settings_tab("关于");
+    }
+
+    /// 取出并清除待激活的设置标签页标题。
+    pub fn take_open_settings_tab(&self) -> Option<&'static str> {
+        self.open_settings_tab
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
     }
 
     /// 复制文本到系统剪贴板并自动弹出浮动提示。
@@ -773,21 +784,12 @@ impl Host {
             })
             .collect();
 
-        // 若存在「诊断」标签页，将底层技术环境与插件清单收纳到诊断页，让「关于」页保持干净克制。
-        let has_diag = if let Some((_, diag_blocks)) = groups.iter_mut().find(|(t, _)| t == "诊断")
-        {
-            let mut diag_extra = View::new();
-            if !tech_fields.is_empty() {
-                diag_extra = diag_extra.card(Some("运行环境"), tech_fields.clone());
-            }
-            if !plugins.is_empty() {
-                diag_extra = diag_extra.card(Some("已加载模块"), plugins.clone());
-            }
-            diag_blocks.extend(diag_extra.blocks);
-            true
-        } else {
-            false
-        };
+        // 若存在「诊断」标签页，将协议自检折叠到「关于」页底部，避免设置顶栏出现过多碎标签。
+        let diag_blocks = groups
+            .iter()
+            .position(|(t, _)| t == "诊断")
+            .map(|pos| groups.remove(pos).1);
+        let has_diag = diag_blocks.is_some();
 
         let mut about = View::new();
         let about_rows = if !self.about_info.is_empty() {
@@ -797,6 +799,10 @@ impl Host {
         };
         if !about_rows.is_empty() {
             about = about.card(Some("关于本机"), about_rows);
+        }
+        if let Some(blocks) = diag_blocks {
+            about = about.section("诊断与自检");
+            about.blocks.extend(blocks);
         }
         if !has_diag && !plugins.is_empty() {
             about = about.card(Some("功能模块"), plugins);
@@ -808,10 +814,21 @@ impl Host {
             extra_about = blocks;
         }
         extra_about.extend(about.blocks);
+
+        // 按清晰的产品职责排序，确保标签顺序不随插件注册顺序漂移。
+        const ORDER: &[&str] = &["常规", "键位", "协同", "账号", "网络"];
+        groups.sort_by_key(|(title, _)| {
+            ORDER
+                .iter()
+                .position(|t| *t == title.as_str())
+                .unwrap_or(ORDER.len())
+        });
         groups.push(("关于".to_owned(), extra_about));
 
-        if self.bus.take_open_about() {
-            self.settings_tab = groups.len().saturating_sub(1);
+        if let Some(wanted) = self.bus.take_open_settings_tab()
+            && let Some(pos) = groups.iter().position(|(t, _)| t == wanted)
+        {
+            self.settings_tab = pos;
         }
         if self.settings_tab >= groups.len() {
             self.settings_tab = 0;

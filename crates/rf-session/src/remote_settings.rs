@@ -483,6 +483,11 @@ pub(crate) fn apply_local_patch(
         && prefs.swap_shortcut_keys != v
     {
         prefs.swap_shortcut_keys = v;
+        prefs.keymap.profile = if v {
+            crate::KeymapProfile::Auto
+        } else {
+            crate::KeymapProfile::Native
+        };
         prefs_dirty = true;
         changed.push("⌘/Ctrl 互换");
     }

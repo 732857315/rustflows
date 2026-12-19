@@ -3,6 +3,8 @@
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
+use crate::{CapsLockMode, KeymapConfig, KeymapProfile, LocalKeyStyle};
+
 /// 会话偏好。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Prefs {
@@ -10,8 +12,10 @@ pub struct Prefs {
     pub clipboard: bool,
     /// 允许接收对方发来的文件。
     pub receive_files: bool,
-    /// 控制另一种系统（Mac 与 Windows/Linux 之间）时互换 Ctrl 与 Command。
+    /// 控制另一种系统（Mac 与 Windows/Linux 之间）时互换 Ctrl 与 Command（兼容旧版开关，与 `keymap.profile` 联动）。
     pub swap_shortcut_keys: bool,
+    /// 统一键位配置（跨设备适配方案、修饰键微调、滚轮方向与本机输入风格）。
+    pub keymap: KeymapConfig,
     /// 允许同一 Git 账号下的本人设备在连接后远程查看与修改本机设置（默认关闭，需本机显式开启）。
     pub allow_remote_settings: bool,
     /// 远程桌面新连接默认以只读保护模式打开，需手动解锁后才转发键鼠。
@@ -38,6 +42,7 @@ impl Default for Prefs {
             clipboard: true,
             receive_files: true,
             swap_shortcut_keys: true,
+            keymap: KeymapConfig::default(),
             allow_remote_settings: false,
             default_view_only: false,
             kvm_edge_dwell_ms: 0,
@@ -60,6 +65,7 @@ impl Prefs {
     /// 读取；文件不存在或某项缺失时使用默认值。
     pub fn load(path: &Path) -> Self {
         let mut p = Self::default();
+        let mut has_profile = false;
         for line in std::fs::read_to_string(path).unwrap_or_default().lines() {
             let Some((k, v)) = line.split_once('=') else {
                 continue;
@@ -69,6 +75,25 @@ impl Prefs {
                 "clipboard" => p.clipboard = val == "1",
                 "receive_files" => p.receive_files = val == "1",
                 "swap_shortcut_keys" => p.swap_shortcut_keys = val == "1",
+                "keymap_profile" => {
+                    if let Some(prof) = KeymapProfile::parse(val) {
+                        p.keymap.profile = prof;
+                        has_profile = true;
+                    }
+                }
+                "keymap_swap_alt_gui" => p.keymap.swap_alt_gui = val == "1",
+                "keymap_caps_lock" => {
+                    if let Some(m) = CapsLockMode::parse(val) {
+                        p.keymap.caps_lock = m;
+                    }
+                }
+                "keymap_invert_wheel" => p.keymap.invert_wheel = val == "1",
+                "keymap_local_style" => {
+                    if let Some(st) = LocalKeyStyle::parse(val) {
+                        p.keymap.local_style = st;
+                    }
+                }
+                "keymap_local_apply_extras" => p.keymap.local_apply_extras = val == "1",
                 "allow_remote_settings" => p.allow_remote_settings = val == "1",
                 "default_view_only" => p.default_view_only = val == "1",
                 "kvm_edge_dwell_ms" => {
@@ -88,6 +113,13 @@ impl Prefs {
                 "relay_token" => p.relay_token = val.to_owned(),
                 _ => {}
             }
+        }
+        if !has_profile {
+            p.keymap.profile = if p.swap_shortcut_keys {
+                KeymapProfile::Auto
+            } else {
+                KeymapProfile::Native
+            };
         }
         p
     }
@@ -115,10 +147,16 @@ impl Prefs {
         let b = |v: bool| if v { 1 } else { 0 };
         let clean = |s: &str| s.replace(['\r', '\n'], "");
         let content = format!(
-            "clipboard={}\nreceive_files={}\nswap_shortcut_keys={}\nallow_remote_settings={}\ndefault_view_only={}\nkvm_edge_dwell_ms={}\nkvm_pointer_scale={}\nkvm_remote_screen={}\nprivacy_screen_on_remote={}\nsleep_display_on_disconnect={}\nrelay={}\nrelay_token={}\n",
+            "clipboard={}\nreceive_files={}\nswap_shortcut_keys={}\nkeymap_profile={}\nkeymap_swap_alt_gui={}\nkeymap_caps_lock={}\nkeymap_invert_wheel={}\nkeymap_local_style={}\nkeymap_local_apply_extras={}\nallow_remote_settings={}\ndefault_view_only={}\nkvm_edge_dwell_ms={}\nkvm_pointer_scale={}\nkvm_remote_screen={}\nprivacy_screen_on_remote={}\nsleep_display_on_disconnect={}\nrelay={}\nrelay_token={}\n",
             b(self.clipboard),
             b(self.receive_files),
             b(self.swap_shortcut_keys),
+            self.keymap.profile.as_str(),
+            b(self.keymap.swap_alt_gui),
+            self.keymap.caps_lock.as_str(),
+            b(self.keymap.invert_wheel),
+            self.keymap.local_style.as_str(),
+            b(self.keymap.local_apply_extras),
             b(self.allow_remote_settings),
             b(self.default_view_only),
             self.kvm_edge_dwell_ms.min(1000),
@@ -154,6 +192,14 @@ mod tests {
             clipboard: false,
             receive_files: true,
             swap_shortcut_keys: false,
+            keymap: KeymapConfig {
+                profile: KeymapProfile::Windows,
+                swap_alt_gui: true,
+                caps_lock: CapsLockMode::Escape,
+                invert_wheel: true,
+                local_style: LocalKeyStyle::MacAlt,
+                local_apply_extras: true,
+            },
             allow_remote_settings: true,
             default_view_only: true,
             kvm_edge_dwell_ms: 250,

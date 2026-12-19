@@ -22,12 +22,13 @@ mod backend {
 
     use rf_platform_api::{
         BackendCapabilities, BackendInfo, CaptureHandler, DisplayDesc, InputCapture, InputInjector,
-        Permission, PermissionState, PlatformError, ScreenStream,
+        LocalKeymapSpec, Permission, PermissionState, PlatformError, ScreenStream,
     };
 
     use crate::clipboard;
 
     static PRIVACY_ACTIVE: AtomicBool = AtomicBool::new(false);
+    static LOCAL_KEYMAP_APPLIED: AtomicBool = AtomicBool::new(false);
 
     /// 后端名称。
     pub const NAME: &str = "rf-sys-linux";
@@ -239,6 +240,56 @@ mod backend {
                 Ok(())
             } else {
                 Err(PlatformError::Failed("无法通过 xset 唤醒显示器".to_owned()))
+            }
+        }
+
+        fn set_local_keymap(&self, spec: LocalKeymapSpec) -> Result<(), PlatformError> {
+            use std::process::Command;
+            if std::env::var_os("DISPLAY").is_none() {
+                return Err(PlatformError::Unsupported);
+            }
+            if spec.is_native() {
+                if !LOCAL_KEYMAP_APPLIED.swap(false, Ordering::AcqRel) {
+                    return Ok(());
+                }
+                let ok = Command::new("setxkbmap")
+                    .args(["-option", ""])
+                    .status()
+                    .is_ok_and(|s| s.success());
+                return if ok {
+                    Ok(())
+                } else {
+                    Err(PlatformError::Failed("无法通过 setxkbmap 还原键位".to_owned()))
+                };
+            }
+            let mut opts: Vec<&str> = Vec::new();
+            match spec.caps_lock {
+                1 => opts.push("caps:ctrl_modifier"),
+                2 => opts.push("caps:escape"),
+                _ => {}
+            }
+            if spec.swap_alt_gui {
+                opts.push("altwin:swap_alt_win");
+            }
+            if spec.swap_ctrl_alt {
+                opts.push("ctrl:swap_lalt_lctl");
+            }
+            if spec.swap_ctrl_gui {
+                opts.push("ctrl:swap_lwin_lctl");
+            }
+            let joined = opts.join(",");
+            let _ = Command::new("setxkbmap").args(["-option", ""]).status();
+            let ok = Command::new("setxkbmap")
+                .args(["-option", &joined])
+                .status()
+                .is_ok_and(|s| s.success());
+            if ok {
+                LOCAL_KEYMAP_APPLIED.store(true, Ordering::Release);
+                Ok(())
+            } else {
+                Err(PlatformError::Failed(
+                    "无法通过 setxkbmap 应用本机键位（仅支持 X11 会话）".to_owned(),
+                ))
             }
         }
     }

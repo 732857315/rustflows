@@ -77,7 +77,7 @@ impl Plugin for Transfer {
         if let Some(m) = &self.message {
             view = view.text(m.clone());
         }
-        Some(("常规".to_owned(), view))
+        Some(("协同".to_owned(), view))
     }
 
     fn settings_act(&mut self, action: ActionId) {

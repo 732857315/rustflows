@@ -211,6 +211,12 @@ impl Gfx {
             .with_inner_size(LogicalSize::new(1180.0, 760.0))
             .with_min_inner_size(LogicalSize::new(420.0, 560.0))
             .with_window_icon(icon.clone());
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
+        {
+            // 先以隐藏态创建窗口，待 wgpu 交换链、字体图集与首帧画面提交后再显示，
+            // 避免 Windows 启动时先闪出空白 GDI 白屏与底部未初始化的黑色交换链区域。
+            attributes = attributes.with_visible(false);
+        }
         #[cfg(target_os = "windows")]
         {
             use winit::platform::windows::WindowAttributesExtWindows;
@@ -251,11 +257,14 @@ impl Gfx {
             width: size.width.max(1),
             height: size.height.max(1),
             present_mode: wgpu::PresentMode::AutoVsync,
-            alpha_mode: caps
-                .alpha_modes
-                .first()
-                .copied()
-                .unwrap_or(wgpu::CompositeAlphaMode::Auto),
+            alpha_mode: if caps.alpha_modes.contains(&wgpu::CompositeAlphaMode::Opaque) {
+                wgpu::CompositeAlphaMode::Opaque
+            } else {
+                caps.alpha_modes
+                    .first()
+                    .copied()
+                    .unwrap_or(wgpu::CompositeAlphaMode::Auto)
+            },
             view_formats: Vec::new(),
             desired_maximum_frame_latency: 1,
             color_space: wgpu::SurfaceColorSpace::Auto,
@@ -277,15 +286,21 @@ impl Gfx {
         })
     }
 
-    fn resize(&mut self, size: PhysicalSize<u32>) {
+    fn resize(&mut self, size: PhysicalSize<u32>) -> bool {
         if size.width == 0 || size.height == 0 {
             self.minimized = true;
-            return;
+            return false;
         }
+        let changed =
+            self.minimized || self.config.width != size.width || self.config.height != size.height;
         self.minimized = false;
+        if !changed {
+            return false;
+        }
         self.config.width = size.width;
         self.config.height = size.height;
         self.surface.configure(&self.device, &self.config);
+        true
     }
 }
 
@@ -1276,6 +1291,17 @@ impl App {
     }
 
     fn redraw(&mut self, event_loop: &ActiveEventLoop) {
+        if let Some(g) = &mut self.gfx {
+            let actual = g.window.inner_size();
+            if actual.width > 0
+                && actual.height > 0
+                && (g.minimized
+                    || actual.width != g.config.width
+                    || actual.height != g.config.height)
+            {
+                g.resize(actual);
+            }
+        }
         if self.gfx.as_ref().is_none_or(|g| g.minimized) {
             return;
         }
@@ -1723,8 +1749,28 @@ impl ApplicationHandler<Wake> for App {
             Ok(g) => {
                 // 默认跟随操作系统浅色/深色主题，侧栏左下角支持「跟随系统 / 深色 / 浅色」三态切换。
                 self.system_dark = matches!(g.window.theme(), Some(WinitTheme::Dark));
-                g.window.request_redraw();
                 self.gfx = Some(g);
+                #[cfg(any(target_os = "windows", target_os = "macos"))]
+                {
+                    // 先同步系统标题栏主题并预渲染首帧（预热字体与管线，并在 Windows 上直接提交首帧到交换链），
+                    // 再把窗口置为可见，消除启动瞬间的白屏与底部黑条。
+                    self.sync_window_theme();
+                    self.redraw(event_loop);
+                    #[cfg(target_os = "windows")]
+                    if let Some(g) = &self.gfx {
+                        // 等待 GPU 完成首帧光栅化后再显示窗口，确保 DWM 首次合成即看到完整界面。
+                        let _ = g.device.poll(wgpu::PollType::wait_indefinitely());
+                    }
+                    if let Some(g) = &self.gfx {
+                        g.window.set_visible(true);
+                        g.window.focus_window();
+                        g.window.request_redraw();
+                    }
+                }
+                #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+                if let Some(g) = &self.gfx {
+                    g.window.request_redraw();
+                }
             }
             Err(e) => {
                 self.error = Some(e);
@@ -1806,11 +1852,18 @@ impl ApplicationHandler<Wake> for App {
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::Resized(size) => {
-                if let Some(g) = &mut self.gfx {
-                    g.resize(size);
-                    if !g.minimized {
-                        g.window.request_redraw();
+                let (changed, visible) = match &mut self.gfx {
+                    Some(g) => (g.resize(size), !g.minimized),
+                    None => (false, false),
+                };
+                if changed && visible {
+                    #[cfg(target_os = "windows")]
+                    {
+                        // Windows 交换链重建后会清空为黑帧；立即重绘一帧避免启动 DPI 调整或缩放时露出黑边。
+                        self.redraw(event_loop);
                     }
+                    #[cfg(not(target_os = "windows"))]
+                    self.request_redraw();
                 }
             }
             WindowEvent::ScaleFactorChanged { .. } | WindowEvent::Occluded(false) => {

@@ -492,6 +492,9 @@ impl DesktopPlugin {
     fn sync_relay(&mut self, id: &Arc<Identity>) {
         let prefs = Prefs::load(&prefs_path(&self.data_dir));
         self.cached_prefs = prefs.clone();
+        for v in &mut self.viewers {
+            v.set_keymap(prefs.keymap);
+        }
         let relay = prefs.relay_addr();
         let token = prefs.relay_secret();
         if let Some(p) = &self.personal {
@@ -1021,10 +1024,10 @@ impl DesktopPlugin {
                     if let Some(prev) = self.current_viewer_mut() {
                         prev.input(VideoInput::FocusLost);
                     }
-                    let mut viewer = Viewer::new(
+                    let mut viewer = Viewer::with_keymap(
                         Arc::new(link),
                         self.decoder.clone(),
-                        prefs.swap_shortcut_keys,
+                        prefs.keymap,
                         downloads_dir(&self.data_dir),
                     );
                     viewer.read_only = prefs.default_view_only;
@@ -1280,37 +1283,15 @@ impl DesktopPlugin {
         let all_devices = self.my_devices();
         let personal_view = self.personal.as_ref().map(|p| p.view());
         let (devices, page, total_pages, filtered_total) = self.paged_devices();
-        let local_ip = self
-            .cached_local_ip
-            .clone()
-            .unwrap_or_else(|| "无局域网 IP".to_owned());
-        let sharing = self.agent.listening().is_some();
-        if self.viewers.is_empty() && can_share() {
-            let status_badge = if sharing {
-                Badge::new(format!("可被远程 · {local_ip}"), Tone::Positive)
-            } else {
-                Badge::new("远程共享已暂停", Tone::Warning)
-            };
-            view = view.toolbar(
-                vec![status_badge],
-                vec![
-                    ToolbarAction::new("复制 IP", COPY_LOCAL_IP),
-                    ToolbarAction::new(
-                        if sharing { "暂停被控" } else { "开启被控" },
-                        TOGGLE_SHARE_QUICK,
-                    ),
-                ],
-            );
-        }
 
         view = view
-            .section("快速连接")
+            .section("直连远程桌面")
             .field_button(
                 ADDR,
                 "",
                 self.addr.clone(),
                 "输入 IP（192.168.1.20）、设备短码或 64 位指纹",
-                "连接桌面",
+                "连接",
                 CONNECT,
             );
         if let Some(addr) = &self.mismatch {
@@ -1323,10 +1304,40 @@ impl DesktopPlugin {
             );
         }
 
+        if !self.recent.is_empty() && self.viewers.is_empty() {
+            let rows: Vec<ListRow> = self
+                .recent
+                .iter()
+                .take(CONNECT_RECENT.len())
+                .enumerate()
+                .map(|(i, target)| {
+                    let is_fp = Fingerprint::parse(target).is_ok();
+                    ListRow {
+                        badge: Some(Badge::new(
+                            if is_fp { "指纹" } else { "地址" },
+                            if is_fp { Tone::Accent } else { Tone::Neutral },
+                        )),
+                        title: if is_fp && target.len() >= 16 {
+                            format!("{}…{}", &target[..8], &target[target.len() - 8..])
+                        } else {
+                            target.clone()
+                        },
+                        detail: if is_fp {
+                            "跨网 P2P / 中继 / Git 加密连接".to_owned()
+                        } else {
+                            "直连远程桌面".to_owned()
+                        },
+                        actions: vec![("重连".to_owned(), CONNECT_RECENT[i], true)],
+                    }
+                })
+                .collect();
+            view = view.section("最近连接").list_rows(rows);
+        }
+
         let title = if all_devices.is_empty() {
-            "我的设备".to_owned()
+            "可连接设备".to_owned()
         } else {
-            format!("我的设备（{} 台）", all_devices.len())
+            format!("可连接设备（{} 台）", all_devices.len())
         };
         view = view.section(title);
         if all_devices.len() >= 5 || !self.device_search.is_empty() {
@@ -1358,7 +1369,8 @@ impl DesktopPlugin {
                 Some(("清除搜索".to_owned(), Some(CLEAR_DEVICE_SEARCH))),
             );
         } else {
-            let compact = self.use_compact_devices(filtered_total);
+            // 远程桌面页默认使用紧凑单行列表，避免与「设备」首页的卡片网格视觉重复。
+            let compact = self.compact_devices.unwrap_or(true);
             if filtered_total >= 4 || total_pages > 1 || !self.device_search.is_empty() {
                 let start = page * DEVICE_PAGE_SIZE + 1;
                 let end = page * DEVICE_PAGE_SIZE + devices.len();
@@ -1429,7 +1441,11 @@ impl DesktopPlugin {
                             title: d.name.clone(),
                             detail,
                             badge,
-                            actions: vec![("连接桌面".to_owned(), VIEW_DEVICE[i], true)],
+                            actions: vec![(
+                                "连接桌面".to_owned(),
+                                VIEW_DEVICE[i],
+                                online != Some(false),
+                            )],
                         }
                     })
                     .collect();
@@ -1493,36 +1509,6 @@ impl DesktopPlugin {
                     pager,
                 );
             }
-        }
-
-        if !self.recent.is_empty() && self.viewers.is_empty() {
-            let rows: Vec<ListRow> = self
-                .recent
-                .iter()
-                .take(CONNECT_RECENT.len())
-                .enumerate()
-                .map(|(i, target)| {
-                    let is_fp = Fingerprint::parse(target).is_ok();
-                    ListRow {
-                        badge: Some(Badge::new(
-                            if is_fp { "指纹" } else { "地址" },
-                            if is_fp { Tone::Accent } else { Tone::Neutral },
-                        )),
-                        title: if is_fp && target.len() >= 16 {
-                            format!("{}…{}", &target[..8], &target[target.len() - 8..])
-                        } else {
-                            target.clone()
-                        },
-                        detail: if is_fp {
-                            "跨网 P2P / 中继 / Git 加密连接".to_owned()
-                        } else {
-                            "直连远程桌面".to_owned()
-                        },
-                        actions: vec![("重连".to_owned(), CONNECT_RECENT[i], true)],
-                    }
-                })
-                .collect();
-            view = view.section("最近连接").list_rows(rows);
         }
         view
     }
@@ -2708,7 +2694,7 @@ impl Plugin for DesktopPlugin {
 
     fn settings(&mut self) -> Option<(String, View)> {
         let prefs = &self.cached_prefs;
-        let mut view = View::new().section("远程桌面与隐私");
+        let mut view = View::new().section("被控与隐私");
         if can_share() {
             let detail = match rf_platform::device_profile().form {
                 FormFactor::Computer => "本人设备直连；其他设备需本机同意",

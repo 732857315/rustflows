@@ -38,7 +38,7 @@ pub use file_browser::{
 pub use files::{
     CHUNK, FileReceiver, MAX_FILE_BYTES, Outbox, Outgoing, downloads_dir, is_file_ack,
 };
-pub use keys::PeerKeys;
+pub use keys::{CapsLockMode, KeymapConfig, KeymapProfile, LocalKeyStyle, PeerKeys};
 pub use prefs::{Prefs, prefs_path};
 pub use remote_settings::{
     RemoteSettingsHost, RemoteSettingsMsg, RemoteSettingsPatch, RemoteSettingsSnapshot,
