@@ -217,6 +217,17 @@ pub fn decode_pause(bytes: &[u8]) -> Option<bool> {
     Some(*flag != 0)
 }
 
+/// 远端「隐私黑屏防窥」控制指令模式（严格向后兼容旧版 `0`/`1` 字节编码）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrivacyRequest {
+    /// 关闭隐私黑屏防窥（显式解除）。
+    Off,
+    /// 为当前控制会话开启隐私黑屏防窥（会话断开且无其他会话持有时自动还原）。
+    SessionOn,
+    /// 手动/CLI 持久开启隐私黑屏防窥（短连接断开后继续保持，直至显式关闭或本机紧急热键解除）。
+    PersistentOn,
+}
+
 /// 控制端请求开启或关闭被控端「隐私黑屏防窥」。
 pub fn encode_privacy_set(enabled: bool) -> Vec<u8> {
     let mut out = PRIVACY_SET_MAGIC.to_vec();
@@ -224,12 +235,28 @@ pub fn encode_privacy_set(enabled: bool) -> Vec<u8> {
     out
 }
 
-/// 解析「隐私黑屏防窥」切换请求。
-pub fn decode_privacy_set(bytes: &[u8]) -> Option<bool> {
+/// CLI / 自动化请求持久开启或关闭被控端「隐私黑屏防窥」（兼容旧版被控端，旧版按非零识别为开启）。
+pub fn encode_privacy_set_persistent(enabled: bool) -> Vec<u8> {
+    let mut out = PRIVACY_SET_MAGIC.to_vec();
+    out.push(if enabled { 2 } else { 0 });
+    out
+}
+
+/// 解析「隐私黑屏防窥」切换请求（区分会话态开启与持久开启）。
+pub fn decode_privacy_set_request(bytes: &[u8]) -> Option<PrivacyRequest> {
     let [flag] = bytes.strip_prefix(PRIVACY_SET_MAGIC.as_slice())? else {
         return None;
     };
-    Some(*flag != 0)
+    Some(match *flag {
+        0 => PrivacyRequest::Off,
+        2 => PrivacyRequest::PersistentOn,
+        _ => PrivacyRequest::SessionOn,
+    })
+}
+
+/// 解析「隐私黑屏防窥」切换请求。
+pub fn decode_privacy_set(bytes: &[u8]) -> Option<bool> {
+    decode_privacy_set_request(bytes).map(|req| req != PrivacyRequest::Off)
 }
 
 /// 被控端向控制端同步隐私黑屏能力与当前实时状态 `(supported, active)`。
@@ -759,6 +786,27 @@ mod tests {
         assert_eq!(decode_pause(b"RFDPSE"), None);
         assert_eq!(decode_privacy_set(&encode_privacy_set(true)), Some(true));
         assert_eq!(decode_privacy_set(&encode_privacy_set(false)), Some(false));
+        assert_eq!(
+            decode_privacy_set_request(&encode_privacy_set(true)),
+            Some(PrivacyRequest::SessionOn)
+        );
+        assert_eq!(
+            decode_privacy_set_request(&encode_privacy_set(false)),
+            Some(PrivacyRequest::Off)
+        );
+        assert_eq!(
+            decode_privacy_set_request(&encode_privacy_set_persistent(true)),
+            Some(PrivacyRequest::PersistentOn)
+        );
+        assert_eq!(
+            decode_privacy_set_request(&encode_privacy_set_persistent(false)),
+            Some(PrivacyRequest::Off)
+        );
+        // 旧版客户端按非零解码持久开启帧时仍识别为 true，保证前后兼容。
+        assert_eq!(
+            decode_privacy_set(&encode_privacy_set_persistent(true)),
+            Some(true)
+        );
         assert_eq!(
             decode_privacy_state(&encode_privacy_state(true, true)),
             Some((true, true))

@@ -2037,16 +2037,17 @@ impl DesktopPlugin {
                         CYCLE_QUALITY,
                     ));
                     if v.granted.contains(Capability::Input) {
+                        let privacy_label = match v.peer_privacy_pending {
+                            Some((true, _)) => "开启防窥…",
+                            Some((false, _)) => "解除防窥…",
+                            None if v.peer_privacy_active => "解除黑屏",
+                            None => "黑屏防窥",
+                        };
                         actions.push(
-                            ToolbarAction::new(
-                                if v.peer_privacy_active {
-                                    "解除黑屏"
-                                } else {
-                                    "黑屏防窥"
-                                },
-                                TOGGLE_PRIVACY_SCREEN,
-                            )
-                            .with_active(v.peer_privacy_active),
+                            ToolbarAction::new(privacy_label, TOGGLE_PRIVACY_SCREEN)
+                                .with_active(
+                                    v.peer_privacy_active || v.peer_privacy_pending.is_some(),
+                                ),
                         );
                     }
                     if v.granted.contains(Capability::Audio) {
@@ -2121,16 +2122,17 @@ impl DesktopPlugin {
                             );
                         }
                         if v.granted.contains(Capability::Input) {
+                            let privacy_label = match v.peer_privacy_pending {
+                                Some((true, _)) => "开启防窥…",
+                                Some((false, _)) => "解除防窥…",
+                                None if v.peer_privacy_active => "解除黑屏",
+                                None => "黑屏防窥",
+                            };
                             extra.push(
-                                ToolbarAction::new(
-                                    if v.peer_privacy_active {
-                                        "解除黑屏"
-                                    } else {
-                                        "黑屏防窥"
-                                    },
-                                    TOGGLE_PRIVACY_SCREEN,
-                                )
-                                .with_active(v.peer_privacy_active),
+                                ToolbarAction::new(privacy_label, TOGGLE_PRIVACY_SCREEN)
+                                    .with_active(
+                                        v.peer_privacy_active || v.peer_privacy_pending.is_some(),
+                                    ),
                             );
                         }
                     }
@@ -2408,13 +2410,11 @@ impl Plugin for DesktopPlugin {
                     if !v.granted.contains(Capability::Input) {
                         self.bus.toast("当前为只读观看会话，无法切换远端隐私黑屏");
                     } else {
-                        let next = !v.peer_privacy_active;
+                        let next = match v.peer_privacy_pending {
+                            Some((want, _)) => !want,
+                            None => !v.peer_privacy_active,
+                        };
                         v.set_peer_privacy(next);
-                        self.bus.toast(if next {
-                            "已开启远端隐私黑屏防窥（物理屏幕变黑并屏蔽旁人键鼠）"
-                        } else {
-                            "已解除远端隐私黑屏"
-                        });
                     }
                 }
             }
@@ -3070,6 +3070,9 @@ impl Plugin for DesktopPlugin {
                 self.bus.toast(msg);
             }
             if let Some((_, msg)) = v.sys_feedback.take() {
+                self.bus.toast(msg);
+            }
+            if let Some(msg) = v.privacy_feedback.take() {
                 self.bus.toast(msg);
             }
         }

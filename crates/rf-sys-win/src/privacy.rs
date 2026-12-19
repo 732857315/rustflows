@@ -1,65 +1,82 @@
 //! Windows 隐私黑屏防窥幕布与解除控制自动熄屏。
 //!
-//! 双层防漏 + 零闪烁架构（无需管理员权限，100% 崩溃安全）：
-//! 1. **主层 — DWM 全屏颜色矩阵（`Magnification.dll` `MagSetFullscreenColorEffect`）**：
-//!    - 运行在 DWM 最终扫描输出阶段，严格位于 **所有 Z-order 层级（`ZBID_*`）之上** —— 包括开始菜单
-//!      （按 Win 键）、任务栏、搜索框、Alt+Tab、通知中心、任务管理器与高权限/置顶应用，彻底杜绝
-//!      Win 键漏出与应用抢置顶闪烁；
-//!    - 启用前后自动用与 `screen.rs` 完全相同的 `GetDC(NULL)` + `BitBlt(SRCCOPY)` 采样 16×16 网格
-//!      自检（等待 60ms 覆盖 2–3 个 DWM 垂直同步周期）：若在极少数特殊显卡驱动上导致远端采集
-//!      本身变黑，立即还原单位矩阵并回退到下方加固幕布层，绝不致盲控制端；
-//!    - 同步尝试 `MagShowSystemCursor(FALSE)` 隐藏物理显示器上的硬件光标，并校验 `GetCursorInfo`
-//!      仍返回有效 `hCursor`（必要时通过 `cursor_hidden()` 告知 `screen.rs` 继续向远端绘制光标）；
-//!    - 进程退出或异常崩溃时 Windows 自动还原单位矩阵与光标。
-//! 2. **纵深/回退层 — 加固 `WDA_EXCLUDEFROMCAPTURE` 纯黑分层幕布窗口**：
-//!    - 先以隐藏态创建并完成 `LWA_ALPHA(255)` 与 `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)`，
-//!      再显示，绝不闪入远端画面；
-//!    - 处理 `WM_ERASEBKGND`（纯黑填充）、`WM_WINDOWPOSCHANGING`（锁死 `HWND_TOPMOST` 并剥离
-//!      `SWP_HIDEWINDOW`）、`WM_DISPLAYCHANGE`（立刻同步多屏尺寸并复核颜色矩阵）；
-//!    - 安装两条轻量 `SetWinEventHook`（`WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS`）监听前台切换、
-//!      弹出菜单、窗口显示与重排，仅在确实有其他窗口挤到上方（`GetWindow(GW_HWNDPREV) != null`）时
-//!      以 `SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOREDRAW` 瞬间拉回顶层，避免周期性重绘闪烁。
-//! 3. **输入防篡改护盾 — `WH_MOUSE_LL` / `WH_KEYBOARD_LL`**：
-//!    - 仅拦截不带 `INJECT_MARK` 的物理本机输入（同时 `input.rs` 中的 `local_keymap_proc` 在黑屏期间自动让路，
-//!      防止本机改键把物理键重新打上 `INJECT_MARK` 绕过护盾）；
-//!    - 放行远端注入输入，保留物理 `Ctrl+Alt+Esc`（及系统 `Ctrl+Alt+Del`）作为紧急退出热键。
+//! 四层纵深防漏 + 物理光标完全隐藏 + 零闪烁架构（无需管理员权限，退出自动还原）：
+//! 1. **物理硬件光标独立隐藏层（`Magnification.dll` `MagShowSystemCursor(FALSE)`）**：
+//!    - 与 `MagSetFullscreenColorEffect` 彻底解耦：即便在 Windows 11 24H2/26300 上全屏颜色矩阵
+//!      会影响远端采集而自动跳过，仍保持 `MagShowSystemCursor(FALSE)` 生效，物理显示器上看不到任何
+//!      鼠标指针，同时 `GetCursorInfo` 仍向远端采集提供完整光标句柄与坐标；
+//! 2. **Per-Monitor-V2 DPI 感知 `WDA_EXCLUDEFROMCAPTURE` 纯黑幕布层**：
+//!    - 线程启动即切入 `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2`，在 125%/150%/200% 缩放多屏下
+//!      严格覆盖 100% 物理虚拟桌面，绝不出现半屏漏出；
+//!    - 显式校验 `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` 成功，处理 `WM_PAINT`、
+//!      `WM_ERASEBKGND`、`WM_DPICHANGED`、`WM_WINDOWPOSCHANGING` 与 `WM_DISPLAYCHANGE`；
+//!    - 挂载覆盖前台切换、弹窗、菜单、焦点、创建与重排的 `SetWinEventHook` + 50ms 轻量可见窗口
+//!      顶层守护，普通应用、任务栏、右键菜单、提示框与悬浮窗均无法露出；
+//! 3. **DWM 全屏颜色矩阵（旧版 Win10/11 自动探测）+ 硬件背光与伽马压黑纵深层**：
+//!    - 首次启用时自动自检 `MagSetFullscreenColorEffect` 是否会致盲 `BitBlt`（结果缓存，后续切换
+//!      毫秒级响应）；若不会致盲则直接启用硬件级全屏颜色矩阵，连同开始菜单/高权限窗一并置零；
+//!    - 若当前系统（如 Win11 24H2/26300）上颜色矩阵会致盲采集，则让采集保持 60 FPS DXGI，
+//!      同时通过 `\\.\LCD`（`IOCTL_VIDEO_SET_DISPLAY_BRIGHTNESS`）将笔记本内置背光降至 0%、
+//!      通过 `Dxva2.dll`（DDC/CI）将外接显示器亮度降至最低、并通过每屏 `SetDeviceGammaRamp`
+//!      压低硬件扫描输出曲线（退出或紧急热键时精确恢复原始亮度与色彩表）；
+//! 4. **输入防篡改护盾 — `WH_MOUSE_LL` / `WH_KEYBOARD_LL`**：
+//!    - 仅拦截不带 `INJECT_MARK` 的物理本机键鼠输入（含物理 Win 键），放行远端注入输入，
+//!      保留物理 `Ctrl+Alt+Esc` 作为本机紧急解除热键。
 
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, mpsc};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rf_platform_api::PlatformError;
-use windows_sys::Win32::Foundation::{FreeLibrary, HMODULE, HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows_sys::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLACK_BRUSH, BitBlt, CreateCompatibleDC,
-    CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, FillRect, GetDC, GetStockObject,
-    HBRUSH, ReleaseDC, SRCCOPY, SelectObject,
+use windows_sys::Win32::Foundation::{
+    CloseHandle, FreeLibrary, GENERIC_READ, GENERIC_WRITE, HANDLE, HMODULE, HWND,
+    INVALID_HANDLE_VALUE, LPARAM, LRESULT, RECT, WPARAM,
 };
+use windows_sys::Win32::Graphics::Gdi::{
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLACK_BRUSH, BeginPaint, BitBlt, CreateCompatibleDC,
+    CreateDCW, CreateDIBSection, DIB_RGB_COLORS, DISPLAY_DEVICE_ACTIVE, DISPLAY_DEVICEW, DeleteDC,
+    DeleteObject, EndPaint, EnumDisplayDevicesW, EnumDisplayMonitors, FillRect, GetDC,
+    GetStockObject, HBRUSH, HDC, HMONITOR, PAINTSTRUCT, ReleaseDC, SRCCOPY, SelectObject,
+};
+
+#[link(name = "gdi32")]
+unsafe extern "system" {
+    fn GetDeviceGammaRamp(hdc: HDC, lp_ramp: *mut c_void) -> i32;
+    fn SetDeviceGammaRamp(hdc: HDC, lp_ramp: *const c_void) -> i32;
+}
+use windows_sys::Win32::Storage::FileSystem::{
+    CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+};
+use windows_sys::Win32::System::IO::DeviceIoControl;
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows_sys::Win32::System::Power::{
     ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, SetThreadExecutionState,
 };
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
+use windows_sys::Win32::UI::HiDpi::{
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
+};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, VK_CONTROL, VK_ESCAPE, VK_LCONTROL, VK_LMENU, VK_MENU, VK_RCONTROL, VK_RMENU,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CURSOR_SHOWING, CURSORINFO, CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow,
-    DispatchMessageW, EVENT_OBJECT_REORDER, EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND,
-    EVENT_SYSTEM_MENUPOPUPSTART, EVENT_SYSTEM_SWITCHSTART, FindWindowW, GW_HWNDPREV,
-    GetClientRect, GetCursorInfo, GetMessageW, GetSystemMetrics, GetWindow, HC_ACTION,
-    HWND_BROADCAST, HWND_TOPMOST, KBDLLHOOKSTRUCT, KillTimer, LLKHF_UP, LWA_ALPHA, MSG,
-    MSLLHOOKSTRUCT, OBJID_WINDOW, PM_NOREMOVE, PeekMessageW, PostMessageW, PostThreadMessageW,
-    RegisterClassW, SC_MONITORPOWER, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN,
-    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_HIDEWINDOW, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOREDRAW, SWP_NOSIZE, SWP_SHOWWINDOW, SetLayeredWindowAttributes, SetTimer,
-    SetWindowDisplayAffinity, SetWindowPos, SetWindowsHookExW, TranslateMessage,
-    UnhookWindowsHookEx, UnregisterClassW, WDA_EXCLUDEFROMCAPTURE, WH_KEYBOARD_LL, WH_MOUSE_LL,
-    WINDOWPOS, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_DISPLAYCHANGE, WM_ERASEBKGND,
+    DispatchMessageW, EVENT_OBJECT_CREATE, EVENT_OBJECT_FOCUS, EVENT_OBJECT_REORDER,
+    EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_SWITCHEND, FindWindowW, GW_HWNDPREV, GetClientRect,
+    GetCursorInfo, GetMessageW, GetSystemMetrics, GetWindow, HC_ACTION, HWND_BROADCAST,
+    HWND_TOPMOST, IsWindowVisible, KBDLLHOOKSTRUCT, KillTimer, LLKHF_UP, LWA_ALPHA, MSG,
+    MSLLHOOKSTRUCT, OBJID_WINDOW, PM_NOREMOVE, PeekMessageW, PostMessageW, PostQuitMessage,
+    PostThreadMessageW, RegisterClassW, SC_MONITORPOWER, SM_CXSCREEN, SM_CXVIRTUALSCREEN,
+    SM_CYSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_HIDEWINDOW,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOREDRAW, SWP_NOSIZE, SWP_SHOWWINDOW,
+    SetLayeredWindowAttributes, SetTimer, SetWindowDisplayAffinity, SetWindowPos,
+    SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, UnregisterClassW,
+    WDA_EXCLUDEFROMCAPTURE, WH_KEYBOARD_LL, WH_MOUSE_LL, WINDOWPOS, WINEVENT_OUTOFCONTEXT,
+    WINEVENT_SKIPOWNPROCESS, WM_CLOSE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND, WM_PAINT,
     WM_QUIT, WM_SYSCOMMAND, WM_TIMER, WM_WINDOWPOSCHANGING, WNDCLASSW, WS_EX_LAYERED,
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
@@ -67,18 +84,35 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 /// 与 `input.rs` 中 `WinInjector` 注入事件一致的标记。
 const INJECT_MARK: usize = 0x5246_4C57;
 const TIMER_KEEP_ON_TOP: usize = 1;
+const TIMER_INTERVAL_MS: u32 = 50;
+const BOUNDS_RECHECK_TICKS: u32 = 10;
+
+/// `IOCTL_VIDEO_QUERY_DISPLAY_BRIGHTNESS` / `IOCTL_VIDEO_SET_DISPLAY_BRIGHTNESS`。
+const IOCTL_VIDEO_QUERY_DISPLAY_BRIGHTNESS: u32 = 0x0023_0498;
+const IOCTL_VIDEO_SET_DISPLAY_BRIGHTNESS: u32 = 0x0023_049C;
+const DISPLAYPOLICY_BOTH: u8 = 3;
+
+/// `MAG_EFFECT_PROBE_STATE` 取值：0 = 未探测，1 = 可安全启用，2 = 会致盲远端采集（跳过）。
+const MAG_PROBE_UNKNOWN: u8 = 0;
+const MAG_PROBE_SAFE: u8 = 1;
+const MAG_PROBE_BLINDS_CAPTURE: u8 = 2;
 
 static PRIVACY_ACTIVE: AtomicBool = AtomicBool::new(false);
+static MAG_EFFECT_ACTIVE: AtomicBool = AtomicBool::new(false);
+static MAG_EFFECT_PROBE_STATE: AtomicU8 = AtomicU8::new(MAG_PROBE_UNKNOWN);
 static CURSOR_HIDDEN_BY_MAG: AtomicBool = AtomicBool::new(false);
 static LOCAL_CTRL_DOWN: AtomicBool = AtomicBool::new(false);
 static LOCAL_ALT_DOWN: AtomicBool = AtomicBool::new(false);
 static PRIVACY_THREAD_ID: AtomicU32 = AtomicU32::new(0);
+static PRIVACY_HWND: AtomicUsize = AtomicUsize::new(0);
+static PRIVACY_GEN: AtomicU64 = AtomicU64::new(0);
 static PRIVACY_WORKER: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
 
 thread_local! {
     static CURTAIN_HWND: Cell<HWND> = const { Cell::new(std::ptr::null_mut()) };
     static LAST_BOUNDS: Cell<(i32, i32, i32, i32)> = const { Cell::new((0, 0, 0, 0)) };
-    static MAG_HANDLE: RefCell<Option<MagBlackout>> = const { RefCell::new(None) };
+    static TIMER_TICKS: Cell<u32> = const { Cell::new(0) };
+    static MAG_HANDLE: RefCell<Option<MagSession>> = const { RefCell::new(None) };
 }
 
 #[repr(C)]
@@ -113,19 +147,23 @@ type MagSetEffectFn = unsafe extern "system" fn(*const MagColorEffect) -> i32;
 type MagGetEffectFn = unsafe extern "system" fn(*mut MagColorEffect) -> i32;
 type MagShowCursorFn = unsafe extern "system" fn(i32) -> i32;
 
-struct MagBlackout {
+/// 统一管理 `Magnification.dll` 生命周期：
+/// - 始终独立启用 `MagShowSystemCursor(FALSE)` 隐藏物理显示器硬件光标（不受颜色矩阵探测结果影响）；
+/// - 仅在经 `BitBlt` 自检确认不致盲采集的系统上额外启用 `MagSetFullscreenColorEffect`。
+struct MagSession {
     module: HMODULE,
     uninit: MagUninitFn,
-    set_effect: MagSetEffectFn,
+    set_effect: Option<MagSetEffectFn>,
     get_effect: Option<MagGetEffectFn>,
     show_cursor: Option<MagShowCursorFn>,
+    color_active: bool,
     hid_cursor: bool,
 }
 
 fn load_proc<F: Copy>(module: HMODULE, name: &[u8]) -> Option<F> {
     // SAFETY: module 为 LoadLibraryW 返回的有效句柄，name 为以 NUL 结尾的 ASCII 导出符号名。
     let raw = unsafe { GetProcAddress(module, name.as_ptr()) }?;
-    // SAFETY: F 与 Magnification.dll 对应导出的 stdcall 函数签名一致且与函数指针等宽。
+    // SAFETY: F 与目标导出函数的 stdcall 签名一致且与函数指针等宽。
     Some(unsafe { std::mem::transmute_copy(&raw) })
 }
 
@@ -208,10 +246,10 @@ fn sample_bitblt_luma_sum() -> Option<u64> {
     (ok_count > 0).then_some(sum)
 }
 
-impl MagBlackout {
+impl MagSession {
     fn try_enable() -> Option<Self> {
         let dll: Vec<u16> = "Magnification.dll\0".encode_utf16().collect();
-        // SAFETY: 加载系统内置 Magnification.dll，失败返回空指针；成功则在 Drop 中 FreeLibrary。
+        // SAFETY: 加载系统内置 Magnification.dll，成功则在 Drop 中 FreeLibrary。
         let module = unsafe { LoadLibraryW(dll.as_ptr()) };
         if module.is_null() {
             return None;
@@ -226,51 +264,21 @@ impl MagBlackout {
             unsafe { FreeLibrary(module) };
             return None;
         };
-        let Some(set_effect) =
-            load_proc::<MagSetEffectFn>(module, b"MagSetFullscreenColorEffect\0")
-        else {
-            // SAFETY: module 有效。
-            unsafe { FreeLibrary(module) };
-            return None;
-        };
+        let set_effect = load_proc::<MagSetEffectFn>(module, b"MagSetFullscreenColorEffect\0");
         let get_effect = load_proc::<MagGetEffectFn>(module, b"MagGetFullscreenColorEffect\0");
         let show_cursor = load_proc::<MagShowCursorFn>(module, b"MagShowSystemCursor\0");
 
-        let before = sample_bitblt_luma_sum();
         // SAFETY: 初始化当前进程的 Magnification 运行时，退出时配对 MagUninitialize。
         if unsafe { init() } == 0 {
             // SAFETY: module 有效。
             unsafe { FreeLibrary(module) };
             return None;
         }
-        // SAFETY: 传入静态合法的 5×5 全黑颜色矩阵（RGB 置零、Alpha 与齐次项保持 1）。
-        if unsafe { set_effect(&BLACK_EFFECT) } == 0 {
-            // SAFETY: 恢复并反初始化 Magnification。
-            unsafe { uninit() };
-            // SAFETY: module 有效。
-            unsafe { FreeLibrary(module) };
-            return None;
-        }
-        // 自检：若启用前桌面非全黑，等待 DWM 2–3 帧后验证 BitBlt(SRCCOPY) 未被一起置黑。
-        if let Some(prev_sum) = before
-            && prev_sum > 512
-        {
-            thread::sleep(Duration::from_millis(60));
-            if let Some(after_sum) = sample_bitblt_luma_sum()
-                && after_sum * 20 < prev_sum
-            {
-                // SAFETY: 还原单位矩阵，避免致盲远端采集。
-                let _ = unsafe { set_effect(&IDENTITY_EFFECT) };
-                // SAFETY: 反初始化 Magnification。
-                let _ = unsafe { uninit() };
-                // SAFETY: module 有效。
-                unsafe { FreeLibrary(module) };
-                return None;
-            }
-        }
+
+        // 1. 优先独立隐藏物理硬件光标（Win11 24H2/26300 上即使禁用全屏颜色矩阵也完全生效）。
         let mut hid_cursor = false;
         if let Some(sc) = show_cursor {
-            // SAFETY: 隐藏物理显示器上的系统光标，退出时恢复为 TRUE。
+            // SAFETY: 隐藏物理显示器上的硬件系统光标，Drop 时配对恢复为 TRUE。
             if unsafe { sc(0) } != 0 {
                 let mut ci = CURSORINFO {
                     cbSize: std::mem::size_of::<CURSORINFO>() as u32,
@@ -288,35 +296,102 @@ impl MagBlackout {
                 }
             }
         }
+
+        // 2. 尝试 DWM 全屏颜色矩阵（按首次探测结果缓存，避免 Win11 24H2+ 每次开关反复闪黑 60ms）。
+        let mut color_active = false;
+        let probe_state = MAG_EFFECT_PROBE_STATE.load(Ordering::Acquire);
+        if probe_state != MAG_PROBE_BLINDS_CAPTURE
+            && let Some(set_fx) = set_effect
+        {
+            let before = if probe_state == MAG_PROBE_UNKNOWN {
+                sample_bitblt_luma_sum()
+            } else {
+                None
+            };
+            // 先通知 screen.rs 暂切 GDI，防止探测期间 DXGI 采到全黑帧闪现给控制端。
+            MAG_EFFECT_ACTIVE.store(true, Ordering::Release);
+            // SAFETY: 传入静态合法的 5×5 全黑颜色矩阵。
+            if unsafe { set_fx(&BLACK_EFFECT) } != 0 {
+                let mut blinds = false;
+                if probe_state == MAG_PROBE_UNKNOWN
+                    && let Some(prev_sum) = before
+                    && prev_sum > 512
+                {
+                    thread::sleep(Duration::from_millis(60));
+                    if let Some(after_sum) = sample_bitblt_luma_sum()
+                        && after_sum * 20 < prev_sum
+                    {
+                        blinds = true;
+                    }
+                }
+                if blinds {
+                    // SAFETY: 还原单位矩阵，避免致盲远端采集；保留 MagSession 继续隐藏物理光标。
+                    let _ = unsafe { set_fx(&IDENTITY_EFFECT) };
+                    MAG_EFFECT_ACTIVE.store(false, Ordering::Release);
+                    MAG_EFFECT_PROBE_STATE.store(MAG_PROBE_BLINDS_CAPTURE, Ordering::Release);
+                } else {
+                    color_active = true;
+                    if probe_state == MAG_PROBE_UNKNOWN {
+                        MAG_EFFECT_PROBE_STATE.store(MAG_PROBE_SAFE, Ordering::Release);
+                    }
+                }
+            } else {
+                MAG_EFFECT_ACTIVE.store(false, Ordering::Release);
+            }
+        }
+
+        if !hid_cursor && !color_active {
+            // SAFETY: 两者均未生效时立即反初始化。
+            let _ = unsafe { uninit() };
+            // SAFETY: module 有效。
+            unsafe { FreeLibrary(module) };
+            return None;
+        }
+
         Some(Self {
             module,
             uninit,
             set_effect,
             get_effect,
             show_cursor,
+            color_active,
             hid_cursor,
         })
     }
 
     fn ensure_active(&self) {
-        if let Some(get_fx) = self.get_effect {
-            let mut cur = IDENTITY_EFFECT;
-            // SAFETY: cur 为合法可写的 MagColorEffect。
-            if unsafe { get_fx(&mut cur) } != 0
-                && cur.transform[0][0] == 0.0
-                && cur.transform[1][1] == 0.0
-                && cur.transform[2][2] == 0.0
-            {
-                return;
+        if self.color_active
+            && let Some(set_fx) = self.set_effect
+        {
+            let mut still_black = false;
+            if let Some(get_fx) = self.get_effect {
+                let mut cur = IDENTITY_EFFECT;
+                // SAFETY: cur 为合法可写的 MagColorEffect。
+                if unsafe { get_fx(&mut cur) } != 0
+                    && cur.transform[0][0] == 0.0
+                    && cur.transform[1][1] == 0.0
+                    && cur.transform[2][2] == 0.0
+                {
+                    still_black = true;
+                }
+            }
+            if !still_black {
+                // SAFETY: 仅在矩阵被系统重置时重新写入全黑矩阵。
+                let _ = unsafe { set_fx(&BLACK_EFFECT) };
             }
         }
-        // SAFETY: 仅在矩阵被系统重置时重新写入全黑矩阵。
-        let _ = unsafe { (self.set_effect)(&BLACK_EFFECT) };
+        if self.hid_cursor
+            && let Some(sc) = self.show_cursor
+        {
+            // SAFETY: 维持物理光标隐藏（防止显示器热插拔后系统重显硬件光标）。
+            let _ = unsafe { sc(0) };
+        }
     }
 }
 
-impl Drop for MagBlackout {
+impl Drop for MagSession {
     fn drop(&mut self) {
+        MAG_EFFECT_ACTIVE.store(false, Ordering::Release);
         CURSOR_HIDDEN_BY_MAG.store(false, Ordering::Release);
         if self.hid_cursor
             && let Some(sc) = self.show_cursor
@@ -324,8 +399,12 @@ impl Drop for MagBlackout {
             // SAFETY: 恢复系统光标显示。
             let _ = unsafe { sc(1) };
         }
-        // SAFETY: 还原 DWM 单位颜色矩阵。
-        let _ = unsafe { (self.set_effect)(&IDENTITY_EFFECT) };
+        if self.color_active
+            && let Some(set_fx) = self.set_effect
+        {
+            // SAFETY: 还原 DWM 单位颜色矩阵。
+            let _ = unsafe { set_fx(&IDENTITY_EFFECT) };
+        }
         // SAFETY: 释放 Magnification 运行时。
         let _ = unsafe { (self.uninit)() };
         // SAFETY: 卸载动态加载的 Magnification.dll。
@@ -333,8 +412,364 @@ impl Drop for MagBlackout {
     }
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct DisplayBrightness {
+    policy: u8,
+    ac_brightness: u8,
+    dc_brightness: u8,
+}
+
+/// 通过 `\\.\LCD` 内核视频设备接口直接将笔记本内置面板背光降至 0%（无需管理员权限），
+/// 退出或紧急热键时精确恢复原始 AC/DC 亮度；不影响 DXGI/GDI 远端画面亮度。
+struct LcdBacklightGuard {
+    handle: HANDLE,
+    original: DisplayBrightness,
+}
+
+impl LcdBacklightGuard {
+    fn try_dim() -> Option<Self> {
+        let path: Vec<u16> = "\\\\.\\LCD\0".encode_utf16().collect();
+        // SAFETY: 打开系统内置 LCD 背光设备句柄，Drop 时配对 CloseHandle。
+        let handle = unsafe {
+            CreateFileW(
+                path.as_ptr(),
+                GENERIC_READ | GENERIC_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                0,
+                std::ptr::null_mut(),
+            )
+        };
+        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        let mut orig = DisplayBrightness::default();
+        let mut returned = 0u32;
+        // SAFETY: handle 有效，orig 大小为 3 字节与 IOCTL_VIDEO_QUERY_DISPLAY_BRIGHTNESS 匹配。
+        let q_ok = unsafe {
+            DeviceIoControl(
+                handle,
+                IOCTL_VIDEO_QUERY_DISPLAY_BRIGHTNESS,
+                std::ptr::null(),
+                0,
+                (&raw mut orig).cast(),
+                std::mem::size_of::<DisplayBrightness>() as u32,
+                &mut returned,
+                std::ptr::null_mut(),
+            )
+        };
+        if q_ok == 0 {
+            // SAFETY: handle 有效。
+            unsafe { CloseHandle(handle) };
+            return None;
+        }
+        let dim = DisplayBrightness {
+            policy: DISPLAYPOLICY_BOTH,
+            ac_brightness: 0,
+            dc_brightness: 0,
+        };
+        // SAFETY: handle 有效，dim 为合法 3 字节 DISPLAY_BRIGHTNESS 结构体。
+        let s_ok = unsafe {
+            DeviceIoControl(
+                handle,
+                IOCTL_VIDEO_SET_DISPLAY_BRIGHTNESS,
+                (&raw const dim).cast(),
+                std::mem::size_of::<DisplayBrightness>() as u32,
+                std::ptr::null_mut(),
+                0,
+                &mut returned,
+                std::ptr::null_mut(),
+            )
+        };
+        if s_ok == 0 {
+            // SAFETY: handle 有效。
+            unsafe { CloseHandle(handle) };
+            return None;
+        }
+        Some(Self {
+            handle,
+            original: orig,
+        })
+    }
+}
+
+impl Drop for LcdBacklightGuard {
+    fn drop(&mut self) {
+        let restore = DisplayBrightness {
+            policy: DISPLAYPOLICY_BOTH,
+            ac_brightness: self.original.ac_brightness,
+            dc_brightness: self.original.dc_brightness,
+        };
+        let mut returned = 0u32;
+        // SAFETY: self.handle 有效，恢复保存的原始背光亮度。
+        let _ = unsafe {
+            DeviceIoControl(
+                self.handle,
+                IOCTL_VIDEO_SET_DISPLAY_BRIGHTNESS,
+                (&raw const restore).cast(),
+                std::mem::size_of::<DisplayBrightness>() as u32,
+                std::ptr::null_mut(),
+                0,
+                &mut returned,
+                std::ptr::null_mut(),
+            )
+        };
+        // SAFETY: self.handle 为 CreateFileW 打开的有效句柄。
+        unsafe { CloseHandle(self.handle) };
+    }
+}
+
+/// 逐显示器压低硬件 DAC 伽马曲线（严格位于 DXGI/GDI 采集之后）：
+/// 若系统允许全零 LUT（如启用了 `GdiIcmGammaRange`）则直接置零，否则使用 Windows 允许的最暗曲线，
+/// 配合背光 0% 纵深遮蔽高权限窗口/开始菜单，退出时精确恢复每块屏原始曲线。
+struct GammaDimGuard {
+    saved: Vec<(Vec<u16>, [u16; 768])>,
+}
+
+impl GammaDimGuard {
+    fn try_dim() -> Self {
+        let mut saved = Vec::new();
+        let driver: Vec<u16> = "DISPLAY\0".encode_utf16().collect();
+        let mut idx = 0u32;
+        loop {
+            let mut dd = DISPLAY_DEVICEW {
+                cb: std::mem::size_of::<DISPLAY_DEVICEW>() as u32,
+                ..DISPLAY_DEVICEW::default()
+            };
+            // SAFETY: dd.cb 已设为结构大小，EnumDisplayDevicesW 枚举逻辑显示器。
+            if unsafe { EnumDisplayDevicesW(std::ptr::null(), idx, &mut dd, 0) } == 0 {
+                break;
+            }
+            idx = idx.saturating_add(1);
+            if dd.StateFlags & DISPLAY_DEVICE_ACTIVE == 0 {
+                continue;
+            }
+            let nul_pos = dd
+                .DeviceName
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(dd.DeviceName.len());
+            if nul_pos == 0 {
+                continue;
+            }
+            let mut dev_name = dd.DeviceName[..nul_pos].to_vec();
+            dev_name.push(0);
+            // SAFETY: driver 与 dev_name 均以 NUL 结尾，返回句柄在本轮末尾 DeleteDC。
+            let dc = unsafe {
+                CreateDCW(
+                    driver.as_ptr(),
+                    dev_name.as_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                )
+            };
+            if dc.is_null() {
+                continue;
+            }
+            let mut orig = [0u16; 768];
+            // SAFETY: dc 有效，orig 长度严格为 3×256 u16。
+            if unsafe { GetDeviceGammaRamp(dc, orig.as_mut_ptr().cast()) } != 0 {
+                let zeros = [0u16; 768];
+                // SAFETY: dc 有效，zeros 长度严格为 3×256 u16。
+                let mut applied = unsafe { SetDeviceGammaRamp(dc, zeros.as_ptr().cast()) } != 0;
+                if !applied {
+                    let mut crushed = [0u16; 768];
+                    for ch in 0..3 {
+                        for k in 0..256 {
+                            let id = (k * 256) as u32;
+                            crushed[ch * 256 + k] = id.saturating_sub(32_000) as u16;
+                        }
+                    }
+                    // SAFETY: dc 有效，crushed 长度严格为 3×256 u16。
+                    applied = unsafe { SetDeviceGammaRamp(dc, crushed.as_ptr().cast()) } != 0;
+                }
+                if applied {
+                    saved.push((dev_name, orig));
+                }
+            }
+            // SAFETY: dc 为 CreateDCW 返回的有效句柄。
+            unsafe { DeleteDC(dc) };
+        }
+        Self { saved }
+    }
+}
+
+impl Drop for GammaDimGuard {
+    fn drop(&mut self) {
+        let driver: Vec<u16> = "DISPLAY\0".encode_utf16().collect();
+        for (dev_name, orig) in &self.saved {
+            // SAFETY: driver 与 dev_name 均以 NUL 结尾。
+            let dc = unsafe {
+                CreateDCW(
+                    driver.as_ptr(),
+                    dev_name.as_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                )
+            };
+            if dc.is_null() {
+                continue;
+            }
+            // SAFETY: dc 有效，orig 为开启前保存的 3×256 u16 伽马表。
+            let _ = unsafe { SetDeviceGammaRamp(dc, orig.as_ptr().cast()) };
+            // SAFETY: dc 有效。
+            unsafe { DeleteDC(dc) };
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct PhysicalMonitor {
+    handle: HANDLE,
+    description: [u16; 128],
+}
+
+type GetNumPhysFn = unsafe extern "system" fn(HMONITOR, *mut u32) -> i32;
+type GetPhysFn = unsafe extern "system" fn(HMONITOR, u32, *mut PhysicalMonitor) -> i32;
+type DestroyPhysFn = unsafe extern "system" fn(u32, *const PhysicalMonitor) -> i32;
+type GetMonBrightFn = unsafe extern "system" fn(HANDLE, *mut u32, *mut u32, *mut u32) -> i32;
+type SetMonBrightFn = unsafe extern "system" fn(HANDLE, u32) -> i32;
+
+/// 外接台式显示器 DDC/CI 亮度压暗守护（动态加载 `Dxva2.dll`，仅在外接屏支持 DDC/CI 时生效）。
+struct DdcBrightnessGuard {
+    module: HMODULE,
+    destroy_phys: DestroyPhysFn,
+    set_bright: SetMonBrightFn,
+    monitors: Vec<(PhysicalMonitor, u32)>,
+}
+
+unsafe extern "system" fn collect_hmonitors(
+    hmon: HMONITOR,
+    _hdc: HDC,
+    _rect: *mut RECT,
+    data: LPARAM,
+) -> i32 {
+    if !hmon.is_null() && data != 0 {
+        // SAFETY: data 指向调用栈上有效的 Vec<HMONITOR>。
+        let list = unsafe { &mut *(data as *mut Vec<HMONITOR>) };
+        list.push(hmon);
+    }
+    1
+}
+
+impl DdcBrightnessGuard {
+    fn try_dim() -> Option<Self> {
+        let dll: Vec<u16> = "Dxva2.dll\0".encode_utf16().collect();
+        // SAFETY: 动态加载系统内置 Dxva2.dll，Drop 时配对 FreeLibrary。
+        let module = unsafe { LoadLibraryW(dll.as_ptr()) };
+        if module.is_null() {
+            return None;
+        }
+        let Some(get_num) =
+            load_proc::<GetNumPhysFn>(module, b"GetNumberOfPhysicalMonitorsFromHMONITOR\0")
+        else {
+            // SAFETY: module 有效。
+            unsafe { FreeLibrary(module) };
+            return None;
+        };
+        let Some(get_phys) =
+            load_proc::<GetPhysFn>(module, b"GetPhysicalMonitorsFromHMONITOR\0")
+        else {
+            // SAFETY: module 有效。
+            unsafe { FreeLibrary(module) };
+            return None;
+        };
+        let Some(destroy_phys) = load_proc::<DestroyPhysFn>(module, b"DestroyPhysicalMonitors\0")
+        else {
+            // SAFETY: module 有效。
+            unsafe { FreeLibrary(module) };
+            return None;
+        };
+        let Some(get_bright) = load_proc::<GetMonBrightFn>(module, b"GetMonitorBrightness\0")
+        else {
+            // SAFETY: module 有效。
+            unsafe { FreeLibrary(module) };
+            return None;
+        };
+        let Some(set_bright) = load_proc::<SetMonBrightFn>(module, b"SetMonitorBrightness\0")
+        else {
+            // SAFETY: module 有效。
+            unsafe { FreeLibrary(module) };
+            return None;
+        };
+
+        let mut hmons: Vec<HMONITOR> = Vec::new();
+        // SAFETY: 枚举当前所有显示器的 HMONITOR 句柄。
+        let _ = unsafe {
+            EnumDisplayMonitors(
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                Some(collect_hmonitors),
+                (&raw mut hmons) as LPARAM,
+            )
+        };
+
+        let mut dimmed = Vec::new();
+        for hmon in hmons {
+            let mut count = 0u32;
+            // SAFETY: hmon 来自 EnumDisplayMonitors。
+            if unsafe { get_num(hmon, &mut count) } == 0 || count == 0 || count > 16 {
+                continue;
+            }
+            let mut arr = vec![
+                PhysicalMonitor {
+                    handle: std::ptr::null_mut(),
+                    description: [0u16; 128],
+                };
+                count as usize
+            ];
+            // SAFETY: arr 容量为 count。
+            if unsafe { get_phys(hmon, count, arr.as_mut_ptr()) } == 0 {
+                continue;
+            }
+            for pm in arr {
+                let (mut min_b, mut cur_b, mut max_b) = (0u32, 0u32, 0u32);
+                // SAFETY: pm.handle 由 GetPhysicalMonitorsFromHMONITOR 返回。
+                let got = unsafe { get_bright(pm.handle, &mut min_b, &mut cur_b, &mut max_b) };
+                if got != 0 && cur_b > min_b {
+                    // SAFETY: 将外接显示器亮度降至硬件最低值。
+                    if unsafe { set_bright(pm.handle, min_b) } != 0 {
+                        dimmed.push((pm, cur_b));
+                        continue;
+                    }
+                }
+                // 未压暗的句柄立即释放，避免句柄泄漏。
+                // SAFETY: pm 为单个有效 PhysicalMonitor。
+                let _ = unsafe { destroy_phys(1, &pm) };
+            }
+        }
+        if dimmed.is_empty() {
+            // SAFETY: module 有效。
+            unsafe { FreeLibrary(module) };
+            return None;
+        }
+        Some(Self {
+            module,
+            destroy_phys,
+            set_bright,
+            monitors: dimmed,
+        })
+    }
+}
+
+impl Drop for DdcBrightnessGuard {
+    fn drop(&mut self) {
+        for (pm, orig) in &self.monitors {
+            // SAFETY: 恢复外接显示器原始 DDC/CI 亮度。
+            let _ = unsafe { (self.set_bright)(pm.handle, *orig) };
+            // SAFETY: 释放单个物理显示器句柄。
+            let _ = unsafe { (self.destroy_phys)(1, pm) };
+        }
+        // SAFETY: 卸载 Dxva2.dll。
+        unsafe { FreeLibrary(self.module) };
+    }
+}
+
 fn virtual_desktop_bounds() -> (i32, i32, i32, i32) {
-    // SAFETY: GetSystemMetrics 只读查询虚拟桌面坐标与宽高。
+    // SAFETY: GetSystemMetrics 在 Per-Monitor-V2 线程上返回物理像素虚拟桌面坐标。
     let x = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
     // SAFETY: 同上。
     let y = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
@@ -345,6 +780,24 @@ fn virtual_desktop_bounds() -> (i32, i32, i32, i32) {
     (x, y, w, h)
 }
 
+/// 检查 Z-order 中幕布上方是否存在任何可见窗口（跳过不可见的隐藏辅助窗口，避免空转）。
+fn has_visible_window_above(hwnd: HWND) -> bool {
+    let mut cur = hwnd;
+    for _ in 0..24 {
+        // SAFETY: 只读查询 Z-order 中位于 cur 之前的一个窗口句柄。
+        let prev = unsafe { GetWindow(cur, GW_HWNDPREV) };
+        if prev.is_null() {
+            return false;
+        }
+        // SAFETY: 只读查询窗口可见态。
+        if unsafe { IsWindowVisible(prev) } != 0 {
+            return true;
+        }
+        cur = prev;
+    }
+    true
+}
+
 fn ensure_topmost(hwnd: HWND, sync_bounds: bool) {
     if hwnd.is_null() {
         return;
@@ -353,7 +806,7 @@ fn ensure_topmost(hwnd: HWND, sync_bounds: bool) {
         let bounds = virtual_desktop_bounds();
         if LAST_BOUNDS.get() != bounds {
             LAST_BOUNDS.set(bounds);
-            // SAFETY: hwnd 为本线程创建的幕布窗口，同步新的虚拟桌面尺寸并置顶，不抢焦点。
+            // SAFETY: hwnd 为本线程创建的幕布窗口，同步最新物理虚拟桌面尺寸并重绘置顶，不抢焦点。
             unsafe {
                 SetWindowPos(
                     hwnd,
@@ -362,17 +815,14 @@ fn ensure_topmost(hwnd: HWND, sync_bounds: bool) {
                     bounds.1,
                     bounds.2,
                     bounds.3,
-                    SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOREDRAW,
+                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
                 );
             }
             return;
         }
     }
-    // 仅当确实有其他窗口挤到幕布上方时才调用 SetWindowPos，避免无意义重排引发闪烁。
-    // SAFETY: 只读查询 Z-order 中位于 hwnd 之前的一个窗口句柄。
-    let above = unsafe { GetWindow(hwnd, GW_HWNDPREV) };
-    if !above.is_null() {
-        // SAFETY: hwnd 有效；保持尺寸位置不变且不触发整屏重绘。
+    if has_visible_window_above(hwnd) {
+        // SAFETY: 仅在存在可见窗口挤到幕布上方时立刻拉回顶层，保持纯黑不闪烁。
         unsafe {
             SetWindowPos(
                 hwnd,
@@ -381,7 +831,7 @@ fn ensure_topmost(hwnd: HWND, sync_bounds: bool) {
                 0,
                 0,
                 0,
-                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOREDRAW,
+                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
             );
         }
     }
@@ -399,10 +849,14 @@ unsafe extern "system" fn win_event_proc(
     if !PRIVACY_ACTIVE.load(Ordering::Acquire) {
         return;
     }
-    let relevant = match event {
-        EVENT_SYSTEM_FOREGROUND | EVENT_SYSTEM_MENUPOPUPSTART | EVENT_SYSTEM_SWITCHSTART => true,
-        EVENT_OBJECT_SHOW | EVENT_OBJECT_REORDER => id_object == OBJID_WINDOW,
-        _ => false,
+    let relevant = if (EVENT_SYSTEM_FOREGROUND..=EVENT_SYSTEM_SWITCHEND).contains(&event) {
+        true
+    } else if (EVENT_OBJECT_CREATE..=EVENT_OBJECT_REORDER).contains(&event)
+        || event == EVENT_OBJECT_FOCUS
+    {
+        id_object == OBJID_WINDOW
+    } else {
+        false
     };
     if !relevant {
         return;
@@ -431,6 +885,20 @@ unsafe extern "system" fn curtain_wnd_proc(
             }
             return 1;
         }
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            // SAFETY: hwnd 有效，与下方 EndPaint 严格配对。
+            let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
+            if !hdc.is_null() {
+                // SAFETY: 获取系统共享纯黑画刷。
+                let brush = unsafe { GetStockObject(BLACK_BRUSH) } as HBRUSH;
+                // SAFETY: hdc 与 ps.rcPaint 均由 BeginPaint 提供。
+                unsafe { FillRect(hdc, &ps.rcPaint, brush) };
+                // SAFETY: 与 BeginPaint 配对。
+                unsafe { EndPaint(hwnd, &ps) };
+            }
+            return 0;
+        }
         WM_WINDOWPOSCHANGING if PRIVACY_ACTIVE.load(Ordering::Acquire) && lparam != 0 => {
             // SAFETY: WM_WINDOWPOSCHANGING 中 lparam 指向有效的 WINDOWPOS 结构。
             let wp = unsafe { &mut *(lparam as *mut WINDOWPOS) };
@@ -438,7 +906,10 @@ unsafe extern "system" fn curtain_wnd_proc(
             wp.flags &= !SWP_HIDEWINDOW;
             return 0;
         }
-        WM_DISPLAYCHANGE => {
+        WM_DPICHANGED | WM_DISPLAYCHANGE => {
+            if msg == WM_DISPLAYCHANGE {
+                MAG_EFFECT_PROBE_STATE.store(MAG_PROBE_UNKNOWN, Ordering::Release);
+            }
             ensure_topmost(hwnd, true);
             MAG_HANDLE.with(|m| {
                 if let Some(mag) = m.borrow().as_ref() {
@@ -448,12 +919,22 @@ unsafe extern "system" fn curtain_wnd_proc(
             return 0;
         }
         WM_TIMER if wparam == TIMER_KEEP_ON_TOP => {
-            ensure_topmost(hwnd, true);
-            MAG_HANDLE.with(|m| {
-                if let Some(mag) = m.borrow().as_ref() {
-                    mag.ensure_active();
-                }
-            });
+            let ticks = TIMER_TICKS.get().wrapping_add(1);
+            TIMER_TICKS.set(ticks);
+            let sync_bounds = ticks.is_multiple_of(BOUNDS_RECHECK_TICKS);
+            ensure_topmost(hwnd, sync_bounds);
+            if sync_bounds {
+                MAG_HANDLE.with(|m| {
+                    if let Some(mag) = m.borrow().as_ref() {
+                        mag.ensure_active();
+                    }
+                });
+            }
+            return 0;
+        }
+        WM_CLOSE => {
+            // SAFETY: 优雅退出本线程消息循环。
+            unsafe { PostQuitMessage(0) };
             return 0;
         }
         _ => {}
@@ -509,6 +990,11 @@ unsafe extern "system" fn privacy_kbd_proc(code: i32, wparam: WPARAM, lparam: LP
                     // 本机紧急热键 Ctrl+Alt+Esc：立即解除隐私黑屏并恢复本机控制。
                     LOCAL_CTRL_DOWN.store(false, Ordering::Release);
                     LOCAL_ALT_DOWN.store(false, Ordering::Release);
+                    let raw_hwnd = PRIVACY_HWND.load(Ordering::Acquire);
+                    if raw_hwnd != 0 {
+                        // SAFETY: raw_hwnd 为本线程活跃的隐私幕布窗口句柄。
+                        unsafe { PostMessageW(raw_hwnd as HWND, WM_CLOSE, 0, 0) };
+                    }
                     let tid = PRIVACY_THREAD_ID.load(Ordering::Acquire);
                     if tid != 0 {
                         // SAFETY: tid 为当前存活的隐私幕布线程编号。
@@ -525,23 +1011,29 @@ unsafe extern "system" fn privacy_kbd_proc(code: i32, wparam: WPARAM, lparam: LP
     unsafe { CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam) }
 }
 
-fn curtain_thread(ready: mpsc::Sender<Result<(), PlatformError>>) {
+fn curtain_thread(my_gen: u64, ready: mpsc::Sender<Result<(), PlatformError>>) {
+    // 强制本线程切入 Per-Monitor-V2 DPI 感知，确保 125%/150%/200% 高分屏下覆盖 100% 物理桌面。
+    // SAFETY: 标准线程级 DPI 感知设置，无资源泄漏风险。
+    let _ = unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
     // SAFETY: GetCurrentThreadId 返回本线程编号。
     let tid = unsafe { GetCurrentThreadId() };
     let mut msg = MSG::default();
     // SAFETY: 建立本线程消息队列，确保外部 PostThreadMessageW(WM_QUIT) 不会丢失。
     unsafe { PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_NOREMOVE) };
 
-    // 1. 先启用 DWM 全屏颜色矩阵（带 BitBlt 防致盲自检），覆盖 Win 键开始菜单等全部 ZBID 层。
-    let mag = MagBlackout::try_enable();
+    // 1. 启用 Magnification 会话：独立隐藏物理硬件光标 + 探测性启用全屏颜色矩阵。
+    let mag = MagSession::try_enable();
+    let mag_color_active = mag.as_ref().is_some_and(|m| m.color_active);
     MAG_HANDLE.with(|m| *m.borrow_mut() = mag);
 
-    // 2. 同时建立加固的 WDA_EXCLUDEFROMCAPTURE 纯黑分层幕布作为纵深防护与回退层。
+    // 2. 创建 Per-Monitor-V2 `WDA_EXCLUDEFROMCAPTURE` 纯黑幕布窗口。
     // SAFETY: 传入空指针获取当前进程模块句柄。
     let module = unsafe { GetModuleHandleW(std::ptr::null()) };
     // SAFETY: 获取系统内置纯黑画刷句柄（系统共享对象，不需释放）。
     let black_brush = unsafe { GetStockObject(BLACK_BRUSH) };
-    let class_name: Vec<u16> = "RustFlowsPrivacyCurtain\0".encode_utf16().collect();
+    let class_name: Vec<u16> = format!("RustFlowsPrivacyCurtain_{my_gen}\0")
+        .encode_utf16()
+        .collect();
     let wc = WNDCLASSW {
         lpfnWndProc: Some(curtain_wnd_proc),
         hInstance: module,
@@ -554,9 +1046,10 @@ fn curtain_thread(ready: mpsc::Sender<Result<(), PlatformError>>) {
 
     let (vx, vy, vw, vh) = virtual_desktop_bounds();
     LAST_BOUNDS.set((vx, vy, vw, vh));
+    TIMER_TICKS.set(0);
     let ex_style =
         WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE;
-    // 先隐藏创建，完成 LWA_ALPHA 与 WDA_EXCLUDEFROMCAPTURE 后再显示，避免首帧闪入远端采集。
+    // 先隐藏创建，完成 LWA_ALPHA 与 WDA_EXCLUDEFROMCAPTURE 校验后再显示，避免首帧闪入远端采集。
     // SAFETY: 创建覆盖虚拟桌面的无边框顶置纯黑分层窗口，在同线程消息循环退出时销毁。
     let hwnd = unsafe {
         CreateWindowExW(
@@ -583,13 +1076,38 @@ fn curtain_thread(ready: mpsc::Sender<Result<(), PlatformError>>) {
     }
 
     CURTAIN_HWND.set(hwnd);
-    // SAFETY: hwnd 有效；alpha=255 保证物理显示器呈现纯黑不透明，同时维持分层属性不被 GDI BitBlt 采集。
+    // SAFETY: hwnd 有效；alpha=255 保证物理显示器呈现纯黑不透明，同时维持点击穿透。
     let _ = unsafe { SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA) };
-    // SAFETY: hwnd 有效；WDA_EXCLUDEFROMCAPTURE 使窗口在 Win10 2004+ / Win11 下对所有采集/截屏 API 隐身。
-    let _ = unsafe { SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) };
+    // SAFETY: hwnd 有效；WDA_EXCLUDEFROMCAPTURE 使窗口在 Win10 2004+ / Win11 下对 DXGI / GDI 隐身。
+    let wda_ok = unsafe { SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) } != 0;
+    if !wda_ok && !mag_color_active {
+        CURTAIN_HWND.set(std::ptr::null_mut());
+        // SAFETY: hwnd 属于本线程。
+        unsafe { DestroyWindow(hwnd) };
+        // SAFETY: 注销本线程注册的窗口类。
+        unsafe { UnregisterClassW(class_name.as_ptr(), module) };
+        MAG_HANDLE.with(|m| *m.borrow_mut() = None);
+        let _ = ready.send(Err(PlatformError::Failed(
+            "当前 Windows 版本不支持免采集黑屏幕布（需 Windows 10 2004 及以上）".to_owned(),
+        )));
+        return;
+    }
+
+    // 3. 硬件纵深压黑层（仅在全屏颜色矩阵未启用时激活）：内置 LCD 背光 0% + 硬件伽马压暗。
+    let lcd_guard = if !mag_color_active {
+        LcdBacklightGuard::try_dim()
+    } else {
+        None
+    };
+    let gamma_guard = if !mag_color_active {
+        Some(GammaDimGuard::try_dim())
+    } else {
+        None
+    };
 
     LOCAL_CTRL_DOWN.store(false, Ordering::Release);
     LOCAL_ALT_DOWN.store(false, Ordering::Release);
+    PRIVACY_HWND.store(hwnd as usize, Ordering::Release);
     PRIVACY_THREAD_ID.store(tid, Ordering::Release);
     PRIVACY_ACTIVE.store(true, Ordering::Release);
 
@@ -607,11 +1125,11 @@ fn curtain_thread(ready: mpsc::Sender<Result<(), PlatformError>>) {
     };
 
     let hook_flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
-    // SAFETY: 监听前台切换、弹出菜单与 Alt+Tab，回调在本线程消息循环中执行，退出时配对 UnhookWinEvent。
+    // SAFETY: 监听前台切换、菜单、弹窗、对话框与 Alt+Tab，退出时配对 UnhookWinEvent。
     let ev_sys = unsafe {
         SetWinEventHook(
             EVENT_SYSTEM_FOREGROUND,
-            EVENT_SYSTEM_SWITCHSTART,
+            EVENT_SYSTEM_SWITCHEND,
             std::ptr::null_mut(),
             Some(win_event_proc),
             0,
@@ -619,10 +1137,10 @@ fn curtain_thread(ready: mpsc::Sender<Result<(), PlatformError>>) {
             hook_flags,
         )
     };
-    // SAFETY: 监听顶层窗口显示与重排，回调在本线程消息循环中执行，退出时配对 UnhookWinEvent。
+    // SAFETY: 监听顶层窗口创建、显示与重排，退出时配对 UnhookWinEvent。
     let ev_obj = unsafe {
         SetWinEventHook(
-            EVENT_OBJECT_SHOW,
+            EVENT_OBJECT_CREATE,
             EVENT_OBJECT_REORDER,
             std::ptr::null_mut(),
             Some(win_event_proc),
@@ -631,16 +1149,35 @@ fn curtain_thread(ready: mpsc::Sender<Result<(), PlatformError>>) {
             hook_flags,
         )
     };
+    // SAFETY: 监听焦点转移至置顶窗，退出时配对 UnhookWinEvent。
+    let ev_focus = unsafe {
+        SetWinEventHook(
+            EVENT_OBJECT_FOCUS,
+            EVENT_OBJECT_FOCUS,
+            std::ptr::null_mut(),
+            Some(win_event_proc),
+            0,
+            0,
+            hook_flags,
+        )
+    };
 
-    // SAFETY: hwnd 属于本线程；每秒兜底复核多屏尺寸、顶层态与颜色矩阵（无变化时零重绘）。
-    unsafe { SetTimer(hwnd, TIMER_KEEP_ON_TOP, 1000, None) };
+    // SAFETY: hwnd 属于本线程；50ms 轻量检查可见窗口 Z-order 抢占。
+    unsafe { SetTimer(hwnd, TIMER_KEEP_ON_TOP, TIMER_INTERVAL_MS, None) };
 
     // SAFETY: 回调是本模块中的低级鼠标钩子，由本线程消息循环管理并在退出时卸载。
     let mouse_hook = unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(privacy_mouse_proc), module, 0) };
     // SAFETY: 回调是本模块中的低级键盘钩子，由本线程消息循环管理并在退出时卸载。
     let kbd_hook = unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(privacy_kbd_proc), module, 0) };
 
+    // 先通知调用方就绪（零阻塞），再在幕布线程内部补做外接屏 DDC/CI 亮度压暗。
     let _ = ready.send(Ok(()));
+
+    let ddc_guard = if !mag_color_active && PRIVACY_ACTIVE.load(Ordering::Acquire) {
+        DdcBrightnessGuard::try_dim()
+    } else {
+        None
+    };
 
     loop {
         // SAFETY: msg 位于本栈帧，有效可写。
@@ -654,10 +1191,13 @@ fn curtain_thread(ready: mpsc::Sender<Result<(), PlatformError>>) {
         unsafe { DispatchMessageW(&msg) };
     }
 
-    PRIVACY_ACTIVE.store(false, Ordering::Release);
+    if PRIVACY_GEN.load(Ordering::Acquire) == my_gen {
+        PRIVACY_ACTIVE.store(false, Ordering::Release);
+        PRIVACY_THREAD_ID.store(0, Ordering::Release);
+        PRIVACY_HWND.store(0, Ordering::Release);
+    }
     LOCAL_CTRL_DOWN.store(false, Ordering::Release);
     LOCAL_ALT_DOWN.store(false, Ordering::Release);
-    PRIVACY_THREAD_ID.store(0, Ordering::Release);
     CURTAIN_HWND.set(std::ptr::null_mut());
     if !mouse_hook.is_null() {
         // SAFETY: mouse_hook 是本线程安装的钩子句柄。
@@ -675,19 +1215,30 @@ fn curtain_thread(ready: mpsc::Sender<Result<(), PlatformError>>) {
         // SAFETY: ev_obj 是本线程安装的事件钩子。
         unsafe { UnhookWinEvent(ev_obj) };
     }
+    if !ev_focus.is_null() {
+        // SAFETY: ev_focus 是本线程安装的事件钩子。
+        unsafe { UnhookWinEvent(ev_focus) };
+    }
     // SAFETY: hwnd 属于本线程。
     unsafe { KillTimer(hwnd, TIMER_KEEP_ON_TOP) };
     // SAFETY: hwnd 属于本线程。
     unsafe { DestroyWindow(hwnd) };
     // SAFETY: 窗口已销毁，注销本线程注册的窗口类。
     unsafe { UnregisterClassW(class_name.as_ptr(), module) };
-    // 最后释放 DWM 全屏颜色矩阵并恢复系统光标。
+    // 严格按逆序恢复：外接屏 DDC 亮度 → 硬件伽马 → 内置 LCD 背光 → Magnification（光标与颜色矩阵）。
+    drop(ddc_guard);
+    drop(gamma_guard);
+    drop(lcd_guard);
     MAG_HANDLE.with(|m| *m.borrow_mut() = None);
 }
 
-fn join_privacy_thread(handle: thread::JoinHandle<()>, tid: u32) {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(300);
+fn join_privacy_thread(handle: thread::JoinHandle<()>, tid: u32, raw_hwnd: usize) {
+    let deadline = Instant::now() + Duration::from_millis(1500);
     loop {
+        if raw_hwnd != 0 {
+            // SAFETY: raw_hwnd 为存活的幕布窗口句柄；WM_CLOSE 触发 PostQuitMessage。
+            unsafe { PostMessageW(raw_hwnd as HWND, WM_CLOSE, 0, 0) };
+        }
         if tid != 0 {
             // SAFETY: tid 为当前存活的隐私幕布线程编号；重复投递防模态循环丢失 WM_QUIT。
             unsafe { PostThreadMessageW(tid, WM_QUIT, 0, 0) };
@@ -696,10 +1247,10 @@ fn join_privacy_thread(handle: thread::JoinHandle<()>, tid: u32) {
             let _ = handle.join();
             return;
         }
-        if std::time::Instant::now() >= deadline {
+        if Instant::now() >= deadline {
             return;
         }
-        thread::sleep(std::time::Duration::from_millis(10));
+        thread::sleep(Duration::from_millis(10));
     }
 }
 
@@ -710,42 +1261,47 @@ pub(crate) fn set_privacy_screen(enabled: bool) -> Result<(), PlatformError> {
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     if !enabled {
         let tid = PRIVACY_THREAD_ID.load(Ordering::Acquire);
-        if tid != 0 {
-            // SAFETY: tid 为当前存活的隐私幕布线程编号。
-            unsafe { PostThreadMessageW(tid, WM_QUIT, 0, 0) };
-        }
+        let raw_hwnd = PRIVACY_HWND.load(Ordering::Acquire);
         if let Some(handle) = guard.take() {
-            join_privacy_thread(handle, tid);
+            join_privacy_thread(handle, tid, raw_hwnd);
         }
         PRIVACY_ACTIVE.store(false, Ordering::Release);
+        MAG_EFFECT_ACTIVE.store(false, Ordering::Release);
+        CURSOR_HIDDEN_BY_MAG.store(false, Ordering::Release);
+        PRIVACY_THREAD_ID.store(0, Ordering::Release);
+        PRIVACY_HWND.store(0, Ordering::Release);
         return Ok(());
     }
     if PRIVACY_ACTIVE.load(Ordering::Acquire) {
         return Ok(());
     }
-    // 若先前被本机紧急热键退出，先回收旧线程句柄。
+    // 若先前被本机紧急热键退出，先彻底回收旧线程句柄与硬件状态。
     if let Some(handle) = guard.take() {
         let tid = PRIVACY_THREAD_ID.load(Ordering::Acquire);
-        join_privacy_thread(handle, tid);
+        let raw_hwnd = PRIVACY_HWND.load(Ordering::Acquire);
+        join_privacy_thread(handle, tid, raw_hwnd);
     }
+    let generation = PRIVACY_GEN.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
     let (tx, rx) = mpsc::channel();
     let handle = thread::Builder::new()
         .name("rf-win-privacy".to_owned())
-        .spawn(move || curtain_thread(tx))
+        .spawn(move || curtain_thread(generation, tx))
         .map_err(|e| PlatformError::Failed(e.to_string()))?;
-    match rx.recv_timeout(std::time::Duration::from_secs(3)) {
+    match rx.recv_timeout(Duration::from_secs(3)) {
         Ok(Ok(())) => {
             *guard = Some(handle);
             Ok(())
         }
         Ok(Err(e)) => {
-            join_privacy_thread(handle, 0);
+            join_privacy_thread(handle, 0, 0);
             Err(e)
         }
         Err(_) => {
             let tid = PRIVACY_THREAD_ID.load(Ordering::Acquire);
-            join_privacy_thread(handle, tid);
+            let raw_hwnd = PRIVACY_HWND.load(Ordering::Acquire);
+            join_privacy_thread(handle, tid, raw_hwnd);
             PRIVACY_ACTIVE.store(false, Ordering::Release);
+            MAG_EFFECT_ACTIVE.store(false, Ordering::Release);
             Err(PlatformError::Failed("隐私黑屏线程未就绪".to_owned()))
         }
     }
@@ -754,6 +1310,12 @@ pub(crate) fn set_privacy_screen(enabled: bool) -> Result<(), PlatformError> {
 /// 查询隐私黑屏是否处于激活态。
 pub(crate) fn is_active() -> bool {
     PRIVACY_ACTIVE.load(Ordering::Acquire)
+}
+
+/// 仅当 DWM 全屏颜色矩阵处于启用态时，采集需回退到 GDI `BitBlt`；
+/// 在 Win11 24H2+ 上使用 `WDA_EXCLUDEFROMCAPTURE` + 背光/伽马压黑时可保持 60 FPS DXGI。
+pub(crate) fn needs_gdi_capture() -> bool {
+    MAG_EFFECT_ACTIVE.load(Ordering::Acquire)
 }
 
 /// 若 `MagShowSystemCursor(FALSE)` 导致 `CURSOR_SHOWING` 清零，`screen.rs` 仍应继续绘制有效光标给远端。

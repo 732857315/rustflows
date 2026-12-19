@@ -79,13 +79,25 @@ unsafe extern "C" {
 }
 
 /// 回调共享的状态。
-#[derive(Default)]
 struct Shared {
+    display_rect: ffi::CGRect,
     frame: Mutex<Option<ScreenFrame>>,
     /// 复用上一帧未被消费而被覆盖的像素缓冲，避免 60Hz 采集时反复分配 8MB+ 内存块。
     spare: Mutex<Vec<u8>>,
     stopped: Mutex<bool>,
     stopped_cv: Condvar,
+}
+
+impl Shared {
+    fn new(display_rect: ffi::CGRect) -> Self {
+        Self {
+            display_rect,
+            frame: Mutex::new(None),
+            spare: Mutex::new(Vec::new()),
+            stopped: Mutex::new(false),
+            stopped_cv: Condvar::new(),
+        }
+    }
 }
 
 #[repr(C)]
@@ -180,6 +192,9 @@ pub(crate) struct MacScreenStream {
     queue: DispatchQueue,
     block: *mut HandlerBlock,
     shared: *const Shared,
+    /// 隐私黑屏隐藏物理光标期间缓存最近一帧纯净画面，确保静止桌面上移动鼠标也能向远端实时更新软件光标。
+    last_raw: Option<ScreenFrame>,
+    last_cursor_px: Option<(i32, i32)>,
 }
 
 impl std::fmt::Debug for MacScreenStream {
@@ -253,7 +268,7 @@ pub(crate) fn start(display: u32, max_width: u32) -> Result<MacScreenStream, Pla
     let even = |v: f64| ((v.round() as usize) & !1).max(2);
     let (out_w, out_h) = (even(w * scale), even(h * scale));
 
-    let shared = Arc::into_raw(Arc::new(Shared::default()));
+    let shared = Arc::into_raw(Arc::new(Shared::new(rect)));
     // 全局 block 的 isa：取符号地址不需要 unsafe。
     let isa = (&raw const _NSConcreteGlobalBlock).cast::<c_void>();
     let block = Box::into_raw(Box::new(HandlerBlock {
@@ -301,18 +316,118 @@ pub(crate) fn start(display: u32, max_width: u32) -> Result<MacScreenStream, Pla
         queue,
         block,
         shared,
+        last_raw: None,
+        last_cursor_px: None,
     })
+}
+
+/// 12×18 高对比度经典箭头光标位图（0=透明, 1=黑描边, 2=白填充），供物理光标隐藏期间向远端叠绘。
+const ARROW_CURSOR: [&[u8; 12]; 18] = [
+    b"100000000000",
+    b"110000000000",
+    b"121000000000",
+    b"122100000000",
+    b"122210000000",
+    b"122221000000",
+    b"122222100000",
+    b"122222210000",
+    b"122222221000",
+    b"122222222100",
+    b"122222222210",
+    b"122222111111",
+    b"122122100000",
+    b"121012210000",
+    b"110012210000",
+    b"100001221000",
+    b"000001221000",
+    b"000000110000",
+];
+
+fn cursor_pixel_on_frame(rect: ffi::CGRect, width: u32, height: u32) -> Option<(i32, i32)> {
+    if rect.size.width <= 0.0 || rect.size.height <= 0.0 || width == 0 || height == 0 {
+        return None;
+    }
+    let pt = ffi::cursor_location();
+    let rx = pt.x - rect.origin.x;
+    let ry = pt.y - rect.origin.y;
+    if rx < 0.0 || ry < 0.0 || rx >= rect.size.width || ry >= rect.size.height {
+        return None;
+    }
+    let px = ((rx / rect.size.width) * f64::from(width)).round() as i32;
+    let py = ((ry / rect.size.height) * f64::from(height)).round() as i32;
+    Some((px, py))
+}
+
+fn stamp_arrow_cursor(frame: &mut ScreenFrame, px: i32, py: i32) {
+    let scale = if frame.width >= 2000 { 2i32 } else { 1i32 };
+    let w = frame.width as i32;
+    let h = frame.height as i32;
+    for (gy, row) in ARROW_CURSOR.iter().enumerate() {
+        for (gx, &ch) in row.iter().enumerate() {
+            let color: [u8; 4] = match ch {
+                b'1' => [0, 0, 0, 255],
+                b'2' => [255, 255, 255, 255],
+                _ => continue,
+            };
+            for sy in 0..scale {
+                let y = py + (gy as i32) * scale + sy;
+                if y < 0 || y >= h {
+                    continue;
+                }
+                let row_off = (y as usize) * frame.stride;
+                for sx in 0..scale {
+                    let x = px + (gx as i32) * scale + sx;
+                    if x < 0 || x >= w {
+                        continue;
+                    }
+                    let off = row_off + (x as usize) * 4;
+                    if off + 4 <= frame.data.len() {
+                        frame.data[off..off + 4].copy_from_slice(&color);
+                    }
+                }
+            }
+        }
+    }
 }
 
 impl ScreenStream for MacScreenStream {
     fn latest(&mut self) -> Option<ScreenFrame> {
         // SAFETY: shared 在本对象存活期间有效。
         let shared = unsafe { &*self.shared };
-        shared
+        let next = shared
             .frame
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .take()
+            .take();
+        if !crate::privacy::cursor_hidden() {
+            if self.last_raw.is_some() {
+                self.last_raw = None;
+                self.last_cursor_px = None;
+            }
+            return next;
+        }
+        if let Some(raw) = next {
+            let mut out = raw.clone();
+            self.last_raw = Some(raw);
+            let pos = cursor_pixel_on_frame(shared.display_rect, out.width, out.height);
+            self.last_cursor_px = pos;
+            if let Some((px, py)) = pos {
+                stamp_arrow_cursor(&mut out, px, py);
+            }
+            return Some(out);
+        }
+        if let Some(raw) = &self.last_raw {
+            let pos = cursor_pixel_on_frame(shared.display_rect, raw.width, raw.height);
+            if pos != self.last_cursor_px {
+                self.last_cursor_px = pos;
+                let mut out = raw.clone();
+                if let Some((px, py)) = pos {
+                    stamp_arrow_cursor(&mut out, px, py);
+                }
+                return Some(out);
+            }
+        }
+        None
     }
 }
 
@@ -354,6 +469,26 @@ mod tests {
     use std::time::Instant;
 
     use super::*;
+
+    #[test]
+    fn software_arrow_cursor_stamps_black_outline_and_white_fill() {
+        let mut frame = ScreenFrame {
+            width: 64,
+            height: 64,
+            stride: 64 * 4,
+            data: vec![0x80; 64 * 64 * 4],
+        };
+        stamp_arrow_cursor(&mut frame, 10, 10);
+        // (10, 10) 为箭头尖端黑描边。
+        let tip = (10 * 64 + 10) * 4;
+        assert_eq!(&frame.data[tip..tip + 4], &[0, 0, 0, 255]);
+        // (11, 12) 为箭头内部白填充（ARROW_CURSOR[2][1] == b'2'）。
+        let fill = (12 * 64 + 11) * 4;
+        assert_eq!(&frame.data[fill..fill + 4], &[255, 255, 255, 255]);
+        // 边界外绘制不越界不 panic。
+        stamp_arrow_cursor(&mut frame, 60, 60);
+        stamp_arrow_cursor(&mut frame, -5, -5);
+    }
 
     /// 需要“屏幕录制”权限，手动运行：`cargo test -p rf-sys-mac screen -- --ignored --nocapture`。
     #[test]

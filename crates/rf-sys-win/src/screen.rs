@@ -659,24 +659,28 @@ fn run(
     let mut backend = Some(initial);
     let mut cursor = CursorOverlay::new();
     let mut work_buf: Vec<u8> = Vec::new();
+    let mut last_dxgi_raw: Vec<u8> = Vec::new();
+    let mut last_dxgi_dims: (i32, i32) = (0, 0);
+    let mut last_cursor_pos: Option<(i32, i32)> = None;
     let mut checked = Instant::now();
     let mut desktop_checked = Instant::now();
-    let mut was_privacy = crate::privacy::is_active();
+    let mut was_gdi_privacy = crate::privacy::needs_gdi_capture();
     let mut first_dxgi_verified = false;
     let mut dark_checked_at: Option<Instant> = None;
 
     while !shared.stop.load(Ordering::SeqCst) {
         let started = Instant::now();
-        let privacy_on = crate::privacy::is_active();
-        if privacy_on {
+        let privacy_gdi = crate::privacy::needs_gdi_capture();
+        if privacy_gdi {
             if matches!(backend, Some(CaptureBackend::Dxgi(_))) {
                 drop(backend.take());
                 previous.clear();
+                last_dxgi_raw.clear();
                 backend = Grabber::new(source, max_width).ok().map(CaptureBackend::Gdi);
             }
-            was_privacy = true;
-        } else if was_privacy {
-            was_privacy = false;
+            was_gdi_privacy = true;
+        } else if was_gdi_privacy {
+            was_gdi_privacy = false;
             dxgi_retry_at = Some(Instant::now());
         }
 
@@ -691,7 +695,7 @@ fn run(
                 if let Some(m) = find(display) {
                     source = m;
                 }
-                backend = open_backend(source, max_width, privacy_on, &mut dxgi_retry_at).ok();
+                backend = open_backend(source, max_width, privacy_gdi, &mut dxgi_retry_at).ok();
                 prepare_dxgi_if_active(
                     &backend,
                     shared,
@@ -714,7 +718,7 @@ fn run(
                 previous.clear();
                 drop(backend.take());
                 dxgi_retry_at = None;
-                backend = open_backend(source, max_width, privacy_on, &mut dxgi_retry_at).ok();
+                backend = open_backend(source, max_width, privacy_gdi, &mut dxgi_retry_at).ok();
                 prepare_dxgi_if_active(
                     &backend,
                     shared,
@@ -728,7 +732,7 @@ fn run(
         }
 
         // 若当前处于 GDI 回退且重试间隔已到，尝试切回 DXGI。
-        if !privacy_on
+        if !privacy_gdi
             && matches!(backend, Some(CaptureBackend::Gdi(_)))
             && dxgi_retry_at.is_some_and(|t| Instant::now() >= t)
         {
@@ -754,7 +758,27 @@ fn run(
 
         match backend.as_mut() {
             Some(CaptureBackend::Dxgi(dxgi)) => match dxgi.acquire(DXGI_TIMEOUT_MS, &mut work_buf) {
-                AcquireStatus::Timeout => continue,
+                AcquireStatus::Timeout => {
+                    // 隐私防窥隐藏物理硬件光标时，静止桌面上单纯移动鼠标可能不会触发 DXGI 新帧，
+                    // 此处按需基于最近一帧纯净画面重绘光标，确保远端指针始终 60 FPS 跟手。
+                    if crate::privacy::is_active()
+                        && !last_dxgi_raw.is_empty()
+                        && let Some(ci) = active_cursor_info()
+                    {
+                        let pos = (ci.ptScreenPos.x, ci.ptScreenPos.y);
+                        if last_cursor_pos != Some(pos) {
+                            last_cursor_pos = Some(pos);
+                            work_buf.resize(last_dxgi_raw.len(), 0);
+                            work_buf.copy_from_slice(&last_dxgi_raw);
+                            let (w, h) = last_dxgi_dims;
+                            cursor.draw_onto(&mut work_buf, w, h, source);
+                            if let Some(frame) = dedup_frame(&work_buf, w, h, &mut previous) {
+                                shared.publish(frame);
+                            }
+                        }
+                    }
+                    continue;
+                }
                 AcquireStatus::Lost => {
                     drop(backend.take());
                     desktop_checked = Instant::now();
@@ -766,7 +790,7 @@ fn run(
                             source = m;
                         }
                         backend =
-                            open_backend(source, max_width, privacy_on, &mut dxgi_retry_at).ok();
+                            open_backend(source, max_width, privacy_gdi, &mut dxgi_retry_at).ok();
                         prepare_dxgi_if_active(
                             &backend,
                             shared,
@@ -810,6 +834,16 @@ fn run(
                             dark_checked_at = None;
                         }
                     }
+                    if crate::privacy::is_active() {
+                        last_dxgi_raw.resize(work_buf.len(), 0);
+                        last_dxgi_raw.copy_from_slice(&work_buf);
+                        last_dxgi_dims = (w, h);
+                        last_cursor_pos =
+                            active_cursor_info().map(|ci| (ci.ptScreenPos.x, ci.ptScreenPos.y));
+                    } else if !last_dxgi_raw.is_empty() {
+                        last_dxgi_raw.clear();
+                        last_cursor_pos = None;
+                    }
                     cursor.draw_onto(&mut work_buf, w, h, source);
                     if let Some(frame) = dedup_frame(&work_buf, w, h, &mut previous) {
                         shared.publish(frame);
@@ -828,7 +862,7 @@ fn run(
                 if let Some(m) = find(display) {
                     source = m;
                 }
-                backend = open_backend(source, max_width, privacy_on, &mut dxgi_retry_at).ok();
+                backend = open_backend(source, max_width, privacy_gdi, &mut dxgi_retry_at).ok();
                 prepare_dxgi_if_active(
                     &backend,
                     shared,
@@ -860,8 +894,8 @@ pub(crate) fn start(display: u32, max_width: u32) -> Result<Box<dyn ScreenStream
         .spawn(move || {
             let _ = crate::service::sync_thread_to_input_desktop();
             let mut dxgi_retry_at = None;
-            let privacy_on = crate::privacy::is_active();
-            match open_backend(source, max_width, privacy_on, &mut dxgi_retry_at) {
+            let privacy_gdi = crate::privacy::needs_gdi_capture();
+            match open_backend(source, max_width, privacy_gdi, &mut dxgi_retry_at) {
                 Ok(b) => {
                     let mut previous = Vec::new();
                     if matches!(b, CaptureBackend::Dxgi(_)) {

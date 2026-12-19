@@ -115,6 +115,8 @@ pub(crate) struct Viewer {
     /// 被控端是否支持及当前是否开启了「隐私黑屏防窥」。
     pub(crate) peer_privacy_supported: bool,
     pub(crate) peer_privacy_active: bool,
+    pub(crate) peer_privacy_pending: Option<(bool, Instant)>,
+    pub(crate) privacy_feedback: Option<String>,
     /// 当前会话解除控制后是否自动熄灭被控端屏幕。
     pub(crate) peer_sleep_on_disconnect: bool,
     /// 远端实时音频播放接收器（默认关闭，用户点击工具栏「声音」后开启）。
@@ -218,6 +220,8 @@ impl Viewer {
             last_pointer_at: None,
             peer_privacy_supported: false,
             peer_privacy_active: false,
+            peer_privacy_pending: None,
+            privacy_feedback: None,
             peer_sleep_on_disconnect: false,
             audio: AudioSink::new(),
             capture_error: None,
@@ -414,8 +418,30 @@ impl Viewer {
                 payload,
             } if decode_privacy_state(&payload).is_some() => {
                 if let Some((supported, active)) = decode_privacy_state(&payload) {
+                    let prev_active = self.peer_privacy_active;
                     self.peer_privacy_supported = supported;
                     self.peer_privacy_active = active;
+                    if let Some((want, _)) = self.peer_privacy_pending.take() {
+                        if active == want {
+                            self.privacy_feedback = Some(if active {
+                                "已开启远端隐私黑屏防窥（物理屏幕变黑并隐藏光标、屏蔽旁人键鼠）"
+                                    .to_owned()
+                            } else {
+                                "已解除远端隐私黑屏".to_owned()
+                            });
+                        } else if !supported {
+                            self.privacy_feedback =
+                                Some("对方设备暂不支持隐私黑屏防窥".to_owned());
+                        } else {
+                            self.privacy_feedback = Some(if want {
+                                "开启远端隐私黑屏失败，请重试或检查对方系统权限".to_owned()
+                            } else {
+                                "解除远端隐私黑屏失败，请重试".to_owned()
+                            });
+                        }
+                    } else if prev_active && !active {
+                        self.privacy_feedback = Some("远端隐私黑屏已解除".to_owned());
+                    }
                 }
             }
             LinkEvent::Frame {
@@ -620,6 +646,14 @@ impl Viewer {
         self.pump();
         if !self.active {
             return;
+        }
+        if self
+            .peer_privacy_pending
+            .is_some_and(|(_, at)| at.elapsed() >= Duration::from_secs(4))
+        {
+            self.peer_privacy_pending = None;
+            self.privacy_feedback =
+                Some("等待对方响应黑屏防窥超时，请检查连接或升级对方版本".to_owned());
         }
         let elapsed = self.fps_window_start.elapsed();
         if elapsed >= Duration::from_secs(1) {
@@ -975,11 +1009,21 @@ impl Viewer {
         Ok(path)
     }
 
-    /// 切换远端「隐私黑屏防窥」（仅在授予键鼠控制权限后可用）。
+    /// 切换远端「隐私黑屏防窥」（等待对端真实状态回传确认，避免按钮乐观翻转与乱跳）。
     pub(crate) fn set_peer_privacy(&mut self, enabled: bool) {
-        if self.active && self.granted.contains(Capability::Input) {
-            self.peer_privacy_active = enabled;
-            let _ = self.link.send(ChannelKind::Data, encode_privacy_set(enabled));
+        if !self.active || !self.granted.contains(Capability::Input) {
+            return;
+        }
+        if let Some((want, at)) = self.peer_privacy_pending
+            && want == enabled
+            && at.elapsed() < Duration::from_secs(2)
+        {
+            return;
+        }
+        self.peer_privacy_pending = Some((enabled, Instant::now()));
+        if let Err(e) = self.link.send(ChannelKind::Data, encode_privacy_set(enabled)) {
+            self.peer_privacy_pending = None;
+            self.privacy_feedback = Some(format!("发送黑屏防窥指令失败：{e}"));
         }
     }
 

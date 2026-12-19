@@ -3,8 +3,9 @@
 //! 每个 `unsafe` 调用都包在一个函数里并写明前提；对外只暴露安全函数。
 //! 所有权约定：名字含 Create 的函数返回需要 CFRelease 的对象，由 [`Owned`] 负责释放。
 
-use std::ffi::c_void;
+use std::ffi::{c_char, c_int, c_void};
 use std::ptr::NonNull;
+use std::sync::OnceLock;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -113,6 +114,7 @@ unsafe extern "C" {
     fn CGAssociateMouseAndMouseCursorPosition(connected: i32) -> i32;
     fn CGDisplayHideCursor(display: u32) -> i32;
     fn CGDisplayShowCursor(display: u32) -> i32;
+    fn CGShieldingWindowLevel() -> i32;
     fn CGSetDisplayTransferByTable(
         display: u32,
         table_size: u32,
@@ -137,6 +139,11 @@ unsafe extern "C" {
     fn CGRequestListenEventAccess() -> bool;
 
     fn CFRelease(cf: CFTypeRef);
+    fn CFStringCreateWithCString(
+        alloc: CFTypeRef,
+        c_str: *const c_char,
+        encoding: u32,
+    ) -> CFStringRef;
     fn CFDictionaryCreate(
         allocator: CFTypeRef,
         keys: *const CFTypeRef,
@@ -163,6 +170,9 @@ unsafe extern "C" {
     fn AXIsProcessTrusted() -> u8;
     fn AXIsProcessTrustedWithOptions(options: CFTypeRef) -> u8;
     static kAXTrustedCheckOptionPrompt: CFTypeRef;
+
+    fn dlopen(path: *const c_char, mode: c_int) -> *mut c_void;
+    fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
 }
 
 #[link(name = "CoreGraphics", kind = "framework")]
@@ -484,8 +494,108 @@ pub(crate) fn input_monitoring_allowed() -> bool {
     unsafe { CGPreflightListenEventAccess() }
 }
 
-/// 通过公开 CoreGraphics 硬件显示 LUT 将全部活动物理显示器置黑（WindowServer 帧缓冲仍保持正常，
-/// 因此 `CGDisplayStream` 采集到的远端画面依然清晰明亮）；关闭或进程退出时恢复 ColorSync 校准。
+/// 系统屏保/遮蔽最高层级（高于菜单栏、Dock、通知中心、控制中心、Spotlight 与原生全屏 Space）。
+pub(crate) fn shielding_window_level() -> isize {
+    // SAFETY: 无参数，CoreGraphics 公开只读查询。
+    unsafe { CGShieldingWindowLevel() as isize }
+}
+
+/// 允许后台进程调用 `CGDisplayHideCursor` 隐藏物理硬件光标（解决 RustFlows 不在前台时系统忽略隐藏请求的问题）。
+pub(crate) fn enable_background_cursor_control() {
+    type CgsMainConnFn = unsafe extern "C" fn() -> i32;
+    type CgsSetPropFn = unsafe extern "C" fn(i32, i32, CFStringRef, CFTypeRef) -> i32;
+    const RTLD_DEFAULT: *mut c_void = (-2isize) as *mut c_void;
+    const UTF8: u32 = 0x0800_0100; // kCFStringEncodingUTF8
+
+    // SAFETY: RTLD_DEFAULT 为 macOS 动态链接器标准句柄，符号名以 NUL 结尾。
+    let raw_conn = unsafe { dlsym(RTLD_DEFAULT, c"CGSMainConnectionID".as_ptr()) };
+    // SAFETY: 同上。
+    let raw_set = unsafe { dlsym(RTLD_DEFAULT, c"CGSSetConnectionProperty".as_ptr()) };
+    if raw_conn.is_null() || raw_set.is_null() {
+        return;
+    }
+    // SAFETY: 符号与 macOS CoreGraphics/SkyLight C ABI 签名一致。
+    let main_conn: CgsMainConnFn = unsafe { std::mem::transmute(raw_conn) };
+    // SAFETY: 同上。
+    let set_prop: CgsSetPropFn = unsafe { std::mem::transmute(raw_set) };
+    // SAFETY: 静态 NUL 结尾 UTF-8 字符串，下方配对 CFRelease。
+    let key = unsafe {
+        CFStringCreateWithCString(std::ptr::null(), c"SetsCursorInBackground".as_ptr(), UTF8)
+    };
+    if key.is_null() {
+        return;
+    }
+    // SAFETY: 查询当前 WindowServer 主连接编号。
+    let cid = unsafe { main_conn() };
+    // SAFETY: 读取系统布尔常量。
+    let yes = unsafe { kCFBooleanTrue };
+    // SAFETY: 通知 WindowServer 允许本连接在后台隐藏/显示物理硬件光标。
+    let _ = unsafe { set_prop(cid, cid, key, yes) };
+    // SAFETY: 释放上面创建的 CFString。
+    unsafe { CFRelease(key) };
+}
+
+type DisplayServicesGetFn = unsafe extern "C" fn(u32, *mut f32) -> i32;
+type DisplayServicesSetFn = unsafe extern "C" fn(u32, f32) -> i32;
+
+struct DisplayServicesApi {
+    get: DisplayServicesGetFn,
+    set: DisplayServicesSetFn,
+}
+
+fn display_services() -> Option<&'static DisplayServicesApi> {
+    static API: OnceLock<Option<DisplayServicesApi>> = OnceLock::new();
+    API.get_or_init(|| {
+        const RTLD_LAZY: c_int = 0x1;
+        // SAFETY: 动态加载系统内置 DisplayServices.framework（失败返回空指针，不强依赖链接）。
+        let handle = unsafe {
+            dlopen(
+                c"/System/Library/PrivateFrameworks/DisplayServices.framework/DisplayServices"
+                    .as_ptr(),
+                RTLD_LAZY,
+            )
+        };
+        if handle.is_null() {
+            return None;
+        }
+        // SAFETY: handle 为 dlopen 返回的有效句柄，符号名以 NUL 结尾。
+        let raw_get = unsafe { dlsym(handle, c"DisplayServicesGetBrightness".as_ptr()) };
+        // SAFETY: 同上。
+        let raw_set = unsafe { dlsym(handle, c"DisplayServicesSetBrightness".as_ptr()) };
+        if raw_get.is_null() || raw_set.is_null() {
+            return None;
+        }
+        // SAFETY: 签名与 DisplayServices 导出函数一致。
+        let get: DisplayServicesGetFn = unsafe { std::mem::transmute(raw_get) };
+        // SAFETY: 同上。
+        let set: DisplayServicesSetFn = unsafe { std::mem::transmute(raw_set) };
+        Some(DisplayServicesApi { get, set })
+    })
+    .as_ref()
+}
+
+/// 读取内置/Apple 显示器物理背光亮度（`0.0..=1.0`）；不支持的显示器返回 `None`。
+pub(crate) fn display_get_brightness(display: u32) -> Option<f32> {
+    let api = display_services()?;
+    let mut level = 0.0f32;
+    // SAFETY: level 为有效可写 f32。
+    let rc = unsafe { (api.get)(display, &mut level) };
+    (rc == 0 && level.is_finite()).then_some(level.clamp(0.0, 1.0))
+}
+
+/// 设置内置/Apple 显示器物理背光亮度（`0.0..=1.0`，仅改变面板背光，不影响 `CGDisplayStream` 采集）。
+pub(crate) fn display_set_brightness(display: u32, level: f32) -> bool {
+    let Some(api) = display_services() else {
+        return false;
+    };
+    let clamped = level.clamp(0.0, 1.0);
+    // SAFETY: display 为活动显示器编号，clamped 在 [0.0, 1.0] 范围内。
+    unsafe { (api.set)(display, clamped) == 0 }
+}
+
+/// 通过公开 CoreGraphics 硬件显示 LUT（256 级全零表）将全部活动物理显示器置黑
+/// （WindowServer 帧缓冲保持正常，因此 `CGDisplayStream` 采集到的远端画面依然清晰明亮）；
+/// 关闭或进程退出时恢复 ColorSync 校准。
 pub(crate) fn set_displays_blackout(blackout: bool) -> bool {
     if !blackout {
         // SAFETY: 公开 CoreGraphics API，恢复所有显示器的原始 ColorSync 色彩曲线。
@@ -496,12 +606,18 @@ pub(crate) fn set_displays_blackout(blackout: bool) -> bool {
     if displays.is_empty() {
         return false;
     }
-    let zeros = [0.0f32, 0.0f32];
+    let zeros = [0.0f32; 256];
     let mut any_ok = false;
     for (id, _, _) in displays {
-        // SAFETY: zeros 为 2 元素有效只读数组，table_size = 2 与数组长度一致。
+        // SAFETY: zeros 为 256 元素有效只读数组，table_size = 256 与数组长度一致。
         let err = unsafe {
-            CGSetDisplayTransferByTable(id, 2, zeros.as_ptr(), zeros.as_ptr(), zeros.as_ptr())
+            CGSetDisplayTransferByTable(
+                id,
+                zeros.len() as u32,
+                zeros.as_ptr(),
+                zeros.as_ptr(),
+                zeros.as_ptr(),
+            )
         };
         if err == 0 {
             any_ok = true;

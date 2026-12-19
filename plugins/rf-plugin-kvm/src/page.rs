@@ -878,6 +878,7 @@ impl KvmPlugin {
             remote_settings: Option<rf_session::RemoteSettingsSnapshot>,
             remote_relay: String,
             peer_privacy_active: bool,
+            peer_privacy_pending: Option<bool>,
             peer_sleep_on_disconnect: bool,
             peer_capture_error: Option<String>,
         }
@@ -898,6 +899,7 @@ impl KvmPlugin {
                 remote_settings: c.remote_settings.clone(),
                 remote_relay: c.remote_settings_relay.clone(),
                 peer_privacy_active: c.peer_privacy_active,
+                peer_privacy_pending: c.peer_privacy_pending.map(|(want, _)| want),
                 peer_sleep_on_disconnect: c.peer_sleep_on_disconnect,
                 peer_capture_error: c.peer_capture_error.clone(),
             })
@@ -918,6 +920,7 @@ impl KvmPlugin {
                 remote_settings,
                 remote_relay,
                 peer_privacy_active,
+                peer_privacy_pending,
                 peer_sleep_on_disconnect,
                 peer_capture_error,
                 ..
@@ -955,13 +958,19 @@ impl KvmPlugin {
                 if peer_privacy_active {
                     badges.push(Badge::new("防窥中", Tone::Accent));
                 }
+                let privacy_label = match peer_privacy_pending {
+                    Some(true) => "开启防窥…",
+                    Some(false) => "解除防窥…",
+                    None if peer_privacy_active => "解除黑屏",
+                    None => "黑屏防窥",
+                };
                 view = view.toolbar(
                     badges,
                     vec![
                         ToolbarAction::new("无缝切屏", TOGGLE_REMOTE_SCREEN)
                             .with_active(remote_screen_mode),
-                        ToolbarAction::new("黑屏防窥", TOGGLE_PRIVACY_SCREEN)
-                            .with_active(peer_privacy_active),
+                        ToolbarAction::new(privacy_label, TOGGLE_PRIVACY_SCREEN)
+                            .with_active(peer_privacy_active || peer_privacy_pending.is_some()),
                         ToolbarAction::new(
                             if locked { "解锁" } else { "锁定" },
                             TOGGLE_KVM_LOCK,

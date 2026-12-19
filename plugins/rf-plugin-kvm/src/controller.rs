@@ -429,6 +429,8 @@ pub(crate) struct ControllerCore {
     /// 远端隐私黑屏防窥与解除控制自动熄屏状态。
     pub(crate) peer_privacy_supported: bool,
     pub(crate) peer_privacy_active: bool,
+    pub(crate) peer_privacy_pending: Option<(bool, Instant)>,
+    pending_privacy_toast: Option<String>,
     pub(crate) peer_sleep_on_disconnect: bool,
     /// 被控端画面采集错误（例如 macOS 尚未授予「屏幕录制」权限）。
     pub(crate) peer_capture_error: Option<String>,
@@ -519,6 +521,8 @@ impl ControllerCore {
             last_pointer_sent_at: None,
             peer_privacy_supported: false,
             peer_privacy_active: false,
+            peer_privacy_pending: None,
+            pending_privacy_toast: None,
             peer_sleep_on_disconnect: false,
             peer_capture_error: None,
             pending_capture_toast: None,
@@ -703,8 +707,8 @@ impl ControllerCore {
     }
 
     /// 远程无缝切屏全屏叠加层元数据（仅在启用模式二且当前控制远端且对方支持画面时返回 `Some`）。
-    /// 返回 `(对端指纹, 对端 IP 字符串, 边缘返回提示)`，供界面线程在释放 `core.lock()` 后再拼接名称与画面。
-    pub(crate) fn remote_overlay_meta(&self) -> Option<(Fingerprint, String, &'static str)> {
+    /// 返回 `(对端指纹, 对端 IP 字符串, 边缘返回提示, 隐私防窥中)`，供界面线程在释放 `core.lock()` 后再拼接名称与画面。
+    pub(crate) fn remote_overlay_meta(&self) -> Option<(Fingerprint, String, &'static str, bool)> {
         if !self.active
             || !self.remote_screen_mode
             || !self.remote_active()
@@ -716,29 +720,53 @@ impl ControllerCore {
             self.link.peer_fingerprint(),
             self.link.remote_addr().ip().to_string(),
             self.return_edge_hint(),
+            self.peer_privacy_active,
         ))
     }
 
     /// 构造无缝切屏顶栏提示文案。
-    pub(crate) fn format_overlay_banner(peer_name: &str, edge_hint: &str) -> String {
+    pub(crate) fn format_overlay_banner(
+        peer_name: &str,
+        edge_hint: &str,
+        privacy_active: bool,
+    ) -> String {
         let escape_hint = if rf_platform::Os::current().is_apple() {
             "Control+Option+Esc"
         } else {
             "Ctrl+Alt+Esc"
         };
-        format!("无缝切屏 · 正在控制 {peer_name} · {edge_hint}或按 {escape_hint} 返回本机")
+        if privacy_active {
+            format!("无缝切屏 · 防窥中 · 正在控制 {peer_name} · {edge_hint}或按 {escape_hint} 返回本机")
+        } else {
+            format!("无缝切屏 · 正在控制 {peer_name} · {edge_hint}或按 {escape_hint} 返回本机")
+        }
     }
 
     pub(crate) fn take_capture_error_toast(&mut self) -> Option<String> {
         self.pending_capture_toast.take()
     }
 
-    /// 切换远端「隐私黑屏防窥」（使被控端物理屏幕变黑并防旁人攻击）。
+    pub(crate) fn take_privacy_toast(&mut self) -> Option<String> {
+        self.pending_privacy_toast.take()
+    }
+
+    /// 切换远端「隐私黑屏防窥」（等待对端真实状态回传确认，避免按钮乐观翻转与乱跳）。
     pub(crate) fn set_peer_privacy(&mut self, enabled: bool) {
-        if self.active {
-            self.peer_privacy_active = enabled;
-            let _ = self.link.send(ChannelKind::Data, encode_privacy_set(enabled));
+        if !self.active {
+            return;
         }
+        if let Some((want, at)) = self.peer_privacy_pending
+            && want == enabled
+            && at.elapsed() < Duration::from_secs(2)
+        {
+            return;
+        }
+        self.peer_privacy_pending = Some((enabled, Instant::now()));
+        if let Err(e) = self.link.send(ChannelKind::Data, encode_privacy_set(enabled)) {
+            self.peer_privacy_pending = None;
+            self.pending_privacy_toast = Some(format!("发送黑屏防窥指令失败：{e}"));
+        }
+        self.wake_ui();
     }
 
     /// 切换当前会话「解除控制后自动熄灭远端屏幕」。
@@ -984,8 +1012,31 @@ impl ControllerCore {
                 payload,
             } if decode_privacy_state(&payload).is_some() => {
                 if let Some((supported, active)) = decode_privacy_state(&payload) {
+                    let prev_active = self.peer_privacy_active;
                     self.peer_privacy_supported = supported;
                     self.peer_privacy_active = active;
+                    if let Some((want, _)) = self.peer_privacy_pending.take() {
+                        if active == want {
+                            self.pending_privacy_toast = Some(if active {
+                                "已开启远端隐私黑屏防窥（物理屏幕变黑并隐藏光标、屏蔽旁人键鼠）"
+                                    .to_owned()
+                            } else {
+                                "已解除远端隐私黑屏".to_owned()
+                            });
+                        } else if !supported {
+                            self.pending_privacy_toast =
+                                Some("对方设备暂不支持隐私黑屏防窥".to_owned());
+                        } else {
+                            self.pending_privacy_toast = Some(if want {
+                                "开启远端隐私黑屏失败，请重试或检查对方系统权限".to_owned()
+                            } else {
+                                "解除远端隐私黑屏失败，请重试".to_owned()
+                            });
+                        }
+                    } else if prev_active && !active {
+                        self.pending_privacy_toast = Some("远端隐私黑屏已解除".to_owned());
+                    }
+                    self.wake_ui();
                 }
             }
             LinkEvent::Frame {
@@ -1047,6 +1098,15 @@ impl ControllerCore {
         {
             self.video_paused_since = None;
             self.video_release_pending = true;
+        }
+        if self
+            .peer_privacy_pending
+            .is_some_and(|(_, at)| at.elapsed() >= Duration::from_secs(4))
+        {
+            self.peer_privacy_pending = None;
+            self.pending_privacy_toast =
+                Some("等待对方响应黑屏防窥超时，请检查连接或升级对方版本".to_owned());
+            self.wake_ui();
         }
         self.session.handle_timeout(now);
         self.pump();
@@ -1125,6 +1185,15 @@ impl ControllerCore {
         }
         let now = self.now();
         // 即使本机窗口最小化/处于后台导致 UI 定时节流，输入回调中照常驱动心跳超时，避免误触被控端看门狗。
+        if self
+            .peer_privacy_pending
+            .is_some_and(|(_, at)| at.elapsed() >= Duration::from_secs(4))
+        {
+            self.peer_privacy_pending = None;
+            self.pending_privacy_toast =
+                Some("等待对方响应黑屏防窥超时，请检查连接或升级对方版本".to_owned());
+            self.wake_ui();
+        }
         self.session.handle_timeout(now);
         let out = match input {
             CapturedInput::PointerMove { x, y, dx, dy } => {

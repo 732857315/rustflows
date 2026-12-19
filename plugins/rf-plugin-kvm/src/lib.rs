@@ -1466,6 +1466,9 @@ impl KvmPlugin {
             if let Some(err) = c.take_capture_error_toast() {
                 self.bus.toast(err);
             }
+            if let Some(msg) = c.take_privacy_toast() {
+                self.bus.toast(msg);
+            }
             let clip_work = c.take_clipboard_work();
             let video_dir = c.take_video_directive();
             (
@@ -2049,13 +2052,11 @@ impl Plugin for KvmPlugin {
                     && let Ok(mut c) = core.lock()
                     && c.active
                 {
-                    let next = !c.peer_privacy_active;
+                    let next = match c.peer_privacy_pending {
+                        Some((want, _)) => !want,
+                        None => !c.peer_privacy_active,
+                    };
                     c.set_peer_privacy(next);
-                    self.bus.toast(if next {
-                        "已开启远端隐私黑屏防窥（物理屏幕变黑并屏蔽旁人键鼠）"
-                    } else {
-                        "已解除远端隐私黑屏"
-                    });
                 }
             }
             TOGGLE_SLEEP_ON_DISCONNECT => {
@@ -2536,11 +2537,15 @@ impl Plugin for KvmPlugin {
             .core
             .as_ref()
             .and_then(|core| core.lock().ok().and_then(|c| c.remote_overlay_meta()))?;
-        let (peer, ip, edge_hint) = meta;
+        let (peer, ip, edge_hint, privacy_active) = meta;
         let name = self.peer_label(peer, ip);
         Some(
             self.video_decoder
-                .overlay(ControllerCore::format_overlay_banner(&name, edge_hint)),
+                .overlay(ControllerCore::format_overlay_banner(
+                    &name,
+                    edge_hint,
+                    privacy_active,
+                )),
         )
     }
 
@@ -2860,13 +2865,11 @@ impl Plugin for KvmPlugin {
                     && let Ok(mut c) = core.lock()
                     && c.active
                 {
-                    let next = !c.peer_privacy_active;
+                    let next = match c.peer_privacy_pending {
+                        Some((want, _)) => !want,
+                        None => !c.peer_privacy_active,
+                    };
                     c.set_peer_privacy(next);
-                    self.bus.toast(if next {
-                        "已开启远端隐私黑屏防窥（物理屏幕变黑并屏蔽旁人键鼠）"
-                    } else {
-                        "已解除远端隐私黑屏"
-                    });
                 }
             }
             TOGGLE_SLEEP_ON_DISCONNECT => {
@@ -3078,13 +3081,15 @@ mod tests {
         Key(u16, bool),
     }
 
-    /// 模拟平台：记录注入、光标移动与冻结，不触碰真实输入。
+    /// 模拟平台：记录注入、光标移动、冻结与隐私黑屏状态，不触碰真实输入。
     #[derive(Clone, Default)]
     struct Mock {
         injected: Arc<Mutex<Vec<Injected>>>,
         frozen: Arc<Mutex<bool>>,
         warps: Arc<Mutex<Vec<(f64, f64)>>>,
         board: Arc<Mutex<(u64, String)>>,
+        privacy_supported: bool,
+        privacy_active: Arc<AtomicBool>,
     }
 
     struct MockInjector(Arc<Mutex<Vec<Injected>>>);
@@ -3112,7 +3117,9 @@ mod tests {
 
     impl PlatformBackend for Mock {
         fn info(&self) -> BackendInfo {
-            BackendInfo::unimplemented("mock")
+            let mut info = BackendInfo::unimplemented("mock");
+            info.capabilities.privacy_screen = self.privacy_supported;
+            info
         }
         fn permission(&self, _p: Permission) -> PermissionState {
             PermissionState::Granted
@@ -3156,6 +3163,16 @@ mod tests {
             b.0 += 1;
             b.1 = text.to_owned();
             Ok(())
+        }
+        fn set_privacy_screen(&self, enabled: bool) -> Result<(), PlatformError> {
+            if !self.privacy_supported {
+                return Err(PlatformError::Unsupported);
+            }
+            self.privacy_active.store(enabled, Ordering::SeqCst);
+            Ok(())
+        }
+        fn privacy_screen_active(&self) -> bool {
+            self.privacy_active.load(Ordering::SeqCst)
         }
     }
 
@@ -3714,10 +3731,10 @@ mod tests {
         );
         assert_eq!(verdict, CaptureVerdict::Swallow);
         assert!(core.remote_active());
-        let (_, _, edge_hint) = core
+        let (_, _, edge_hint, privacy_on) = core
             .remote_overlay_meta()
             .expect("越边进入上方电脑时应立即弹出无缝切屏叠加层");
-        let banner = ControllerCore::format_overlay_banner("StudioMac", edge_hint);
+        let banner = ControllerCore::format_overlay_banner("StudioMac", edge_hint, privacy_on);
         assert!(banner.contains("移回下边缘"), "banner={banner}");
 
         // 等待远端按需推流送达首帧真实画面（64x64），由锁外 `KvmVideoDecoder` 独立解码。
@@ -3744,8 +3761,12 @@ mod tests {
                     decoder.on_video_frame(&payload, &link);
                 }
             }
-            if let Some((_, _, hint)) = core.remote_overlay_meta() {
-                let ov = decoder.overlay(ControllerCore::format_overlay_banner("StudioMac", hint));
+            if let Some((_, _, hint, priv_on)) = core.remote_overlay_meta() {
+                let ov = decoder.overlay(ControllerCore::format_overlay_banner(
+                    "StudioMac",
+                    hint,
+                    priv_on,
+                ));
                 if ov.width == 64 && ov.height == 64 {
                     got_frame = true;
                     break;
@@ -3944,5 +3965,89 @@ mod tests {
                 CaptureVerdict::Pass
             );
         }
+    }
+
+    #[test]
+    fn kvm_privacy_toggle_waits_for_confirmation_and_reports_unsupported_cleanly() {
+        let make_pair = |mock: &Mock| -> (Agent, ControllerCore) {
+            let mut agent = Agent::new(AGENT);
+            let a_id = Identity::generate().unwrap();
+            let c_id = Identity::generate().unwrap();
+            agent.start(&a_id, None, 0);
+            let port = agent.listening().unwrap().port();
+            let link = rf_link::connect(&format!("127.0.0.1:{port}"), &c_id, None, None).unwrap();
+            let mut core =
+                ControllerCore::new(Arc::new(link), local_screens(mock), c_id.fingerprint(), None)
+                    .unwrap();
+            assert!(pump(&mut agent, &mut core, mock, |a, _| {
+                a.conn.as_ref().is_some_and(|c| c.prompt.is_some())
+            }));
+            agent.decide(true, mock);
+            assert!(pump(&mut agent, &mut core, mock, |_, c| c.active));
+            (agent, core)
+        };
+
+        // 1. 支持隐私黑屏的对端：请求进入 pending 态，不乐观乱跳，收到对端确认后同步状态与无缝切屏提示。
+        let mock_ok = Mock {
+            privacy_supported: true,
+            ..Mock::default()
+        };
+        let (mut agent, mut core) = make_pair(&mock_ok);
+        core.set_remote_screen_mode(true);
+        assert!(!core.peer_privacy_active);
+        assert!(core.peer_privacy_pending.is_none());
+
+        core.set_peer_privacy(true);
+        assert!(
+            !core.peer_privacy_active,
+            "收到被控端确认前绝不可乐观翻转开关状态"
+        );
+        assert!(matches!(core.peer_privacy_pending, Some((true, _))));
+        // 快速连点相同请求应防抖去重，不引发乒乓。
+        core.set_peer_privacy(true);
+
+        assert!(pump(&mut agent, &mut core, &mock_ok, |_, c| {
+            c.peer_privacy_active && c.peer_privacy_pending.is_none()
+        }));
+        assert!(mock_ok.privacy_screen_active());
+        assert!(
+            core.take_privacy_toast()
+                .is_some_and(|m| m.contains("已开启远端隐私黑屏防窥"))
+        );
+        let banner = ControllerCore::format_overlay_banner("MSI2024", "移回下边缘", true);
+        assert!(banner.contains("防窥中"), "banner={banner}");
+
+        // 关闭隐私黑屏：同样等待确认后同步。
+        core.set_peer_privacy(false);
+        assert!(matches!(core.peer_privacy_pending, Some((false, _))));
+        assert!(pump(&mut agent, &mut core, &mock_ok, |_, c| {
+            !c.peer_privacy_active && c.peer_privacy_pending.is_none()
+        }));
+        assert!(!mock_ok.privacy_screen_active());
+        assert!(
+            core.take_privacy_toast()
+                .is_some_and(|m| m.contains("已解除远端隐私黑屏"))
+        );
+        core.disconnect(&mock_ok);
+        agent.stop();
+
+        // 2. 不支持隐私黑屏的对端：不会先显示“已开启”再弹回，直接明确提示“暂不支持”。
+        let mock_no = Mock {
+            privacy_supported: false,
+            ..Mock::default()
+        };
+        let (mut agent2, mut core2) = make_pair(&mock_no);
+        core2.set_peer_privacy(true);
+        assert!(pump(&mut agent2, &mut core2, &mock_no, |_, c| {
+            c.peer_privacy_pending.is_none()
+        }));
+        assert!(!core2.peer_privacy_active);
+        assert!(
+            core2
+                .take_privacy_toast()
+                .is_some_and(|m| m.contains("暂不支持"))
+        );
+        core2.disconnect(&mock_no);
+        agent2.stop();
     }
 }

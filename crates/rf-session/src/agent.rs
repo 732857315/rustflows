@@ -7,9 +7,12 @@
 //! - 会话激活后告知对方本机的全部显示器，变化时再次告知；授予画面时由上层提供的
 //!   [`ViewStarter`] 开始推送画面，会话结束时停止。
 
+use std::collections::HashSet;
 use std::net::{SocketAddr, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(not(test))]
+use std::sync::OnceLock;
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -47,10 +50,108 @@ use crate::system_ctl::{
 };
 use crate::tunnel::{TunnelHub, decode_tunnel, is_tunnel_message};
 use crate::video::{
-    decode_privacy_set, decode_sleep_on_disconnect_set, encode_privacy_state,
-    encode_sleep_on_disconnect_state,
+    PrivacyRequest, decode_privacy_set_request, decode_sleep_on_disconnect_set,
+    encode_privacy_state, encode_sleep_on_disconnect_state,
 };
 use crate::wire;
+
+/// 持久手动模式（例如 `rustflows ctl privacy on`）使用的特殊持有者编号。
+const PERSISTENT_PRIVACY_OWNER: u64 = 0;
+
+static NEXT_PRIVACY_OWNER: AtomicU64 = AtomicU64::new(1);
+
+fn next_privacy_owner_id() -> u64 {
+    NEXT_PRIVACY_OWNER.fetch_add(1, Ordering::Relaxed).max(1)
+}
+
+/// 跨插件（KVM 47801 + 桌面 47802 + CLI 辅助会话）隐私黑屏所有权协调器：
+/// - 多个并发会话同时开启隐私防窥时各自登记持有者编号，单一会话断开不会误杀其他活跃会话的黑屏；
+/// - 控制端显式关闭隐私防窥或本机按下紧急热键时清空全部持有者并立即恢复屏幕；
+/// - 单元测试中隔离在各 `Agent` 实例内部，避免并行测试互相干扰。
+#[derive(Default)]
+struct PrivacyCoordinator {
+    #[cfg(test)]
+    local_owners: HashSet<u64>,
+}
+
+impl PrivacyCoordinator {
+    #[cfg(not(test))]
+    fn global() -> &'static Mutex<HashSet<u64>> {
+        static OWNERS: OnceLock<Mutex<HashSet<u64>>> = OnceLock::new();
+        OWNERS.get_or_init(|| Mutex::new(HashSet::new()))
+    }
+
+    fn acquire(&mut self, owner_id: u64, platform: &dyn PlatformBackend) -> bool {
+        #[cfg(not(test))]
+        let mut owners = Self::global()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        #[cfg(test)]
+        let owners = &mut self.local_owners;
+
+        if platform.set_privacy_screen(true).is_ok() && platform.privacy_screen_active() {
+            owners.insert(owner_id);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn release_owner(&mut self, owner_id: u64, platform: Option<&dyn PlatformBackend>) {
+        #[cfg(not(test))]
+        let mut owners = Self::global()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        #[cfg(test)]
+        let owners = &mut self.local_owners;
+
+        if !owners.remove(&owner_id) {
+            return;
+        }
+        if owners.is_empty() {
+            if let Some(p) = platform {
+                let _ = p.set_privacy_screen(false);
+            } else {
+                #[cfg(not(test))]
+                let _ = rf_platform::platform_backend().set_privacy_screen(false);
+            }
+        }
+    }
+
+    fn release_explicit(&mut self, platform: &dyn PlatformBackend) -> bool {
+        #[cfg(not(test))]
+        let mut owners = Self::global()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        #[cfg(test)]
+        let owners = &mut self.local_owners;
+
+        let ok = platform.set_privacy_screen(false).is_ok();
+        if ok || !platform.privacy_screen_active() {
+            owners.clear();
+        }
+        !platform.privacy_screen_active()
+    }
+
+    fn clear_on_external_off(&mut self) {
+        #[cfg(not(test))]
+        let mut owners = Self::global()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        #[cfg(test)]
+        let owners = &mut self.local_owners;
+
+        owners.clear();
+    }
+}
+
+fn can_control_privacy(conn: &AgentConn) -> bool {
+    conn.active
+        && (conn.granted.contains(Capability::Input)
+            || (conn.same_account
+                && (conn.granted.contains(Capability::View)
+                    || conn.granted.contains(Capability::DeviceAdmin))))
+}
 
 /// 被控期间检查本机显示器变化的间隔。
 const DISPLAY_POLL: Duration = Duration::from_secs(2);
@@ -183,6 +284,8 @@ pub struct AgentConn {
     tunnel: Option<Arc<TunnelHub>>,
     /// 本会话是否开启了本机「隐私黑屏防窥」。
     pub privacy_enabled: bool,
+    /// 本会话在跨插件隐私协调器中的唯一持有者编号。
+    privacy_owner_id: u64,
     /// 本会话结束（远端解除控制）后是否自动熄灭本机物理屏幕。
     pub sleep_on_disconnect: bool,
 }
@@ -253,6 +356,7 @@ pub struct Agent {
     pub conn: Option<AgentConn>,
     /// 并发辅助连接（供常驻控制总线、AI/SI 自动化、终端、文件与加密隧道并行使用，共享单一 `arbiter`）。
     aux_conns: Vec<AgentConn>,
+    privacy: PrivacyCoordinator,
     arbiter: LeaseArbiter,
     next_session: u64,
     /// 需要提示用户的消息。
@@ -292,6 +396,7 @@ impl Agent {
             relay_spec: None,
             conn: None,
             aux_conns: Vec::new(),
+            privacy: PrivacyCoordinator::default(),
             arbiter: LeaseArbiter::default(),
             next_session: 0,
             message: None,
@@ -597,6 +702,9 @@ impl Agent {
         let mut drained = Vec::new();
         std::mem::swap(&mut drained, &mut self.aux_conns);
         for mut conn in drained {
+            let owner = conn.privacy_owner_id;
+            let had_privacy = conn.privacy_enabled;
+            conn.privacy_enabled = false;
             conn.session.close(CloseReason::LocalDisconnect);
             while let Some(out) = conn.session.poll_output() {
                 match out {
@@ -619,6 +727,9 @@ impl Agent {
             drop_async(old);
             conn.injector = None;
             drop_conn_async(conn);
+            if had_privacy {
+                self.privacy.release_owner(owner, None);
+            }
         }
     }
 
@@ -836,10 +947,12 @@ impl Agent {
     }
 
     fn disconnect_internal(&mut self, trigger_sleep: bool) {
-        let mut restore_privacy = false;
+        let mut release_owner: Option<u64> = None;
         let mut do_sleep = false;
         if let Some(conn) = &mut self.conn {
-            restore_privacy = conn.privacy_enabled;
+            if conn.privacy_enabled {
+                release_owner = Some(conn.privacy_owner_id);
+            }
             do_sleep = trigger_sleep && conn.active && conn.sleep_on_disconnect;
             conn.privacy_enabled = false;
             conn.session.close(CloseReason::LocalDisconnect);
@@ -859,9 +972,8 @@ impl Agent {
             conn.injector = None;
             drop_conn_async(conn);
         }
-        if restore_privacy {
-            #[cfg(not(test))]
-            let _ = rf_platform::platform_backend().set_privacy_screen(false);
+        if let Some(owner) = release_owner {
+            self.privacy.release_owner(owner, None);
         }
         if do_sleep {
             schedule_display_sleep(None);
@@ -870,9 +982,11 @@ impl Agent {
 
     /// 同设备重新建连时回收旧的僵尸/残留连接：释放所有按住的键、归还输入租约并关闭旧链路。
     fn preempt_current(&mut self, platform: &dyn PlatformBackend) {
-        let mut restore_privacy = false;
+        let mut release_owner: Option<u64> = None;
         if let Some(conn) = &mut self.conn {
-            restore_privacy = conn.privacy_enabled;
+            if conn.privacy_enabled {
+                release_owner = Some(conn.privacy_owner_id);
+            }
             conn.privacy_enabled = false;
             if let Some(t) = conn.tunnel.take() {
                 t.shutdown();
@@ -892,8 +1006,8 @@ impl Agent {
             conn.injector = None;
             drop_conn_async(conn);
         }
-        if restore_privacy {
-            let _ = platform.set_privacy_screen(false);
+        if let Some(owner) = release_owner {
+            self.privacy.release_owner(owner, Some(platform));
         }
     }
 
@@ -973,6 +1087,7 @@ impl Agent {
                 audio: None,
                 tunnel: None,
                 privacy_enabled: false,
+                privacy_owner_id: next_privacy_owner_id(),
                 sleep_on_disconnect: false,
             };
             if place_in_aux {
@@ -1203,7 +1318,7 @@ impl Agent {
                                             conn.granted.contains(Capability::Terminal),
                                             prefs.allow_remote_shell,
                                             prefs.allow_remote_settings,
-                                            conn.privacy_enabled,
+                                            platform.privacy_screen_active(),
                                             conn.displays.len(),
                                         );
                                         SystemCtlMsg::InfoResp(json)
@@ -1261,27 +1376,55 @@ impl Agent {
                                     | RemoteSettingsMsg::UpdateResp { .. } => {}
                                 }
                             }
-                        } else if let Some(want) = decode_privacy_set(&payload) {
-                            if conn.active && conn.granted.contains(Capability::Input) {
+                        } else if let Some(req) = decode_privacy_set_request(&payload) {
+                            if can_control_privacy(conn) {
                                 let supported = platform.info().capabilities.privacy_screen;
-                                if platform.set_privacy_screen(want).is_ok() {
-                                    conn.privacy_enabled = want;
-                                    self.message = Some(if want {
-                                        "远端已开启本机隐私黑屏防窥（本机按 Ctrl+Alt+Esc / ⌃⌥Esc 可随时解除）"
-                                            .to_owned()
-                                    } else {
-                                        "已关闭本机隐私黑屏防窥".to_owned()
-                                    });
-                                    self.message_expires =
-                                        Some(Instant::now() + Duration::from_secs(5));
+                                match req {
+                                    PrivacyRequest::SessionOn => {
+                                        if self.privacy.acquire(conn.privacy_owner_id, platform) {
+                                            conn.privacy_enabled = true;
+                                            self.message = Some(
+                                                "远端已开启本机隐私黑屏防窥（本机按 Ctrl+Alt+Esc / ⌃⌥Esc 可随时解除）"
+                                                    .to_owned(),
+                                            );
+                                            self.message_expires =
+                                                Some(Instant::now() + Duration::from_secs(5));
+                                        } else {
+                                            conn.privacy_enabled = platform.privacy_screen_active();
+                                        }
+                                    }
+                                    PrivacyRequest::PersistentOn => {
+                                        if self.privacy.acquire(PERSISTENT_PRIVACY_OWNER, platform) {
+                                            conn.privacy_enabled = true;
+                                            self.message = Some(
+                                                "远端已开启本机隐私黑屏防窥（本机按 Ctrl+Alt+Esc / ⌃⌥Esc 可随时解除）"
+                                                    .to_owned(),
+                                            );
+                                            self.message_expires =
+                                                Some(Instant::now() + Duration::from_secs(5));
+                                        } else {
+                                            conn.privacy_enabled = platform.privacy_screen_active();
+                                        }
+                                    }
+                                    PrivacyRequest::Off => {
+                                        let _ = self.privacy.release_explicit(platform);
+                                        conn.privacy_enabled = platform.privacy_screen_active();
+                                        if !conn.privacy_enabled {
+                                            self.message =
+                                                Some("已关闭本机隐私黑屏防窥".to_owned());
+                                            self.message_expires =
+                                                Some(Instant::now() + Duration::from_secs(5));
+                                        }
+                                    }
                                 }
-                                let _ = conn.link.send(
-                                    ChannelKind::Data,
-                                    encode_privacy_state(supported, conn.privacy_enabled),
-                                );
+                                let active = platform.privacy_screen_active();
+                                conn.privacy_enabled = active;
+                                let _ = conn
+                                    .link
+                                    .send(ChannelKind::Data, encode_privacy_state(supported, active));
                             }
                         } else if let Some(want) = decode_sleep_on_disconnect_set(&payload) {
-                            if conn.active && conn.granted.contains(Capability::Input) {
+                            if can_control_privacy(conn) {
                                 conn.sleep_on_disconnect = want;
                                 let _ = conn.link.send(
                                     ChannelKind::Data,
@@ -1303,6 +1446,35 @@ impl Agent {
                                     ))
                                 });
                                 hub.on_message(msg);
+                            }
+                        } else if let Some(req) = decode_privacy_set_request(&payload) {
+                            if can_control_privacy(conn) {
+                                let supported = platform.info().capabilities.privacy_screen;
+                                match req {
+                                    PrivacyRequest::SessionOn => {
+                                        let _ = self.privacy.acquire(conn.privacy_owner_id, platform);
+                                    }
+                                    PrivacyRequest::PersistentOn => {
+                                        let _ =
+                                            self.privacy.acquire(PERSISTENT_PRIVACY_OWNER, platform);
+                                    }
+                                    PrivacyRequest::Off => {
+                                        let _ = self.privacy.release_explicit(platform);
+                                    }
+                                }
+                                let active = platform.privacy_screen_active();
+                                conn.privacy_enabled = active;
+                                let _ = conn
+                                    .link
+                                    .send(ChannelKind::Data, encode_privacy_state(supported, active));
+                            }
+                        } else if let Some(want) = decode_sleep_on_disconnect_set(&payload) {
+                            if can_control_privacy(conn) {
+                                conn.sleep_on_disconnect = want;
+                                let _ = conn.link.send(
+                                    ChannelKind::Data,
+                                    encode_sleep_on_disconnect_state(conn.sleep_on_disconnect),
+                                );
                             }
                         } else if crate::files::is_file_ack(&payload) {
                             conn.outbox.on_ack(&payload);
@@ -1365,18 +1537,21 @@ impl Agent {
                     let _ = conn.link.send(ChannelKind::Data, msg);
                 }
             }
-            if conn.active
-                && conn.privacy_enabled
-                && !platform.privacy_screen_active()
-            {
-                // 本机用户通过紧急热键（Ctrl+Alt+Esc / Control+Option+Esc）解除了隐私黑屏：同步通知控制端。
-                conn.privacy_enabled = false;
-                let supported = platform.info().capabilities.privacy_screen;
-                let _ = conn
-                    .link
-                    .send(ChannelKind::Data, encode_privacy_state(supported, false));
-                self.message = Some("本机已通过紧急热键解除隐私黑屏".to_owned());
-                self.message_expires = Some(Instant::now() + Duration::from_secs(5));
+            if conn.active {
+                let actual = platform.privacy_screen_active();
+                if conn.privacy_enabled != actual {
+                    if !actual {
+                        // 本机紧急热键（Ctrl+Alt+Esc / Control+Option+Esc）或其他控制端解除了隐私黑屏：同步通知控制端。
+                        self.privacy.clear_on_external_off();
+                        self.message = Some("本机隐私黑屏已解除".to_owned());
+                        self.message_expires = Some(Instant::now() + Duration::from_secs(5));
+                    }
+                    conn.privacy_enabled = actual;
+                    let supported = platform.info().capabilities.privacy_screen;
+                    let _ = conn
+                        .link
+                        .send(ChannelKind::Data, encode_privacy_state(supported, actual));
+                }
             }
             if conn.active && conn.displays_polled.elapsed() >= DISPLAY_POLL {
                 conn.displays_polled = Instant::now();
@@ -1545,7 +1720,7 @@ impl Agent {
                                             conn.granted.contains(Capability::Terminal),
                                             prefs.allow_remote_shell,
                                             prefs.allow_remote_settings,
-                                            conn.privacy_enabled,
+                                            platform.privacy_screen_active(),
                                             conn.displays.len(),
                                         );
                                         SystemCtlMsg::InfoResp(json)
@@ -1616,6 +1791,35 @@ impl Agent {
                                     .link
                                     .send(ChannelKind::Data, encode_system_ctl(&resp));
                             }
+                        } else if let Some(req) = decode_privacy_set_request(&payload) {
+                            if can_control_privacy(conn) {
+                                let supported = platform.info().capabilities.privacy_screen;
+                                match req {
+                                    PrivacyRequest::SessionOn => {
+                                        let _ = self.privacy.acquire(conn.privacy_owner_id, platform);
+                                    }
+                                    PrivacyRequest::PersistentOn => {
+                                        let _ =
+                                            self.privacy.acquire(PERSISTENT_PRIVACY_OWNER, platform);
+                                    }
+                                    PrivacyRequest::Off => {
+                                        let _ = self.privacy.release_explicit(platform);
+                                    }
+                                }
+                                let active = platform.privacy_screen_active();
+                                conn.privacy_enabled = active;
+                                let _ = conn
+                                    .link
+                                    .send(ChannelKind::Data, encode_privacy_state(supported, active));
+                            }
+                        } else if let Some(want) = decode_sleep_on_disconnect_set(&payload) {
+                            if can_control_privacy(conn) {
+                                conn.sleep_on_disconnect = want;
+                                let _ = conn.link.send(
+                                    ChannelKind::Data,
+                                    encode_sleep_on_disconnect_state(conn.sleep_on_disconnect),
+                                );
+                            }
                         } else if crate::files::is_file_ack(&payload) {
                             conn.outbox.on_ack(&payload);
                         } else if let Some(v) = &mut conn.view {
@@ -1669,6 +1873,16 @@ impl Agent {
                     AgentOutput::Activated { .. } => {
                         conn.active = true;
                         conn.last_peer_rx = Instant::now();
+                        let supported = platform.info().capabilities.privacy_screen;
+                        let actual = platform.privacy_screen_active();
+                        conn.privacy_enabled = actual;
+                        let _ = conn
+                            .link
+                            .send(ChannelKind::Data, encode_privacy_state(supported, actual));
+                        let _ = conn.link.send(
+                            ChannelKind::Data,
+                            encode_sleep_on_disconnect_state(conn.sleep_on_disconnect),
+                        );
                         if !conn.displays.is_empty() {
                             let _ = conn
                                 .link
@@ -1694,6 +1908,17 @@ impl Agent {
                 }
             }
             if conn.active {
+                let actual = platform.privacy_screen_active();
+                if conn.privacy_enabled != actual {
+                    if !actual {
+                        self.privacy.clear_on_external_off();
+                    }
+                    conn.privacy_enabled = actual;
+                    let supported = platform.info().capabilities.privacy_screen;
+                    let _ = conn
+                        .link
+                        .send(ChannelKind::Data, encode_privacy_state(supported, actual));
+                }
                 if conn.granted.contains(Capability::FileIn)
                     && conn.files.is_none()
                     && let Some(dir) = &files_dir
@@ -1714,6 +1939,9 @@ impl Agent {
         }
         for idx in closed_indices.into_iter().rev() {
             let mut conn = self.aux_conns.swap_remove(idx);
+            let owner = conn.privacy_owner_id;
+            let had_privacy = conn.privacy_enabled;
+            conn.privacy_enabled = false;
             if let Some(t) = conn.tunnel.take() {
                 t.shutdown();
             }
@@ -1726,6 +1954,9 @@ impl Agent {
             drop_async(old);
             conn.injector = None;
             drop_conn_async(conn);
+            if had_privacy {
+                self.privacy.release_owner(owner, Some(platform));
+            }
         }
     }
 
@@ -1785,9 +2016,11 @@ impl Agent {
                             if prefs.privacy_screen_on_remote
                                 && supported
                                 && interactive
-                                && p.set_privacy_screen(true).is_ok()
+                                && self.privacy.acquire(conn.privacy_owner_id, p)
                             {
                                 conn.privacy_enabled = true;
+                            } else {
+                                conn.privacy_enabled = p.privacy_screen_active();
                             }
                             // 若上一次断开曾自动熄屏，在（可选）挂起隐私黑屏之后立即唤醒显示管线，
                             // 确保远端采集不会卡在息屏黑帧，同时开启隐私防窥时物理屏保持全黑。
@@ -1850,6 +2083,7 @@ impl Agent {
             self.message_expires = Some(Instant::now() + Duration::from_secs(6));
             if let Some(mut conn) = self.conn.take() {
                 let was_active = conn.active;
+                let owner = conn.privacy_owner_id;
                 let restore_privacy = conn.privacy_enabled;
                 let do_sleep = allow_sleep
                     && was_active
@@ -1861,12 +2095,7 @@ impl Agent {
                 conn.injector = None;
                 drop_conn_async(conn);
                 if restore_privacy {
-                    if let Some(p) = platform {
-                        let _ = p.set_privacy_screen(false);
-                    } else {
-                        #[cfg(not(test))]
-                        let _ = rf_platform::platform_backend().set_privacy_screen(false);
-                    }
+                    self.privacy.release_owner(owner, platform);
                 }
                 if do_sleep {
                     schedule_display_sleep(platform);
@@ -1878,12 +2107,21 @@ impl Agent {
 
 impl Drop for Agent {
     fn drop(&mut self) {
+        let mut owners = Vec::new();
         if let Some(conn) = &mut self.conn
             && conn.privacy_enabled
         {
             conn.privacy_enabled = false;
-            #[cfg(not(test))]
-            let _ = rf_platform::platform_backend().set_privacy_screen(false);
+            owners.push(conn.privacy_owner_id);
+        }
+        for conn in &mut self.aux_conns {
+            if conn.privacy_enabled {
+                conn.privacy_enabled = false;
+                owners.push(conn.privacy_owner_id);
+            }
+        }
+        for owner in owners {
+            self.privacy.release_owner(owner, None);
         }
     }
 }
@@ -2674,6 +2912,165 @@ mod tests {
 
         link1.close();
         link2.close();
+        agent.stop();
+    }
+
+    #[test]
+    fn privacy_aux_conn_and_persistent_owner_sync_without_bounce() {
+        let p = MockPlatform {
+            privacy_supported: true,
+            ..MockPlatform::default()
+        };
+        let agent_id = Identity::generate().unwrap();
+        let ctl1_id = Identity::generate().unwrap();
+        let ctl2_id = Identity::generate().unwrap();
+
+        let mut agent = Agent::new(AgentOptions {
+            grantable: CapabilitySet::EMPTY
+                .with(Capability::Input)
+                .with(Capability::View)
+                .with(Capability::DeviceAdmin),
+            required: Capability::View,
+            thread_name: "rf-priv-test",
+        })
+        .with_concurrent_sessions(4);
+        agent.start(&agent_id, None, 0);
+        let port = agent.listening().unwrap().port();
+
+        let poll_privacy = |ctl: &mut ControllerSession, link: &Link| -> Option<(bool, bool)> {
+            let mut got = None;
+            while let Some(ev) = link.try_recv() {
+                match ev {
+                    LinkEvent::Frame {
+                        kind: ChannelKind::Control,
+                        payload,
+                    } => {
+                        if let Some(m) = wire::decode_control(&payload) {
+                            ctl.handle_control(0, m);
+                        }
+                    }
+                    LinkEvent::Frame {
+                        kind: ChannelKind::Data,
+                        payload,
+                    } => {
+                        if let Some(st) = crate::video::decode_privacy_state(&payload) {
+                            got = Some(st);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            while let Some(out) = ctl.poll_output() {
+                if let ControllerOutput::SendControl(m) = out {
+                    wire::send_control(link, &m);
+                }
+            }
+            got
+        };
+
+        // 主会话激活。
+        let link1 = rf_link::connect(&format!("127.0.0.1:{port}"), &ctl1_id, None, None).unwrap();
+        let mut ctl1 = ControllerSession::new(
+            ControllerConfig {
+                requested: CapabilitySet::EMPTY
+                    .with(Capability::View)
+                    .with(Capability::Input),
+                ..ControllerConfig::default()
+            },
+            0,
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            let _ = poll_privacy(&mut ctl1, &link1);
+            agent.tick(&p);
+            if agent.conn.as_ref().is_some_and(|c| c.prompt.is_some()) {
+                agent.conn.as_mut().unwrap().same_account = true;
+                agent.decide(true, &p);
+            }
+            if ctl1.is_active() && agent.conn.as_ref().is_some_and(|c| c.active) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(ctl1.is_active());
+
+        // 辅助会话（模拟并发 ctl / 另一控制端）接入并发送持久开启指令。
+        let link2 = rf_link::connect(&format!("127.0.0.1:{port}"), &ctl2_id, None, None).unwrap();
+        let mut ctl2 = ControllerSession::new(
+            ControllerConfig {
+                requested: CapabilitySet::EMPTY
+                    .with(Capability::View)
+                    .with(Capability::Input),
+                ..ControllerConfig::default()
+            },
+            0,
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            let _ = poll_privacy(&mut ctl2, &link2);
+            let _ = poll_privacy(&mut ctl1, &link1);
+            agent.tick(&p);
+            agent.approve_aux_where(&p, |_| (true, true, Some("AuxCtl".to_owned())));
+            if ctl2.is_active() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(ctl2.is_active());
+        assert_eq!(agent.aux_count(), 1);
+
+        // 辅助会话发送持久开启指令：必须生效且同步通知主会话。
+        let _ = link2.send(
+            ChannelKind::Data,
+            crate::video::encode_privacy_set_persistent(true),
+        );
+        let mut ctl1_saw_on = false;
+        let mut ctl2_saw_on = false;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && !(ctl1_saw_on && ctl2_saw_on) {
+            agent.tick(&p);
+            if poll_privacy(&mut ctl1, &link1) == Some((true, true)) {
+                ctl1_saw_on = true;
+            }
+            if poll_privacy(&mut ctl2, &link2) == Some((true, true)) {
+                ctl2_saw_on = true;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(p.privacy_screen_active());
+        assert!(ctl1_saw_on, "主会话应收到跨连接隐私开启状态同步");
+        assert!(ctl2_saw_on, "辅助会话应收到开启回执");
+
+        // 断开短连接辅助会话（模拟 ctl.close()）：持久开启的隐私黑屏绝不能被误关！
+        link2.close();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && agent.aux_count() > 0 {
+            agent.tick(&p);
+            let _ = poll_privacy(&mut ctl1, &link1);
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(agent.aux_count(), 0);
+        assert!(
+            p.privacy_screen_active(),
+            "持久开启的黑屏在短连接断开后必须保持开启"
+        );
+
+        // 主会话显式关闭隐私黑屏：立即关闭并回传状态 false。
+        let _ = link1.send(ChannelKind::Data, crate::video::encode_privacy_set(false));
+        let mut ctl1_saw_off = false;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            agent.tick(&p);
+            if poll_privacy(&mut ctl1, &link1) == Some((true, false)) {
+                ctl1_saw_off = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(ctl1_saw_off);
+        assert!(!p.privacy_screen_active());
+
+        link1.close();
         agent.stop();
     }
 }

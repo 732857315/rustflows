@@ -25,7 +25,8 @@ use rf_proto::msg::CloseReason;
 use rf_proto::{Capability, CapabilitySet};
 use rf_session::video::{
     CAP_TILES, CAP_TILES_V2, QualityMode, decode_capture_error, decode_h264, decode_privacy_state,
-    encode_caps, encode_keyframe_request, encode_pause, encode_privacy_set, encode_quality,
+    encode_caps, encode_keyframe_request, encode_pause, encode_privacy_set_persistent,
+    encode_quality,
     encode_select,
 };
 use rf_session::{
@@ -1972,8 +1973,19 @@ fn cmd_privacy(args: &[String]) -> Result<(), String> {
             .with(Capability::Input),
         DEFAULT_CONNECT_TIMEOUT,
     )?;
+    // 先消耗会话激活瞬间由被控端自动推送的初始隐私状态帧，避免误将其当作本次切换指令的回执。
+    let drain_until = Instant::now() + Duration::from_millis(120);
+    while Instant::now() < drain_until {
+        match ctl.next_event(Duration::from_millis(20))? {
+            Some(LinkEvent::Frame {
+                kind: ChannelKind::Data,
+                payload,
+            }) if decode_privacy_state(&payload).is_some() => break,
+            _ => {}
+        }
+    }
     ctl.link
-        .send(ChannelKind::Data, encode_privacy_set(enabled))
+        .send(ChannelKind::Data, encode_privacy_set_persistent(enabled))
         .map_err(|e| e.to_string())?;
     let deadline = Instant::now() + Duration::from_secs(4);
     while Instant::now() < deadline {
@@ -1986,6 +1998,12 @@ fn cmd_privacy(args: &[String]) -> Result<(), String> {
             ctl.close();
             if !supported {
                 return Err("远端系统不支持隐私黑屏防窥".to_owned());
+            }
+            if active != enabled {
+                return Err(format!(
+                    "远端未能切换隐私黑屏至目标状态（当前：{}）",
+                    if active { "已开启" } else { "已关闭" }
+                ));
             }
             println!("隐私黑屏：{}", if active { "已开启" } else { "已关闭" });
             return Ok(());

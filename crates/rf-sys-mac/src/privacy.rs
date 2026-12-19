@@ -1,24 +1,31 @@
 //! macOS 隐私黑屏防窥与解除控制自动熄屏。
 //!
-//! 原理：
-//! - 使用公开 CoreGraphics `CGSetDisplayTransferByTable` 将物理显示器的硬件显示 LUT 置零，
-//!   使内置 Retina 屏与外接显示器均呈纯黑，同时 WindowServer 合成画面保持正常，远端采集不受影响；
-//! - 若具备辅助功能权限，同步挂载轻量 `CGEventTap` 护盾：仅屏蔽不带 `INJECT_MARK` 的本机物理键鼠输入，
-//!   放行远端注入事件，并保留 `Control+Option+Esc` 作为本机紧急解除热键；
-//! - 解除黑屏或进程退出时调用 `CGDisplayRestoreColorSyncSettings`（进程异常退出时 macOS 也会自动恢复），
-//!   100% 崩溃安全；
-//! - 熄屏调用系统内置 `/usr/bin/pmset displaysleepnow`（无需管理员权限，兼容 Intel 与 Apple Silicon）。
+//! 四层零泄露防窥架构（兼容 Intel 与 Apple Silicon，退出/崩溃安全）：
+//! 1. **遮蔽纯黑窗（`NSWindowSharingNone` + `CGShieldingWindowLevel`）**：
+//!    - 覆盖全部物理显示器，层级高于菜单栏、Dock、通知中心、控制中心、Spotlight 与原生全屏 Space；
+//!    - `NSWindowSharingNone` 使遮蔽窗对 `CGDisplayStream` 100% 隐身，远端采集画面依然清晰明亮，
+//!      `ignoresMouseEvents = YES` 保证远端点击无阻穿透；
+//! 2. **物理背光归零（`DisplayServicesSetBrightness(id, 0.0)`）**：
+//!    - 笔记本内置屏与 Apple 显示器物理背光直接降至 0 尼特，同时保存原始亮度并在解除或退出时精确恢复；
+//! 3. **256 级硬件伽马 LUT 归零（`CGSetDisplayTransferByTable`）**：
+//!    - 纵深覆盖外接显示器，每 500ms 自动抵消夜览 / 原彩 / 唤醒导致的色彩表重置；
+//! 4. **物理硬件光标隐藏（`CGSSetConnectionProperty("SetsCursorInBackground")` + `CGDisplayHideCursor`）**：
+//!    - 彻底消除物理显示器上悬浮的白色硬件光标，同时 `screen.rs` 在远端帧上自动叠绘高清软件光标，
+//!      实现“物理屏零光标、零窗口、零漏光，远端控制端 60 FPS 清晰可控”；
+//! 5. **输入防篡改护盾（`CGEventTap`）**：
+//!    - 仅拦截不带 `INJECT_MARK` 的本机物理键鼠输入，放行远端注入事件，保留 `Control+Option+Esc` 紧急解除。
 
 use std::ffi::c_void;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Condvar, Mutex};
+use std::sync::{Condvar, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use rf_platform_api::PlatformError;
 
 use crate::ffi::{self, CGEventRef};
+use crate::icon;
 
 /// 与 `input.rs` 中 `MacInjector` 注入事件一致的标记。
 const INJECT_MARK: i64 = 0x5246_4C57;
@@ -34,11 +41,14 @@ const OPT_FLAG: u64 = 0x0008_0000;
 const CTRL_OPT_MASK: u64 = CTRL_FLAG | OPT_FLAG;
 
 static PRIVACY_ACTIVE: AtomicBool = AtomicBool::new(false);
+static CURSOR_HIDDEN: AtomicBool = AtomicBool::new(false);
 static LOCAL_CTRL_DOWN: AtomicBool = AtomicBool::new(false);
 static LOCAL_OPT_DOWN: AtomicBool = AtomicBool::new(false);
 static PRIVACY_RUN_LOOP: AtomicUsize = AtomicUsize::new(0);
 static PRIVACY_PORT: AtomicUsize = AtomicUsize::new(0);
 static STOP_NOTIFY: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
+static SAVED_BRIGHTNESS: Mutex<Vec<(u32, f32)>> = Mutex::new(Vec::new());
+
 struct PrivacyWorkers {
     keeper: JoinHandle<()>,
     tap: Option<JoinHandle<()>>,
@@ -48,6 +58,55 @@ static PRIVACY_WORKERS: Mutex<Option<PrivacyWorkers>> = Mutex::new(None);
 
 fn mask(kinds: &[u32]) -> u64 {
     kinds.iter().fold(0, |m, k| m | (1u64 << k))
+}
+
+fn dim_backlights() -> bool {
+    let displays = ffi::active_displays();
+    let mut saved = SAVED_BRIGHTNESS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let mut any_ok = false;
+    for (id, _, _) in displays {
+        if !saved.iter().any(|(d, _)| *d == id)
+            && let Some(orig) = ffi::display_get_brightness(id)
+        {
+            saved.push((id, orig));
+        }
+        if saved.iter().any(|(d, _)| *d == id) && ffi::display_set_brightness(id, 0.0) {
+            any_ok = true;
+        }
+    }
+    any_ok
+}
+
+fn restore_backlights() {
+    let saved = {
+        let mut guard = SAVED_BRIGHTNESS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        std::mem::take(&mut *guard)
+    };
+    for (id, orig) in saved {
+        let _ = ffi::display_set_brightness(id, orig);
+    }
+}
+
+fn set_physical_cursor_hidden(hidden: bool) {
+    if hidden {
+        if !CURSOR_HIDDEN.swap(true, Ordering::AcqRel) {
+            ffi::enable_background_cursor_control();
+            ffi::set_cursor_hidden(true);
+        }
+    } else if CURSOR_HIDDEN.swap(false, Ordering::AcqRel) {
+        ffi::set_cursor_hidden(false);
+    }
+}
+
+fn restore_all_hardware_layers() {
+    set_physical_cursor_hidden(false);
+    let _ = ffi::set_displays_blackout(false);
+    restore_backlights();
+    icon::set_privacy_curtain_windows(false);
 }
 
 extern "C" fn privacy_tap_callback(
@@ -106,13 +165,13 @@ fn trigger_stop_async() {
     PRIVACY_ACTIVE.store(false, Ordering::Release);
     LOCAL_CTRL_DOWN.store(false, Ordering::Release);
     LOCAL_OPT_DOWN.store(false, Ordering::Release);
-    let _ = ffi::set_displays_blackout(false);
+    restore_all_hardware_layers();
     let rl = PRIVACY_RUN_LOOP.swap(0, Ordering::AcqRel);
     if rl != 0 {
         ffi::run_loop_stop(rl as ffi::CFRunLoopRef);
     }
     let (mu, cv) = &STOP_NOTIFY;
-    let mut stopped = mu.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut stopped = mu.lock().unwrap_or_else(PoisonError::into_inner);
     *stopped = true;
     cv.notify_all();
 }
@@ -121,7 +180,7 @@ fn trigger_stop_async() {
 pub(crate) fn set_privacy_screen(enabled: bool) -> Result<(), PlatformError> {
     let mut guard = PRIVACY_WORKERS
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+        .unwrap_or_else(PoisonError::into_inner);
     if !enabled {
         trigger_stop_async();
         if let Some(workers) = guard.take() {
@@ -130,7 +189,7 @@ pub(crate) fn set_privacy_screen(enabled: bool) -> Result<(), PlatformError> {
                 let _ = t.join();
             }
         }
-        let _ = ffi::set_displays_blackout(false);
+        restore_all_hardware_layers();
         return Ok(());
     }
     if PRIVACY_ACTIVE.load(Ordering::Acquire) {
@@ -142,46 +201,60 @@ pub(crate) fn set_privacy_screen(enabled: bool) -> Result<(), PlatformError> {
             let _ = t.join();
         }
     }
-    if !ffi::set_displays_blackout(true) {
+    // 1. 先标记激活并挂起免采集纯黑遮蔽窗 + 物理背光归零 + 256 级零 LUT + 物理光标隐藏。
+    PRIVACY_ACTIVE.store(true, Ordering::Release);
+    icon::set_privacy_curtain_windows(true);
+    let backlight_ok = dim_backlights();
+    let lut_ok = ffi::set_displays_blackout(true);
+    if !lut_ok && !backlight_ok {
+        PRIVACY_ACTIVE.store(false, Ordering::Release);
+        restore_all_hardware_layers();
         return Err(PlatformError::Failed(
             "无法将本机显示器切换为隐私黑屏".to_owned(),
         ));
     }
+    set_physical_cursor_hidden(true);
+
     {
         let (mu, _) = &STOP_NOTIFY;
-        let mut stopped = mu.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut stopped = mu.lock().unwrap_or_else(PoisonError::into_inner);
         *stopped = false;
     }
     LOCAL_CTRL_DOWN.store(false, Ordering::Release);
     LOCAL_OPT_DOWN.store(false, Ordering::Release);
-    PRIVACY_ACTIVE.store(true, Ordering::Release);
 
-    // 守护线程：启动后先于 200ms/600ms 快速补写两次零 LUT（抵消紧随其后的唤醒显示器动作重置色彩表），
-    // 随后每 1.5 秒维持一次零 LUT（防止夜览、外接屏热插拔或环境光重置色彩表）。
+    // 守护线程：启动后于 150ms/350ms 快速补强（抵消紧随其后的唤醒动作重置色彩表与背光），
+    // 随后每 500ms 维持零 LUT、零背光与全屏遮蔽窗（防止夜览、原彩、外接屏热插拔或环境光还原）。
     let keeper = thread::Builder::new()
         .name("rf-mac-privacy-lut".to_owned())
         .spawn(|| {
             let (mu, cv) = &STOP_NOTIFY;
-            let mut stopped = mu.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut stopped = mu.lock().unwrap_or_else(PoisonError::into_inner);
             let mut pulse = 0u8;
             while !*stopped && PRIVACY_ACTIVE.load(Ordering::Acquire) {
                 let wait = match pulse {
-                    0 => Duration::from_millis(200),
-                    1 => Duration::from_millis(400),
-                    _ => Duration::from_millis(1500),
+                    0 => Duration::from_millis(150),
+                    1 => Duration::from_millis(250),
+                    _ => Duration::from_millis(500),
                 };
                 pulse = pulse.saturating_add(1);
                 let (next, _) = cv
                     .wait_timeout(stopped, wait)
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    .unwrap_or_else(PoisonError::into_inner);
                 stopped = next;
                 if !*stopped && PRIVACY_ACTIVE.load(Ordering::Acquire) {
+                    let _ = dim_backlights();
                     let _ = ffi::set_displays_blackout(true);
+                    icon::set_privacy_curtain_windows(true);
                 }
             }
-            let _ = ffi::set_displays_blackout(false);
+            restore_all_hardware_layers();
         })
-        .map_err(|e| PlatformError::Failed(e.to_string()))?;
+        .map_err(|e| {
+            PRIVACY_ACTIVE.store(false, Ordering::Release);
+            restore_all_hardware_layers();
+            PlatformError::Failed(e.to_string())
+        })?;
 
     // 具备辅助功能权限时同步挂载输入防篡改护盾，保留 Control+Option+Esc 紧急退出。
     let tap = if ffi::accessibility_trusted() {
@@ -204,7 +277,8 @@ pub(crate) fn set_privacy_screen(enabled: bool) -> Result<(), PlatformError> {
                     ffi::KEY_UP,
                     ffi::FLAGS_CHANGED,
                 ];
-                let port = ffi::tap_create(mask(&kinds), privacy_tap_callback, std::ptr::null_mut());
+                let port =
+                    ffi::tap_create(mask(&kinds), privacy_tap_callback, std::ptr::null_mut());
                 if port.is_null() {
                     return;
                 }
@@ -236,6 +310,11 @@ pub(crate) fn set_privacy_screen(enabled: bool) -> Result<(), PlatformError> {
 /// 查询隐私黑屏当前是否激活。
 pub(crate) fn is_active() -> bool {
     PRIVACY_ACTIVE.load(Ordering::Acquire)
+}
+
+/// 物理硬件光标当前是否被隐私黑屏隐藏（开启时 `screen.rs` 自动在远端帧上叠绘高清软件光标）。
+pub(crate) fn cursor_hidden() -> bool {
+    CURSOR_HIDDEN.load(Ordering::Acquire)
 }
 
 /// 立即熄灭本机物理显示器（兼容 Intel 与 Apple Silicon，无需管理员权限）。

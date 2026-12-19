@@ -1,6 +1,9 @@
 //! 设置 macOS Dock 与应用切换器图标（裸二进制直接运行时同样生效）。
 
-use std::ffi::{CStr, c_char, c_void};
+use std::ffi::{CStr, c_char, c_int, c_void};
+use std::sync::{Mutex, PoisonError};
+
+use crate::ffi;
 
 type Id = *mut c_void;
 type Sel = *mut c_void;
@@ -19,6 +22,18 @@ unsafe extern "C" {
 #[link(name = "AppKit", kind = "framework")]
 unsafe extern "C" {}
 
+unsafe extern "C" {
+    fn pthread_main_np() -> c_int;
+    fn dispatch_async_f(
+        queue: *mut c_void,
+        context: *mut c_void,
+        work: extern "C" fn(*mut c_void),
+    );
+    static _dispatch_main_q: c_void;
+}
+
+static PRIVACY_CURTAINS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
 type MsgId = unsafe extern "C" fn(Id, Sel) -> Id;
 type MsgIdPtrUsize = unsafe extern "C" fn(Id, Sel, *const c_void, usize) -> Id;
 type MsgIdId = unsafe extern "C" fn(Id, Sel, Id) -> Id;
@@ -28,10 +43,13 @@ type MsgUsize = unsafe extern "C" fn(Id, Sel) -> usize;
 type MsgIdUsize = unsafe extern "C" fn(Id, Sel, usize) -> Id;
 type MsgCStr = unsafe extern "C" fn(Id, Sel) -> *const c_char;
 type MsgVoidBool = unsafe extern "C" fn(Id, Sel, i8);
+type MsgBool = unsafe extern "C" fn(Id, Sel) -> i8;
 type MsgVoidIsize = unsafe extern "C" fn(Id, Sel, isize);
 type MsgVoidUsize = unsafe extern "C" fn(Id, Sel, usize);
+type MsgVoidF64 = unsafe extern "C" fn(Id, Sel, f64);
 type MsgPoint = unsafe extern "C" fn(Id, Sel) -> NSPoint;
 type MsgVoidRectBool = unsafe extern "C" fn(Id, Sel, NSRect, i8);
+type MsgInitWindow = unsafe extern "C" fn(Id, Sel, NSRect, usize, usize, i8) -> Id;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -275,5 +293,240 @@ pub(crate) fn set_dock_icon_png(png_bytes: &[u8]) {
     }
 
     // SAFETY: 释放上面 push 建立的自动释放池。
+    unsafe { objc_autoreleasePoolPop(pool) };
+}
+
+extern "C" fn curtain_main_trampoline(ctx: *mut c_void) {
+    let enabled = !ctx.is_null();
+    apply_privacy_curtains_on_main(enabled);
+}
+
+/// 在全部物理显示器上创建或撤除 `NSWindowSharingNone` + `CGShieldingWindowLevel` 纯黑防窥遮蔽窗：
+/// - 物理显示器呈现高于菜单栏、Dock、控制中心、Spotlight 与原生全屏 Space 的不透明纯黑；
+/// - `NSWindowSharingNone (0)` 使窗口对 `CGDisplayStream` / ScreenCaptureKit 完全隐身，远端采集不受任何影响；
+/// - `ignoresMouseEvents = YES` 使远端注入的鼠标点击直接穿透到下层真实桌面；
+/// - 可从任意后台线程（如 `AgentWorker` / 守护线程）安全调用，自动异步派发至主线程执行。
+pub(crate) fn set_privacy_curtain_windows(enabled: bool) {
+    // SAFETY: pthread_main_np 只读查询当前线程是否为主线程。
+    if unsafe { pthread_main_np() } != 0 {
+        apply_privacy_curtains_on_main(enabled);
+    } else {
+        let queue = (&raw const _dispatch_main_q).cast_mut().cast::<c_void>();
+        let ctx = if enabled {
+            std::ptr::dangling_mut::<c_void>()
+        } else {
+            std::ptr::null_mut()
+        };
+        // SAFETY: queue 指向 libdispatch 主队列符号，trampoline 为静态 C 回调，ctx 仅编码布尔值不解引用。
+        unsafe { dispatch_async_f(queue, ctx, curtain_main_trampoline) };
+    }
+}
+
+fn close_privacy_curtains_on_main() {
+    let old: Vec<usize> = {
+        let mut guard = PRIVACY_CURTAINS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        std::mem::take(&mut *guard)
+    };
+    if old.is_empty() {
+        return;
+    }
+    let send_void_id: MsgVoidId = msg();
+    let send_void: MsgVoid = msg();
+    for raw in old {
+        let win = raw as Id;
+        if win.is_null() {
+            continue;
+        }
+        // SAFETY: win 为本模块 alloc/init 创建并持有的有效 NSWindow，当前位于主线程。
+        unsafe { send_void_id(win, sel(c"orderOut:"), std::ptr::null_mut()) };
+        // SAFETY: 同上（已设置 setReleasedWhenClosed:NO，不会双重释放）。
+        unsafe { send_void(win, sel(c"close")) };
+        // SAFETY: 释放本模块持有的 alloc 所有权。
+        unsafe { send_void(win, sel(c"release")) };
+    }
+}
+
+fn apply_privacy_curtains_on_main(enabled: bool) {
+    // SAFETY: 与函数末尾 objc_autoreleasePoolPop 成对调用。
+    let pool = unsafe { objc_autoreleasePoolPush() };
+
+    if !enabled || !crate::privacy::is_active() {
+        close_privacy_curtains_on_main();
+        // SAFETY: 释放自动释放池。
+        unsafe { objc_autoreleasePoolPop(pool) };
+        return;
+    }
+
+    // SAFETY: 静态 NUL 结尾类名。
+    let ns_app_cls = unsafe { objc_getClass(c"NSApplication".as_ptr()) };
+    // SAFETY: 同上。
+    let ns_screen_cls = unsafe { objc_getClass(c"NSScreen".as_ptr()) };
+    // SAFETY: 同上。
+    let ns_window_cls = unsafe { objc_getClass(c"NSWindow".as_ptr()) };
+    // SAFETY: 同上。
+    let ns_color_cls = unsafe { objc_getClass(c"NSColor".as_ptr()) };
+    if ns_app_cls.is_null()
+        || ns_screen_cls.is_null()
+        || ns_window_cls.is_null()
+        || ns_color_cls.is_null()
+    {
+        // SAFETY: 释放自动释放池。
+        unsafe { objc_autoreleasePoolPop(pool) };
+        return;
+    }
+
+    let send_id: MsgId = msg();
+    let send_bool: MsgBool = msg();
+    let send_usize: MsgUsize = msg();
+    let send_id_usize: MsgIdUsize = msg();
+    let send_void: MsgVoid = msg();
+    let send_void_id: MsgVoidId = msg();
+    let send_void_bool: MsgVoidBool = msg();
+    let send_void_isize: MsgVoidIsize = msg();
+    let send_void_usize: MsgVoidUsize = msg();
+    let send_void_f64: MsgVoidF64 = msg();
+    let send_set_frame: MsgVoidRectBool = msg();
+    let send_init_win: MsgInitWindow = msg();
+
+    // SAFETY: 获取共享 NSApplication 实例。
+    let app = unsafe { send_id(ns_app_cls, sel(c"sharedApplication")) };
+    if app.is_null() {
+        // SAFETY: 释放自动释放池。
+        unsafe { objc_autoreleasePoolPop(pool) };
+        return;
+    }
+    // 无界面 agent 进程或单元测试未启动 Cocoa 事件循环时不创建 NSWindow。
+    // SAFETY: app 非空且为 NSApplication 实例。
+    if unsafe { send_bool(app, sel(c"isRunning")) } == 0 {
+        // SAFETY: 释放自动释放池。
+        unsafe { objc_autoreleasePoolPop(pool) };
+        return;
+    }
+
+    // SAFETY: +[NSScreen screens] 返回当前全部物理显示器数组。
+    let screens = unsafe { send_id(ns_screen_cls, sel(c"screens")) };
+    if screens.is_null() {
+        // SAFETY: 释放自动释放池。
+        unsafe { objc_autoreleasePoolPop(pool) };
+        return;
+    }
+    // SAFETY: screens 为合法 NSArray。
+    let sc = unsafe { send_usize(screens, sel(c"count")) };
+    let mut frames = Vec::with_capacity(sc);
+    let sel_frame = sel(c"frame");
+    for i in 0..sc {
+        // SAFETY: 0 <= i < sc。
+        let s_obj = unsafe { send_id_usize(screens, sel(c"objectAtIndex:"), i) };
+        if s_obj.is_null() {
+            continue;
+        }
+        // SAFETY: s_obj 为合法 NSScreen。
+        let r = unsafe { msg_rect(s_obj, sel_frame) };
+        if r.size.width > 0.0 && r.size.height > 0.0 {
+            frames.push(r);
+        }
+    }
+    if frames.is_empty() {
+        // SAFETY: 释放自动释放池。
+        unsafe { objc_autoreleasePoolPop(pool) };
+        return;
+    }
+
+    // CanJoinAllSpaces (1<<0) | Stationary (1<<4) | IgnoresCycle (1<<6) | FullScreenAuxiliary (1<<8)
+    const BEHAVIOR: usize = (1 << 0) | (1 << 4) | (1 << 6) | (1 << 8);
+    // NSBackingStoreBuffered = 2, NSWindowSharingNone = 0
+    const BACKING_BUFFERED: usize = 2;
+    const SHARING_NONE: usize = 0;
+    let level = ffi::shielding_window_level();
+
+    let existing_len = PRIVACY_CURTAINS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .len();
+    if existing_len == frames.len() {
+        let existing: Vec<usize> = PRIVACY_CURTAINS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        for (raw, frame) in existing.into_iter().zip(frames.iter().copied()) {
+            let win = raw as Id;
+            if win.is_null() {
+                continue;
+            }
+            // SAFETY: win 为本模块持有的活跃遮蔽窗，维持最高遮蔽层与全屏尺寸。
+            unsafe { send_void_usize(win, sel(c"setSharingType:"), SHARING_NONE) };
+            // SAFETY: 同上。
+            unsafe { send_void_isize(win, sel(c"setLevel:"), level) };
+            // SAFETY: 同上。
+            unsafe { send_set_frame(win, sel(c"setFrame:display:"), frame, 1) };
+            // SAFETY: 强制置于所有窗口与原生全屏 Space 之上且不抢焦点。
+            unsafe { send_void(win, sel(c"orderFrontRegardless")) };
+        }
+        // SAFETY: 释放自动释放池。
+        unsafe { objc_autoreleasePoolPop(pool) };
+        return;
+    }
+
+    close_privacy_curtains_on_main();
+    // SAFETY: +[NSColor blackColor] 返回静态纯黑 NSColor 对象。
+    let black = unsafe { send_id(ns_color_cls, sel(c"blackColor")) };
+    let mut created = Vec::with_capacity(frames.len());
+    for frame in frames {
+        // SAFETY: +[NSWindow alloc] 分配未初始化 NSWindow，由调用方持有所有权。
+        let alloc = unsafe { send_id(ns_window_cls, sel(c"alloc")) };
+        if alloc.is_null() {
+            continue;
+        }
+        // SAFETY: styleMask = 0（无边框），backing = 2（Buffered），defer = NO。
+        let win = unsafe {
+            send_init_win(
+                alloc,
+                sel(c"initWithContentRect:styleMask:backing:defer:"),
+                frame,
+                0,
+                BACKING_BUFFERED,
+                0,
+            )
+        };
+        if win.is_null() {
+            continue;
+        }
+        // SAFETY: 关闭时不自动释放，确保由 close_privacy_curtains_on_main 统一 release 一次。
+        unsafe { send_void_bool(win, sel(c"setReleasedWhenClosed:"), 0) };
+        if !black.is_null() {
+            // SAFETY: 设置背景为不透明纯黑。
+            unsafe { send_void_id(win, sel(c"setBackgroundColor:"), black) };
+        }
+        // SAFETY: 不透明纯黑遮蔽。
+        unsafe { send_void_bool(win, sel(c"setOpaque:"), 1) };
+        // SAFETY: Alpha = 1.0。
+        unsafe { send_void_f64(win, sel(c"setAlphaValue:"), 1.0) };
+        // SAFETY: 无阴影。
+        unsafe { send_void_bool(win, sel(c"setHasShadow:"), 0) };
+        // SAFETY: 鼠标点击完全穿透到下层真实桌面，不影响远端操作。
+        unsafe { send_void_bool(win, sel(c"setIgnoresMouseEvents:"), 1) };
+        // SAFETY: 应用切至后台时不隐藏遮蔽窗。
+        unsafe { send_void_bool(win, sel(c"setHidesOnDeactivate:"), 0) };
+        // SAFETY: 不响应系统 Hide 命令。
+        unsafe { send_void_bool(win, sel(c"setCanHide:"), 0) };
+        // SAFETY: 核心属性：对 CGDisplayStream / ScreenCaptureKit / 截屏完全隐身，仅遮蔽物理屏！
+        unsafe { send_void_usize(win, sel(c"setSharingType:"), SHARING_NONE) };
+        // SAFETY: 跨全部桌面 Space 与全屏应用常驻显示。
+        unsafe { send_void_usize(win, sel(c"setCollectionBehavior:"), BEHAVIOR) };
+        // SAFETY: 升至 CGShieldingWindowLevel（高于菜单栏、Dock、控制中心与所有全屏窗）。
+        unsafe { send_void_isize(win, sel(c"setLevel:"), level) };
+        // SAFETY: 铺满整块屏幕物理坐标。
+        unsafe { send_set_frame(win, sel(c"setFrame:display:"), frame, 1) };
+        // SAFETY: 置前显示且不激活应用、不切换 Space。
+        unsafe { send_void(win, sel(c"orderFrontRegardless")) };
+        created.push(win as usize);
+    }
+    *PRIVACY_CURTAINS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = created;
+
+    // SAFETY: 释放自动释放池。
     unsafe { objc_autoreleasePoolPop(pool) };
 }
