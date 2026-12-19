@@ -23,13 +23,13 @@ use std::time::{Duration, Instant};
 
 use rf_link::{Fingerprint, Identity, LinkError, PathKind, RelayService};
 use rf_personal::{DeviceRecord, Personal};
-use rf_platform::{CaptureVerdict, InputCapture, PlatformBackend};
+use rf_platform::{InputCapture, PlatformBackend};
 use rf_plugin::{
     ActionId, AppBus, Capability, CapabilitySet, FieldId, Manifest, Maturity, PageId, PageSpec,
     Plugin, VideoSurface, View, Waker,
 };
 
-use crate::controller::ControllerCore;
+use crate::controller::{CaptureDispatch, ControllerCore};
 use rf_session::{
     Agent, AgentOptions, AllowedControllers, CapsLockMode, Connecting, GitConnector, KeymapConfig,
     KeymapProfile, KnownPeers, LocalKeyStyle, Prefs, RelayTarget, RemoteSettingsHost,
@@ -1413,6 +1413,7 @@ impl KvmPlugin {
             let Ok(mut c) = core.lock() else {
                 return;
             };
+            c.drain_pending_inputs(&p);
             for event in control_events {
                 c.on_link(event, &p);
             }
@@ -1497,11 +1498,8 @@ impl KvmPlugin {
             return;
         }
         if active && self.capture.is_none() {
-            let shared = core.clone();
-            let handler = Box::new(move |input| match shared.lock() {
-                Ok(mut c) => c.on_input(input, &platform()),
-                Err(_) => CaptureVerdict::Pass,
-            });
+            let mut dispatch = CaptureDispatch::new(core.clone(), self.waker.clone());
+            let handler = Box::new(move |input| dispatch.handle(input, &platform()));
             match platform().capture_input(handler) {
                 Ok(capture) => self.capture = Some(capture),
                 Err(e) => {
@@ -3591,6 +3589,142 @@ mod tests {
         assert!(core.remote_overlay_meta().is_none());
 
         core.disconnect(&mock);
+        agent.stop();
+    }
+
+    /// 锁争用隔离验证：当 UI 线程短暂持有 `ControllerCore` 互斥锁时，`CaptureDispatch` 绝不阻塞，
+    /// 本地态立即 `Pass`，远端态立即 `Swallow` 并将按键按 FIFO 暂存，待锁释放后完整转发不丢键。
+    #[test]
+    fn capture_dispatch_never_blocks_and_isolates_contended_remote_input() {
+        let mock = Mock::default();
+        let agent_id = Identity::generate().unwrap();
+        let ctl_id = Identity::generate().unwrap();
+        let mut agent = Agent::new(AGENT);
+        agent.start(&agent_id, None, 0);
+        let port = agent.listening().unwrap().port();
+        let link = rf_link::connect(&format!("127.0.0.1:{port}"), &ctl_id, None, None).unwrap();
+        let mut core = ControllerCore::new(
+            Arc::new(link),
+            local_screens(&mock),
+            ctl_id.fingerprint(),
+            None,
+        )
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            agent.tick(&mock);
+            while let Some(ev) = core.link().try_recv() {
+                core.on_link(ev, &mock);
+            }
+            core.tick();
+            if agent.conn.as_ref().is_some_and(|c| c.prompt.is_some()) {
+                agent.decide(true, &mock);
+            }
+            if core.active && core.arrangement().is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(core.active);
+        assert!(core.snap_side(crate::layout::SnapSide::Right).is_some());
+
+        let shared = Arc::new(Mutex::new(core));
+        let wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let wakes_clone = wakes.clone();
+        let mut dispatch = CaptureDispatch::new(
+            shared.clone(),
+            Some(Arc::new(move || {
+                wakes_clone.fetch_add(1, Ordering::Relaxed);
+            })),
+        );
+
+        // 1. 本地态锁争用：直接 Pass，不阻塞也不入队。
+        {
+            let _guard = shared.lock().unwrap();
+            let v = dispatch.handle(
+                rf_platform::CapturedInput::Key {
+                    usage: 0x04,
+                    pressed: true,
+                },
+                &mock,
+            );
+            assert_eq!(v, CaptureVerdict::Pass);
+            assert_eq!(wakes.load(Ordering::Relaxed), 0);
+        }
+
+        // 2. 越过右边缘切换到远端（Mock 主屏 1000×800）。
+        let v = dispatch.handle(
+            rf_platform::CapturedInput::PointerMove {
+                x: 999.0,
+                y: 300.0,
+                dx: 20,
+                dy: 0,
+            },
+            &mock,
+        );
+        assert_eq!(v, CaptureVerdict::Swallow);
+        let forwarded_before = shared.lock().unwrap().forwarded;
+
+        // 3. 远端态锁争用：立刻 Swallow 并入队（不泄漏给本机），同时唤醒 UI。
+        {
+            let _guard = shared.lock().unwrap();
+            assert_eq!(
+                dispatch.handle(
+                    rf_platform::CapturedInput::Key {
+                        usage: 0x04,
+                        pressed: true,
+                    },
+                    &mock,
+                ),
+                CaptureVerdict::Swallow
+            );
+            assert_eq!(
+                dispatch.handle(
+                    rf_platform::CapturedInput::Key {
+                        usage: 0x04,
+                        pressed: false,
+                    },
+                    &mock,
+                ),
+                CaptureVerdict::Swallow
+            );
+        }
+        assert!(wakes.load(Ordering::Relaxed) >= 2);
+
+        // 4. 释放锁后下一次回调自动按 FIFO 冲刷之前暂存的 2 个按键 + 本次按键（共 3 次转发）。
+        assert_eq!(
+            dispatch.handle(
+                rf_platform::CapturedInput::Key {
+                    usage: 0x05,
+                    pressed: true,
+                },
+                &mock,
+            ),
+            CaptureVerdict::Swallow
+        );
+        let forwarded_after = shared.lock().unwrap().forwarded;
+        assert!(
+            forwarded_after >= forwarded_before + 3,
+            "before={forwarded_before}, after={forwarded_after}"
+        );
+
+        // 5. 返回本机后锁争用恢复 Pass，绝不误吞本机输入。
+        shared.lock().unwrap().return_local(&mock);
+        {
+            let _guard = shared.lock().unwrap();
+            assert_eq!(
+                dispatch.handle(
+                    rf_platform::CapturedInput::Button {
+                        button: 1,
+                        pressed: true,
+                    },
+                    &mock,
+                ),
+                CaptureVerdict::Pass
+            );
+        }
+
+        shared.lock().unwrap().disconnect(&mock);
         agent.stop();
     }
 }

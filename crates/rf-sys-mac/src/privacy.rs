@@ -209,12 +209,18 @@ pub(crate) fn set_privacy_screen(enabled: bool) -> Result<(), PlatformError> {
                     return;
                 }
                 PRIVACY_PORT.store(port as usize, Ordering::Release);
-                ffi::run_tap(port, |rl| {
-                    PRIVACY_RUN_LOOP.store(rl as usize, Ordering::Release);
-                    if !PRIVACY_ACTIVE.load(Ordering::Acquire) {
-                        ffi::run_loop_stop(rl);
-                    }
-                });
+                ffi::run_tap(
+                    port,
+                    |rl| {
+                        PRIVACY_RUN_LOOP.store(rl as usize, Ordering::Release);
+                        if !PRIVACY_ACTIVE.load(Ordering::Acquire) {
+                            ffi::run_loop_stop(rl);
+                        }
+                    },
+                    || {
+                        PRIVACY_PORT.store(0, Ordering::Release);
+                    },
+                );
                 PRIVACY_PORT.store(0, Ordering::Release);
                 PRIVACY_RUN_LOOP.store(0, Ordering::Release);
             })

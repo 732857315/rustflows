@@ -119,8 +119,9 @@ impl rf_platform_api::PlatformBackend for Backend {
     }
 
     fn displays(&self) -> Vec<DisplayDesc> {
-        ffi::active_displays()
-            .into_iter()
+        let raw = ffi::active_displays();
+        let _ = input::update_park_point_from_displays(&raw);
+        raw.into_iter()
             .filter(|(_, r, _)| r.size.width > 0.0 && r.size.height > 0.0)
             .map(|(id, r, primary)| DisplayDesc {
                 id,

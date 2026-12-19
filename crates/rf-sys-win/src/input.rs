@@ -78,8 +78,10 @@ static HOOK_THREAD_ID: AtomicU32 = AtomicU32::new(0);
 static LAST_MOUSE_HOOK_MS: AtomicU64 = AtomicU64::new(0);
 /// 最近一次 `WH_KEYBOARD_LL` 收到系统回调的时间戳（毫秒）。
 static LAST_KBD_HOOK_MS: AtomicU64 = AtomicU64::new(0);
-/// 最近一次请求重挂钩子的时间戳（毫秒），避免高频越边重复触发。
-static LAST_REARM_MS: AtomicU64 = AtomicU64::new(0);
+/// 最近一次请求重挂全部/键盘钩子的时间戳（毫秒，独立冷却，避免互相压制）。
+static LAST_MOUSE_REARM_MS: AtomicU64 = AtomicU64::new(0);
+static LAST_KBD_REARM_MS: AtomicU64 = AtomicU64::new(0);
+const REARM_COOLDOWN_MS: u64 = 1_000;
 /// 待钩子线程在顶层消息循环中异步执行的 `SetCursorPos` 目标坐标（避免在业务互斥锁或重入钩子内同步调 Win32）。
 static HAS_PENDING_CURSOR: AtomicBool = AtomicBool::new(false);
 static PENDING_CURSOR_X: AtomicI32 = AtomicI32::new(0);
@@ -109,15 +111,46 @@ fn suppress_warp_window(ms: u64) {
     WARP_SUPPRESS_UNTIL_MS.store(mono_ms().saturating_add(ms), Ordering::SeqCst);
 }
 
+fn request_rearm_hook(slot: &AtomicU64, msg: u32, now: u64) {
+    let tid = HOOK_THREAD_ID.load(Ordering::Acquire);
+    if tid == 0 {
+        return;
+    }
+    let prev = slot.load(Ordering::Relaxed);
+    if (prev == 0 || now.saturating_sub(prev) >= REARM_COOLDOWN_MS)
+        && slot
+            .compare_exchange(prev, now, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+    {
+        // SAFETY: tid 为当前存活的钩子线程编号。
+        unsafe { PostThreadMessageW(tid, msg, 0, 0) };
+    }
+}
+
+fn request_rearm_all_hooks(now: u64) {
+    request_rearm_hook(&LAST_MOUSE_REARM_MS, WM_REARM_ALL_HOOKS, now);
+}
+
+fn request_rearm_kbd_hook(now: u64) {
+    request_rearm_hook(&LAST_KBD_REARM_MS, WM_REARM_KBD_HOOK, now);
+}
+
 /// 读取 Windows 系统鼠标速度设置（1..=20，默认 10 对应 1.0x）以校准 Raw Input 硬件位移手感。
 /// 启动钩子线程前预热并缓存 30 秒，避免高频 `WM_INPUT` 反复调用 `SystemParametersInfoW`。
 fn windows_mouse_gain() -> f64 {
     static CACHE: Mutex<Option<(Instant, f64)>> = Mutex::new(None);
-    if let Ok(guard) = CACHE.lock()
-        && let Some((at, gain)) = *guard
-        && at.elapsed() < Duration::from_secs(30)
+    let frozen = FROZEN.load(Ordering::Acquire);
+    let Ok(cached) = CACHE.try_lock().map(|g| *g) else {
+        return 1.0;
+    };
+    if let Some((at, gain)) = cached
+        && (frozen || at.elapsed() < Duration::from_secs(30))
     {
         return gain;
+    }
+    // 远端控制期间绝不在高频 WM_INPUT 回调中同步调用 SystemParametersInfoW，避免拖慢钩子线程。
+    if frozen {
+        return 1.0;
     }
     let mut speed: u32 = 10;
     // SAFETY: SPI_GETMOUSESPEED 写入单个 u32，指针有效。
@@ -148,7 +181,7 @@ fn windows_mouse_gain() -> f64 {
             _ => 3.5,
         }
     };
-    if let Ok(mut guard) = CACHE.lock() {
+    if let Ok(mut guard) = CACHE.try_lock() {
         *guard = Some((Instant::now(), gain));
     }
     gain
@@ -434,8 +467,14 @@ fn dispatch(input: CapturedInput) -> CaptureVerdict {
         let Some(handler) = guard.as_mut() else {
             return CaptureVerdict::Pass;
         };
-        // 回调由上层提供；它 panic 时放行事件，不能让 panic 穿过系统回调。
-        catch_unwind(AssertUnwindSafe(|| (handler)(input))).unwrap_or(CaptureVerdict::Pass)
+        // 回调由上层提供；它 panic 时冻结态吞掉以防泄漏到本机，非冻结态放行，不能让 panic 穿过系统回调。
+        catch_unwind(AssertUnwindSafe(|| (handler)(input))).unwrap_or_else(|_| {
+            if FROZEN.load(Ordering::Acquire) {
+                CaptureVerdict::Swallow
+            } else {
+                CaptureVerdict::Pass
+            }
+        })
     })
 }
 
@@ -550,9 +589,12 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
                     return unsafe { CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam) };
                 }
             }
-            if let Some(input) = translate_mouse(wparam as u32, &info)
-                && dispatch(input) == CaptureVerdict::Swallow
-            {
+            if let Some(input) = translate_mouse(wparam as u32, &info) {
+                if dispatch(input) == CaptureVerdict::Swallow {
+                    return 1;
+                }
+            } else if FROZEN.load(Ordering::Acquire) {
+                // 远端控制期间同时拦截未映射的鼠标消息，防止本机窗口响应额外事件。
                 return 1;
             }
         }
@@ -624,6 +666,7 @@ impl Drop for WinCapture {
                 return;
             }
             if std::time::Instant::now() >= deadline {
+                FROZEN.store(false, Ordering::SeqCst);
                 return;
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
@@ -697,8 +740,9 @@ fn handle_raw_input(hwnd: HWND, lparam: LPARAM) {
     let btn_flags = unsafe { mouse.Anonymous.Anonymous.usButtonFlags };
     if frozen
         && btn_flags != 0
-        && now.saturating_sub(LAST_MOUSE_HOOK_MS.load(Ordering::Relaxed)) > 120
+        && now.saturating_sub(LAST_MOUSE_HOOK_MS.load(Ordering::Relaxed)) > 80
     {
+        request_rearm_all_hooks(now);
         for (mask, btn) in [
             (RI_MOUSE_LEFT_BUTTON_UP, 1u8),
             (RI_MOUSE_RIGHT_BUTTON_UP, 2u8),
@@ -724,7 +768,7 @@ fn handle_raw_input(hwnd: HWND, lparam: LPARAM) {
     }
     RAW_INPUT_SEEN.store(true, Ordering::Release);
     LAST_RAW_MOUSE_MS.store(now, Ordering::Release);
-    // 仅在持续活跃鼠标移动 ≥ 350ms 且期间 WH_MOUSE_LL 一次未响应时才判定真正掉钩并重挂，
+    // 仅在持续活跃鼠标移动 ≥ 100ms 且期间 WH_MOUSE_LL 一次未响应时才判定真正掉钩并重挂，
     // 绝不因在远端点击打字空闲而误拆重挂鼠标/键盘钩子。
     let last_mouse_hook = LAST_MOUSE_HOOK_MS.load(Ordering::Relaxed);
     let need_rearm_all = STATE.with(|s| {
@@ -739,12 +783,7 @@ fn handle_raw_input(hwnd: HWND, lparam: LPARAM) {
             .unwrap_or(false)
     });
     if need_rearm_all {
-        let tid = HOOK_THREAD_ID.load(Ordering::Acquire);
-        if tid != 0 {
-            LAST_REARM_MS.store(now, Ordering::Relaxed);
-            // SAFETY: tid 为当前存活的钩子线程编号。
-            unsafe { PostThreadMessageW(tid, WM_REARM_ALL_HOOKS, 0, 0) };
-        }
+        request_rearm_all_hooks(now);
     }
 
     if !frozen
@@ -817,13 +856,8 @@ fn flush_raw_keyboard_fallback(hwnd: HWND) {
     for (usage, pressed) in expired {
         let _ = dispatch(CapturedInput::Key { usage, pressed });
     }
-    // 既然触发了 Raw Input 键盘兜底，说明 WH_KEYBOARD_LL 未响应：节流请求重挂钩子以恢复完整拦截。
-    let tid = HOOK_THREAD_ID.load(Ordering::Acquire);
-    if tid != 0 && now.saturating_sub(LAST_REARM_MS.load(Ordering::Relaxed)) > 3_000 {
-        LAST_REARM_MS.store(now, Ordering::Relaxed);
-        // SAFETY: tid 为当前存活的钩子线程编号。
-        unsafe { PostThreadMessageW(tid, WM_REARM_KBD_HOOK, 0, 0) };
-    }
+    // 既然触发了 Raw Input 键盘兜底，说明 WH_KEYBOARD_LL 未响应：独立冷却请求重挂钩子以恢复完整拦截。
+    request_rearm_kbd_hook(now);
 }
 
 unsafe extern "system" fn raw_wnd_proc(
@@ -1071,7 +1105,7 @@ pub(crate) fn start_capture(handler: CaptureHandler) -> Result<WinCapture, Platf
         .name("rf-win-hooks".to_owned())
         .spawn(move || hook_thread(handler, &tx))
         .map_err(|e| PlatformError::Failed(e.to_string()))?;
-    match rx.recv() {
+    match rx.recv_timeout(Duration::from_secs(3)) {
         Ok(Ok(thread_id)) => Ok(WinCapture {
             thread_id,
             thread: Some(thread),
@@ -1108,6 +1142,12 @@ pub(crate) fn set_frozen(frozen: bool) -> Result<(), PlatformError> {
     let was_frozen = FROZEN.swap(frozen, Ordering::SeqCst);
     let tid = HOOK_THREAD_ID.load(Ordering::Acquire);
     if frozen {
+        if !was_frozen && tid != 0 {
+            let now = mono_ms();
+            if now.saturating_sub(LAST_MOUSE_HOOK_MS.load(Ordering::Relaxed)) > 250 {
+                request_rearm_all_hooks(now);
+            }
+        }
         let layout = cached_layout();
         let park = if RAW_INPUT_SEEN.load(Ordering::Acquire) {
             layout.hidden_park_corner().or_else(|| layout.primary_center())
@@ -1181,6 +1221,9 @@ unsafe extern "system" fn local_keymap_proc(
             let existing = LOCAL_HELD.with(|m| m.borrow().get(&usage).copied());
             let dst = existing.unwrap_or_else(|| spec.map_hid(usage));
             if dst != usage {
+                if FROZEN.load(Ordering::Acquire) {
+                    return false;
+                }
                 if existing.is_none() {
                     LOCAL_HELD.with(|m| {
                         m.borrow_mut().insert(usage, dst);
@@ -1190,6 +1233,9 @@ unsafe extern "system" fn local_keymap_proc(
                 return true;
             }
         } else if let Some(dst) = LOCAL_HELD.with(|m| m.borrow_mut().remove(&usage)) {
+            if FROZEN.load(Ordering::Acquire) {
+                return false;
+            }
             inject_hid_scan(dst, false);
             return true;
         }
@@ -1266,7 +1312,7 @@ pub(crate) fn set_local_keymap(
             }
         })
         .map_err(|e| PlatformError::Failed(e.to_string()))?;
-    match rx.recv() {
+    match rx.recv_timeout(Duration::from_secs(3)) {
         Ok(Ok(())) => {
             *guard = Some(handle);
             Ok(())
@@ -1275,9 +1321,6 @@ pub(crate) fn set_local_keymap(
             let _ = handle.join();
             Err(PlatformError::Failed(e))
         }
-        Err(_) => {
-            let _ = handle.join();
-            Err(PlatformError::Failed("本机键位钩子线程未能就绪".to_owned()))
-        }
+        Err(_) => Err(PlatformError::Failed("本机键位钩子线程未能就绪".to_owned())),
     }
 }

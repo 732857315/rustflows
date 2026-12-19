@@ -6,7 +6,8 @@
 //! - 从对方屏幕移回、按退出热键或连接断开时，把本机光标放回对应位置并恢复本机输入；
 //! - 切换和断开时，在对方按住的键和按钮全部释放（rf-input 路由器与 rf-core 账本保证）。
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, TryLockError, mpsc};
 use std::time::{Duration, Instant};
 
 use rf_codec::tiles::TileDecoder;
@@ -43,6 +44,11 @@ const REMOTE_BASE: u32 = 1 << 16;
 const POINTER_COALESCE_INTERVAL: Duration = Duration::from_millis(6);
 /// 切回本机暂停远端画面超过该时长后，释放控制端解码缓冲与视频表面内存（保留 2 分钟热备使高频越边切换零黑框零延迟）。
 const VIDEO_RAM_RELEASE_TTL: Duration = Duration::from_secs(120);
+/// 钩子回调因锁争用暂存远端输入时，指针移动与按键/点击队列上限（防 UI 卡顿时无限堆积）。
+const PENDING_POINTER_CAP: usize = 256;
+const PENDING_INPUT_CAP: usize = 1024;
+/// `freeze_pointer(true)` 偶发失败后的重试冷却间隔。
+const FREEZE_RETRY_INTERVAL: Duration = Duration::from_millis(500);
 
 /// 由公钥指纹派生设备标识（取前 16 字节）。
 pub(crate) fn device_id(fp: Fingerprint) -> Option<DeviceId> {
@@ -266,6 +272,94 @@ pub(crate) struct VideoDecodeDirective {
     pub(crate) release_memory: bool,
 }
 
+struct PendingInputRx {
+    rx: mpsc::Receiver<CapturedInput>,
+    queued: Arc<AtomicUsize>,
+}
+
+/// 供 OS 全局键鼠钩子（`CGEventTap` / `WH_MOUSE_LL` / `WH_KEYBOARD_LL`）使用的零阻塞分发器。
+///
+/// 绝不在系统钩子回调内调用阻塞式 `Mutex::lock()`：若 UI 线程短暂持有 `ControllerCore` 锁，
+/// 立刻依据原子 `remote_active` 标志返回 `Swallow` 或 `Pass`；处于远端控制态时将事件入队并唤醒 UI 线程
+/// 尽快冲刷（同时在下一次无争用的钩子回调中按 FIFO 顺序优先冲刷），杜绝触发 Windows 300ms /
+/// macOS 1s 钩子超时导致事件泄漏到本机。
+pub(crate) struct CaptureDispatch {
+    core: Arc<Mutex<ControllerCore>>,
+    remote_active: Arc<AtomicBool>,
+    tx: mpsc::Sender<CapturedInput>,
+    queued: Arc<AtomicUsize>,
+    waker: Option<Waker>,
+}
+
+impl CaptureDispatch {
+    pub(crate) fn new(core: Arc<Mutex<ControllerCore>>, waker: Option<Waker>) -> Self {
+        let (tx, rx) = mpsc::channel();
+        let queued = Arc::new(AtomicUsize::new(0));
+        let remote_active = {
+            let mut guard = core.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.pending_inputs = Some(PendingInputRx {
+                rx,
+                queued: queued.clone(),
+            });
+            guard.remote_active_flag.clone()
+        };
+        Self {
+            core,
+            remote_active,
+            tx,
+            queued,
+            waker,
+        }
+    }
+
+    pub(crate) fn handle(
+        &mut self,
+        input: CapturedInput,
+        platform: &dyn PlatformBackend,
+    ) -> CaptureVerdict {
+        match self.core.try_lock() {
+            Ok(mut c) => {
+                c.drain_pending_inputs(platform);
+                c.on_input(input, platform)
+            }
+            Err(TryLockError::WouldBlock) => {
+                if self.remote_active.load(Ordering::Acquire) {
+                    let depth = self.queued.load(Ordering::Relaxed);
+                    let is_release = matches!(
+                        input,
+                        CapturedInput::Key { pressed: false, .. }
+                            | CapturedInput::Button { pressed: false, .. }
+                    );
+                    let is_move = matches!(input, CapturedInput::PointerMove { .. });
+                    let allow = is_release
+                        || (is_move && depth < PENDING_POINTER_CAP)
+                        || (!is_move && depth < PENDING_INPUT_CAP);
+                    if allow {
+                        self.queued.fetch_add(1, Ordering::AcqRel);
+                        if self.tx.send(input).is_ok() {
+                            if let Some(w) = &self.waker {
+                                w();
+                            }
+                        } else {
+                            self.queued.fetch_sub(1, Ordering::Relaxed);
+                        }
+                    }
+                    CaptureVerdict::Swallow
+                } else {
+                    CaptureVerdict::Pass
+                }
+            }
+            Err(TryLockError::Poisoned(_)) => {
+                if self.remote_active.load(Ordering::Acquire) {
+                    CaptureVerdict::Swallow
+                } else {
+                    CaptureVerdict::Pass
+                }
+            }
+        }
+    }
+}
+
 /// 控制端核心状态。被全局捕获线程和界面线程共享（在互斥锁内，所有操作均保持微秒级完成）。
 pub(crate) struct ControllerCore {
     link: Arc<Link>,
@@ -282,6 +376,11 @@ pub(crate) struct ControllerCore {
     stale: bool,
     start: Instant,
     frozen: bool,
+    freeze_attempted: bool,
+    last_freeze_retry: Option<Instant>,
+    /// 供全局钩子在 `try_lock()` 争用时零阻塞读取的远端激活标志。
+    remote_active_flag: Arc<AtomicBool>,
+    pending_inputs: Option<PendingInputRx>,
     /// 最近一次跨设备切换的时间，用于过滤系统 warp 后的合成尖峰位移并防止边缘回弹乒乓。
     last_switch: Option<Instant>,
     pub(crate) active: bool,
@@ -383,6 +482,10 @@ impl ControllerCore {
             stale: false,
             start: Instant::now(),
             frozen: false,
+            freeze_attempted: false,
+            last_freeze_retry: None,
+            remote_active_flag: Arc::new(AtomicBool::new(false)),
+            pending_inputs: None,
             last_switch: None,
             active: false,
             awaiting_consent: false,
@@ -429,6 +532,32 @@ impl ControllerCore {
     /// 当前是否在控制对方。
     pub(crate) fn remote_active(&self) -> bool {
         !self.engine.target().is_local()
+    }
+
+    fn sync_remote_flag(&self) {
+        self.remote_active_flag
+            .store(self.active && self.remote_active(), Ordering::Release);
+    }
+
+    /// 按 FIFO 顺序冲刷钩子回调因锁争用暂存的远端输入事件（无争用热路径零分配）。
+    pub(crate) fn drain_pending_inputs(&mut self, platform: &dyn PlatformBackend) {
+        let has_pending = self
+            .pending_inputs
+            .as_ref()
+            .is_some_and(|p| p.queued.load(Ordering::Acquire) > 0);
+        if !has_pending {
+            return;
+        }
+        let mut drained = Vec::new();
+        if let Some(pending) = &self.pending_inputs {
+            while let Ok(ev) = pending.rx.try_recv() {
+                pending.queued.fetch_sub(1, Ordering::Relaxed);
+                drained.push(ev);
+            }
+        }
+        for ev in drained {
+            let _ = self.on_input(ev, platform);
+        }
     }
 
     /// 是否已锁定在本机（暂停越边切换，防误触）。
@@ -710,6 +839,7 @@ impl ControllerCore {
                 engine.set_locked(locked);
                 self.engine = engine;
                 self.layout_error = None;
+                self.sync_remote_flag();
             }
             None => self.layout_error = Some("屏幕排列无效，请重新拖动对方屏幕".to_owned()),
         }
@@ -972,9 +1102,20 @@ impl ControllerCore {
         platform: &dyn PlatformBackend,
     ) -> CaptureVerdict {
         if !self.active {
+            self.remote_active_flag.store(false, Ordering::Release);
             return CaptureVerdict::Pass;
         }
         let was_remote = self.remote_active();
+        if was_remote
+            && !self.frozen
+            && self
+                .last_freeze_retry
+                .is_none_or(|t| t.elapsed() >= FREEZE_RETRY_INTERVAL)
+        {
+            self.last_freeze_retry = Some(Instant::now());
+            self.freeze_attempted = true;
+            self.frozen = platform.freeze_pointer(true).is_ok();
+        }
         let now = self.now();
         // 即使本机窗口最小化/处于后台导致 UI 定时节流，输入回调中照常驱动心跳超时，避免误触被控端看门狗。
         self.session.handle_timeout(now);
@@ -1136,10 +1277,13 @@ impl ControllerCore {
         }
         // 回到本机时必须先解冻光标，再归位光标（否则 macOS / Windows 会在解冻瞬间产生巨幅跳变位移）。
         if matches!(out.switched, Some(ActiveTarget::Local)) {
+            self.remote_active_flag.store(false, Ordering::Release);
             self.last_switch = Some(Instant::now());
-            if self.frozen {
+            self.last_freeze_retry = None;
+            if self.frozen || self.freeze_attempted {
                 let _ = platform.freeze_pointer(false);
                 self.frozen = false;
+                self.freeze_attempted = false;
             }
         }
         for action in &out.local {
@@ -1162,9 +1306,13 @@ impl ControllerCore {
         }
         match out.switched {
             Some(ActiveTarget::Remote(_)) => {
+                self.remote_active_flag
+                    .store(self.active, Ordering::Release);
                 self.last_switch = Some(Instant::now());
                 if !self.frozen {
+                    self.freeze_attempted = true;
                     self.frozen = platform.freeze_pointer(true).is_ok();
+                    self.last_freeze_retry = Some(Instant::now());
                 }
                 self.sync_video_stream();
                 self.wake_ui();
@@ -1190,9 +1338,12 @@ impl ControllerCore {
     pub(crate) fn return_local(&mut self, platform: &dyn PlatformBackend) {
         let out = self.engine.force_local();
         self.apply(out, platform);
-        if self.frozen {
+        self.remote_active_flag.store(false, Ordering::Release);
+        self.last_freeze_retry = None;
+        if self.frozen || self.freeze_attempted {
             let _ = platform.freeze_pointer(false);
             self.frozen = false;
+            self.freeze_attempted = false;
         }
     }
 
@@ -1205,6 +1356,7 @@ impl ControllerCore {
         self.pump();
         self.link.close();
         self.active = false;
+        self.remote_active_flag.store(false, Ordering::Release);
         self.closed.get_or_insert_with(|| "已断开".to_owned());
     }
 
@@ -1214,6 +1366,12 @@ impl ControllerCore {
 
     pub(crate) fn link_arc(&self) -> Arc<Link> {
         self.link.clone()
+    }
+}
+
+impl Drop for ControllerCore {
+    fn drop(&mut self) {
+        self.remote_active_flag.store(false, Ordering::Release);
     }
 }
 

@@ -2,9 +2,8 @@
 
 use std::ffi::c_void;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc;
+use std::sync::{Mutex, OnceLock, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -26,6 +25,38 @@ const TRACKED_POS_TTL: Duration = Duration::from_millis(250);
 static WARP_SUPPRESS_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
 /// 当前是否已通过 `CGDisplayHideCursor` 隐藏本机光标（与 `ShowCursor` 严格成对调用，防止隐藏计数泄漏）。
 static CURSOR_HIDDEN: AtomicBool = AtomicBool::new(false);
+/// 正在向远端转发输入（供 `tap_callback` 在未映射事件、超时重启用与 panic 兜底时零阻塞读取）。
+static FROZEN: AtomicBool = AtomicBool::new(false);
+/// 当前存活的 `CGEventTap` 端口（由互斥锁保护，确保 `MacCapture::drop` 与 `run_tap` 销毁前安全清零）。
+static ACTIVE_TAP_PORT: Mutex<usize> = Mutex::new(0);
+/// 预热并缓存的最外侧停泊点，避免在 `tap_callback` 内同步调用 `CGGetActiveDisplayList` 触发 WindowServer IPC。
+static PARK_POINT_CACHE: Mutex<Option<CGPoint>> = Mutex::new(None);
+
+fn frozen_fallback_verdict() -> CaptureVerdict {
+    if FROZEN.load(Ordering::Acquire) {
+        CaptureVerdict::Swallow
+    } else {
+        CaptureVerdict::Pass
+    }
+}
+
+fn clear_active_tap_port() {
+    let mut guard = ACTIVE_TAP_PORT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *guard = 0;
+}
+
+fn ensure_tap_enabled() {
+    if let Ok(guard) = ACTIVE_TAP_PORT.try_lock()
+        && *guard != 0
+    {
+        let port = *guard as ffi::CFMachPortRef;
+        if !ffi::tap_is_enabled(port) {
+            ffi::tap_enable(port, true);
+        }
+    }
+}
 
 fn mono_ms() -> u64 {
     static EPOCH: OnceLock<Instant> = OnceLock::new();
@@ -365,19 +396,27 @@ extern "C" fn tap_callback(
     // SAFETY: user 指向 run_capture 线程栈上存活的 TapState，回调只在该线程的 run loop 中调用。
     let state = unsafe { &mut *user.cast::<TapState>() };
     if kind == ffi::TAP_DISABLED_BY_TIMEOUT || kind == ffi::TAP_DISABLED_BY_USER {
-        // 系统因回调超时等原因禁用了拦截：重新启用。
+        // 系统因回调超时等原因禁用了拦截：立即重新启用；若正处于远端控制态，同时重新解绑光标并吞掉事件。
         ffi::tap_enable(state.port, true);
+        if FROZEN.load(Ordering::Acquire) {
+            let _ = ffi::associate_mouse(false);
+            return std::ptr::null_mut();
+        }
         return event;
     }
     if ffi::event_field(event, ffi::FIELD_USER_DATA) == INJECT_MARK {
         return event;
     }
     let Some(input) = translate(kind, event) else {
-        return event;
+        return if FROZEN.load(Ordering::Acquire) {
+            std::ptr::null_mut()
+        } else {
+            event
+        };
     };
-    // panic 不能跨越 FFI 边界展开：出错时放行事件。
-    let verdict =
-        catch_unwind(AssertUnwindSafe(|| (state.handler)(input))).unwrap_or(CaptureVerdict::Pass);
+    // panic 不能跨越 FFI 边界展开：冻结态吞掉以防泄漏到本机，非冻结态放行。
+    let verdict = catch_unwind(AssertUnwindSafe(|| (state.handler)(input)))
+        .unwrap_or_else(|_| frozen_fallback_verdict());
     match verdict {
         CaptureVerdict::Pass => event,
         CaptureVerdict::Swallow => std::ptr::null_mut(),
@@ -394,13 +433,21 @@ impl InputCapture for MacCapture {}
 
 impl Drop for MacCapture {
     fn drop(&mut self) {
+        FROZEN.store(false, Ordering::SeqCst);
+        clear_active_tap_port();
         if CURSOR_HIDDEN.swap(false, Ordering::SeqCst) {
             ffi::set_cursor_hidden(false);
         }
         let _ = ffi::associate_mouse(true);
         ffi::run_loop_stop(self.run_loop as ffi::CFRunLoopRef);
         if let Some(t) = self.thread.take() {
-            let _ = t.join();
+            let deadline = Instant::now() + Duration::from_millis(250);
+            while !t.is_finished() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(10));
+            }
+            if t.is_finished() {
+                let _ = t.join();
+            }
         }
     }
 }
@@ -411,6 +458,8 @@ pub(crate) fn start_capture(handler: CaptureHandler) -> Result<MacCapture, Platf
             rf_platform_api::Permission::Accessibility,
         ));
     }
+    // 在进入事件拦截前预热停泊点缓存，确保首次越边冻结零 WindowServer IPC 阻塞。
+    let _ = refresh_park_point();
     let (tx, rx) = mpsc::channel::<Result<usize, PlatformError>>();
     let thread = thread::Builder::new()
         .name("rf-mac-event-tap".to_owned())
@@ -444,9 +493,19 @@ pub(crate) fn start_capture(handler: CaptureHandler) -> Result<MacCapture, Platf
                 return;
             }
             state.port = port;
-            ffi::run_tap(port, |rl| {
-                let _ = tx.send(Ok(rl as usize));
-            });
+            ffi::run_tap(
+                port,
+                |rl| {
+                    if !rl.is_null() {
+                        let mut guard = ACTIVE_TAP_PORT
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        *guard = port as usize;
+                    }
+                    let _ = tx.send(Ok(rl as usize));
+                },
+                clear_active_tap_port,
+            );
             drop(state);
         })
         .map_err(|e| PlatformError::Failed(e.to_string()))?;
@@ -472,10 +531,10 @@ pub(crate) fn warp(x: f64, y: f64) -> Result<(), PlatformError> {
     }
 }
 
-fn hidden_park_point() -> CGPoint {
-    let rect = ffi::active_displays()
-        .into_iter()
-        .map(|(_, r, _)| r)
+pub(crate) fn update_park_point_from_displays(displays: &[(u32, ffi::CGRect, bool)]) -> CGPoint {
+    let rect = displays
+        .iter()
+        .map(|(_, r, _)| *r)
         .max_by(|a, b| {
             let ar = a.origin.x + a.size.width;
             let br = b.origin.x + b.size.width;
@@ -484,14 +543,36 @@ fn hidden_park_point() -> CGPoint {
             ar.total_cmp(&br).then_with(|| ab.total_cmp(&bb))
         })
         .unwrap_or_else(ffi::main_display_bounds);
-    CGPoint {
+    let pt = CGPoint {
         x: rect.origin.x + (rect.size.width - 1.0).max(0.0),
         y: rect.origin.y + (rect.size.height - 1.0).max(0.0),
+    };
+    if let Ok(mut guard) = PARK_POINT_CACHE.try_lock() {
+        *guard = Some(pt);
     }
+    pt
+}
+
+fn refresh_park_point() -> CGPoint {
+    let displays = ffi::active_displays();
+    update_park_point_from_displays(&displays)
+}
+
+fn hidden_park_point() -> CGPoint {
+    if let Ok(guard) = PARK_POINT_CACHE.try_lock()
+        && let Some(pt) = *guard
+    {
+        return pt;
+    }
+    refresh_park_point()
 }
 
 pub(crate) fn freeze(frozen: bool) -> Result<(), PlatformError> {
+    FROZEN.store(frozen, Ordering::SeqCst);
     suppress_warp_window(100);
+    if frozen {
+        ensure_tap_enabled();
+    }
     if ffi::associate_mouse(!frozen) {
         if frozen {
             // macOS 后台进程调用 CGDisplayHideCursor 可能被 WindowServer 忽略；
@@ -544,5 +625,42 @@ mod tests {
         inj.modifiers.push(0xE3);
         assert_eq!(inj.flags(), 0x0010_0008);
         assert_eq!(inj.flags() & !ALL_MODIFIER_FLAGS, 0);
+    }
+
+    #[test]
+    fn frozen_fallback_verdict_and_park_point_cache() {
+        let prev = FROZEN.swap(false, Ordering::SeqCst);
+        assert_eq!(frozen_fallback_verdict(), CaptureVerdict::Pass);
+        FROZEN.store(true, Ordering::SeqCst);
+        assert_eq!(frozen_fallback_verdict(), CaptureVerdict::Swallow);
+        FROZEN.store(prev, Ordering::SeqCst);
+
+        let displays = [
+            (
+                1,
+                ffi::CGRect {
+                    origin: CGPoint { x: 0.0, y: 0.0 },
+                    size: ffi::CGSize {
+                        width: 1920.0,
+                        height: 1080.0,
+                    },
+                },
+                true,
+            ),
+            (
+                2,
+                ffi::CGRect {
+                    origin: CGPoint { x: 1920.0, y: 0.0 },
+                    size: ffi::CGSize {
+                        width: 2560.0,
+                        height: 1440.0,
+                    },
+                },
+                false,
+            ),
+        ];
+        let pt = update_park_point_from_displays(&displays);
+        assert_eq!(pt, CGPoint { x: 4479.0, y: 1439.0 });
+        assert_eq!(hidden_park_point(), CGPoint { x: 4479.0, y: 1439.0 });
     }
 }

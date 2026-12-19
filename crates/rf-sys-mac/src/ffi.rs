@@ -130,6 +130,7 @@ unsafe extern "C" {
         user: *mut c_void,
     ) -> CFMachPortRef;
     fn CGEventTapEnable(tap: CFMachPortRef, enable: bool);
+    fn CGEventTapIsEnabled(tap: CFMachPortRef) -> bool;
     fn CGPreflightScreenCaptureAccess() -> bool;
     fn CGRequestScreenCaptureAccess() -> bool;
     fn CGPreflightListenEventAccess() -> bool;
@@ -356,8 +357,17 @@ pub(crate) fn tap_enable(port: CFMachPortRef, enable: bool) {
     unsafe { CGEventTapEnable(port, enable) };
 }
 
+pub(crate) fn tap_is_enabled(port: CFMachPortRef) -> bool {
+    // SAFETY: port 为 tap_create 返回的有效端口。
+    unsafe { CGEventTapIsEnabled(port) }
+}
+
 /// 在当前线程上用 run loop 运行事件拦截，直到 [`run_loop_stop`]。返回前清理端口。
-pub(crate) fn run_tap(port: CFMachPortRef, on_ready: impl FnOnce(CFRunLoopRef)) {
+pub(crate) fn run_tap(
+    port: CFMachPortRef,
+    on_ready: impl FnOnce(CFRunLoopRef),
+    on_before_release: impl FnOnce(),
+) {
     // SAFETY: port 有效，默认分配器。
     let source = unsafe { CFMachPortCreateRunLoopSource(std::ptr::null(), port, 0) };
     // SAFETY: 无参数。
@@ -376,6 +386,7 @@ pub(crate) fn run_tap(port: CFMachPortRef, on_ready: impl FnOnce(CFRunLoopRef)) 
     } else {
         on_ready(std::ptr::null_mut());
     }
+    on_before_release();
     // SAFETY: port 有效；先失效再释放。
     unsafe { CFMachPortInvalidate(port) };
     // SAFETY: port 由 Create 返回，释放一次。
