@@ -31,7 +31,7 @@ use crate::render::{RenderTarget, Renderer};
 use crate::scene::{self, DragArea, Focus, Frame, Hit, Rect, VideoArea};
 use crate::text::TextEngine;
 use crate::theme::{Theme, ThemeMode};
-use crate::watchdog::{Phase, WatchdogHandle};
+use crate::watchdog::{LastEvent, Phase, WatchdogHandle};
 
 /// 触摸移动超过该逻辑距离后视为滚动。
 const TOUCH_SLOP: f32 = 10.0;
@@ -86,6 +86,8 @@ struct Gfx {
     occluded: bool,
     /// 延迟到 `RedrawRequested` 再执行 `surface.configure`（绝不在 Windows `WM_SIZE` 内同步调用 `ResizeBuffers`）。
     needs_configure: bool,
+    /// 所选 GPU 后端与设备名（供看门狗卡顿日志记录）。
+    gpu_info: String,
 }
 
 /// 独立的无边框顶置全屏叠加窗口（软件 KVM「远程无缝切屏模式」专用）：
@@ -257,29 +259,64 @@ impl Gfx {
             attributes = attributes.with_taskbar_icon(icon);
         }
         let window = Arc::new(event_loop.create_window(attributes)?);
-        let mut instance_desc = wgpu::InstanceDescriptor::new_with_display_handle(Box::new(
-            event_loop.owned_display_handle(),
-        ));
-        // 避免 DX12 在窗口最小化/遮挡/缩放时于 `acquire_texture` 的 FrameLatencyWaitableObject 上卡住 1 秒。
-        instance_desc.backend_options.dx12.latency_waitable_object =
-            wgpu::Dx12UseFrameLatencyWaitableObject::None;
-        let instance = wgpu::Instance::new(instance_desc);
-        let surface = instance.create_surface(window.clone())?;
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::LowPower,
-            force_fallback_adapter: false,
-            compatible_surface: Some(&surface),
-            // 只在 GPU 对不可信内容开放时需要（防指纹），本程序不需要。
-            apply_limit_buckets: false,
-        }))?;
-        let (device, queue) =
-            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-                label: Some("rf-ui"),
-                // 兼容只支持 GLES 的 Android 设备。
-                required_limits:
-                    wgpu::Limits::downlevel_webgl2_defaults().using_resolution(adapter.limits()),
-                ..Default::default()
-            }))?;
+        let init_backend = |backends: Option<wgpu::Backends>| -> Result<
+            (
+                wgpu::Instance,
+                wgpu::Surface<'static>,
+                wgpu::Adapter,
+                wgpu::Device,
+                wgpu::Queue,
+            ),
+            UiError,
+        > {
+            let mut instance_desc = wgpu::InstanceDescriptor::new_with_display_handle(Box::new(
+                event_loop.owned_display_handle(),
+            ));
+            if let Some(b) = backends {
+                instance_desc.backends = b;
+            }
+            // 避免 DX12 在窗口最小化/遮挡/缩放时于 `acquire_texture` 的 FrameLatencyWaitableObject 上卡住 1 秒。
+            instance_desc.backend_options.dx12.latency_waitable_object =
+                wgpu::Dx12UseFrameLatencyWaitableObject::None;
+            let instance = wgpu::Instance::new(instance_desc);
+            let surface = instance.create_surface(window.clone())?;
+            let adapter =
+                pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                    power_preference: wgpu::PowerPreference::LowPower,
+                    force_fallback_adapter: false,
+                    compatible_surface: Some(&surface),
+                    // 只在 GPU 对不可信内容开放时需要（防指纹），本程序不需要。
+                    apply_limit_buckets: false,
+                }))?;
+            let (device, queue) =
+                pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                    label: Some("rf-ui"),
+                    // 兼容只支持 GLES 的 Android 设备。
+                    required_limits: wgpu::Limits::downlevel_webgl2_defaults()
+                        .using_resolution(adapter.limits()),
+                    ..Default::default()
+                }))?;
+            Ok((instance, surface, adapter, device, queue))
+        };
+        // Windows 双显卡笔记本（如 Intel Iris Xe + NVIDIA Optimus）上，wgpu 默认 `Backends::PRIMARY`
+        // 会把 Vulkan 排在 DX12 之前，不仅在启动时唤醒独显加载 Vulkan ICD 造成 3~6 秒卡顿，还会在
+        // `vkCreateWin32SurfaceKHR` 挂钩 HWND 窗口过程后于点击最小化时在 `DefWindowProcW` 死锁。
+        // 因此 Windows 默认独占初始化 DX12（绝不向 HWND 创建 Vulkan Surface），仅在 DX12 不可用或
+        // 用户显式设置 `WGPU_BACKEND` 时回退默认后端。
+        #[cfg(target_os = "windows")]
+        let (instance, surface, adapter, device, queue) =
+            if let Some(env_backends) = wgpu::Backends::from_env() {
+                init_backend(Some(env_backends))?
+            } else {
+                match init_backend(Some(wgpu::Backends::DX12)) {
+                    Ok(ok) => ok,
+                    Err(_) => init_backend(None)?,
+                }
+            };
+        #[cfg(not(target_os = "windows"))]
+        let (instance, surface, adapter, device, queue) = init_backend(None)?;
+        let adapter_info = adapter.get_info();
+        let gpu_info = format!("{:?}:{}", adapter_info.backend, adapter_info.name);
         let caps = surface.get_capabilities(&adapter);
         let format = caps
             .formats
@@ -288,13 +325,23 @@ impl Gfx {
             .find(|f| !f.is_srgb())
             .or_else(|| caps.formats.first().copied())
             .ok_or(UiError::NoSurfaceFormat)?;
+        // Windows DX12 下优先采用 Mailbox（`Present(0, 0)` 非阻塞翻转，无撕裂且由事件驱动不会空转 CPU），
+        // 避免窗口最小化/遮挡过渡期 `Present(1, 0)` 等待 VBlank 挂起。
+        let present_mode = if cfg!(target_os = "windows")
+            && adapter_info.backend == wgpu::Backend::Dx12
+            && caps.present_modes.contains(&wgpu::PresentMode::Mailbox)
+        {
+            wgpu::PresentMode::Mailbox
+        } else {
+            wgpu::PresentMode::AutoVsync
+        };
         let size = window.inner_size();
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format,
             width: size.width.max(1),
             height: size.height.max(1),
-            present_mode: wgpu::PresentMode::AutoVsync,
+            present_mode,
             alpha_mode: if caps.alpha_modes.contains(&wgpu::CompositeAlphaMode::Opaque) {
                 wgpu::CompositeAlphaMode::Opaque
             } else {
@@ -324,6 +371,7 @@ impl Gfx {
             minimized,
             occluded: false,
             needs_configure: minimized,
+            gpu_info,
         })
     }
 
@@ -1871,13 +1919,14 @@ impl App {
 
 impl ApplicationHandler<Wake> for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        self.watchdog.beat();
+        self.watchdog.beat(LastEvent::Resumed);
         let _guard = self.watchdog.enter(Phase::Resumed);
         if self.gfx.is_some() {
             return;
         }
         match Gfx::new(event_loop) {
             Ok(g) => {
+                self.watchdog.set_gpu_info(g.gpu_info.clone());
                 // 默认跟随操作系统浅色/深色主题，侧栏左下角支持「跟随系统 / 深色 / 浅色」三态切换。
                 self.system_dark = matches!(g.window.theme(), Some(WinitTheme::Dark));
                 self.gfx = Some(g);
@@ -1915,7 +1964,7 @@ impl ApplicationHandler<Wake> for App {
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, _event: Wake) {
-        self.watchdog.beat();
+        self.watchdog.beat(LastEvent::UserEvent);
         let _guard = self.watchdog.enter(Phase::UserEvent);
         self.wake_pending.store(false, Ordering::Release);
         self.tick_host(false);
@@ -1933,7 +1982,7 @@ impl ApplicationHandler<Wake> for App {
     }
 
     fn new_events(&mut self, event_loop: &ActiveEventLoop, _cause: StartCause) {
-        self.watchdog.beat();
+        self.watchdog.beat(LastEvent::NewEvents);
         let now = Instant::now();
         self.check_video_long_press();
         let view_due = self.view_dirty
@@ -1977,7 +2026,27 @@ impl ApplicationHandler<Wake> for App {
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
-        self.watchdog.beat();
+        let ev_tag = match &event {
+            WindowEvent::Resized(s) if s.width == 0 || s.height == 0 => LastEvent::ResizedZero,
+            WindowEvent::Resized(_) => LastEvent::ResizedNonZero,
+            WindowEvent::Focused(true) => LastEvent::FocusedTrue,
+            WindowEvent::Focused(false) => LastEvent::FocusedFalse,
+            WindowEvent::Moved(_) => LastEvent::Moved,
+            WindowEvent::Occluded(true) => LastEvent::OccludedTrue,
+            WindowEvent::Occluded(false) => LastEvent::OccludedFalse,
+            WindowEvent::RedrawRequested => LastEvent::RedrawRequested,
+            WindowEvent::CursorLeft { .. } => LastEvent::CursorLeft,
+            WindowEvent::CursorMoved { .. }
+            | WindowEvent::MouseInput { .. }
+            | WindowEvent::MouseWheel { .. }
+            | WindowEvent::Touch(_) => LastEvent::Pointer,
+            WindowEvent::KeyboardInput { .. }
+            | WindowEvent::ModifiersChanged(_)
+            | WindowEvent::Ime(_) => LastEvent::Keyboard,
+            WindowEvent::ScaleFactorChanged { .. } => LastEvent::ScaleChanged,
+            _ => LastEvent::OtherWindow,
+        };
+        self.watchdog.beat(ev_tag);
         let _guard = self.watchdog.enter(Phase::WindowEvent);
         if self.overlay_gfx.as_ref().is_some_and(|og| og.window.id() == id) {
             match event {
@@ -2084,7 +2153,9 @@ impl ApplicationHandler<Wake> for App {
                     return;
                 }
                 self.update_cursor_icon();
-                self.request_redraw();
+                if focused {
+                    self.request_redraw();
+                }
             }
             WindowEvent::ThemeChanged(theme) => {
                 // 仅在跟随系统模式时更新系统深浅记录，避免手动调用 set_theme 覆盖系统实际外观。
@@ -2129,6 +2200,8 @@ impl ApplicationHandler<Wake> for App {
                 self.update_cursor_icon();
             }
             WindowEvent::CursorLeft { .. } => {
+                let had_visual_state =
+                    self.hover.is_some() || self.pressed.is_some() || self.fs_drawer_open;
                 self.cursor = None;
                 self.hover = None;
                 self.pressed = None;
@@ -2136,7 +2209,9 @@ impl ApplicationHandler<Wake> for App {
                     self.fs_drawer_open = false;
                 }
                 self.update_cursor_icon();
-                self.request_redraw();
+                if had_visual_state {
+                    self.request_redraw();
+                }
             }
             WindowEvent::MouseInput { state, button, .. }
                 if button_number(button)

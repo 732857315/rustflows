@@ -222,6 +222,19 @@ pub fn configure_overlay_window(title: &str, order_front: bool) {
     let _ = (title, order_front);
 }
 
+/// 在桌面 GUI 主线程上构造平台级卡顿采样器（目前 Windows 支持无锁采集 `Rip` 与栈模块，其他平台返回 `None`）。
+pub fn make_main_thread_stall_sampler()
+-> Option<std::sync::Arc<dyn Fn() -> Option<String> + Send + Sync>> {
+    #[cfg(target_os = "windows")]
+    {
+        backend::make_main_thread_stall_sampler()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        None
+    }
+}
+
 /// Windows 上请求以管理员身份重新启动本程序（解决 UIPI 拦截高权限窗口键鼠注入）；其他平台不支持。
 pub fn relaunch_as_admin() -> Result<(), String> {
     #[cfg(target_os = "windows")]

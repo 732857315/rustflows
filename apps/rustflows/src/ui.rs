@@ -18,6 +18,9 @@ pub(crate) fn launch() -> Result<(), RunError> {
     };
 
     rf_platform::set_app_icon_png(include_bytes!("../../../assets/icon.png"));
+    if let Some(sampler) = rf_platform::make_main_thread_stall_sampler() {
+        rf_ui::register_stall_sampler(sampler);
+    }
     let host = host()?;
     let bus = host.bus();
     #[cfg(not(any(target_os = "android", target_os = "ios")))]

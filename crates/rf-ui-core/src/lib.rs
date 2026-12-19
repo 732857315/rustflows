@@ -35,6 +35,21 @@ pub fn hang_breadcrumb() -> u8 {
     HANG_BREADCRUMB.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// 卡顿采样回调：由平台层注册，供后台看门狗在检测到 GUI 主线程停滞时抓取当前执行点摘要。
+pub type StallSampler = std::sync::Arc<dyn Fn() -> Option<String> + Send + Sync>;
+
+static STALL_SAMPLER: std::sync::OnceLock<StallSampler> = std::sync::OnceLock::new();
+
+/// 注册主线程卡顿采样器（仅首次注册生效）。
+pub fn register_stall_sampler(sampler: StallSampler) {
+    let _ = STALL_SAMPLER.set(sampler);
+}
+
+/// 采集一次主线程卡顿摘要（未注册或平台不支持时返回 `None`）。
+pub fn sample_stall_detail() -> Option<String> {
+    STALL_SAMPLER.get().and_then(|f| f())
+}
+
 /// 终端中一段相同样式的文字。颜色为 sRGB；`None` 表示使用界面主题的默认颜色。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TermRun {

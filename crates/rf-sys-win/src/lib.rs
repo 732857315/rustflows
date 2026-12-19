@@ -20,6 +20,8 @@ mod audio;
 #[cfg(target_os = "windows")]
 mod clipboard;
 #[cfg(target_os = "windows")]
+mod diag;
+#[cfg(target_os = "windows")]
 mod display;
 #[cfg(target_os = "windows")]
 mod dxgi;
@@ -45,6 +47,13 @@ pub use service::WinServiceStatus;
 #[cfg(target_os = "windows")]
 pub fn configure_overlay_window(title: &str, order_front: bool) {
     privacy::configure_overlay_window(title, order_front);
+}
+
+/// 在当前 GUI 主线程上构造无锁卡顿采样器，供 UI 看门狗在主线程停滞时记录精确指令与栈模块。
+#[cfg(target_os = "windows")]
+pub fn make_main_thread_stall_sampler()
+-> Option<std::sync::Arc<dyn Fn() -> Option<String> + Send + Sync>> {
+    diag::make_current_thread_stall_sampler()
 }
 
 /// 当 Windows GUI 子系统程序以 CLI 子命令运行时，尝试静默附着到已有的父终端（PowerShell / CMD）。

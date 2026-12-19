@@ -7,7 +7,7 @@
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -75,8 +75,78 @@ struct State {
     phase: AtomicU8,
     entered_ms: AtomicU64,
     last_beat_ms: AtomicU64,
+    last_event: AtomicU8,
     seq: AtomicU64,
     stop: AtomicBool,
+    gpu_info: OnceLock<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum LastEvent {
+    None = 0,
+    Resumed = 1,
+    NewEvents = 2,
+    UserEvent = 3,
+    ResizedZero = 4,
+    ResizedNonZero = 5,
+    FocusedTrue = 6,
+    FocusedFalse = 7,
+    Moved = 8,
+    OccludedTrue = 9,
+    OccludedFalse = 10,
+    RedrawRequested = 11,
+    CursorLeft = 12,
+    Pointer = 13,
+    Keyboard = 14,
+    ScaleChanged = 15,
+    OtherWindow = 16,
+}
+
+impl LastEvent {
+    fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Resumed,
+            2 => Self::NewEvents,
+            3 => Self::UserEvent,
+            4 => Self::ResizedZero,
+            5 => Self::ResizedNonZero,
+            6 => Self::FocusedTrue,
+            7 => Self::FocusedFalse,
+            8 => Self::Moved,
+            9 => Self::OccludedTrue,
+            10 => Self::OccludedFalse,
+            11 => Self::RedrawRequested,
+            12 => Self::CursorLeft,
+            13 => Self::Pointer,
+            14 => Self::Keyboard,
+            15 => Self::ScaleChanged,
+            16 => Self::OtherWindow,
+            _ => Self::None,
+        }
+    }
+
+    const fn name(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Resumed => "resumed",
+            Self::NewEvents => "new_events",
+            Self::UserEvent => "user_event",
+            Self::ResizedZero => "resized_0x0",
+            Self::ResizedNonZero => "resized",
+            Self::FocusedTrue => "focused_true",
+            Self::FocusedFalse => "focused_false",
+            Self::Moved => "moved",
+            Self::OccludedTrue => "occluded_true",
+            Self::OccludedFalse => "occluded_false",
+            Self::RedrawRequested => "redraw",
+            Self::CursorLeft => "cursor_left",
+            Self::Pointer => "pointer",
+            Self::Keyboard => "keyboard",
+            Self::ScaleChanged => "scale_changed",
+            Self::OtherWindow => "window_other",
+        }
+    }
 }
 
 impl State {
@@ -112,10 +182,15 @@ impl Drop for PhaseGuard {
 }
 
 impl WatchdogHandle {
-    pub(crate) fn beat(&self) {
+    pub(crate) fn beat(&self, ev: LastEvent) {
+        self.state.last_event.store(ev as u8, Ordering::Relaxed);
         self.state
             .last_beat_ms
             .store(self.state.now_ms().max(1), Ordering::Relaxed);
+    }
+
+    pub(crate) fn set_gpu_info(&self, info: String) {
+        let _ = self.state.gpu_info.set(info);
     }
 
     pub(crate) fn enter(&self, phase: Phase) -> PhaseGuard {
@@ -138,8 +213,10 @@ impl Watchdog {
             phase: AtomicU8::new(Phase::Idle as u8),
             entered_ms: AtomicU64::new(0),
             last_beat_ms: AtomicU64::new(0),
+            last_event: AtomicU8::new(LastEvent::None as u8),
             seq: AtomicU64::new(0),
             stop: AtomicBool::new(false),
+            gpu_info: OnceLock::new(),
         });
         let bg = state.clone();
         let ver = version.clone();
@@ -263,8 +340,13 @@ fn monitor_loop(state: &State, version: &str) {
                         _ => true,
                     };
                     if should_log {
+                        let ev = LastEvent::from_u8(state.last_event.load(Ordering::Relaxed)).name();
+                        let gpu = state.gpu_info.get().map_or("unknown", String::as_str);
+                        let sample = rf_ui_core::sample_stall_detail()
+                            .map(|s| format!(" {s}"))
+                            .unwrap_or_default();
                         append_line(&format!(
-                            "[unix={}] {version} GUI_LOOP_STALL {}ms phase=idle beat={} seq={}",
+                            "[unix={}] {version} GUI_LOOP_STALL {}ms phase=idle ev={ev} beat={} seq={} gpu=\"{gpu}\"{sample}",
                             unix_secs(),
                             silent,
                             beat,
@@ -272,7 +354,10 @@ fn monitor_loop(state: &State, version: &str) {
                         ));
                         loop_stall = Some((beat, level));
                     }
-                } else if loop_stall.take().is_some() {
+                } else if let Some((stalled_beat, _)) = loop_stall
+                    && beat != stalled_beat
+                {
+                    loop_stall = None;
                     append_line(&format!(
                         "[unix={}] {version} GUI_LOOP_RECOVERED beat={}",
                         unix_secs(),
@@ -309,8 +394,13 @@ fn monitor_loop(state: &State, version: &str) {
         };
         if should_log {
             let crumb = rf_ui_core::hang_breadcrumb();
+            let ev = LastEvent::from_u8(state.last_event.load(Ordering::Relaxed)).name();
+            let gpu = state.gpu_info.get().map_or("unknown", String::as_str);
+            let sample = rf_ui_core::sample_stall_detail()
+                .map(|s| format!(" {s}"))
+                .unwrap_or_default();
             append_line(&format!(
-                "[unix={}] {version} GUI_STALL {}ms phase={} crumb={} seq={}",
+                "[unix={}] {version} GUI_STALL {}ms phase={} ev={ev} crumb={} seq={} gpu=\"{gpu}\"{sample}",
                 unix_secs(),
                 elapsed,
                 phase.name(),

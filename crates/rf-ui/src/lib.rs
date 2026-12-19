@@ -17,6 +17,7 @@ mod text;
 mod theme;
 mod watchdog;
 
+pub use rf_ui_core::register_stall_sampler;
 pub use snapshot::{Snapshot, SnapshotOptions, snapshot_png};
 
 #[cfg(target_os = "android")]
