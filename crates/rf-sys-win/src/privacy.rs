@@ -56,7 +56,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 use windows_sys::Win32::System::Power::{
     ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, SetThreadExecutionState,
 };
-use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+use windows_sys::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
 use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows_sys::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
@@ -67,26 +67,28 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CURSOR_SHOWING, CURSORINFO, CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow,
     DispatchMessageW, EVENT_OBJECT_CREATE, EVENT_OBJECT_FOCUS, EVENT_OBJECT_REORDER,
-    EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_SWITCHEND, FindWindowW, GW_HWNDPREV, GetClientRect,
-    GetCursorInfo, GetMessageW, GetSystemMetrics, GetWindow, HC_ACTION, HWND_BROADCAST,
-    HWND_TOPMOST, IsWindowVisible, KBDLLHOOKSTRUCT, KillTimer, LLKHF_UP, LWA_ALPHA, MSG,
-    MSLLHOOKSTRUCT, OBJID_WINDOW, PM_NOREMOVE, PeekMessageW, PostMessageW, PostQuitMessage,
-    PostThreadMessageW, RegisterClassW, SC_MONITORPOWER, SM_CXSCREEN, SM_CXVIRTUALSCREEN,
-    SM_CYSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_HIDEWINDOW,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOREDRAW, SWP_NOSIZE, SWP_SHOWWINDOW,
-    SetLayeredWindowAttributes, SetTimer, SetWindowDisplayAffinity, SetWindowPos,
-    SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, UnregisterClassW,
-    WDA_EXCLUDEFROMCAPTURE, WH_KEYBOARD_LL, WH_MOUSE_LL, WINDOWPOS, WINEVENT_OUTOFCONTEXT,
-    WINEVENT_SKIPOWNPROCESS, WM_CLOSE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND, WM_PAINT,
-    WM_QUIT, WM_SYSCOMMAND, WM_TIMER, WM_WINDOWPOSCHANGING, WNDCLASSW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_SWITCHEND, FindWindowW, GW_HWNDPREV, GWL_EXSTYLE,
+    GetClassNameW, GetClientRect, GetCursorInfo, GetForegroundWindow, GetMessageW,
+    GetSystemMetrics, GetWindow, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId,
+    HC_ACTION, HWND_BROADCAST, HWND_TOPMOST, IsWindow, IsWindowVisible, KBDLLHOOKSTRUCT, KillTimer,
+    LLKHF_UP, LWA_ALPHA, MSG, MSLLHOOKSTRUCT, OBJID_WINDOW, PM_NOREMOVE, PeekMessageW,
+    PostMessageW, PostQuitMessage, PostThreadMessageW, RegisterClassW, SC_MONITORPOWER,
+    SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+    SM_YVIRTUALSCREEN, SW_HIDE, SW_SHOWNOACTIVATE, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOREDRAW, SWP_NOSIZE, SWP_SHOWWINDOW, SetLayeredWindowAttributes, SetTimer,
+    SetWindowDisplayAffinity, SetWindowPos, SetWindowsHookExW, ShowWindowAsync, TranslateMessage,
+    UnhookWindowsHookEx, UnregisterClassW, WDA_EXCLUDEFROMCAPTURE, WH_KEYBOARD_LL, WH_MOUSE_LL,
+    WINDOWPOS, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_CLOSE, WM_DISPLAYCHANGE,
+    WM_DPICHANGED, WM_ERASEBKGND, WM_PAINT, WM_QUIT, WM_SYSCOMMAND, WM_TIMER, WM_WINDOWPOSCHANGING,
+    WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+    WS_POPUP,
 };
 
 /// 与 `input.rs` 中 `WinInjector` 注入事件一致的标记。
 const INJECT_MARK: usize = 0x5246_4C57;
 const TIMER_KEEP_ON_TOP: usize = 1;
-const TIMER_INTERVAL_MS: u32 = 50;
-const BOUNDS_RECHECK_TICKS: u32 = 10;
+const TIMER_INTERVAL_MS: u32 = 16;
+const BOUNDS_RECHECK_TICKS: u32 = 30;
 
 /// `IOCTL_VIDEO_QUERY_DISPLAY_BRIGHTNESS` / `IOCTL_VIDEO_SET_DISPLAY_BRIGHTNESS`。
 const IOCTL_VIDEO_QUERY_DISPLAY_BRIGHTNESS: u32 = 0x0023_0498;
@@ -114,6 +116,8 @@ thread_local! {
     static LAST_BOUNDS: Cell<(i32, i32, i32, i32)> = const { Cell::new((0, 0, 0, 0)) };
     static TIMER_TICKS: Cell<u32> = const { Cell::new(0) };
     static MAG_HANDLE: RefCell<Option<MagSession>> = const { RefCell::new(None) };
+    /// 隐私黑屏期间因反复抢占置顶（如火绒/加速球等悬浮流量窗）而被临时隐藏的小浮窗句柄，退出黑屏时原样恢复。
+    static HIDDEN_WIDGETS: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
 }
 
 #[repr(C)]
@@ -775,18 +779,110 @@ fn virtual_desktop_bounds() -> (i32, i32, i32, i32) {
     (x, y, w, h)
 }
 
-/// 检查 Z-order 中幕布上方是否存在任何可见窗口（跳过不可见的隐藏辅助窗口，避免空转）。
-fn has_visible_window_above(hwnd: HWND) -> bool {
+fn is_protected_system_class(class: &str) -> bool {
+    matches!(
+        class,
+        "Shell_TrayWnd"
+            | "Shell_SecondaryTrayWnd"
+            | "#32768"
+            | "tooltips_class32"
+            | "MSCTFIME UI"
+            | "Default IME"
+            | "IME"
+            | "Progman"
+            | "WorkerW"
+            | "Windows.UI.Core.CoreWindow"
+            | "ThumbnailDeviceHelperWnd"
+    )
+}
+
+/// 判断挤到幕布上方的一个外部可见窗口是否属于“主动抢置顶的桌面小浮窗”（如火绒流量球、加速球等）：
+/// 仅命中 `WS_EX_TOPMOST | WS_EX_TOOLWINDOW`、面积小于虚拟桌面 15%、非前台焦点且非系统任务栏/菜单/输入法的小浮窗。
+fn is_suppressible_floating_widget(win: HWND, desk_bounds: (i32, i32, i32, i32)) -> bool {
+    if win.is_null() {
+        return false;
+    }
+    // SAFETY: 只读查询当前前台焦点窗口。
+    if unsafe { GetForegroundWindow() } == win {
+        return false;
+    }
+    let mut pid = 0u32;
+    // SAFETY: 只读查询窗口所属进程编号。
+    let _ = unsafe { GetWindowThreadProcessId(win, &mut pid) };
+    // SAFETY: 只读查询当前进程编号。
+    if pid == 0 || pid == unsafe { GetCurrentProcessId() } {
+        return false;
+    }
+    // SAFETY: 只读查询窗口扩展样式。
+    let ex = unsafe { GetWindowLongW(win, GWL_EXSTYLE) } as u32;
+    if (ex & WS_EX_TOPMOST) == 0 || (ex & WS_EX_TOOLWINDOW) == 0 {
+        return false;
+    }
+    let mut rc = RECT::default();
+    // SAFETY: rc 为本栈帧可写矩形。
+    if unsafe { GetWindowRect(win, &mut rc) } == 0 {
+        return false;
+    }
+    let ww = i64::from(rc.right - rc.left);
+    let wh = i64::from(rc.bottom - rc.top);
+    if ww <= 2 || wh <= 2 {
+        return false;
+    }
+    let desk_area = i64::from(desk_bounds.2.max(1)) * i64::from(desk_bounds.3.max(1));
+    if ww * wh * 100 >= desk_area * 15 {
+        return false;
+    }
+    let mut buf = [0u16; 96];
+    // SAFETY: buf 长度为 96 个 UTF-16 单元。
+    let len = unsafe { GetClassNameW(win, buf.as_mut_ptr(), buf.len() as i32) };
+    if len <= 0 {
+        return false;
+    }
+    let cls = String::from_utf16_lossy(&buf[..(len as usize).min(buf.len())]);
+    !is_protected_system_class(&cls)
+}
+
+fn restore_hidden_widgets() {
+    let saved: Vec<usize> = HIDDEN_WIDGETS.with(|list| std::mem::take(&mut *list.borrow_mut()));
+    for raw in saved {
+        let h = raw as HWND;
+        // SAFETY: 仅对仍存活的窗口句柄调用非阻塞恢复显示，不抢焦点。
+        if !h.is_null() && unsafe { IsWindow(h) } != 0 {
+            // SAFETY: ShowWindowAsync 跨进程非阻塞恢复原悬浮窗，不触发焦点切换。
+            let _ = unsafe { ShowWindowAsync(h, SW_SHOWNOACTIVATE) };
+        }
+    }
+}
+
+/// 扫描 Z-order 中位于幕布上方的可见窗口：
+/// - 若发现主动抢占置顶的外部小浮窗（如火绒 `HRNETFLOWTRAY` 每 500ms 强抢置顶导致一闪一闪），
+///   立即将其非阻塞隐藏并登记，待解除黑屏时原样恢复，彻底消除周期性闪烁；
+/// - 返回幕布上方是否存在任何其他可见窗口（用于决定是否立刻将幕布拉回顶层）。
+fn scan_and_suppress_windows_above(hwnd: HWND) -> bool {
+    let desk_bounds = LAST_BOUNDS.get();
+    let mut any_visible = false;
     let mut cur = hwnd;
     for _ in 0..24 {
         // SAFETY: 只读查询 Z-order 中位于 cur 之前的一个窗口句柄。
         let prev = unsafe { GetWindow(cur, GW_HWNDPREV) };
         if prev.is_null() {
-            return false;
+            return any_visible;
         }
         // SAFETY: 只读查询窗口可见态。
         if unsafe { IsWindowVisible(prev) } != 0 {
-            return true;
+            any_visible = true;
+            if is_suppressible_floating_widget(prev, desk_bounds) {
+                let raw = prev as usize;
+                // SAFETY: 非阻塞隐藏反复抢占置顶的桌面小浮窗，退出黑屏时通过 restore_hidden_widgets 恢复。
+                if unsafe { ShowWindowAsync(prev, SW_HIDE) } != 0 {
+                    HIDDEN_WIDGETS.with(|list| {
+                        let mut v = list.borrow_mut();
+                        if !v.contains(&raw) {
+                            v.push(raw);
+                        }
+                    });
+                }
+            }
         }
         cur = prev;
     }
@@ -816,7 +912,7 @@ fn ensure_topmost(hwnd: HWND, sync_bounds: bool) {
             return;
         }
     }
-    if has_visible_window_above(hwnd) {
+    if scan_and_suppress_windows_above(hwnd) {
         // SAFETY: 仅在存在可见窗口挤到幕布上方时立刻拉回顶层，保持纯黑不闪烁。
         unsafe {
             SetWindowPos(
@@ -1224,7 +1320,8 @@ fn curtain_thread(my_gen: u64, ready: mpsc::Sender<Result<(), PlatformError>>) {
     unsafe { DestroyWindow(hwnd) };
     // SAFETY: 窗口已销毁，注销本线程注册的窗口类。
     unsafe { UnregisterClassW(class_name.as_ptr(), module) };
-    // 严格按逆序恢复：外接屏 DDC 亮度 → 硬件伽马 → 内置 LCD 背光 → Magnification（光标与颜色矩阵）。
+    // 严格按逆序恢复：曾临时隐藏的置顶小浮窗 → 外接屏 DDC 亮度 → 硬件伽马 → 内置 LCD 背光 → Magnification（光标与颜色矩阵）。
+    restore_hidden_widgets();
     drop(ddc_guard);
     drop(gamma_guard);
     drop(lcd_guard);
