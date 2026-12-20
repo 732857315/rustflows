@@ -51,7 +51,7 @@ plugin-kvm = ["dep:rf-plugin-kvm", "dep:rf-personal"]
 # Rattle 语言跨后端强兼容与形式化验证桥接。
 plugin-rattle = ["dep:rf-plugin-rattle"]
 # SSH 终端。
-plugin-terminal = ["dep:rf-plugin-terminal"]
+plugin-terminal = ["dep:rf-plugin-terminal", "dep:rf-personal"]
 # 剪贴板与文件。
 plugin-transfer = ["dep:rf-plugin-transfer"]
 

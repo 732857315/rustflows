@@ -580,3 +580,80 @@ fn forget_remote_clears_held_keys_after_input_reset() {
         vec![(device(2), InputEvent::key_down(HidUsage::A))]
     );
 }
+
+#[test]
+fn remote_to_remote_switch_releases_held_modifier_and_respects_drag_suppression() {
+    let mut engine = new_engine(topology(default_displays()), CrossingPolicy::immediate());
+    // A(1) -> B(2)
+    let out = engine.pointer_input(2000, 0, 0);
+    assert_eq!(out.switched, Some(ActiveTarget::Remote(device(2))));
+    // Hold Left Shift + Left Mouse Button on B(2): active drag blocks accidental edge crossing to C(3)
+    let shift_down = engine.key(HidUsage::LEFT_SHIFT, true);
+    assert!(has_key(&shift_down, device(2), HidUsage::LEFT_SHIFT, true));
+    let btn_down = engine.button(MouseButton::Left, true);
+    assert!(btn_down.forwarded().any(|(d, ev)| {
+        d == device(2) && ev == InputEvent::button_down(MouseButton::Left)
+    }));
+    let blocked = engine.pointer_input(3000, 0, 1);
+    assert_eq!(blocked.switched, None);
+    assert_eq!(engine.target(), ActiveTarget::Remote(device(2)));
+
+    // Release Left Mouse Button while keeping Left Shift held, then cross directly B(2) -> C(3)
+    let btn_up = engine.button(MouseButton::Left, false);
+    assert!(btn_up.forwarded().any(|(d, ev)| {
+        d == device(2) && ev == InputEvent::button_up(MouseButton::Left)
+    }));
+    let cross = engine.pointer_input(3000, 0, 2);
+    assert_eq!(cross.switched, Some(ActiveTarget::Remote(device(3))));
+    assert_eq!(engine.target(), ActiveTarget::Remote(device(3)));
+    // B(2) must receive synthetic release for Left Shift
+    assert!(has_key(&cross, device(2), HidUsage::LEFT_SHIFT, false));
+    // C(3) must NEVER receive Shift or Left Button from B(2), only pointer entry
+    assert!(!cross.forwarded().any(|(d, ev)| {
+        d == device(3)
+            && matches!(ev, InputEvent::Key { .. } | InputEvent::Button { .. })
+    }));
+    assert!(has_absolute(&cross, device(3), 30));
+    // Local host must stay suppressed (no LocalAction::WarpPointer or ReleaseLocal)
+    assert!(cross.local.is_empty());
+    assert!(engine.held_on(device(2)).is_empty());
+    assert!(engine.held_on(device(3)).is_empty());
+
+    // On C(3), holding a mouse button and disconnecting must release that button cleanly
+    let c_btn = engine.button(MouseButton::Left, true);
+    assert!(c_btn.forwarded().any(|(d, ev)| {
+        d == device(3) && ev == InputEvent::button_down(MouseButton::Left)
+    }));
+    let disc = engine.disconnect_device(device(3));
+    assert_eq!(disc.switched, Some(ActiveTarget::Local));
+    assert!(disc.forwarded().any(|(d, ev)| {
+        d == device(3) && ev == InputEvent::button_up(MouseButton::Left)
+    }));
+}
+
+#[test]
+fn disconnect_one_remote_keeps_other_reachable() {
+    let mut engine = new_engine(topology(default_displays()), CrossingPolicy::immediate());
+    // Cross A(1) -> B(2) -> C(3), hold key B on C(3)
+    engine.pointer_input(2000, 0, 0);
+    engine.pointer_input(3000, 0, 1);
+    assert_eq!(engine.target(), ActiveTarget::Remote(device(3)));
+    let down = engine.key(HidUsage::A, true);
+    assert!(has_key(&down, device(3), HidUsage::A, true));
+
+    // Disconnect C(3) and remove its display from topology
+    let disc = engine.disconnect_device(device(3));
+    assert_eq!(disc.switched, Some(ActiveTarget::Local));
+    assert!(has_key(&disc, device(3), HidUsage::A, false));
+    engine.remove_display(DisplayId(30)).unwrap();
+
+    // B(2) remains reachable from A(1)
+    let enter_b = engine.pointer_input(2000, 0, 2);
+    assert_eq!(enter_b.switched, Some(ActiveTarget::Remote(device(2))));
+    assert_eq!(engine.target(), ActiveTarget::Remote(device(2)));
+    // Moving past B(2)'s right edge no longer switches to removed C(3)
+    let clamped = engine.pointer_input(4000, 0, 3);
+    assert_eq!(clamped.switched, None);
+    assert_eq!(engine.target(), ActiveTarget::Remote(device(2)));
+    assert_eq!(engine.active_display(), Some(DisplayId(20)));
+}

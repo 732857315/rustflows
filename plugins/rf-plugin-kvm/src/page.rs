@@ -16,17 +16,17 @@ use rf_session::{CapsLockMode, KeymapProfile, LocalKeyStyle};
 use crate::{
     ADDR, ALLOW, CANCEL_RECONNECT, CANCEL_STOP_SHARE, CLEAR_SEARCH, CONFIRM_STOP_SHARE, CONNECT,
     CONNECT_DEVICE, COPY_LOCAL_FP, COPY_LOCAL_IP, CYCLE_SCALE, DEFAULT_PORT, DENY, DEVICE_SEARCH,
-    DISCONNECT, DROP_PEER, DeviceFilter, FILTER_ALL, FILTER_ONLINE, FILTER_OWN, FILTER_SHARED,
-    KVM_PAGE_NEXT, KVM_PAGE_PREV, KvmPlugin, LAUNCH_DESKTOP_ADDR, LAUNCH_DESKTOP_DEVICE,
-    LAUNCH_SSH_ADDR, LAUNCH_SSH_DEVICE, OPEN_AX_SETTINGS, OPEN_KEYMAP_PAGE, OPEN_KVM_PAGE,
-    OPEN_UPDATE_PAGE, PAGE_NEXT, PAGE_PREV, PAGE_SIZE, RECONNECT_MAX_ATTEMPTS,
-    RETRY_RECONNECT_NOW, REVERIFY, RS_CYCLE_DWELL, RS_REFRESH, RS_RELAY_FIELD, RS_SAVE_RELAY,
-    RS_TOGGLE_AUTO_ACCEPT, RS_TOGGLE_AUTOSTART, RS_TOGGLE_AUTOSTART_AGENT, RS_TOGGLE_CLIPBOARD,
-    RS_TOGGLE_FILES, RS_TOGGLE_PRIVACY_DEFAULT, RS_TOGGLE_SLEEP_ON_END, RS_TOGGLE_SWAP,
-    RS_TOGGLE_VIEW_ONLY, SEND_RIGHT_CLICK, SNAP_BOTTOM, SNAP_LEFT, SNAP_RIGHT, SNAP_TOP,
-    SYNC_DEVICES, TOGGLE_KVM_LOCK, TOGGLE_PRIVACY_SCREEN, TOGGLE_REMOTE_SCREEN,
-    TOGGLE_REMOTE_SETTINGS, TOGGLE_SHARE_QUICK, TOGGLE_SLEEP_ON_DISCONNECT, TOGGLE_TOUCHPAD_MODE,
-    TOGGLE_VIEW_MODE, platform,
+    DISCONNECT, DISCONNECT_PEER, DROP_PEER, DeviceFilter, FILTER_ALL, FILTER_ONLINE, FILTER_OWN,
+    FILTER_SHARED, KVM_PAGE_NEXT, KVM_PAGE_PREV, KvmPlugin, LAUNCH_DESKTOP_ADDR,
+    LAUNCH_DESKTOP_DEVICE, LAUNCH_SSH_ADDR, LAUNCH_SSH_DEVICE, MAX_KVM_PEERS, OPEN_AX_SETTINGS,
+    OPEN_KEYMAP_PAGE, OPEN_KVM_PAGE, OPEN_UPDATE_PAGE, PAGE_NEXT, PAGE_PREV, PAGE_SIZE,
+    RECONNECT_MAX_ATTEMPTS, RETRY_RECONNECT_NOW, REVERIFY, RS_CYCLE_DWELL, RS_REFRESH,
+    RS_RELAY_FIELD, RS_SAVE_RELAY, RS_TOGGLE_AUTO_ACCEPT, RS_TOGGLE_AUTOSTART,
+    RS_TOGGLE_AUTOSTART_AGENT, RS_TOGGLE_CLIPBOARD, RS_TOGGLE_FILES, RS_TOGGLE_PRIVACY_DEFAULT,
+    RS_TOGGLE_SLEEP_ON_END, RS_TOGGLE_SWAP, RS_TOGGLE_VIEW_ONLY, SELECT_PEER, SEND_RIGHT_CLICK,
+    SNAP_BOTTOM, SNAP_LEFT, SNAP_RIGHT, SNAP_TOP, SYNC_DEVICES, TOGGLE_KVM_LOCK,
+    TOGGLE_PRIVACY_SCREEN, TOGGLE_REMOTE_SCREEN, TOGGLE_REMOTE_SETTINGS, TOGGLE_SHARE_QUICK,
+    TOGGLE_SLEEP_ON_DISCONNECT, TOGGLE_TOUCHPAD_MODE, TOGGLE_VIEW_MODE, platform,
 };
 
 /// 设置：允许其他设备连接本机。
@@ -306,7 +306,7 @@ impl KvmPlugin {
         view = self.incoming_notice(view);
         view = self.permission_notice(view);
         let (mut view, connected) = self.outgoing(view);
-        if !connected && self.core.is_none() && self.connecting.is_none() {
+        if !connected && self.active_and_dialing_count() == 0 {
             if can_global_capture() {
                 let dwell_short = match self.cached_dwell_ms {
                     0 => "0ms",
@@ -363,30 +363,48 @@ impl KvmPlugin {
                     ],
                 );
             }
-
-            view = self.kvm_devices(view);
-
-            if can_control() {
-                view = view.section("手动连接").field_button(
-                    ADDR,
-                    "",
-                    self.addr.clone(),
-                    "输入 IP（192.168.1.20）、设备短码或 64 位指纹",
-                    "连接键鼠",
-                    CONNECT,
-                );
-            }
+        }
+        view = self.kvm_devices(view);
+        if can_control() && self.can_add_peer() {
+            view = view.section(if self.active_and_dialing_count() > 0 {
+                "继续添加远程设备（手动连接）"
+            } else {
+                "手动连接"
+            }).field_button(
+                ADDR,
+                "",
+                self.addr.clone(),
+                "输入 IP（192.168.1.20）、设备短码或 64 位指纹",
+                if self.active_and_dialing_count() > 0 {
+                    "添加设备"
+                } else {
+                    "连接键鼠"
+                },
+                CONNECT,
+            );
         }
         view
     }
 
-    /// 设备页顶部单行 KVM 活动提示条（含断线自动重连状态，避免把屏幕排列塞进设备列表页）。
-    fn active_kvm_banner(&self, view: View) -> View {
-        if let Some(r) = &self.reconnect {
+    /// 设备页顶部单行 KVM 活动提示条（含多台在线状态与断线自动重连状态）。
+    fn active_kvm_banner(&self, mut view: View) -> View {
+        if let Some(r) = self.reconnects.first() {
             let step = r.attempt.max(1);
-            return view.notice(
+            let title = if self.reconnects.len() > 1 {
+                format!(
+                    "正在自动重连 {} 台键鼠共享设备（含「{}」第 {step}/{RECONNECT_MAX_ATTEMPTS} 次）",
+                    self.reconnects.len(),
+                    r.label
+                )
+            } else {
+                format!(
+                    "正在自动重连键鼠共享「{}」（第 {step}/{RECONNECT_MAX_ATTEMPTS} 次）",
+                    r.label
+                )
+            };
+            view = view.notice(
                 Tone::Accent,
-                format!("正在自动重连键鼠共享「{}」（第 {step}/{RECONNECT_MAX_ATTEMPTS} 次）", r.label),
+                title,
                 "对方可能正在自动更新重启或网络短暂波动，恢复后将自动接续跨屏控制。",
                 None,
                 vec![
@@ -395,34 +413,44 @@ impl KvmPlugin {
                 ],
             );
         }
-        let Some((peer, ip, locked, remote)) = self.core.as_ref().and_then(|core| {
+        let Some((summaries, locked, remote)) = self.core.as_ref().and_then(|core| {
             let c = core.lock().ok()?;
-            c.active.then(|| {
-                (
-                    c.link().peer_fingerprint(),
-                    c.link().remote_addr().ip().to_string(),
-                    c.is_locked(),
-                    c.remote_active(),
-                )
-            })
+            let active: Vec<_> = c.peer_summaries().into_iter().filter(|s| s.active).collect();
+            (!active.is_empty()).then_some((active, c.is_locked(), c.remote_active()))
         }) else {
             return view;
         };
-        let name = self
-            .personal
-            .as_ref()
-            .and_then(|p| p.same_account(peer))
-            .map_or(ip, |d| d.name);
+        let names = summaries
+            .iter()
+            .map(|s| {
+                if s.is_target {
+                    format!("▸{}", s.label)
+                } else {
+                    s.label.clone()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" · ");
+        let target_label = summaries
+            .iter()
+            .find(|s| s.is_target)
+            .map(|s| s.label.as_str());
         let state = if locked {
-            "已锁定本机"
+            "已锁定本机".to_owned()
         } else if remote {
-            "正在控制对方"
+            match target_label {
+                Some(t) => format!("正在控制：{t}"),
+                None => "正在控制远端".to_owned(),
+            }
         } else {
-            "鼠标在本机"
+            "鼠标在本机".to_owned()
         };
         view.toolbar(
             vec![
-                Badge::new(format!("键鼠共享中 · {name}"), Tone::Positive),
+                Badge::new(
+                    format!("键鼠共享中 · {} 台（{names}）", summaries.len()),
+                    Tone::Positive,
+                ),
                 Badge::new(state, Tone::Accent),
             ],
             vec![
@@ -434,9 +462,9 @@ impl KvmPlugin {
                 .with_active(locked),
                 ToolbarAction::danger(
                     if self.is_armed(DISCONNECT) {
-                        "确认断开?"
+                        "确认断开全部?"
                     } else {
-                        "断开"
+                        "断开全部"
                     },
                     DISCONNECT,
                 ),
@@ -575,13 +603,39 @@ impl KvmPlugin {
                     if is_shared {
                         detail.push_str(" · 共享");
                     }
-                    let badge = match online {
-                        Some(true) => Some(Badge::new("在线", Tone::Positive)),
-                        Some(false) => Some(Badge::new("离线", Tone::Neutral)),
-                        None => Some(Badge::new("待连", Tone::Accent)),
+                    let fp_opt = rf_link::Fingerprint::parse(&d.fingerprint).ok();
+                    let active_peer = self.core.as_ref().and_then(|core| {
+                        core.lock().ok().and_then(|c| c.peer_summary_by_fp(&d.fingerprint))
+                    });
+                    let dialing = self.is_dialing(fp_opt, None);
+                    let badge = if let Some((_, s)) = &active_peer {
+                        if s.is_target {
+                            Some(Badge::new("控制中", Tone::Positive))
+                        } else if s.active {
+                            Some(Badge::new("已连接", Tone::Positive))
+                        } else {
+                            Some(Badge::new("握手中", Tone::Accent))
+                        }
+                    } else if dialing {
+                        Some(Badge::new("连接中", Tone::Accent))
+                    } else {
+                        match online {
+                            Some(true) => Some(Badge::new("在线", Tone::Positive)),
+                            Some(false) => Some(Badge::new("离线", Tone::Neutral)),
+                            None => Some(Badge::new("待连", Tone::Accent)),
+                        }
                     };
-                    let actions = if can_control() {
-                        vec![("开启键鼠".to_owned(), CONNECT_DEVICE[i], online != Some(false))]
+                    let actions = if let Some((idx, s)) = active_peer {
+                        let mut a = Vec::new();
+                        if !s.is_selected && idx < SELECT_PEER.len() {
+                            a.push(("设为焦点".to_owned(), SELECT_PEER[idx], false));
+                        }
+                        if idx < DISCONNECT_PEER.len() {
+                            a.push(("断开".to_owned(), DISCONNECT_PEER[idx], false));
+                        }
+                        a
+                    } else if can_control() && self.can_add_peer() && !dialing {
+                        vec![("加入共享".to_owned(), CONNECT_DEVICE[i], online != Some(false))]
                     } else {
                         Vec::new()
                     };
@@ -602,6 +656,29 @@ impl KvmPlugin {
                     let is_shared = self.is_shared_device(&d.fingerprint);
                     let online = self.prober.online(&d.fingerprint);
                     let addr = rf_personal::preferred_peer_addr(&d.addrs).unwrap_or_default();
+                    let fp_opt = rf_link::Fingerprint::parse(&d.fingerprint).ok();
+                    let active_peer = self.core.as_ref().and_then(|core| {
+                        core.lock().ok().and_then(|c| c.peer_summary_by_fp(&d.fingerprint))
+                    });
+                    let dialing = self.is_dialing(fp_opt, None);
+                    let action = if let Some((idx, _)) = &active_peer {
+                        (*idx < DISCONNECT_PEER.len())
+                            .then(|| ("断开".to_owned(), DISCONNECT_PEER[*idx]))
+                    } else if can_control() && self.can_add_peer() && !dialing {
+                        Some(("加入共享".to_owned(), CONNECT_DEVICE[i]))
+                    } else {
+                        None
+                    };
+                    let badge = if let Some((_, s)) = &active_peer {
+                        Some(Badge::new(
+                            if s.is_target { "控制中" } else { "已连接" },
+                            Tone::Positive,
+                        ))
+                    } else if dialing {
+                        Some(Badge::new("连接中", Tone::Accent))
+                    } else {
+                        is_shared.then(|| Badge::new("共享设备", Tone::Warning))
+                    };
                     Tile {
                         kind: DeviceKind::guess(&d.os),
                         title: d.name,
@@ -611,12 +688,11 @@ impl KvmPlugin {
                             format!("{} · {addr}", d.os)
                         },
                         online,
-                        badge: is_shared.then(|| Badge::new("共享设备", Tone::Warning)),
+                        badge,
                         chips: Vec::new(),
-                        action: can_control()
-                            .then(|| ("开启键鼠共享".to_owned(), CONNECT_DEVICE[i])),
+                        action,
                         secondary_actions: Vec::new(),
-                        highlight: false,
+                        highlight: active_peer.is_some(),
                     }
                 })
                 .collect();
@@ -723,25 +799,36 @@ impl KvmPlugin {
         view.toolbar(badges, actions)
     }
 
-    /// 统一快速直连栏：支持 IP、设备短码/64 位指纹或 `user@host`，一键直达远程桌面 / KVM / SSH。
+    /// 统一快速直连栏：支持 IP、设备短码/64 位指纹或 `user@host`，按宿主已装配插件动态呈现远程桌面 / KVM / SSH 入口。
     fn quick_connect(&self, view: View) -> View {
-        let placeholder = if can_ssh() {
+        let desktop_avail = self.bus.has_plugin(rf_plugin::PLUGIN_DESKTOP);
+        let terminal_avail = can_ssh() && self.bus.has_plugin(rf_plugin::PLUGIN_TERMINAL);
+        let placeholder = if terminal_avail {
             "输入 IP（192.168.1.20）、设备短码、64 位指纹或 user@host"
         } else {
             "输入 IP（192.168.1.20）、设备短码或 64 位指纹"
+        };
+        let (primary_label, primary_action, secondary_kvm) = if desktop_avail {
+            ("远程桌面", LAUNCH_DESKTOP_ADDR, can_control())
+        } else if can_control() {
+            ("键鼠共享", CONNECT, false)
+        } else if terminal_avail {
+            ("SSH 终端", LAUNCH_SSH_ADDR, false)
+        } else {
+            ("键鼠共享", CONNECT, false)
         };
         let mut view = view.section("快速直连").field_button(
             ADDR,
             "",
             self.addr.clone(),
             placeholder,
-            "远程桌面",
-            LAUNCH_DESKTOP_ADDR,
+            primary_label,
+            primary_action,
         );
-        if can_control() {
+        if secondary_kvm {
             view = view.button("键鼠共享", CONNECT, false);
         }
-        if can_ssh() {
+        if terminal_avail && primary_action != LAUNCH_SSH_ADDR {
             view = view.button("SSH 终端", LAUNCH_SSH_ADDR, false);
         }
         view
@@ -880,12 +967,13 @@ impl KvmPlugin {
         view
     }
 
-    /// 连接中发给对方的文件（最近 3 个）与提示。
+    /// 连接中发给当前焦点设备的传输记录（最近 3 个）。
     fn transfers(&self, mut view: View) -> View {
         let Some(rows) = self.core.as_ref().and_then(|core| {
             let c = core.lock().ok()?;
+            let p = c.selected_peer_ref()?;
             let mut rows = Vec::with_capacity(3);
-            let items: Vec<_> = c.outbox.items.iter().rev().take(3).collect();
+            let items: Vec<_> = p.outbox.items.iter().rev().take(3).collect();
             for o in items.into_iter().rev() {
                 let row = match (&o.result, o.error().as_ref()) {
                     (Some(Ok(saved)), _) => (
@@ -916,9 +1004,10 @@ impl KvmPlugin {
         view
     }
 
-    /// 本机控制其他设备：等待同意、正在控制（含屏幕排列）、身份变化、错误。返回是否已连接。
+    /// 本机控制其他设备（支持最多 `MAX_KVM_PEERS` 台同时在线、多屏越边直切与焦点设备独立配置）。
     fn outgoing(&self, mut view: View) -> (View, bool) {
-        struct OutgoingSnap {
+        struct SelectedSnap {
+            label: String,
             active: bool,
             awaiting_consent: bool,
             remote: bool,
@@ -928,7 +1017,6 @@ impl KvmPlugin {
             arrangement: Option<rf_plugin::ArrangeView>,
             layout_error: Option<String>,
             code: String,
-            peer: rf_link::Fingerprint,
             ip: String,
             path: &'static str,
             remote_settings: Option<rf_session::RemoteSettingsSnapshot>,
@@ -939,277 +1027,301 @@ impl KvmPlugin {
             peer_capture_error: Option<String>,
             peer_os: Option<Os>,
         }
-        let state = self.core.as_ref().and_then(|c| {
-            c.lock().ok().map(|c| OutgoingSnap {
-                active: c.active,
-                awaiting_consent: c.awaiting_consent,
-                remote: c.remote_active(),
-                locked: c.is_locked(),
-                remote_screen_mode: c.remote_screen_mode,
-                peer_supports_view: c.supports_remote_screen(),
-                arrangement: c.arrange_view(),
-                layout_error: c.layout_error.clone(),
-                code: c.link().verification_code(),
-                peer: c.link().peer_fingerprint(),
-                ip: c.link().remote_addr().ip().to_string(),
-                path: c.link().path_kind().label(),
-                remote_settings: c.remote_settings.clone(),
-                remote_relay: c.remote_settings_relay.clone(),
-                peer_privacy_active: c.peer_privacy_active,
-                peer_privacy_pending: c.peer_privacy_pending.map(|(want, _)| want),
-                peer_sleep_on_disconnect: c.peer_sleep_on_disconnect,
-                peer_capture_error: c.peer_capture_error.clone(),
-                peer_os: c.peer_os(),
+        let snap = self.core.as_ref().and_then(|c| {
+            c.lock().ok().map(|c| {
+                let summaries = c.peer_summaries();
+                let selected = c.selected_peer_ref().map(|p| SelectedSnap {
+                    label: p.label.clone(),
+                    active: p.active,
+                    awaiting_consent: p.awaiting_consent,
+                    remote: c.remote_active(),
+                    locked: c.is_locked(),
+                    remote_screen_mode: c.remote_screen_mode,
+                    peer_supports_view: c.supports_remote_screen(),
+                    arrangement: c.arrange_view(),
+                    layout_error: c.layout_error.clone(),
+                    code: p.link.verification_code(),
+                    ip: p.link.remote_addr().ip().to_string(),
+                    path: p.link.path_kind().label(),
+                    remote_settings: p.remote_settings.clone(),
+                    remote_relay: p.remote_settings_relay.clone(),
+                    peer_privacy_active: p.peer_privacy_active,
+                    peer_privacy_pending: p.peer_privacy_pending.map(|(want, _)| want),
+                    peer_sleep_on_disconnect: p.peer_sleep_on_disconnect,
+                    peer_capture_error: p.peer_capture_error.clone(),
+                    peer_os: c.peer_os(),
+                });
+                (summaries, selected)
             })
         });
         let mut connected = false;
-        match state {
-            Some(OutgoingSnap {
-                active: true,
-                remote,
-                locked,
-                remote_screen_mode,
-                peer_supports_view,
-                arrangement,
-                layout_error,
-                peer,
-                ip,
-                path,
-                remote_settings,
-                remote_relay,
-                peer_privacy_active,
-                peer_privacy_pending,
-                peer_sleep_on_disconnect,
-                peer_capture_error,
-                peer_os,
-                ..
-            }) => {
-                connected = true;
-                let name = self
-                    .personal
-                    .as_ref()
-                    .and_then(|p| p.same_account(peer))
-                    .map_or(ip, |d| d.name);
-                let now = if locked {
-                    "已锁定本机"
-                } else if !can_global_capture() {
-                    if remote_screen_mode && peer_supports_view {
-                        "无线键鼠 · 含画面"
+        if let Some((summaries, selected)) = snap {
+            if !summaries.is_empty() {
+                let mut rows = Vec::with_capacity(summaries.len());
+                for (i, s) in summaries.iter().enumerate() {
+                    let badge = if s.is_target {
+                        Some(Badge::new("控制中", Tone::Positive))
+                    } else if s.active {
+                        Some(Badge::new("已连接", Tone::Positive))
+                    } else if s.awaiting_consent {
+                        Some(Badge::new(format!("等待同意 · {}", s.code), Tone::Accent))
                     } else {
-                        "无线触控板"
+                        Some(Badge::new("握手中", Tone::Accent))
+                    };
+                    let mut detail = format!("{} · {}", s.path, s.ip);
+                    if s.is_selected {
+                        detail.push_str(" · 当前焦点");
                     }
-                } else if remote {
-                    if remote_screen_mode && peer_supports_view {
-                        "无缝切屏中"
-                    } else {
-                        "当前：远端"
+                    let mut actions = Vec::new();
+                    if !s.is_selected && i < SELECT_PEER.len() {
+                        actions.push(("设为焦点".to_owned(), SELECT_PEER[i], false));
                     }
-                } else {
-                    "当前：本机"
-                };
-                let escape_hint = if rf_platform::Os::current().is_apple() {
-                    "Control+Option+Esc"
-                } else {
-                    "Ctrl+Alt+Esc"
-                };
-                let scale_label = format_scale_label(self.cached_pointer_scale);
-                let mut badges = vec![
-                    Badge::new(
-                        format!("{name} · {path}"),
-                        if locked { Tone::Warning } else { Tone::Positive },
-                    ),
-                    Badge::new(now, if remote { Tone::Accent } else { Tone::Neutral }),
-                ];
-                if peer_privacy_active {
-                    badges.push(Badge::new("防窥中", Tone::Accent));
+                    if i < DISCONNECT_PEER.len() {
+                        actions.push(("断开".to_owned(), DISCONNECT_PEER[i], false));
+                    }
+                    rows.push(ListRow {
+                        title: s.label.clone(),
+                        detail,
+                        badge,
+                        actions,
+                    });
                 }
-                let privacy_label = match peer_privacy_pending {
-                    Some(true) => "开启防窥…",
-                    Some(false) => "解除防窥…",
-                    None if peer_privacy_active => "解除黑屏",
-                    None => "黑屏防窥",
-                };
-                if can_global_capture() {
-                    view = view.toolbar(
-                        badges,
-                        vec![
-                            ToolbarAction::new("无缝切屏", TOGGLE_REMOTE_SCREEN)
-                                .with_active(remote_screen_mode),
-                            ToolbarAction::new(privacy_label, TOGGLE_PRIVACY_SCREEN)
-                                .with_active(peer_privacy_active || peer_privacy_pending.is_some()),
-                            ToolbarAction::new(
-                                if locked { "解锁" } else { "锁定" },
-                                TOGGLE_KVM_LOCK,
-                            )
-                            .with_active(locked),
-                            ToolbarAction::danger(
-                                if self.is_armed(DISCONNECT) {
-                                    "确认断开?"
-                                } else {
-                                    "断开"
-                                },
-                                DISCONNECT,
-                            ),
-                        ],
-                    );
-                } else {
-                    view = view.toolbar(
-                        badges,
-                        vec![
-                            ToolbarAction::new(
-                                if remote_screen_mode { "关闭画面" } else { "显示画面" },
-                                TOGGLE_REMOTE_SCREEN,
-                            )
-                            .with_active(remote_screen_mode),
-                            ToolbarAction::new(
-                                if self.touchpad_mode { "触控板" } else { "直触" },
-                                TOGGLE_TOUCHPAD_MODE,
-                            )
-                            .with_active(self.touchpad_mode),
-                            ToolbarAction::new("右键", SEND_RIGHT_CLICK),
-                            ToolbarAction::new("键盘", SHOW_SOFT_KEYBOARD),
-                            ToolbarAction::new(privacy_label, TOGGLE_PRIVACY_SCREEN)
-                                .with_active(peer_privacy_active || peer_privacy_pending.is_some()),
-                            ToolbarAction::new("断开熄屏", TOGGLE_SLEEP_ON_DISCONNECT)
-                                .with_active(peer_sleep_on_disconnect),
-                            ToolbarAction::new("设置", TOGGLE_REMOTE_SETTINGS)
-                                .with_active(self.remote_settings_open),
-                            ToolbarAction::danger(
-                                if self.is_armed(DISCONNECT) {
-                                    "确认断开?"
-                                } else {
-                                    "断开"
-                                },
-                                DISCONNECT,
-                            ),
-                        ],
-                    );
-                }
-                if remote_screen_mode && !peer_supports_view {
-                    view = view.notice(
-                        Tone::Warning,
-                        "对方暂不支持实时画面流",
-                        "请将对方升级到最新版本并开启录屏权限；键鼠控制仍可正常使用。",
-                        None,
-                        vec![],
-                    );
-                } else if let Some(err) = peer_capture_error
-                    && remote_screen_mode
-                {
-                    view = view.notice(Tone::Warning, "暂未收到远端画面", err, None, vec![]);
-                }
-                view = self.transfers(view);
-                if can_global_capture() {
-                    match arrangement {
-                        Some(mut a) => {
-                            for s in &mut a.screens {
-                                if s.group == 1 {
-                                    s.label = s.label.replacen("对方", &name, 1);
-                                }
-                            }
-                            view = view
-                                .section(format!(
-                                    "屏幕排布 · 拖动调整位置 · 按 {escape_hint} 返回本机 · 支持拖入发文件"
-                                ))
-                                .arrange(a);
+                view = view
+                    .section(format!(
+                        "已连接会话（{} / {MAX_KVM_PEERS} 台）",
+                        summaries.len()
+                    ))
+                    .list_rows(rows);
+            }
+            if let Some(sel) = selected {
+                let name = sel.label;
+                if sel.active {
+                    connected = true;
+                    let now = if sel.locked {
+                        "已锁定本机"
+                    } else if !can_global_capture() {
+                        if sel.remote_screen_mode && sel.peer_supports_view {
+                            "无线键鼠 · 含画面"
+                        } else {
+                            "无线触控板"
                         }
-                        None => view = view.text("正在获取对方的屏幕…"),
+                    } else if sel.remote {
+                        if sel.remote_screen_mode && sel.peer_supports_view {
+                            "无缝切屏中"
+                        } else {
+                            "当前：远端"
+                        }
+                    } else {
+                        "当前：本机"
+                    };
+                    let escape_hint = if rf_platform::Os::current().is_apple() {
+                        "Control+Option+Esc"
+                    } else {
+                        "Ctrl+Alt+Esc"
+                    };
+                    let scale_label = format_scale_label(self.cached_pointer_scale);
+                    let mut badges = vec![
+                        Badge::new(
+                            format!("焦点：{name} · {}", sel.path),
+                            if sel.locked { Tone::Warning } else { Tone::Positive },
+                        ),
+                        Badge::new(now, if sel.remote { Tone::Accent } else { Tone::Neutral }),
+                    ];
+                    if sel.peer_privacy_active {
+                        badges.push(Badge::new("防窥中", Tone::Accent));
                     }
-                    view = view.toolbar(
-                        vec![Badge::new("快速对齐", Tone::Neutral)],
-                        vec![
-                            ToolbarAction::new("左", SNAP_LEFT),
-                            ToolbarAction::new("右", SNAP_RIGHT),
-                            ToolbarAction::new("上", SNAP_TOP),
-                            ToolbarAction::new("下", SNAP_BOTTOM),
-                            ToolbarAction::new(format!("灵敏度 {scale_label}"), CYCLE_SCALE),
-                            ToolbarAction::new("断开熄屏", TOGGLE_SLEEP_ON_DISCONNECT)
-                                .with_active(peer_sleep_on_disconnect),
-                            ToolbarAction::new("远程设置", TOGGLE_REMOTE_SETTINGS)
-                                .with_active(self.remote_settings_open),
-                        ],
-                    );
-                } else {
-                    let hide_cursor = !matches!(peer_os, Some(Os::Android | Os::Ios));
-                    view = view
-                        .video_configured(
-                            self.video_decoder.surface(),
-                            true,
-                            !locked,
-                            self.touchpad_mode,
-                            VideoAdjust::default(),
-                            0.0,
-                        )
-                        .with_video_hide_cursor(hide_cursor);
-                }
-                if self.remote_settings_open {
-                    view = self.remote_settings_panel(
-                        view,
-                        remote_settings.as_ref(),
-                        &remote_relay,
-                    );
-                }
-                if let Some(e) = layout_error {
-                    view = view.notice(Tone::Negative, e, "", None, vec![]);
-                }
-            }
-            Some(OutgoingSnap {
-                active: false,
-                awaiting_consent: true,
-                code,
-                peer,
-                ip,
-                ..
-            }) => {
-                let own = self.personal.as_ref().and_then(|p| p.same_account(peer));
-                let (title, detail, code) = match own {
-                    Some(d) => (format!("正在连接 {}", d.name), String::new(), None),
-                    None => (
-                        format!("等待 {ip} 同意"),
-                        "对方屏幕上会显示同一个验证码，两边一致才说明连上的是对方的设备。"
-                            .to_owned(),
-                        Some(code),
-                    ),
-                };
-                view = view.notice(
-                    Tone::Accent,
-                    title,
-                    detail,
-                    code,
-                    vec![("取消".to_owned(), DISCONNECT, false)],
-                );
-            }
-            Some(_) => {
-                view = view.notice(
-                    Tone::Accent,
-                    "正在建立会话…",
-                    "",
-                    None,
-                    vec![("取消".to_owned(), DISCONNECT, false)],
-                );
-            }
-            None if self.reconnect.is_some() => {
-                if let Some(r) = &self.reconnect {
-                    let step = r.attempt.max(1);
+                    let privacy_label = match sel.peer_privacy_pending {
+                        Some(true) => "开启防窥…",
+                        Some(false) => "解除防窥…",
+                        None if sel.peer_privacy_active => "解除黑屏",
+                        None => "黑屏防窥",
+                    };
+                    if can_global_capture() {
+                        view = view.toolbar(
+                            badges,
+                            vec![
+                                ToolbarAction::new("无缝切屏", TOGGLE_REMOTE_SCREEN)
+                                    .with_active(sel.remote_screen_mode),
+                                ToolbarAction::new(privacy_label, TOGGLE_PRIVACY_SCREEN)
+                                    .with_active(
+                                        sel.peer_privacy_active || sel.peer_privacy_pending.is_some(),
+                                    ),
+                                ToolbarAction::new(
+                                    if sel.locked { "解锁" } else { "锁定" },
+                                    TOGGLE_KVM_LOCK,
+                                )
+                                .with_active(sel.locked),
+                                ToolbarAction::danger(
+                                    if self.is_armed(DISCONNECT) {
+                                        "确认断开全部?"
+                                    } else {
+                                        "断开全部"
+                                    },
+                                    DISCONNECT,
+                                ),
+                            ],
+                        );
+                    } else {
+                        view = view.toolbar(
+                            badges,
+                            vec![
+                                ToolbarAction::new(
+                                    if sel.remote_screen_mode {
+                                        "关闭画面"
+                                    } else {
+                                        "显示画面"
+                                    },
+                                    TOGGLE_REMOTE_SCREEN,
+                                )
+                                .with_active(sel.remote_screen_mode),
+                                ToolbarAction::new(
+                                    if self.touchpad_mode { "触控板" } else { "直触" },
+                                    TOGGLE_TOUCHPAD_MODE,
+                                )
+                                .with_active(self.touchpad_mode),
+                                ToolbarAction::new("右键", SEND_RIGHT_CLICK),
+                                ToolbarAction::new("键盘", SHOW_SOFT_KEYBOARD),
+                                ToolbarAction::new(privacy_label, TOGGLE_PRIVACY_SCREEN)
+                                    .with_active(
+                                        sel.peer_privacy_active || sel.peer_privacy_pending.is_some(),
+                                    ),
+                                ToolbarAction::new("断开熄屏", TOGGLE_SLEEP_ON_DISCONNECT)
+                                    .with_active(sel.peer_sleep_on_disconnect),
+                                ToolbarAction::new("设置", TOGGLE_REMOTE_SETTINGS)
+                                    .with_active(self.remote_settings_open),
+                                ToolbarAction::danger(
+                                    if self.is_armed(DISCONNECT) {
+                                        "确认断开全部?"
+                                    } else {
+                                        "断开全部"
+                                    },
+                                    DISCONNECT,
+                                ),
+                            ],
+                        );
+                    }
+                    if sel.remote_screen_mode && !sel.peer_supports_view {
+                        view = view.notice(
+                            Tone::Warning,
+                            "焦点设备暂不支持实时画面流",
+                            "请将对方升级到最新版本并开启录屏权限；键鼠控制仍可正常使用。",
+                            None,
+                            vec![],
+                        );
+                    } else if let Some(err) = sel.peer_capture_error
+                        && sel.remote_screen_mode
+                    {
+                        view = view.notice(Tone::Warning, "暂未收到远端画面", err, None, vec![]);
+                    }
+                    view = self.transfers(view);
+                    if can_global_capture() {
+                        match sel.arrangement {
+                            Some(mut a) => {
+                                for s in &mut a.screens {
+                                    if let Some(summary) =
+                                        summaries.iter().find(|p| p.slot == s.group)
+                                    {
+                                        s.label = summary.label.clone();
+                                    }
+                                }
+                                view = view
+                                    .section(format!(
+                                        "屏幕排布（支持直接拖动 B↔C 相邻） · 按 {escape_hint} 返回本机 · 支持拖入发文件"
+                                    ))
+                                    .arrange(a);
+                            }
+                            None => view = view.text("正在获取对方的屏幕…"),
+                        }
+                        view = view.toolbar(
+                            vec![Badge::new(format!("对齐：{name}"), Tone::Neutral)],
+                            vec![
+                                ToolbarAction::new("左", SNAP_LEFT),
+                                ToolbarAction::new("右", SNAP_RIGHT),
+                                ToolbarAction::new("上", SNAP_TOP),
+                                ToolbarAction::new("下", SNAP_BOTTOM),
+                                ToolbarAction::new(format!("灵敏度 {scale_label}"), CYCLE_SCALE),
+                                ToolbarAction::new("断开熄屏", TOGGLE_SLEEP_ON_DISCONNECT)
+                                    .with_active(sel.peer_sleep_on_disconnect),
+                                ToolbarAction::new("远程设置", TOGGLE_REMOTE_SETTINGS)
+                                    .with_active(self.remote_settings_open),
+                            ],
+                        );
+                    } else {
+                        let hide_cursor = !matches!(sel.peer_os, Some(Os::Android | Os::Ios));
+                        view = view
+                            .video_configured(
+                                self.video_decoder.surface(),
+                                true,
+                                !sel.locked,
+                                self.touchpad_mode,
+                                VideoAdjust::default(),
+                                0.0,
+                            )
+                            .with_video_hide_cursor(hide_cursor);
+                    }
+                    if self.remote_settings_open {
+                        view = self.remote_settings_panel(
+                            view,
+                            &name,
+                            sel.remote_settings.as_ref(),
+                            &sel.remote_relay,
+                        );
+                    }
+                    if let Some(e) = sel.layout_error {
+                        view = view.notice(Tone::Negative, e, "", None, vec![]);
+                    }
+                } else if sel.awaiting_consent {
                     view = view.notice(
                         Tone::Accent,
-                        format!(
-                            "正在自动重连键鼠共享「{}」（第 {step}/{RECONNECT_MAX_ATTEMPTS} 次）",
-                            r.label
-                        ),
-                        "对方可能正在自动更新重启或网络短暂波动，恢复在线后将自动还原屏幕排布与控制。",
+                        format!("等待 {}（{}）同意", name, sel.ip),
+                        "对方屏幕上会显示同一个验证码，两边一致才说明连上的是对方的设备。"
+                            .to_owned(),
+                        Some(sel.code),
+                        vec![("断开全部".to_owned(), DISCONNECT, false)],
+                    );
+                } else {
+                    view = view.notice(
+                        Tone::Accent,
+                        format!("正在与「{name}」建立会话…"),
+                        "",
                         None,
-                        vec![
-                            ("立即重连".to_owned(), RETRY_RECONNECT_NOW, true),
-                            ("取消".to_owned(), CANCEL_RECONNECT, false),
-                        ],
+                        vec![("断开全部".to_owned(), DISCONNECT, false)],
                     );
                 }
             }
-            None if self.connecting.is_some() => {
-                view = view.notice(Tone::Accent, "正在连接…", "", None, vec![]);
+        }
+        if !self.reconnects.is_empty() {
+            for r in &self.reconnects {
+                let step = r.attempt.max(1);
+                view = view.notice(
+                    Tone::Accent,
+                    format!(
+                        "正在自动重连键鼠共享「{}」（第 {step}/{RECONNECT_MAX_ATTEMPTS} 次）",
+                        r.label
+                    ),
+                    "对方可能正在自动更新重启或网络短暂波动，恢复在线后将自动还原屏幕排布与控制。",
+                    None,
+                    vec![
+                        ("立即重连".to_owned(), RETRY_RECONNECT_NOW, true),
+                        ("取消重连".to_owned(), CANCEL_RECONNECT, false),
+                    ],
+                );
             }
-            None => {}
+        }
+        if !self.dials.is_empty() {
+            let names = self
+                .dials
+                .iter()
+                .map(|d| d.label.as_str())
+                .collect::<Vec<_>>()
+                .join("、");
+            view = view.notice(
+                Tone::Accent,
+                format!("正在连接：{names}…"),
+                "",
+                None,
+                vec![],
+            );
         }
         if let Some(addr) = &self.mismatch {
             view = view.notice(
@@ -1233,10 +1345,13 @@ impl KvmPlugin {
     fn remote_settings_panel(
         &self,
         mut view: View,
+        peer_name: &str,
         snap: Option<&rf_session::RemoteSettingsSnapshot>,
         relay_draft: &str,
     ) -> View {
-        view = view.section("远程设备设置（仅限同一 Git 账号且对方已授权）");
+        view = view.section(format!(
+            "远程设备设置 · {peer_name}（仅限同一 Git 账号且对方已授权）"
+        ));
         let Some(snap) = snap else {
             return view.toolbar(
                 vec![Badge::new("正在读取远端设备设置…", Tone::Accent)],
@@ -1364,14 +1479,9 @@ impl KvmPlugin {
     /// 我的设备：支持几十到 256 台设备的在线优先排序、即时搜索、分组筛选、紧凑列表/卡片视图与分页。
     fn devices(&self, mut view: View) -> View {
         let all_peers = self.all_devices();
-        let connected_to = self
-            .core
-            .as_ref()
-            .and_then(|c| c.lock().ok().map(|c| c.link().peer_fingerprint()))
-            .map(rf_personal::fingerprint_hex);
         let online_count = all_peers
             .iter()
-            .filter(|d| self.is_device_online_now(&d.fingerprint, connected_to.as_deref()))
+            .filter(|d| self.is_device_online_now(&d.fingerprint))
             .count();
         let own_count = all_peers
             .iter()
@@ -1550,11 +1660,20 @@ impl KvmPlugin {
                 let mut rows = Vec::with_capacity(page_items.len());
                 for (i, d) in page_items.iter().enumerate() {
                     let is_shared = self.is_shared_device(&d.fingerprint);
-                    let has_desktop = Self::device_has_desktop(d);
+                    let has_desktop = self.bus.has_plugin(rf_plugin::PLUGIN_DESKTOP)
+                        && Self::device_has_desktop(d);
+                    let has_ssh = can_ssh() && self.bus.has_plugin(rf_plugin::PLUGIN_TERMINAL);
                     let has_kvm = Self::device_has_kvm(d);
                     let online = self.prober.online(&d.fingerprint);
                     let addr = rf_personal::preferred_peer_addr(&d.addrs).unwrap_or_default();
-                    let this = connected_to.as_deref() == Some(d.fingerprint.as_str());
+                    let active_peer = self.core.as_ref().and_then(|core| {
+                        core.lock().ok().and_then(|c| c.peer_summary_by_fp(&d.fingerprint))
+                    });
+                    let this = active_peer.is_some();
+                    let dialing = self.is_dialing(
+                        rf_link::Fingerprint::parse(&d.fingerprint).ok(),
+                        None,
+                    );
                     let replicas = account
                         .as_ref()
                         .and_then(|a| a.device_replicas.get(&d.fingerprint).copied())
@@ -1583,6 +1702,8 @@ impl KvmPlugin {
                     }
                     let badge = if this {
                         Some(Badge::new("KVM 中", Tone::Positive))
+                    } else if dialing {
+                        Some(Badge::new("连接中", Tone::Accent))
                     } else if is_usb {
                         Some(Badge::new("USB 在线", Tone::Positive))
                     } else if online == Some(true) {
@@ -1594,11 +1715,12 @@ impl KvmPlugin {
                     } else {
                         Some(Badge::new("跨网", Tone::Accent))
                     };
-                    let can_kvm_now =
-                        has_kvm && can_control() && self.core.is_none() && self.connecting.is_none();
+                    let can_kvm_now = has_kvm && can_control() && self.can_add_peer() && !dialing;
                     let mut actions = Vec::new();
-                    if this {
-                        actions.push(("断开 KVM".to_owned(), DISCONNECT, true));
+                    if let Some((idx, _)) = active_peer {
+                        if idx < DISCONNECT_PEER.len() {
+                            actions.push(("断开 KVM".to_owned(), DISCONNECT_PEER[idx], true));
+                        }
                         if has_desktop {
                             actions.push(("桌面".to_owned(), LAUNCH_DESKTOP_DEVICE[i], false));
                         }
@@ -1610,7 +1732,7 @@ impl KvmPlugin {
                         if can_kvm_now {
                             actions.push(("键鼠".to_owned(), CONNECT_DEVICE[i], !has_desktop));
                         }
-                        if can_ssh() {
+                        if has_ssh {
                             let label = if has_desktop && !d.services.contains_key("terminal") {
                                 "终端"
                             } else {
@@ -1635,30 +1757,40 @@ impl KvmPlugin {
                 let mut tiles = Vec::with_capacity(page_items.len());
                 for (i, d) in page_items.iter().enumerate() {
                     let is_shared = self.is_shared_device(&d.fingerprint);
-                    let has_desktop = Self::device_has_desktop(d);
+                    let has_desktop = self.bus.has_plugin(rf_plugin::PLUGIN_DESKTOP)
+                        && Self::device_has_desktop(d);
+                    let has_ssh = can_ssh() && self.bus.has_plugin(rf_plugin::PLUGIN_TERMINAL);
                     let has_kvm = Self::device_has_kvm(d);
                     let online = self.prober.online(&d.fingerprint);
                     let addr = rf_personal::preferred_peer_addr(&d.addrs).unwrap_or_default();
-                    let this = connected_to.as_deref() == Some(d.fingerprint.as_str());
+                    let active_peer = self.core.as_ref().and_then(|core| {
+                        core.lock().ok().and_then(|c| c.peer_summary_by_fp(&d.fingerprint))
+                    });
+                    let this = active_peer.is_some();
+                    let dialing = self.is_dialing(
+                        rf_link::Fingerprint::parse(&d.fingerprint).ok(),
+                        None,
+                    );
                     let replicas = account
                         .as_ref()
                         .and_then(|a| a.device_replicas.get(&d.fingerprint).copied())
                         .unwrap_or(0);
-                    let can_kvm_now =
-                        has_kvm && can_control() && self.core.is_none() && self.connecting.is_none();
-                    let (action, secondary_actions) = if this {
+                    let can_kvm_now = has_kvm && can_control() && self.can_add_peer() && !dialing;
+                    let (action, secondary_actions) = if let Some((idx, _)) = active_peer {
                         let mut sec = Vec::new();
                         if has_desktop {
                             sec.push(("远程桌面".to_owned(), LAUNCH_DESKTOP_DEVICE[i]));
                         }
                         sec.push(("屏幕排布".to_owned(), OPEN_KVM_PAGE));
-                        (Some(("断开 KVM".to_owned(), DISCONNECT)), sec)
+                        let disc = (idx < DISCONNECT_PEER.len())
+                            .then(|| ("断开 KVM".to_owned(), DISCONNECT_PEER[idx]));
+                        (disc, sec)
                     } else if has_desktop {
                         let mut sec = Vec::new();
                         if can_kvm_now {
                             sec.push(("键鼠".to_owned(), CONNECT_DEVICE[i]));
                         }
-                        if can_ssh() {
+                        if has_ssh {
                             let label = if !d.services.contains_key("terminal") {
                                 "终端"
                             } else {
@@ -1672,11 +1804,11 @@ impl KvmPlugin {
                         )
                     } else if can_kvm_now {
                         let mut sec = Vec::new();
-                        if can_ssh() {
+                        if has_ssh {
                             sec.push(("SSH".to_owned(), LAUNCH_SSH_DEVICE[i]));
                         }
                         (Some(("键鼠共享".to_owned(), CONNECT_DEVICE[i])), sec)
-                    } else if can_ssh() {
+                    } else if has_ssh {
                         (Some(("SSH 终端".to_owned(), LAUNCH_SSH_DEVICE[i])), Vec::new())
                     } else {
                         (None, Vec::new())

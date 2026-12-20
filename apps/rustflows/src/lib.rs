@@ -582,7 +582,7 @@ mod tests {
 
     #[test]
     fn host_assembles_compiled_plugins() {
-        let host = host().unwrap();
+        let host = host_readonly().unwrap();
         let ids: Vec<_> = host.manifests().map(|m| m.id).collect();
         assert_eq!(
             ids.contains(&"rustflows.diagnostics"),
@@ -592,6 +592,59 @@ mod tests {
         for c in host.commands() {
             assert!(!RESERVED_COMMANDS.contains(&c.name));
         }
+    }
+
+    #[test]
+    fn host_lifecycle_pages_commands_and_bus_match_features() {
+        use rf_plugin::UiHost;
+
+        let mut host = host_readonly().unwrap();
+        let ids: Vec<_> = host.manifests().map(|m| m.id).collect();
+        let bus = host.bus();
+        let expected = [
+            ("rustflows.kvm", cfg!(feature = "plugin-kvm")),
+            ("rustflows.desktop", cfg!(feature = "plugin-desktop")),
+            ("rustflows.terminal", cfg!(feature = "plugin-terminal")),
+            ("rustflows.transfer", cfg!(feature = "plugin-transfer")),
+            ("rustflows.diagnostics", cfg!(feature = "plugin-diagnostics")),
+            ("rustflows.rattle", cfg!(feature = "plugin-rattle")),
+        ];
+        for (id, enabled) in expected {
+            assert_eq!(ids.contains(&id), enabled, "manifest mismatch for {id}");
+            assert_eq!(bus.has_plugin(id), enabled, "bus.has_plugin mismatch for {id}");
+        }
+        assert!(ids.contains(&"rustflows.system"));
+        assert!(bus.has_plugin("rustflows.system"));
+
+        let page_ids: Vec<&'static str> = UiHost::pages(&host).into_iter().map(|p| p.id.0).collect();
+        assert_eq!(page_ids.contains(&"kvm"), cfg!(feature = "plugin-kvm"));
+        assert_eq!(
+            page_ids.contains(&"kvm-share"),
+            cfg!(feature = "plugin-kvm")
+        );
+        assert_eq!(
+            page_ids.contains(&"desktop"),
+            cfg!(feature = "plugin-desktop")
+        );
+        assert_eq!(
+            page_ids.contains(&"terminal"),
+            cfg!(feature = "plugin-terminal")
+        );
+
+        let cmd_names: Vec<&'static str> = host.commands().into_iter().map(|c| c.name).collect();
+        assert_eq!(cmd_names.contains(&"kvm-id"), cfg!(feature = "plugin-kvm"));
+        assert_eq!(
+            cmd_names.contains(&"selftest"),
+            cfg!(feature = "plugin-diagnostics")
+        );
+        assert_eq!(
+            cmd_names.contains(&"rattle"),
+            cfg!(feature = "plugin-rattle")
+        );
+
+        host.tick(0);
+        host.tick(500);
+        host.stop();
     }
 
     /// 三个桌面角色（controller/agent/server）现在都已真实实现；只验证未编译角色的错误语义。

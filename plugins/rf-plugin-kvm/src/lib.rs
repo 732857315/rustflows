@@ -14,6 +14,7 @@ mod layout;
 mod page;
 mod probe;
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -29,7 +30,7 @@ use rf_plugin::{
     Plugin, VideoInput, VideoSurface, View, Waker,
 };
 
-use crate::controller::{CaptureDispatch, ControllerCore};
+use crate::controller::{CaptureDispatch, ControllerCore, MAX_KVM_PEERS};
 use rf_session::{
     Agent, AgentOptions, AgentWorker, AllowedControllers, CapsLockMode, Connecting, GitConnector,
     KeymapConfig, KeymapProfile, KnownPeers, LocalKeyStyle, Prefs, RelayTarget, RemoteSettingsHost,
@@ -79,8 +80,30 @@ pub const DENY: ActionId = ActionId("deny");
 pub const DROP_PEER: ActionId = ActionId("drop");
 /// 连接对方。
 pub const CONNECT: ActionId = ActionId("connect");
-/// 断开对方。
+/// 断开全部远端设备。
 pub const DISCONNECT: ActionId = ActionId("disconnect");
+/// 按会话下标选择焦点远端设备。
+pub(crate) const SELECT_PEER: [ActionId; MAX_KVM_PEERS] = [
+    ActionId("kvm-select-peer-0"),
+    ActionId("kvm-select-peer-1"),
+    ActionId("kvm-select-peer-2"),
+    ActionId("kvm-select-peer-3"),
+    ActionId("kvm-select-peer-4"),
+    ActionId("kvm-select-peer-5"),
+    ActionId("kvm-select-peer-6"),
+    ActionId("kvm-select-peer-7"),
+];
+/// 按会话下标断开单台远端设备。
+pub(crate) const DISCONNECT_PEER: [ActionId; MAX_KVM_PEERS] = [
+    ActionId("kvm-disconnect-peer-0"),
+    ActionId("kvm-disconnect-peer-1"),
+    ActionId("kvm-disconnect-peer-2"),
+    ActionId("kvm-disconnect-peer-3"),
+    ActionId("kvm-disconnect-peer-4"),
+    ActionId("kvm-disconnect-peer-5"),
+    ActionId("kvm-disconnect-peer-6"),
+    ActionId("kvm-disconnect-peer-7"),
+];
 /// 对方身份变化后，重新核对验证码连接。
 pub const REVERIFY: ActionId = ActionId("reverify");
 /// 单页最多展示的设备数（配合搜索、筛选、紧凑列表与分页支持 256 台以上设备）。
@@ -261,6 +284,14 @@ const MAX_FIELD: usize = 256;
 /// 控制期间检查本机显示器变化的间隔（毫秒）。
 const DISPLAY_POLL_MS: u64 = 2000;
 
+struct PendingDial {
+    conn: Connecting,
+    fp: Option<Fingerprint>,
+    label: String,
+    reconnect: Option<ReconnectTarget>,
+    locked_restore: bool,
+}
+
 struct KvmPlugin {
     data_dir: PathBuf,
     identity: Option<Arc<Identity>>,
@@ -269,19 +300,19 @@ struct KvmPlugin {
     agent: AgentWorker,
     addr: String,
     displays_polled: u64,
-    connecting: Option<Connecting>,
+    /// 正在并行建立的远端键鼠连接列表（允许同时拨号多台设备）。
+    dials: Vec<PendingDial>,
     /// 已知设备（控制端）与曾允许过的控制端（被控端）。
     known: KnownPeers,
     allowed: AllowedControllers,
-    /// 本次连接的地址，会话被对方同意后记住它对应的指纹。
-    session_addr: Option<String>,
     /// 该地址上的设备身份与记住的不同，等待用户选择重新验证。
     mismatch: Option<String>,
+    /// 共享多远端键鼠控制集线器。
     core: Option<Arc<Mutex<ControllerCore>>>,
-    /// 当前连接对端的指纹十六进制缓存：列表渲染与筛选无需反复抢占 `core.lock()`，降低与全局键鼠钩子的锁竞争。
-    connected_peer_hex: Option<String>,
-    /// 控制端剪贴板同步器（放在 `core` 锁之外，避免系统剪贴板阻塞全局键盘钩子）。
-    clipboard: Option<rf_session::ClipboardSync>,
+    /// 当前在线的远端设备指纹十六进制缓存：列表渲染无需抢占 `core.lock()`。
+    connected_peers_hex: Vec<String>,
+    /// 每台远端设备独立的剪贴板同步器（放在 `core` 锁之外）。
+    clipboards: HashMap<rf_kvm::DeviceId, Option<rf_session::ClipboardSync>>,
     /// 控制端无缝切屏画面解码器（独占于界面线程，完全在 `core` 锁之外，绝不阻塞全局键鼠钩子）。
     pub(crate) video_decoder: controller::KvmVideoDecoder,
     /// 手机 / 平板 / Quest 无线键鼠触控板模式下，是否使用相对触控板（`true`）或直触/射线（`false`）。
@@ -349,12 +380,11 @@ struct KvmPlugin {
     confirm_stop_share: bool,
     /// 控制远端时是否展开远程设备设置面板。
     remote_settings_open: bool,
-    /// 自动更新重启后的恢复检查标记与断线自动重连状态。
+    /// 自动更新或普通重启后的多机会话恢复状态与每设备断线自动重连队列。
     restore_checked: bool,
-    pending_locked_restore: bool,
-    reconnect: Option<ReconnectTarget>,
-    /// 刚完成 TCP/TLS 重连但尚未通过协议握手的重连上下文：若对端仍在重启收尾阶段关闭握手，则继续重试。
-    handshake_reconnect: Option<ReconnectTarget>,
+    reconnects: Vec<ReconnectTarget>,
+    /// 刚完成 TCP/TLS 重连但尚未通过协议握手的重连上下文（按指纹关联）。
+    handshake_reconnects: Vec<(Fingerprint, ReconnectTarget)>,
     /// 最近一次观测到的被控端已注入事件计数与时间戳（用于判断远端是否正积极键鼠操控）。
     last_agent_injected: u64,
     last_agent_input_at: Option<Instant>,
@@ -484,9 +514,8 @@ pub fn plugin_with_bus(
         confirm_stop_share: false,
         remote_settings_open: false,
         restore_checked: false,
-        pending_locked_restore: false,
-        reconnect: None,
-        handshake_reconnect: None,
+        reconnects: Vec::new(),
+        handshake_reconnects: Vec::new(),
         last_agent_injected: 0,
         last_agent_input_at: None,
         git_login: None,
@@ -498,14 +527,13 @@ pub fn plugin_with_bus(
         agent: AgentWorker::new(agent),
         addr: String::new(),
         displays_polled: 0,
-        connecting: None,
+        dials: Vec::new(),
         known: KnownPeers::load(data_dir.join("devices").join("known.txt")),
         allowed: AllowedControllers::load(data_dir.join("devices").join("allowed.txt")),
-        session_addr: None,
         mismatch: None,
         core: None,
-        connected_peer_hex: None,
-        clipboard: None,
+        connected_peers_hex: Vec::new(),
+        clipboards: HashMap::new(),
         video_decoder: controller::KvmVideoDecoder::new(),
         touchpad_mode: !matches!(
             rf_platform::device_profile().form,
@@ -577,6 +605,53 @@ fn save_layout(path: &Path, (x, y): (f64, f64)) -> std::io::Result<()> {
         std::fs::create_dir_all(dir)?;
     }
     std::fs::write(path, format!("{x} {y}\n"))
+}
+
+fn kvm_session_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("devices").join("kvm-session.txt")
+}
+
+fn write_private_file(path: &Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write as _;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp)?;
+        f.write_all(text.as_bytes())?;
+        f.sync_all()?;
+    }
+    std::fs::rename(&tmp, path)
+}
+
+fn load_saved_session_peers(data_dir: &Path) -> Vec<(Option<Fingerprint>, Option<String>)> {
+    let Ok(text) = std::fs::read_to_string(kvm_session_path(data_dir)) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let (fp_s, addr_s) = trimmed.split_once('|').unwrap_or((trimmed, ""));
+        let fp = (!fp_s.is_empty())
+            .then(|| Fingerprint::parse(fp_s).ok())
+            .flatten();
+        let addr = (!addr_s.is_empty()).then(|| addr_s.to_owned());
+        if fp.is_some() || addr.is_some() {
+            out.push((fp, addr));
+        }
+    }
+    out
 }
 
 impl KvmPlugin {
@@ -676,6 +751,10 @@ impl KvmPlugin {
     }
 
     fn launch_desktop_from_addr(&mut self) {
+        if !self.bus.has_plugin(rf_plugin::PLUGIN_DESKTOP) {
+            self.bus.toast("当前构建未包含远程桌面插件");
+            return;
+        }
         let trimmed = self.addr.trim();
         if trimmed.is_empty() {
             self.bus.toast("请先输入对方 IP、设备短码或 64 位指纹");
@@ -692,6 +771,10 @@ impl KvmPlugin {
     }
 
     fn launch_ssh_from_addr(&mut self) {
+        if !self.bus.has_plugin(rf_plugin::PLUGIN_TERMINAL) {
+            self.bus.toast("当前构建未包含终端插件");
+            return;
+        }
         let trimmed = self.addr.trim();
         if trimmed.is_empty() {
             self.bus.toast("请先输入主机地址，如 root@192.168.1.20");
@@ -718,11 +801,19 @@ impl KvmPlugin {
     }
 
     fn launch_desktop_device_record(&mut self, device: DeviceRecord) {
+        if !self.bus.has_plugin(rf_plugin::PLUGIN_DESKTOP) {
+            self.bus.toast("当前构建未包含远程桌面插件");
+            return;
+        }
         self.bus.launch_desktop(Some(device.fingerprint), None);
         self.wake();
     }
 
     fn launch_ssh_device_record(&mut self, device: DeviceRecord) {
+        if !self.bus.has_plugin(rf_plugin::PLUGIN_TERMINAL) {
+            self.bus.toast("当前构建未包含终端插件");
+            return;
+        }
         let user = Self::default_ssh_user();
         let target = if device.services.contains_key("terminal")
             || device.services.contains_key("ssh")
@@ -740,11 +831,8 @@ impl KvmPlugin {
         self.wake();
     }
 
-    /// 连接对方。已知设备自动核对指纹；首次连接（或用户选择重新验证）时双方核对验证码。
+    /// 主动发起键鼠共享连接（支持同时连接多台远端；重复连接已在线或上限时给出提示）。
     fn connect(&mut self, reverify: bool) {
-        if self.core.is_some() || self.connecting.is_some() {
-            return;
-        }
         let trimmed = self.addr.trim().to_owned();
         if !reverify
             && let Some(dev) = self.resolve_device_by_code(&trimmed)
@@ -764,16 +852,38 @@ impl KvmPlugin {
         } else {
             self.known.get(&addr)
         };
+        if let Some(fp) = expected
+            && self.is_kvm_connected(&rf_personal::fingerprint_hex(fp))
+        {
+            self.bus.toast("该设备已在键鼠共享中");
+            return;
+        }
+        if self.is_dialing(expected, Some(&addr)) {
+            self.bus.toast("正在连接该设备，请稍候…");
+            return;
+        }
+        if !self.can_add_peer() {
+            self.ctl_message = Some(format!(
+                "同时连接的键鼠共享设备已达上限（{MAX_KVM_PEERS} 台）"
+            ));
+            return;
+        }
         self.mismatch = None;
         match connect_in_background(
             vec![addr.clone()],
             identity,
             expected,
             self.waker.clone(),
-            addr,
+            addr.clone(),
         ) {
             Ok(c) => {
-                self.connecting = Some(c);
+                self.dials.push(PendingDial {
+                    conn: c,
+                    fp: expected,
+                    label: addr,
+                    reconnect: None,
+                    locked_restore: false,
+                });
                 self.ctl_message = None;
             }
             Err(e) => self.ctl_message = Some(e.to_string()),
@@ -943,6 +1053,88 @@ impl KvmPlugin {
         let _ = std::fs::write(path, b"");
     }
 
+    pub(crate) fn is_kvm_connected(&self, fp_hex: &str) -> bool {
+        self.connected_peers_hex.iter().any(|h| h == fp_hex)
+    }
+
+    pub(crate) fn is_dialing(&self, fp: Option<Fingerprint>, addr: Option<&str>) -> bool {
+        self.dials.iter().any(|d| {
+            (fp.is_some() && d.fp == fp)
+                || (addr.is_some_and(|a| !a.is_empty() && d.conn.addr == a))
+        })
+    }
+
+    pub(crate) fn active_and_dialing_count(&self) -> usize {
+        self.connected_peers_hex.len().saturating_add(self.dials.len())
+    }
+
+    pub(crate) fn can_add_peer(&self) -> bool {
+        self.active_and_dialing_count() < MAX_KVM_PEERS
+    }
+
+    fn persist_session_peers(&self) {
+        let mut lines = Vec::new();
+        if let Some(core) = &self.core
+            && let Ok(c) = core.lock()
+        {
+            for p in c.peer_summaries() {
+                let fp_hex = rf_personal::fingerprint_hex(p.fp);
+                let addr = c
+                    .peer_link(p.dev)
+                    .filter(|l| l.path_kind() == PathKind::Direct)
+                    .and_then(|l| {
+                        let r = l.remote_addr();
+                        (!r.ip().is_unspecified() && r.port() != 0)
+                            .then(|| format_host_port(&r.ip().to_string(), r.port()))
+                            .flatten()
+                    })
+                    .unwrap_or_default();
+                lines.push(format!("{fp_hex}|{addr}"));
+            }
+        }
+        for r in &self.reconnects {
+            let fp_hex = r
+                .fp
+                .map(rf_personal::fingerprint_hex)
+                .unwrap_or_default();
+            if lines.iter().any(|l| {
+                !fp_hex.is_empty() && l.split_once('|').is_some_and(|(h, _)| h == fp_hex)
+            }) {
+                continue;
+            }
+            let addr = r.addr.clone().unwrap_or_default();
+            if !fp_hex.is_empty() || !addr.is_empty() {
+                lines.push(format!("{fp_hex}|{addr}"));
+            }
+        }
+        let path = kvm_session_path(&self.data_dir);
+        if lines.is_empty() {
+            let _ = std::fs::remove_file(path);
+        } else {
+            let _ = write_private_file(&path, &(lines.join("\n") + "\n"));
+        }
+    }
+
+    fn push_reconnect_unique(&mut self, target: ReconnectTarget) {
+        let dup = self.reconnects.iter().any(|r| {
+            (target.fp.is_some() && r.fp == target.fp)
+                || (target.fp.is_none()
+                    && target.addr.is_some()
+                    && r.addr == target.addr)
+        });
+        if !dup {
+            self.reconnects.push(target);
+        }
+    }
+
+    fn remove_reconnect_for(&mut self, fp: Option<Fingerprint>, addr: Option<&str>) {
+        self.reconnects.retain(|r| {
+            let match_fp = fp.is_some() && r.fp == fp;
+            let match_addr = addr.is_some_and(|a| !a.is_empty() && r.addr.as_deref() == Some(a));
+            !(match_fp || match_addr)
+        });
+    }
+
     /// 全量设备目录（最多 256 台，不截断）：按 正在 KVM 控制 → 在线 → 探测中 → 离线 → 本人设备优先 → 名称 排序。
     pub(crate) fn all_devices(&self) -> Vec<DeviceRecord> {
         let mut devices = self
@@ -950,10 +1142,9 @@ impl KvmPlugin {
             .as_ref()
             .map(|p| p.visible_peers())
             .unwrap_or_default();
-        let connected_to = self.connected_peer_hex.as_deref();
         devices.sort_by(|a, b| {
             let rank = |d: &DeviceRecord| -> (u8, u8, u8) {
-                let active = u8::from(connected_to != Some(d.fingerprint.as_str()));
+                let active = u8::from(!self.is_kvm_connected(&d.fingerprint));
                 let online = match self.prober.online(&d.fingerprint) {
                     Some(true) => 0,
                     None => 1,
@@ -991,8 +1182,8 @@ impl KvmPlugin {
         !q_hex.is_empty() && d.fingerprint.to_ascii_lowercase().starts_with(&q_hex)
     }
 
-    pub(crate) fn is_device_online_now(&self, fp_str: &str, connected_to: Option<&str>) -> bool {
-        if connected_to == Some(fp_str) || self.prober.online(fp_str) == Some(true) {
+    pub(crate) fn is_device_online_now(&self, fp_str: &str) -> bool {
+        if self.is_kvm_connected(fp_str) || self.prober.online(fp_str) == Some(true) {
             return true;
         }
         Fingerprint::parse(fp_str)
@@ -1003,12 +1194,11 @@ impl KvmPlugin {
 
     /// 经标签筛选与搜索词过滤后的全量设备列表。
     pub(crate) fn filtered_devices(&self) -> Vec<DeviceRecord> {
-        let connected_to = self.connected_peer_hex.as_deref();
         self.all_devices()
             .into_iter()
             .filter(|d| {
                 let is_shared = self.is_shared_device(&d.fingerprint);
-                let is_online = self.is_device_online_now(&d.fingerprint, connected_to);
+                let is_online = self.is_device_online_now(&d.fingerprint);
                 match self.device_filter {
                     DeviceFilter::All => true,
                     DeviceFilter::Online => is_online,
@@ -1125,12 +1315,17 @@ impl KvmPlugin {
         }
     }
 
-    /// 连接账号或共享仓库中的某台设备：
-    /// 按公钥指纹核对身份；优先局域网/公网 IPv6 直连 → Git Issue STUN+UDP P2P 打洞 → 可选中继 → Git 密文通道兜底。
+    /// 连接账号或共享仓库中的某台设备（支持多台同时在线，仅拦截重复连接与超过上限）。
     fn connect_device_record(&mut self, device: DeviceRecord) {
-        if self.core.is_some() || self.connecting.is_some() {
-            return;
-        }
+        self.connect_device_record_with_reconnect(device, None, false);
+    }
+
+    fn connect_device_record_with_reconnect(
+        &mut self,
+        device: DeviceRecord,
+        reconnect: Option<ReconnectTarget>,
+        locked_restore: bool,
+    ) {
         if !Self::device_has_kvm(&device) {
             return;
         }
@@ -1140,6 +1335,26 @@ impl KvmPlugin {
         else {
             return;
         };
+        if self.is_kvm_connected(&device.fingerprint) {
+            if let Some(core) = &self.core
+                && let Ok(mut c) = core.lock()
+                && let Some(dev) = controller::device_id(fp)
+            {
+                c.select_peer(dev);
+            }
+            self.bus.toast(format!("「{}」已在键鼠共享中", device.name));
+            return;
+        }
+        if self.is_dialing(Some(fp), None) {
+            self.bus.toast(format!("正在连接「{}」，请稍候…", device.name));
+            return;
+        }
+        if !self.can_add_peer() {
+            self.ctl_message = Some(format!(
+                "同时连接的键鼠共享设备已达上限（{MAX_KVM_PEERS} 台）"
+            ));
+            return;
+        }
         let port = device
             .services
             .get("kvm")
@@ -1194,7 +1409,13 @@ impl KvmPlugin {
             String::new(),
         ) {
             Ok(c) => {
-                self.connecting = Some(c);
+                self.dials.push(PendingDial {
+                    conn: c,
+                    fp: Some(fp),
+                    label: device.name,
+                    reconnect,
+                    locked_restore,
+                });
                 self.ctl_message = None;
             }
             Err(e) => self.ctl_message = Some(e.to_string()),
@@ -1233,8 +1454,32 @@ impl KvmPlugin {
             .map_or(fallback_ip, |d| d.name)
     }
 
-    fn dial_reconnect_target(&mut self, fp: Option<Fingerprint>, addr: Option<String>) {
-        if self.core.is_some() || self.connecting.is_some() {
+    fn dial_reconnect_target(&mut self, target: ReconnectTarget) {
+        if !self.can_add_peer() {
+            return;
+        }
+        let ReconnectTarget {
+            fp,
+            addr,
+            label,
+            locked,
+            attempt,
+            next_at,
+        } = target;
+        let orig = ReconnectTarget {
+            fp,
+            addr: addr.clone(),
+            label: label.clone(),
+            locked,
+            attempt,
+            next_at,
+        };
+        if let Some(target_fp) = fp
+            && self.is_kvm_connected(&rf_personal::fingerprint_hex(target_fp))
+        {
+            return;
+        }
+        if self.is_dialing(fp, addr.as_deref()) {
             return;
         }
         if let Some(target_fp) = fp {
@@ -1244,7 +1489,7 @@ impl KvmPlugin {
                 .find(|d| Fingerprint::parse(&d.fingerprint).ok() == Some(target_fp))
                 && Self::device_has_kvm(&dev)
             {
-                self.connect_device_record(dev);
+                self.connect_device_record_with_reconnect(dev, Some(orig), locked);
                 return;
             }
             if addr.as_deref().is_none_or(str::is_empty)
@@ -1288,7 +1533,13 @@ impl KvmPlugin {
                     self.waker.clone(),
                     String::new(),
                 ) {
-                    self.connecting = Some(c);
+                    self.dials.push(PendingDial {
+                        conn: c,
+                        fp: Some(target_fp),
+                        label,
+                        reconnect: Some(orig),
+                        locked_restore: locked,
+                    });
                     self.ctl_message = None;
                 }
                 return;
@@ -1305,36 +1556,53 @@ impl KvmPlugin {
                 norm,
             )
         {
-            self.connecting = Some(c);
+            self.dials.push(PendingDial {
+                conn: c,
+                fp,
+                label,
+                reconnect: Some(orig),
+                locked_restore: locked,
+            });
             self.ctl_message = None;
         }
     }
 
     fn save_update_restore_state(&self) {
         let mut lines = Vec::new();
+        let mut seen_fp = std::collections::HashSet::new();
         if let Some(core) = &self.core
             && let Ok(c) = core.lock()
         {
-            let fp_hex = rf_personal::fingerprint_hex(c.link().peer_fingerprint());
-            let remote = c.link().remote_addr();
-            let addr = if c.link().path_kind() == PathKind::Direct
-                && !remote.ip().is_unspecified()
-                && remote.port() != 0
-            {
-                format_host_port(&remote.ip().to_string(), remote.port()).unwrap_or_default()
-            } else {
-                String::new()
-            };
             lines.push(format!("locked={}", u8::from(c.is_locked())));
-            lines.push(format!("peer={fp_hex}|{addr}"));
-        } else if let Some(r) = &self.reconnect {
+            for p in c.peer_summaries() {
+                let fp_hex = rf_personal::fingerprint_hex(p.fp);
+                seen_fp.insert(fp_hex.clone());
+                let addr = c
+                    .peer_link(p.dev)
+                    .filter(|l| l.path_kind() == PathKind::Direct)
+                    .and_then(|l| {
+                        let r = l.remote_addr();
+                        (!r.ip().is_unspecified() && r.port() != 0)
+                            .then(|| format_host_port(&r.ip().to_string(), r.port()))
+                            .flatten()
+                    })
+                    .unwrap_or_default();
+                lines.push(format!("peer={fp_hex}|{addr}"));
+            }
+        }
+        for r in &self.reconnects {
             let fp_hex = r
                 .fp
                 .map(rf_personal::fingerprint_hex)
                 .unwrap_or_default();
+            if !fp_hex.is_empty() && seen_fp.contains(&fp_hex) {
+                continue;
+            }
             let addr = r.addr.clone().unwrap_or_default();
             if !fp_hex.is_empty() || !addr.is_empty() {
-                lines.push(format!("locked={}", u8::from(r.locked)));
+                if !lines.iter().any(|l| l.starts_with("locked=")) {
+                    lines.push(format!("locked={}", u8::from(r.locked)));
+                }
                 lines.push(format!("peer={fp_hex}|{addr}"));
             }
         }
@@ -1344,222 +1612,291 @@ impl KvmPlugin {
     }
 
     fn load_update_restore_state(&mut self) {
-        let Some(lines) = rf_session::restore::take_lines(&self.data_dir, "kvm") else {
-            return;
-        };
         let mut locked = false;
-        let mut peer: Option<(Option<Fingerprint>, Option<String>)> = None;
-        for line in lines {
-            if line == "locked=1" {
-                locked = true;
-            } else if let Some(rest) = line.strip_prefix("peer=") {
-                let (fp_s, addr_s) = rest.split_once('|').unwrap_or((rest, ""));
-                let fp = (!fp_s.is_empty())
-                    .then(|| Fingerprint::parse(fp_s).ok())
-                    .flatten();
-                let addr = (!addr_s.is_empty()).then(|| addr_s.to_owned());
-                if fp.is_some() || addr.is_some() {
-                    peer = Some((fp, addr));
+        let mut peers: Vec<(Option<Fingerprint>, Option<String>)> = Vec::new();
+        if let Some(lines) = rf_session::restore::take_lines(&self.data_dir, "kvm") {
+            for line in lines {
+                if line == "locked=1" {
+                    locked = true;
+                } else if let Some(rest) = line.strip_prefix("peer=") {
+                    let (fp_s, addr_s) = rest.split_once('|').unwrap_or((rest, ""));
+                    let fp = (!fp_s.is_empty())
+                        .then(|| Fingerprint::parse(fp_s).ok())
+                        .flatten();
+                    let addr = (!addr_s.is_empty()).then(|| addr_s.to_owned());
+                    if fp.is_some() || addr.is_some() {
+                        peers.push((fp, addr));
+                    }
                 }
             }
+        } else if page::can_control() {
+            peers = load_saved_session_peers(&self.data_dir);
         }
-        if let Some((fp, addr)) = peer {
+        for (i, (fp, addr)) in peers.into_iter().take(MAX_KVM_PEERS).enumerate() {
             let label = fp
                 .map(|f| self.peer_label(f, addr.clone().unwrap_or_else(|| "远程设备".to_owned())))
                 .or_else(|| addr.clone())
                 .unwrap_or_else(|| "远程设备".to_owned());
-            self.reconnect = Some(ReconnectTarget {
+            self.push_reconnect_unique(ReconnectTarget {
                 fp,
                 addr,
                 label,
                 locked,
                 attempt: 0,
-                next_at: Instant::now() + Duration::from_millis(400),
+                next_at: Instant::now() + Duration::from_millis(400 + (i as u64) * 250),
             });
         }
     }
 
-    /// 先停止全局捕获（不能持有控制端锁），再断开。
+    /// 先停止全局捕获（不能持有控制端锁），再断开全部远端会话。
     fn disconnect(&mut self) {
-        self.reconnect = None;
-        self.handshake_reconnect = None;
-        self.pending_locked_restore = false;
+        self.reconnects.clear();
+        self.handshake_reconnects.clear();
+        self.dials.clear();
         self.remote_settings_open = false;
-        self.clipboard = None;
+        self.clipboards.clear();
         self.video_decoder.release_memory();
         self.capture = None;
-        self.connected_peer_hex = None;
+        self.connected_peers_hex.clear();
         if let Some(core) = self.core.take()
             && let Ok(mut c) = core.lock()
         {
-            c.disconnect(&platform());
+            c.disconnect_all(&platform());
         }
-        self.connecting = None;
+        self.persist_session_peers();
+    }
+
+    fn disconnect_single_peer(&mut self, dev: rf_kvm::DeviceId) {
+        let mut drop_core = false;
+        if let Some(core) = self.core.clone()
+            && let Ok(mut c) = core.lock()
+        {
+            if let Some(fp) = c.peer_fp(dev) {
+                self.handshake_reconnects.retain(|(f, _)| *f != fp);
+                self.remove_reconnect_for(Some(fp), None);
+                let hex = rf_personal::fingerprint_hex(fp);
+                self.connected_peers_hex.retain(|h| h != &hex);
+            }
+            c.remove_peer(dev, &platform());
+            let _ = c.take_closed_peers();
+            drop_core = c.peer_count() == 0;
+        }
+        self.clipboards.remove(&dev);
+        if drop_core {
+            self.capture = None;
+            self.core = None;
+            self.remote_settings_open = false;
+            self.video_decoder.release_memory();
+        }
+        self.persist_session_peers();
+    }
+
+    fn ensure_hub(&mut self) -> Option<Arc<Mutex<ControllerCore>>> {
+        if let Some(core) = &self.core {
+            return Some(core.clone());
+        }
+        let local = local_screens(&platform());
+        let id = self.identity.clone()?;
+        if local.is_empty() {
+            self.ctl_message = Some("无法获取本机显示器".to_owned());
+            return None;
+        }
+        let Some(mut hub) = ControllerCore::new_hub(
+            local,
+            id.fingerprint(),
+            self.video_decoder.has_h264(),
+        ) else {
+            self.ctl_message = Some("无法建立屏幕拓扑".to_owned());
+            return None;
+        };
+        let prefs = rf_session::Prefs::load(&rf_session::prefs_path(&self.data_dir));
+        self.cached_keymap = prefs.keymap;
+        self.cached_dwell_ms = prefs.kvm_edge_dwell_ms;
+        self.cached_pointer_scale = prefs.kvm_pointer_scale;
+        self.cached_remote_screen = prefs.kvm_remote_screen;
+        hub.set_keymap(prefs.keymap);
+        hub.set_dwell_ms(u64::from(prefs.kvm_edge_dwell_ms));
+        hub.set_pointer_scale_pct(prefs.kvm_pointer_scale);
+        hub.set_waker(self.waker.clone());
+        hub.set_remote_screen_mode(prefs.kvm_remote_screen);
+        if !page::can_global_capture() {
+            hub.set_direct_control_mode(true);
+        }
+        let arc = Arc::new(Mutex::new(hub));
+        self.core = Some(arc.clone());
+        Some(arc)
     }
 
     fn controller_tick(&mut self, now_ms: u64) {
-        if let Some(pending) = &self.connecting {
-            match pending.rx.try_recv() {
+        let mut completed_dials = Vec::new();
+        let mut idx = 0;
+        while idx < self.dials.len() {
+            let status = match self.dials[idx].conn.rx.try_recv() {
+                Ok(res) => Some(Ok(res)),
+                Err(mpsc::TryRecvError::Empty) => None,
+                Err(mpsc::TryRecvError::Disconnected) => Some(Err(())),
+            };
+            if let Some(res) = status {
+                let dial = self.dials.swap_remove(idx);
+                completed_dials.push((dial, res));
+            } else {
+                idx += 1;
+            }
+        }
+        for (dial, status) in completed_dials {
+            match status {
                 Ok(Ok(link)) => {
-                    self.session_addr = Some(pending.addr.clone()).filter(|a| !a.is_empty());
-                    self.connecting = None;
-                    let reconnected = self.reconnect.take();
-                    if let Some(r) = &reconnected {
-                        self.pending_locked_restore = r.locked;
-                    }
-                    self.handshake_reconnect = reconnected.clone();
+                    let addr_remember = Some(dial.conn.addr.clone()).filter(|a| !a.is_empty());
                     let peer_fp = link.peer_fingerprint();
                     let peer_label = self.peer_label(peer_fp, link.remote_addr().ip().to_string());
-                    let local = local_screens(&platform());
                     let saved = load_layout(&layout_path(&self.data_dir, peer_fp));
-                    match (local.is_empty(), self.identity.clone()) {
-                        (false, Some(id)) => {
-                            match ControllerCore::with_h264_decoder(
-                                Arc::new(link),
-                                local,
-                                id.fingerprint(),
-                                saved,
-                                self.video_decoder.has_h264(),
-                            ) {
-                                Some(mut core) => {
-                                    let prefs =
-                                        rf_session::Prefs::load(&rf_session::prefs_path(&self.data_dir));
-                                    self.cached_keymap = prefs.keymap;
-                                    self.cached_dwell_ms = prefs.kvm_edge_dwell_ms;
-                                    self.cached_pointer_scale = prefs.kvm_pointer_scale;
-                                    self.cached_remote_screen = prefs.kvm_remote_screen;
-                                    core.set_keymap(prefs.keymap);
-                                    core.set_dwell_ms(u64::from(prefs.kvm_edge_dwell_ms));
-                                    core.set_pointer_scale_pct(prefs.kvm_pointer_scale);
-                                    core.set_waker(self.waker.clone());
-                                    core.set_remote_screen_mode(prefs.kvm_remote_screen);
-                                    if !page::can_global_capture() {
-                                        core.set_direct_control_mode(true);
-                                    }
-                                    if std::mem::take(&mut self.pending_locked_restore) {
-                                        core.set_locked(true, &platform());
-                                    }
-                                    self.video_decoder.release_memory();
-                                    self.connected_peer_hex =
-                                        Some(rf_personal::fingerprint_hex(peer_fp));
-                                    self.core = Some(Arc::new(Mutex::new(core)));
-                                    self.clipboard = None;
-                                    if reconnected.is_some() {
-                                        self.bus.toast(format!("已自动恢复键鼠共享「{peer_label}」"));
-                                    }
-                                }
-                                None => self.ctl_message = Some("无法建立屏幕拓扑".to_owned()),
-                            }
+                    let Some(core) = self.ensure_hub() else {
+                        continue;
+                    };
+                    let added = if let Ok(mut c) = core.lock() {
+                        let res = c.add_peer(Arc::new(link), peer_label.clone(), saved);
+                        if res.is_ok() && dial.locked_restore {
+                            c.set_locked(true, &platform());
                         }
-                        _ => self.ctl_message = Some("无法获取本机显示器".to_owned()),
+                        res
+                    } else {
+                        Err("控制端状态锁定失败".to_owned())
+                    };
+                    match added {
+                        Ok(dev) => {
+                            let hex = rf_personal::fingerprint_hex(peer_fp);
+                            if !self.connected_peers_hex.contains(&hex) {
+                                self.connected_peers_hex.push(hex);
+                            }
+                            self.remove_reconnect_for(Some(peer_fp), addr_remember.as_deref());
+                            if let Some(r) = dial.reconnect.clone() {
+                                self.handshake_reconnects.retain(|(f, _)| *f != peer_fp);
+                                self.handshake_reconnects.push((peer_fp, r));
+                                self.bus.toast(format!("已自动恢复键鼠共享「{peer_label}」"));
+                            }
+                            if let Some(addr) = addr_remember
+                                && let Err(e) = self.known.remember(&addr, peer_fp)
+                            {
+                                self.ctl_message = Some(format!("无法保存已知设备：{e}"));
+                            }
+                            let _ = dev;
+                            self.persist_session_peers();
+                        }
+                        Err(e) => self.ctl_message = Some(e),
                     }
                 }
-                Ok(Err(LinkError::FingerprintMismatch)) if pending.addr.is_empty() => {
-                    self.connecting = None;
-                    self.reconnect = None;
+                Ok(Err(LinkError::FingerprintMismatch)) if dial.conn.addr.is_empty() => {
+                    self.remove_reconnect_for(dial.fp, None);
                     self.ctl_message =
                         Some("该地址上现在是另一台设备，请等它的网络信息更新后再试".to_owned());
                 }
                 Ok(Err(LinkError::FingerprintMismatch)) => {
-                    self.mismatch = Some(pending.addr.clone());
-                    self.connecting = None;
-                    self.reconnect = None;
+                    self.remove_reconnect_for(dial.fp, Some(&dial.conn.addr));
+                    self.mismatch = Some(dial.conn.addr);
                     self.ctl_message = None;
                 }
                 Ok(Err(e)) => {
-                    self.connecting = None;
-                    if let Some(r) = &mut self.reconnect {
+                    if let Some(mut r) = dial.reconnect {
                         if r.attempt < RECONNECT_MAX_ATTEMPTS {
                             r.next_at = Instant::now() + Self::reconnect_delay(r.attempt);
+                            self.push_reconnect_unique(r);
                             self.ctl_message = None;
                         } else {
-                            self.reconnect = None;
-                            self.ctl_message = Some(format!("自动重连键鼠共享失败：{e}"));
+                            self.ctl_message = Some(format!("自动重连键鼠共享「{}」失败：{e}", r.label));
                         }
                     } else {
                         self.ctl_message = Some(e.to_string());
                     }
                 }
-                Err(mpsc::TryRecvError::Empty) => {}
-                Err(mpsc::TryRecvError::Disconnected) => self.connecting = None,
+                Err(()) => {}
             }
         }
         let Some(core) = self.core.clone() else {
             return;
         };
         let p = platform();
-        // 先在锁外轮询显示器列表与网络收包，把重耗时的视频解码彻底移出 `core.lock()`，
-        // 确保 Windows/macOS 全局键鼠钩子拿锁耗时恒在微秒级。
         let polled_local = if now_ms.saturating_sub(self.displays_polled) >= DISPLAY_POLL_MS {
             self.displays_polled = now_ms;
             Some(local_screens(&p))
         } else {
             None
         };
-        let Some(link) = core.lock().ok().map(|c| c.link_arc()) else {
-            return;
+        let peer_links = match core.lock() {
+            Ok(c) => c.links(),
+            Err(_) => return,
         };
         let mut control_events = Vec::new();
-        let mut video_frames = Vec::new();
-        while let Some(event) = link.try_recv() {
-            match event {
-                rf_link::LinkEvent::Frame {
-                    kind: rf_link::ChannelKind::Video,
-                    payload,
-                } => video_frames.push(payload),
-                other => control_events.push(other),
+        let mut video_batches: Vec<(rf_kvm::DeviceId, Arc<rf_link::Link>, Vec<Vec<u8>>)> =
+            Vec::new();
+        for (dev, link) in peer_links {
+            let mut frames = Vec::new();
+            while let Some(event) = link.try_recv() {
+                match event {
+                    rf_link::LinkEvent::Frame {
+                        kind: rf_link::ChannelKind::Video,
+                        payload,
+                    } => frames.push(payload),
+                    other => control_events.push((dev, other)),
+                }
+            }
+            if !frames.is_empty() {
+                video_batches.push((dev, link, frames));
             }
         }
-        let (active, ever_active, locked, closed, peer, remote_addr, path_kind, clip_work, video_dir) = {
+        let (any_active, locked, toasts, closed_peers, active_fps, clip_work, video_dir, peer_count) = {
             let Ok(mut c) = core.lock() else {
                 return;
             };
             c.drain_pending_inputs(&p);
-            for event in control_events {
-                c.on_link(event, &p);
+            for (dev, event) in control_events {
+                c.on_link(dev, event, &p);
             }
-            c.tick();
-            // 协议层 Close 帧或心跳超时不会触发 LinkEvent::Closed，必须在此主动归还本机指针与键鼠捕获。
-            if c.closed.is_some() {
-                c.return_local(&p);
-            }
+            c.tick(&p);
             if let Some(screens) = polled_local {
                 c.set_local(screens);
             }
-            if let Some((_, msg)) = c.remote_settings_feedback.take() {
-                self.bus.toast(msg);
-            }
-            if let Some(err) = c.take_capture_error_toast() {
-                self.bus.toast(err);
-            }
-            if let Some(msg) = c.take_privacy_toast() {
-                self.bus.toast(msg);
-            }
+            let toasts = c.take_toasts();
+            let closed_peers = c.take_closed_peers();
+            let active_fps: Vec<Fingerprint> = c
+                .peer_summaries()
+                .into_iter()
+                .filter(|s| s.active)
+                .map(|s| s.fp)
+                .collect();
             let clip_work = c.take_clipboard_work();
             let video_dir = c.take_video_directive();
             (
-                c.active,
-                c.ever_active,
+                c.any_active(),
                 c.is_locked(),
-                c.closed.clone(),
-                c.link().peer_fingerprint(),
-                c.link().remote_addr(),
-                c.link().path_kind(),
+                toasts,
+                closed_peers,
+                active_fps,
                 clip_work,
                 video_dir,
+                c.peer_count(),
             )
         };
-        // 锁外执行双向剪贴板同步与无缝切屏视频解码，彻底杜绝阻塞全局键鼠钩子。
+        for msg in toasts {
+            self.bus.toast(msg);
+        }
+        for fp in active_fps {
+            self.handshake_reconnects.retain(|(f, _)| *f != fp);
+        }
         rf_plugin::set_hang_breadcrumb(30);
-        if let Some((clip_link, granted, incoming)) = clip_work {
-            controller::sync_clipboard(&mut self.clipboard, &clip_link, granted, incoming, &p);
+        for (dev, clip_link, granted, incoming) in clip_work {
+            let entry = self.clipboards.entry(dev).or_insert(None);
+            controller::sync_clipboard(entry, &clip_link, granted, incoming, &p);
         }
         rf_plugin::set_hang_breadcrumb(31);
         if video_dir.release_memory {
             self.video_decoder.release_memory();
         } else {
             self.video_decoder.sync_reset(video_dir.reset_gen);
-            if video_dir.want_video {
+            if video_dir.want_video
+                && let Some(target_dev) = video_dir.target
+                && let Some((_, link, video_frames)) =
+                    video_batches.into_iter().find(|(d, _, _)| *d == target_dev)
+            {
                 let decode_started = Instant::now();
                 let mut decoded_any = false;
                 let mut truncated = false;
@@ -1579,59 +1916,61 @@ impl KvmPlugin {
                 }
             }
         }
-        if active {
-            self.handshake_reconnect = None;
-        }
-        // 对方同意后记住这个地址上的设备，以后连接自动核对。
-        if active
-            && let Some(addr) = self.session_addr.take()
-            && let Err(e) = self.known.remember(&addr, peer)
-        {
-            self.ctl_message = Some(format!("无法保存已知设备：{e}"));
-        }
-        if let Some(reason) = closed {
-            self.capture = None;
-            self.clipboard = None;
-            self.video_decoder.release_memory();
-            self.connected_peer_hex = None;
-            self.core = None;
-            self.ctl_message = None;
-            let prior_reconnect = self.handshake_reconnect.take();
-            let can_retry = rf_session::restore::should_auto_reconnect(&reason);
-            if ever_active && can_retry && self.reconnect.is_none() {
-                let direct_addr = if path_kind == PathKind::Direct
-                    && !remote_addr.ip().is_unspecified()
-                    && remote_addr.port() != 0
+        if !closed_peers.is_empty() {
+            for cp in closed_peers {
+                let hex = rf_personal::fingerprint_hex(cp.fp);
+                self.connected_peers_hex.retain(|h| h != &hex);
+                self.clipboards.remove(&cp.dev);
+                let prior_reconnect = self
+                    .handshake_reconnects
+                    .iter()
+                    .position(|(f, _)| *f == cp.fp)
+                    .map(|idx| self.handshake_reconnects.swap_remove(idx).1);
+                if cp.user_initiated {
+                    continue;
+                }
+                let can_retry = rf_session::restore::should_auto_reconnect(&cp.reason);
+                if cp.ever_active && can_retry {
+                    let direct_addr = if cp.path_kind == PathKind::Direct
+                        && !cp.remote_addr.ip().is_unspecified()
+                        && cp.remote_addr.port() != 0
+                    {
+                        format_host_port(&cp.remote_addr.ip().to_string(), cp.remote_addr.port())
+                    } else {
+                        None
+                    };
+                    let label = self.peer_label(cp.fp, cp.label);
+                    self.push_reconnect_unique(ReconnectTarget {
+                        fp: Some(cp.fp),
+                        addr: direct_addr,
+                        label: label.clone(),
+                        locked,
+                        attempt: 0,
+                        next_at: Instant::now() + Self::reconnect_delay(0),
+                    });
+                    self.bus.toast(format!(
+                        "键鼠共享「{label}」中断（可能正在更新重启），2 秒后自动重连…"
+                    ));
+                } else if can_retry
+                    && let Some(mut prev) = prior_reconnect
+                    && prev.attempt < RECONNECT_MAX_ATTEMPTS
                 {
-                    format_host_port(&remote_addr.ip().to_string(), remote_addr.port())
+                    prev.next_at = Instant::now() + Self::reconnect_delay(prev.attempt);
+                    self.push_reconnect_unique(prev);
                 } else {
-                    None
-                };
-                let label = self.peer_label(peer, remote_addr.ip().to_string());
-                self.reconnect = Some(ReconnectTarget {
-                    fp: Some(peer),
-                    addr: direct_addr,
-                    label: label.clone(),
-                    locked,
-                    attempt: 0,
-                    next_at: Instant::now() + Self::reconnect_delay(0),
-                });
-                self.bus.toast(format!(
-                    "键鼠共享「{label}」中断（可能正在更新重启），2 秒后自动重连…"
-                ));
-            } else if can_retry
-                && self.reconnect.is_none()
-                && let Some(mut prev) = prior_reconnect
-                && prev.attempt < RECONNECT_MAX_ATTEMPTS
-            {
-                prev.next_at = Instant::now() + Self::reconnect_delay(prev.attempt);
-                self.reconnect = Some(prev);
-            } else {
-                self.bus.toast(reason);
+                    self.bus.toast(format!("{}：{}", cp.label, cp.reason));
+                }
             }
+            self.persist_session_peers();
+        }
+        if peer_count == 0 {
+            self.capture = None;
+            self.core = None;
+            self.video_decoder.release_memory();
+            self.remote_settings_open = false;
             return;
         }
-        if active && self.capture.is_none() && page::can_global_capture() {
+        if any_active && self.capture.is_none() && page::can_global_capture() {
             rf_plugin::set_hang_breadcrumb(32);
             let mut dispatch = CaptureDispatch::new(core.clone(), self.waker.clone());
             let handler = Box::new(move |input| dispatch.handle(input, &platform()));
@@ -2096,14 +2435,12 @@ impl Plugin for KvmPlugin {
                 }
             }
             CONNECT => {
-                self.reconnect = None;
                 self.connect(false);
-                if self.connecting.is_some() || self.core.is_some() {
+                if self.active_and_dialing_count() > 0 {
                     self.bus.select_page(KVM_PAGE);
                 }
             }
             REVERIFY => {
-                self.reconnect = None;
                 self.connect(true);
             }
             OPEN_KVM_PAGE => self.bus.select_page(KVM_PAGE),
@@ -2139,11 +2476,12 @@ impl Plugin for KvmPlugin {
             TOGGLE_PRIVACY_SCREEN => {
                 if let Some(core) = &self.core
                     && let Ok(mut c) = core.lock()
-                    && c.active
+                    && let Some(p) = c.selected_peer_ref()
+                    && p.active
                 {
-                    let next = match c.peer_privacy_pending {
+                    let next = match p.peer_privacy_pending {
                         Some((want, _)) => !want,
-                        None => !c.peer_privacy_active,
+                        None => !p.peer_privacy_active,
                     };
                     c.set_peer_privacy(next);
                 }
@@ -2151,9 +2489,10 @@ impl Plugin for KvmPlugin {
             TOGGLE_SLEEP_ON_DISCONNECT => {
                 if let Some(core) = &self.core
                     && let Ok(mut c) = core.lock()
-                    && c.active
+                    && let Some(p) = c.selected_peer_ref()
+                    && p.active
                 {
-                    let next = !c.peer_sleep_on_disconnect;
+                    let next = !p.peer_sleep_on_disconnect;
                     c.set_peer_sleep_on_disconnect(next);
                     self.bus.toast(if next {
                         "已开启：断开控制后自动熄灭远端屏幕"
@@ -2167,10 +2506,10 @@ impl Plugin for KvmPlugin {
                 let is_active = self
                     .core
                     .as_ref()
-                    .and_then(|c| c.lock().ok().map(|c| c.active))
+                    .and_then(|c| c.lock().ok().map(|c| c.any_active()))
                     .unwrap_or(false);
                 if !is_active
-                    || self.arm_or_confirm(DISCONNECT, "防误触：再次点击「确认断开 KVM?」")
+                    || self.arm_or_confirm(DISCONNECT, "防误触：再次点击「确认断开全部?」")
                 {
                     self.disconnect();
                 }
@@ -2197,11 +2536,10 @@ impl Plugin for KvmPlugin {
                 };
                 if let Some(core) = &self.core
                     && let Ok(mut c) = core.lock()
-                    && let Some(offset) = c.snap_side(side)
+                    && let Some((peer, offset)) = c.snap_side(side)
                 {
-                    let peer = c.link().peer_fingerprint();
                     let _ = save_layout(&layout_path(&self.data_dir, peer), offset);
-                    self.bus.toast(format!("已将对方屏幕快速放到本机{label}"));
+                    self.bus.toast(format!("已将当前选中屏幕快速放到本机{label}"));
                 }
             }
             TOGGLE_REMOTE_SETTINGS => {
@@ -2223,7 +2561,10 @@ impl Plugin for KvmPlugin {
             RS_TOGGLE_CLIPBOARD => {
                 if let Some(core) = &self.core
                     && let Ok(mut c) = core.lock()
-                    && let Some(cur) = c.remote_settings.as_ref().map(|s| s.clipboard)
+                    && let Some(cur) = c
+                        .selected_peer_ref()
+                        .and_then(|p| p.remote_settings.as_ref())
+                        .map(|s| s.clipboard)
                 {
                     c.update_remote_settings(RemoteSettingsPatch {
                         clipboard: Some(!cur),
@@ -2234,7 +2575,10 @@ impl Plugin for KvmPlugin {
             RS_TOGGLE_FILES => {
                 if let Some(core) = &self.core
                     && let Ok(mut c) = core.lock()
-                    && let Some(cur) = c.remote_settings.as_ref().map(|s| s.receive_files)
+                    && let Some(cur) = c
+                        .selected_peer_ref()
+                        .and_then(|p| p.remote_settings.as_ref())
+                        .map(|s| s.receive_files)
                 {
                     c.update_remote_settings(RemoteSettingsPatch {
                         receive_files: Some(!cur),
@@ -2245,7 +2589,10 @@ impl Plugin for KvmPlugin {
             RS_TOGGLE_SWAP => {
                 if let Some(core) = &self.core
                     && let Ok(mut c) = core.lock()
-                    && let Some(cur) = c.remote_settings.as_ref().map(|s| s.swap_shortcut_keys)
+                    && let Some(cur) = c
+                        .selected_peer_ref()
+                        .and_then(|p| p.remote_settings.as_ref())
+                        .map(|s| s.swap_shortcut_keys)
                 {
                     c.update_remote_settings(RemoteSettingsPatch {
                         swap_shortcut_keys: Some(!cur),
@@ -2256,7 +2603,10 @@ impl Plugin for KvmPlugin {
             RS_TOGGLE_VIEW_ONLY => {
                 if let Some(core) = &self.core
                     && let Ok(mut c) = core.lock()
-                    && let Some(cur) = c.remote_settings.as_ref().map(|s| s.default_view_only)
+                    && let Some(cur) = c
+                        .selected_peer_ref()
+                        .and_then(|p| p.remote_settings.as_ref())
+                        .map(|s| s.default_view_only)
                 {
                     c.update_remote_settings(RemoteSettingsPatch {
                         default_view_only: Some(!cur),
@@ -2268,8 +2618,8 @@ impl Plugin for KvmPlugin {
                 if let Some(core) = &self.core
                     && let Ok(mut c) = core.lock()
                     && let Some(cur) = c
-                        .remote_settings
-                        .as_ref()
+                        .selected_peer_ref()
+                        .and_then(|p| p.remote_settings.as_ref())
                         .map(|s| s.privacy_screen_on_remote)
                 {
                     c.update_remote_settings(RemoteSettingsPatch {
@@ -2282,8 +2632,8 @@ impl Plugin for KvmPlugin {
                 if let Some(core) = &self.core
                     && let Ok(mut c) = core.lock()
                     && let Some(cur) = c
-                        .remote_settings
-                        .as_ref()
+                        .selected_peer_ref()
+                        .and_then(|p| p.remote_settings.as_ref())
                         .map(|s| s.sleep_display_on_disconnect)
                 {
                     c.update_remote_settings(RemoteSettingsPatch {
@@ -2295,7 +2645,10 @@ impl Plugin for KvmPlugin {
             RS_CYCLE_DWELL => {
                 if let Some(core) = &self.core
                     && let Ok(mut c) = core.lock()
-                    && let Some(cur) = c.remote_settings.as_ref().map(|s| s.kvm_edge_dwell_ms)
+                    && let Some(cur) = c
+                        .selected_peer_ref()
+                        .and_then(|p| p.remote_settings.as_ref())
+                        .map(|s| s.kvm_edge_dwell_ms)
                 {
                     let next = match cur {
                         0 => 120,
@@ -2311,7 +2664,10 @@ impl Plugin for KvmPlugin {
             RS_TOGGLE_AUTO_ACCEPT => {
                 if let Some(core) = &self.core
                     && let Ok(mut c) = core.lock()
-                    && let Some(cur) = c.remote_settings.as_ref().and_then(|s| s.auto_accept)
+                    && let Some(cur) = c
+                        .selected_peer_ref()
+                        .and_then(|p| p.remote_settings.as_ref())
+                        .and_then(|s| s.auto_accept)
                 {
                     c.update_remote_settings(RemoteSettingsPatch {
                         auto_accept: Some(!cur),
@@ -2322,7 +2678,10 @@ impl Plugin for KvmPlugin {
             RS_TOGGLE_AUTOSTART => {
                 if let Some(core) = &self.core
                     && let Ok(mut c) = core.lock()
-                    && let Some(cur) = c.remote_settings.as_ref().map(|s| s.autostart_enabled)
+                    && let Some(cur) = c
+                        .selected_peer_ref()
+                        .and_then(|p| p.remote_settings.as_ref())
+                        .map(|s| s.autostart_enabled)
                 {
                     c.update_remote_settings(RemoteSettingsPatch {
                         autostart_enabled: Some(!cur),
@@ -2333,7 +2692,10 @@ impl Plugin for KvmPlugin {
             RS_TOGGLE_AUTOSTART_AGENT => {
                 if let Some(core) = &self.core
                     && let Ok(mut c) = core.lock()
-                    && let Some(cur) = c.remote_settings.as_ref().map(|s| s.autostart_agent)
+                    && let Some(cur) = c
+                        .selected_peer_ref()
+                        .and_then(|p| p.remote_settings.as_ref())
+                        .map(|s| s.autostart_agent)
                 {
                     c.update_remote_settings(RemoteSettingsPatch {
                         autostart_agent: Some(!cur),
@@ -2344,8 +2706,10 @@ impl Plugin for KvmPlugin {
             RS_SAVE_RELAY => {
                 if let Some(core) = &self.core
                     && let Ok(mut c) = core.lock()
+                    && let Some(relay) = c
+                        .selected_peer_ref()
+                        .map(|p| p.remote_settings_relay.trim().to_owned())
                 {
-                    let relay = c.remote_settings_relay.trim().to_owned();
                     c.update_remote_settings(RemoteSettingsPatch {
                         relay: Some(relay),
                         ..RemoteSettingsPatch::default()
@@ -2437,27 +2801,48 @@ impl Plugin for KvmPlugin {
                 }
             }
             RETRY_RECONNECT_NOW => {
-                if let Some(r) = &mut self.reconnect {
-                    r.next_at = Instant::now();
+                let now = Instant::now();
+                for r in &mut self.reconnects {
+                    r.next_at = now;
                 }
             }
             CANCEL_RECONNECT => {
-                self.reconnect = None;
-                self.connecting = None;
+                self.reconnects.clear();
+                self.dials.clear();
+                self.persist_session_peers();
                 self.bus.toast("已取消自动重连");
             }
             other if self.handle_git_login_action(other) => {}
             other => {
-                if let Some(i) = CONNECT_DEVICE.iter().position(|a| *a == other) {
+                if let Some(i) = SELECT_PEER.iter().position(|a| *a == other) {
+                    if let Some(core) = &self.core
+                        && let Ok(mut c) = core.lock()
+                        && let Some(s) = c.peer_summaries().get(i).cloned()
+                    {
+                        c.select_peer(s.dev);
+                        self.bus.toast(format!("已设为焦点设备：{}", s.label));
+                    }
+                } else if let Some(i) = DISCONNECT_PEER.iter().position(|a| *a == other) {
+                    let target = self.core.as_ref().and_then(|core| {
+                        core.lock()
+                            .ok()
+                            .and_then(|c| c.peer_summaries().get(i).map(|s| (s.dev, s.label.clone())))
+                    });
+                    if let Some((dev, label)) = target {
+                        self.disconnect_single_peer(dev);
+                        self.bus.toast(format!("已断开「{label}」"));
+                    }
+                } else if let Some(i) = CONNECT_DEVICE.iter().position(|a| *a == other) {
                     let dev = if page == KVM_PAGE {
                         self.kvm_paged_devices().0.into_iter().nth(i)
                     } else {
                         self.paged_devices().0.into_iter().nth(i)
                     };
                     if let Some(dev) = dev {
-                        self.reconnect = None;
+                        let fp = Fingerprint::parse(&dev.fingerprint).ok();
+                        self.remove_reconnect_for(fp, None);
                         self.connect_device_record(dev);
-                        if self.connecting.is_some() || self.core.is_some() {
+                        if self.active_and_dialing_count() > 0 {
                             self.bus.select_page(KVM_PAGE);
                         }
                     }
@@ -2489,7 +2874,7 @@ impl Plugin for KvmPlugin {
             && let Some(core) = &self.core
             && let Ok(mut c) = core.lock()
         {
-            c.remote_settings_relay = value;
+            c.set_selected_relay_draft(value);
         }
     }
 
@@ -2537,19 +2922,20 @@ impl Plugin for KvmPlugin {
             p.sync_if_stale(ACCOUNT_SYNC);
         }
         rf_plugin::set_hang_breadcrumb(25);
-        if self.core.is_none()
-            && self.connecting.is_none()
-            && let Some((fp, addr)) = self.reconnect.as_mut().and_then(|r| {
-                if Instant::now() >= r.next_at {
+        let due_reconnects: Vec<ReconnectTarget> = {
+            let now = Instant::now();
+            let mut due = Vec::new();
+            for r in &mut self.reconnects {
+                if now >= r.next_at {
                     r.attempt = r.attempt.saturating_add(1);
-                    r.next_at = Instant::now() + Duration::from_secs(60);
-                    Some((r.fp, r.addr.clone()))
-                } else {
-                    None
+                    r.next_at = now + Duration::from_secs(60);
+                    due.push(r.clone());
                 }
-            })
-        {
-            self.dial_reconnect_target(fp, addr);
+            }
+            due
+        };
+        for target in due_reconnects {
+            self.dial_reconnect_target(target);
         }
         self.poll_git_login();
         rf_plugin::set_hang_breadcrumb(26);
@@ -2579,10 +2965,11 @@ impl Plugin for KvmPlugin {
         self.update_probe(now_ms);
         rf_plugin::set_hang_breadcrumb(29);
         self.controller_tick(now_ms);
-        let kvm_controlling = self
-            .core
-            .as_ref()
-            .is_some_and(|core| core.lock().ok().is_some_and(|c| c.active && c.remote_active()));
+        let kvm_controlling = self.core.as_ref().is_some_and(|core| {
+            core.lock()
+                .ok()
+                .is_some_and(|c| c.any_active() && c.remote_active())
+        });
         self.bus
             .set_remote_busy(rf_plugin::BUSY_KVM_CONTROL, kvm_controlling);
         let agent_busy = match agent_injected {
@@ -2647,28 +3034,26 @@ impl Plugin for KvmPlugin {
     }
 
     fn arrange_drag(&mut self, _page: PageId, group: u32, dx: f64, dy: f64) {
-        if group == 1
+        if group != 0
             && let Some(core) = &self.core
             && let Ok(mut c) = core.lock()
         {
-            c.drag(dx, dy);
+            c.drag(group, dx, dy);
         }
     }
 
     fn arrange_drop(&mut self, _page: PageId, group: u32) {
-        if group != 1 {
+        if group == 0 {
             return;
         }
         let Some(core) = self.core.clone() else {
             return;
         };
-        let (offset, peer) = match core.lock() {
-            Ok(mut c) => (c.drop_arrangement(), c.link().peer_fingerprint()),
-            Err(_) => return,
+        let Some((peer, offset)) = core.lock().ok().and_then(|mut c| c.drop_arrangement(group))
+        else {
+            return;
         };
-        if let Some(offset) = offset
-            && let Err(e) = save_layout(&layout_path(&self.data_dir, peer), offset)
-        {
+        if let Err(e) = save_layout(&layout_path(&self.data_dir, peer), offset) {
             self.ctl_message = Some(format!("无法保存屏幕排列：{e}"));
         }
     }
@@ -2960,11 +3345,12 @@ impl Plugin for KvmPlugin {
             TOGGLE_PRIVACY_SCREEN => {
                 if let Some(core) = &self.core
                     && let Ok(mut c) = core.lock()
-                    && c.active
+                    && let Some(p) = c.selected_peer_ref()
+                    && p.active
                 {
-                    let next = match c.peer_privacy_pending {
+                    let next = match p.peer_privacy_pending {
                         Some((want, _)) => !want,
-                        None => !c.peer_privacy_active,
+                        None => !p.peer_privacy_active,
                     };
                     c.set_peer_privacy(next);
                 }
@@ -2972,9 +3358,10 @@ impl Plugin for KvmPlugin {
             TOGGLE_SLEEP_ON_DISCONNECT => {
                 if let Some(core) = &self.core
                     && let Ok(mut c) = core.lock()
-                    && c.active
+                    && let Some(p) = c.selected_peer_ref()
+                    && p.active
                 {
-                    let next = !c.peer_sleep_on_disconnect;
+                    let next = !p.peer_sleep_on_disconnect;
                     c.set_peer_sleep_on_disconnect(next);
                     self.bus.toast(if next {
                         "已开启：断开控制后自动熄灭远端屏幕"
@@ -3282,10 +3669,12 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline {
             agent.tick(mock);
-            while let Some(ev) = core.link().try_recv() {
-                core.on_link(ev, mock);
+            for (dev, link) in core.links() {
+                while let Some(ev) = link.try_recv() {
+                    core.on_link(dev, ev, mock);
+                }
             }
-            core.tick();
+            core.tick(mock);
             if done(agent, core) {
                 return true;
             }
@@ -3370,7 +3759,7 @@ mod tests {
         assert!(accept_own_device(&mut agent, &a, &mock));
         assert!(!agent.take_attention(), "直接允许时不应打断用户");
         assert!(
-            pump(&mut agent, &mut core, &mock, |_, c| c.active),
+            pump(&mut agent, &mut core, &mock, |_, c| c.any_active()),
             "本人设备应直接获得控制"
         );
         assert_eq!(
@@ -3388,7 +3777,7 @@ mod tests {
             .is_some_and(|c| c.prompt.is_some())));
         assert!(!accept_own_device(&mut agent, &a, &mock));
         assert!(agent.conn.as_ref().is_some_and(|c| c.prompt.is_some()));
-        assert!(!stranger.active);
+        assert!(!stranger.any_active());
         agent.decide(false, &mock);
         assert!(pump(&mut agent, &mut stranger, &mock, |a, _| a
             .conn
@@ -3429,11 +3818,13 @@ mod tests {
         let mut clip_sync = None;
         let mut step = |agent: &mut Agent, core: &mut ControllerCore| {
             agent.tick(&am);
-            while let Some(ev) = core.link().try_recv() {
-                core.on_link(ev, &cm);
+            for (dev, link) in core.links() {
+                while let Some(ev) = link.try_recv() {
+                    core.on_link(dev, ev, &cm);
+                }
             }
-            core.tick();
-            if let Some((link, granted, incoming)) = core.take_clipboard_work() {
+            core.tick(&cm);
+            for (_, link, granted, incoming) in core.take_clipboard_work() {
                 controller::sync_clipboard(&mut clip_sync, &link, granted, incoming, &cm);
             }
             std::thread::sleep(Duration::from_millis(5));
@@ -3455,8 +3846,9 @@ mod tests {
             .as_ref()
             .is_some_and(|c| c.prompt.is_some())));
         agent.decide(true, &am);
-        assert!(wait(&mut agent, &mut core, &|_, c| c.active
-            && c.can_send_files()));
+        assert!(wait(&mut agent, &mut core, &|_, c| c.any_active()
+            && c.selected_peer_ref()
+                .is_some_and(|p| p.granted.contains(rf_proto::Capability::FileIn))));
         cm.set_clipboard_text("在控制端复制").unwrap();
         assert!(wait(&mut agent, &mut core, &|_, _| am
             .clipboard_text()
@@ -3502,18 +3894,21 @@ mod tests {
         // 被控端看到的是控制端的真实身份，双方验证码一致。
         let conn = agent.conn.as_ref().unwrap();
         assert_eq!(conn.peer_fingerprint(), ctl_id.fingerprint());
-        assert_eq!(conn.code(), core.link().verification_code());
+        assert_eq!(
+            conn.code(),
+            core.selected_link().unwrap().verification_code()
+        );
         // 同意之前，控制端的输入不会生效。
         assert_eq!(core.on_input(mv(999.0, 8), &mock), CaptureVerdict::Pass);
 
         agent.decide(true, &mock);
         assert!(
-            pump(&mut agent, &mut core, &mock, |_, c| c.active
-                && c.arrangement().is_some()),
+            pump(&mut agent, &mut core, &mock, |_, c| c.any_active()
+                && !c.layout().placed(1).is_empty()),
             "会话未激活或没有收到对方屏幕"
         );
         // 默认排列：对方两块屏幕整体放在本机右侧，对方的左屏（编号 7）贴着本机主屏右边。
-        let placed = core.arrangement().unwrap().placed_remote();
+        let placed = core.layout().placed(1);
         let left = placed.iter().find(|s| s.id == 7).unwrap();
         assert_eq!((left.x, left.y), (1000.0, 0.0));
         let view = core.arrange_view().unwrap();
@@ -3585,9 +3980,9 @@ mod tests {
 
         // 5. 把对方屏幕拖到本机主屏上方（略有重叠）后松手：吸附到主屏上边，之后从主屏
         //    上边缘移出进入对方的主屏（编号 1）。
-        core.drag(-1800.0, -790.0);
-        assert!(core.drop_arrangement().is_some());
-        let placed = core.arrangement().unwrap().placed_remote();
+        core.drag(1, -1800.0, -790.0);
+        assert!(core.drop_arrangement(1).is_some());
+        let placed = core.layout().placed(1);
         let top = placed.iter().find(|s| s.id == 1).unwrap();
         assert_eq!((top.x, top.y + top.h), (0.0, 0.0));
         assert_eq!(core.on_input(mv(999.0, 8), &mock), CaptureVerdict::Pass);
@@ -3690,9 +4085,8 @@ mod tests {
             confirm_stop_share: false,
             remote_settings_open: false,
             restore_checked: false,
-            pending_locked_restore: false,
-            reconnect: None,
-            handshake_reconnect: None,
+            reconnects: Vec::new(),
+            handshake_reconnects: Vec::new(),
             last_agent_injected: 0,
             last_agent_input_at: None,
             git_login: None,
@@ -3704,14 +4098,13 @@ mod tests {
             agent: AgentWorker::new(Agent::new(AGENT)),
             addr: String::new(),
             displays_polled: 0,
-            connecting: None,
+            dials: Vec::new(),
             known: KnownPeers::load(base.join("known.txt")),
             allowed: AllowedControllers::load(base.join("allowed.txt")),
-            session_addr: None,
             mismatch: None,
             core: None,
-        connected_peer_hex: None,
-            clipboard: None,
+            connected_peers_hex: Vec::new(),
+            clipboards: HashMap::new(),
             video_decoder: controller::KvmVideoDecoder::new(),
             touchpad_mode: true,
             capture: None,
@@ -3799,19 +4192,21 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline {
             agent.tick(&mock);
-            while let Some(ev) = core.link().try_recv() {
-                core.on_link(ev, &mock);
+            for (dev, link) in core.links() {
+                while let Some(ev) = link.try_recv() {
+                    core.on_link(dev, ev, &mock);
+                }
             }
-            core.tick();
+            core.tick(&mock);
             if agent.conn.as_ref().is_some_and(|c| c.prompt.is_some()) {
                 agent.decide(true, &mock);
             }
-            if core.active && core.arrangement().is_some() {
+            if core.any_active() && !core.layout().placed(1).is_empty() {
                 break;
             }
             std::thread::sleep(Duration::from_millis(5));
         }
-        assert!(core.active);
+        assert!(core.any_active());
         assert!(core.supports_remote_screen(), "被控端应授予按需画面能力");
         let mut decoder = controller::KvmVideoDecoder::new();
         // 把对方屏幕排列在本机上方，此时光标仍在本机，不应弹出叠加层。
@@ -3842,21 +4237,31 @@ mod tests {
         let mut got_frame = false;
         while Instant::now() < deadline {
             agent.tick(&mock);
-            let link = core.link_arc();
-            let mut video_frames = Vec::new();
-            while let Some(ev) = link.try_recv() {
-                match ev {
-                    rf_link::LinkEvent::Frame {
-                        kind: rf_link::ChannelKind::Video,
-                        payload,
-                    } => video_frames.push(payload),
-                    other => core.on_link(other, &mock),
+            let links = core.links();
+            let mut video_batches = Vec::new();
+            for (dev, link) in links {
+                let mut frames = Vec::new();
+                while let Some(ev) = link.try_recv() {
+                    match ev {
+                        rf_link::LinkEvent::Frame {
+                            kind: rf_link::ChannelKind::Video,
+                            payload,
+                        } => frames.push(payload),
+                        other => core.on_link(dev, other, &mock),
+                    }
+                }
+                if !frames.is_empty() {
+                    video_batches.push((dev, link, frames));
                 }
             }
-            core.tick();
+            core.tick(&mock);
             let dir = core.take_video_directive();
             decoder.sync_reset(dir.reset_gen);
-            if dir.want_video {
+            if dir.want_video
+                && let Some(target_dev) = dir.target
+                && let Some((_, link, video_frames)) =
+                    video_batches.into_iter().find(|(d, _, _)| *d == target_dev)
+            {
                 for payload in video_frames {
                     decoder.on_video_frame(&payload, &link);
                 }
@@ -3905,19 +4310,21 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline {
             agent.tick(&mock);
-            while let Some(ev) = core.link().try_recv() {
-                core.on_link(ev, &mock);
+            for (dev, link) in core.links() {
+                while let Some(ev) = link.try_recv() {
+                    core.on_link(dev, ev, &mock);
+                }
             }
-            core.tick();
+            core.tick(&mock);
             if agent.conn.as_ref().is_some_and(|c| c.prompt.is_some()) {
                 agent.decide(true, &mock);
             }
-            if core.active && core.arrangement().is_some() {
+            if core.any_active() && !core.layout().placed(1).is_empty() {
                 break;
             }
             std::thread::sleep(Duration::from_millis(5));
         }
-        assert!(core.active);
+        assert!(core.any_active());
         assert!(core.snap_side(crate::layout::SnapSide::Right).is_some());
 
         let shared = Arc::new(Mutex::new(core));
@@ -3955,7 +4362,12 @@ mod tests {
             &mock,
         );
         assert_eq!(v, CaptureVerdict::Swallow);
-        let forwarded_before = shared.lock().unwrap().forwarded;
+        let forwarded_before = shared
+            .lock()
+            .unwrap()
+            .selected_peer_ref()
+            .unwrap()
+            .forwarded;
 
         // 3. 远端态锁争用：立刻 Swallow 并入队（不泄漏给本机），同时唤醒 UI。
         {
@@ -3994,7 +4406,12 @@ mod tests {
             ),
             CaptureVerdict::Swallow
         );
-        let forwarded_after = shared.lock().unwrap().forwarded;
+        let forwarded_after = shared
+            .lock()
+            .unwrap()
+            .selected_peer_ref()
+            .unwrap()
+            .forwarded;
         assert!(
             forwarded_after >= forwarded_before + 3,
             "before={forwarded_before}, after={forwarded_after}"
@@ -4016,11 +4433,11 @@ mod tests {
             );
         }
 
-        // 6. 模拟对端更新重启（优雅关闭）：即使 active 变为 false，ever_active 仍保持 true 供自动重连，
+        // 6. 模拟对端更新重启（优雅关闭）：关闭记录中 ever_active 保持 true 供自动重连，
         //    且原子 remote_active 标志立即清零、锁争用时绝不再吞本机输入。
         {
             let mut c = shared.lock().unwrap();
-            assert!(c.ever_active);
+            assert!(c.selected_peer_ref().unwrap().ever_active);
             let _ = c.on_input(
                 rf_platform::CapturedInput::PointerMove {
                     x: 999.0,
@@ -4034,25 +4451,29 @@ mod tests {
         }
         agent.stop();
         let deadline = Instant::now() + Duration::from_secs(2);
-        let mut closed = false;
+        let mut closed_records = Vec::new();
         while Instant::now() < deadline {
-            let link = shared.lock().unwrap().link_arc();
-            while let Some(ev) = link.try_recv() {
-                shared.lock().unwrap().on_link(ev, &mock);
+            let links = shared.lock().unwrap().links();
+            for (dev, link) in links {
+                while let Some(ev) = link.try_recv() {
+                    shared.lock().unwrap().on_link(dev, ev, &mock);
+                }
             }
-            shared.lock().unwrap().tick();
-            if shared.lock().unwrap().closed.is_some() {
-                shared.lock().unwrap().return_local(&mock);
-                closed = true;
+            shared.lock().unwrap().tick(&mock);
+            let closed_now = shared.lock().unwrap().take_closed_peers();
+            if !closed_now.is_empty() {
+                closed_records = closed_now;
                 break;
             }
             std::thread::sleep(Duration::from_millis(5));
         }
-        assert!(closed, "对端关闭后控制端应收到关闭事件");
+        assert!(
+            closed_records.len() == 1 && closed_records[0].ever_active,
+            "对端关闭后控制端应收到带 ever_active 的关闭记录：{closed_records:?}"
+        );
         {
             let c = shared.lock().unwrap();
-            assert!(!c.active);
-            assert!(c.ever_active);
+            assert!(!c.any_active());
             assert_eq!(
                 dispatch.handle(
                     rf_platform::CapturedInput::Key {
@@ -4082,7 +4503,7 @@ mod tests {
                 a.conn.as_ref().is_some_and(|c| c.prompt.is_some())
             }));
             agent.decide(true, mock);
-            assert!(pump(&mut agent, &mut core, mock, |_, c| c.active));
+            assert!(pump(&mut agent, &mut core, mock, |_, c| c.any_active()));
             (agent, core)
         };
 
@@ -4093,39 +4514,51 @@ mod tests {
         };
         let (mut agent, mut core) = make_pair(&mock_ok);
         core.set_remote_screen_mode(true);
-        assert!(!core.peer_privacy_active);
-        assert!(core.peer_privacy_pending.is_none());
+        assert!(!core.selected_peer_ref().unwrap().peer_privacy_active);
+        assert!(core.selected_peer_ref().unwrap().peer_privacy_pending.is_none());
 
         core.set_peer_privacy(true);
         assert!(
-            !core.peer_privacy_active,
+            !core.selected_peer_ref().unwrap().peer_privacy_active,
             "收到被控端确认前绝不可乐观翻转开关状态"
         );
-        assert!(matches!(core.peer_privacy_pending, Some((true, _))));
+        assert!(matches!(
+            core.selected_peer_ref().unwrap().peer_privacy_pending,
+            Some((true, _))
+        ));
         // 快速连点相同请求应防抖去重，不引发乒乓。
         core.set_peer_privacy(true);
 
         assert!(pump(&mut agent, &mut core, &mock_ok, |_, c| {
-            c.peer_privacy_active && c.peer_privacy_pending.is_none()
+            c.selected_peer_ref().is_some_and(|p| {
+                p.peer_privacy_active && p.peer_privacy_pending.is_none()
+            })
         }));
         assert!(mock_ok.privacy_screen_active());
         assert!(
-            core.take_privacy_toast()
-                .is_some_and(|m| m.contains("已开启远端隐私黑屏防窥"))
+            core.take_toasts()
+                .iter()
+                .any(|m| m.contains("已开启") && m.contains("隐私黑屏防窥"))
         );
         let banner = ControllerCore::format_overlay_banner("MSI2024", "移回下边缘", true);
         assert!(banner.contains("防窥中"), "banner={banner}");
 
         // 关闭隐私黑屏：同样等待确认后同步。
         core.set_peer_privacy(false);
-        assert!(matches!(core.peer_privacy_pending, Some((false, _))));
+        assert!(matches!(
+            core.selected_peer_ref().unwrap().peer_privacy_pending,
+            Some((false, _))
+        ));
         assert!(pump(&mut agent, &mut core, &mock_ok, |_, c| {
-            !c.peer_privacy_active && c.peer_privacy_pending.is_none()
+            c.selected_peer_ref().is_some_and(|p| {
+                !p.peer_privacy_active && p.peer_privacy_pending.is_none()
+            })
         }));
         assert!(!mock_ok.privacy_screen_active());
         assert!(
-            core.take_privacy_toast()
-                .is_some_and(|m| m.contains("已解除远端隐私黑屏"))
+            core.take_toasts()
+                .iter()
+                .any(|m| m.contains("已解除") && m.contains("隐私黑屏"))
         );
         core.disconnect(&mock_ok);
         agent.stop();
@@ -4138,15 +4571,249 @@ mod tests {
         let (mut agent2, mut core2) = make_pair(&mock_no);
         core2.set_peer_privacy(true);
         assert!(pump(&mut agent2, &mut core2, &mock_no, |_, c| {
-            c.peer_privacy_pending.is_none()
+            c.selected_peer_ref()
+                .is_some_and(|p| p.peer_privacy_pending.is_none())
         }));
-        assert!(!core2.peer_privacy_active);
+        assert!(!core2.selected_peer_ref().unwrap().peer_privacy_active);
         assert!(
             core2
-                .take_privacy_toast()
-                .is_some_and(|m| m.contains("暂不支持"))
+                .take_toasts()
+                .iter()
+                .any(|m| m.contains("暂不支持"))
         );
         core2.disconnect(&mock_no);
         agent2.stop();
+    }
+
+    /// 三独立实例真实插件路径端到端验证：
+    /// 主控 A 同时保持被控 B、C 两台远端在线（独立 TLS + 独立 Agent + 独立 Mock 平台），
+    /// 覆盖 A|B|C 默认链式拓扑、A→B→C 越边（含按住修饰键 B→C 仅释放 B 且不串到 C）、
+    /// C→B→A 回本机、A→B→C 鼠标按键配对 + Ctrl+Alt+Esc 紧急退出、单台 C 断线后 B 仍可用，
+    /// 以及重启加载已保存的布局偏移。
+    #[test]
+    fn kvm_hub_three_instances_switch_isolate_drop_and_restore() {
+        let dir = std::env::temp_dir().join(format!("rf-kvm-3inst-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (am, bm, cm) = (Mock::default(), Mock::default(), Mock::default());
+        let a_id = Identity::generate().unwrap();
+        let b_id = Identity::generate().unwrap();
+        let c_id = Identity::generate().unwrap();
+
+        let mut agent_b = Agent::new(AGENT);
+        let mut agent_c = Agent::new(AGENT);
+        agent_b.start(&b_id, None, 0);
+        agent_c.start(&c_id, None, 0);
+        let port_b = agent_b.listening().unwrap().port();
+        let port_c = agent_c.listening().unwrap().port();
+
+        let link_b = rf_link::connect(&format!("127.0.0.1:{port_b}"), &a_id, None, None).unwrap();
+        let link_c = rf_link::connect(&format!("127.0.0.1:{port_c}"), &a_id, None, None).unwrap();
+
+        let mut hub = ControllerCore::new_hub(local_screens(&am), a_id.fingerprint(), false)
+            .expect("hub init");
+        let dev_b = hub.add_peer(Arc::new(link_b), "Peer-B".to_owned(), None).unwrap();
+        let dev_c = hub.add_peer(Arc::new(link_c), "Peer-C".to_owned(), None).unwrap();
+        assert_eq!(hub.peer_devices(), vec![dev_b, dev_c]);
+
+        let pump3 = |ab: &mut Agent,
+                     ac: &mut Agent,
+                     hub: &mut ControllerCore,
+                     done: &dyn Fn(&Agent, &Agent, &ControllerCore) -> bool|
+         -> bool {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                ab.tick(&bm);
+                ac.tick(&cm);
+                for (dev, link) in hub.links() {
+                    while let Some(ev) = link.try_recv() {
+                        hub.on_link(dev, ev, &am);
+                    }
+                }
+                hub.tick(&am);
+                if done(ab, ac, hub) {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            false
+        };
+
+        // 1. 两台被控端都收到同意请求并同意，B 和 C 同时激活并进入默认 A | B | C 链式排布。
+        assert!(pump3(&mut agent_b, &mut agent_c, &mut hub, &|ab, ac, _| {
+            ab.conn.as_ref().is_some_and(|c| c.prompt.is_some())
+                && ac.conn.as_ref().is_some_and(|c| c.prompt.is_some())
+        }));
+        agent_b.decide(true, &bm);
+        agent_c.decide(true, &cm);
+        assert!(pump3(&mut agent_b, &mut agent_c, &mut hub, &|_, _, h| {
+            h.peer_ref(dev_b).is_some_and(|p| p.active)
+                && h.peer_ref(dev_c).is_some_and(|p| p.active)
+                && !h.layout().placed(1).is_empty()
+                && !h.layout().placed(2).is_empty()
+        }));
+        // 验证 A|B|C 相邻坐标：A 主屏 [0,1000)，B 左屏 7 在 [1000,1800)、主屏 1 在 [1800,2800)，C 左屏 7 在 [2800,3600)。
+        let b_left = hub.layout().placed(1).into_iter().find(|s| s.id == 7).unwrap();
+        let c_left = hub.layout().placed(2).into_iter().find(|s| s.id == 7).unwrap();
+        assert_eq!((b_left.x, b_left.y), (1000.0, 0.0));
+        assert_eq!((c_left.x, c_left.y), (2800.0, 0.0));
+
+        // 模拟真实鼠标分步平滑移动（单步 <= 200px，避免触发切换后 100ms 内的防系统 warp 跳变过滤）。
+        let move_steps = |hub: &mut ControllerCore, total_dx: i32| {
+            let mut rem = total_dx;
+            while rem != 0 {
+                let step = rem.clamp(-200, 200);
+                assert_eq!(hub.on_input(mv_xy(999.0, 300.0, step, 0), &am), CaptureVerdict::Swallow);
+                rem -= step;
+            }
+        };
+
+        // 2. A → B：从 A 右边缘 (999, 300) 越边进入 B，滑过 B 左屏到 B 主屏并按住 Left Shift (0xE1)。
+        assert_eq!(hub.on_input(mv_xy(999.0, 300.0, 10, 0), &am), CaptureVerdict::Swallow);
+        assert_eq!(hub.active_target(), rf_kvm::ActiveTarget::Remote(dev_b));
+        assert!(*am.frozen.lock().unwrap());
+        move_steps(&mut hub, 1000);
+        assert_eq!(hub.active_target(), rf_kvm::ActiveTarget::Remote(dev_b));
+        assert_eq!(hub.on_input(key(0xE1, true), &am), CaptureVerdict::Swallow);
+        assert!(pump3(&mut agent_b, &mut agent_c, &mut hub, &|_, _, _| {
+            injected(&bm).contains(&Injected::Key(0xE1, true))
+        }));
+
+        // 3. B → C 越边直切：跨过 B 右边缘直接进入 C，A 全程保持冻结；
+        //    B 必须收到 Left Shift 释放；C 绝不收到 Left Shift；后续按键 A (0x04) 只到 C 不串到 B。
+        move_steps(&mut hub, 1000);
+        assert_eq!(hub.active_target(), rf_kvm::ActiveTarget::Remote(dev_c));
+        assert!(*am.frozen.lock().unwrap(), "B→C 直切不应解冻本机 A");
+        assert_eq!(hub.on_input(key(0x04, true), &am), CaptureVerdict::Swallow);
+        assert_eq!(hub.on_input(key(0x04, false), &am), CaptureVerdict::Swallow);
+        assert!(pump3(&mut agent_b, &mut agent_c, &mut hub, &|_, _, _| {
+            injected(&bm).contains(&Injected::Key(0xE1, false))
+                && injected(&cm).contains(&Injected::Key(0x04, false))
+        }));
+        assert!(
+            !injected(&cm).iter().any(|e| matches!(e, Injected::Key(0xE1, _))),
+            "B 上的修饰键绝不能串到 C"
+        );
+        assert!(
+            !injected(&bm).iter().any(|e| matches!(e, Injected::Key(0x04, _))),
+            "发给 C 的按键绝不能串到 B"
+        );
+
+        // 4. C → B → A 依次向左越边返回本机 A，A 解冻并复位指针。
+        let move_until = |hub: &mut ControllerCore, step: i32, want: rf_kvm::ActiveTarget| {
+            for _ in 0..30 {
+                if hub.active_target() == want {
+                    break;
+                }
+                let _ = hub.on_input(mv_xy(999.0, 300.0, step, 0), &am);
+            }
+            assert_eq!(hub.active_target(), want);
+        };
+        move_until(&mut hub, -150, rf_kvm::ActiveTarget::Remote(dev_b));
+        move_until(&mut hub, -150, rf_kvm::ActiveTarget::Local);
+        assert!(!*am.frozen.lock().unwrap());
+        assert!(!am.warps.lock().unwrap().is_empty());
+
+        // 5. 再次 A → B → C，在 C 上按下左键后按 Ctrl+Alt+Esc 紧急退出回本机 A：
+        //    C 收到左键松开与修饰键松开，绝不收到 Esc (0x29)。
+        assert_eq!(hub.on_input(mv_xy(999.0, 300.0, 10, 0), &am), CaptureVerdict::Swallow);
+        move_steps(&mut hub, 2000);
+        assert_eq!(hub.active_target(), rf_kvm::ActiveTarget::Remote(dev_c));
+        assert_eq!(
+            hub.on_input(CapturedInput::Button { button: 1, pressed: true }, &am),
+            CaptureVerdict::Swallow
+        );
+        assert_eq!(hub.on_input(key(0xE0, true), &am), CaptureVerdict::Swallow);
+        assert_eq!(hub.on_input(key(0xE2, true), &am), CaptureVerdict::Swallow);
+        assert_eq!(hub.on_input(key(0x29, true), &am), CaptureVerdict::Swallow);
+        assert_eq!(hub.active_target(), rf_kvm::ActiveTarget::Local);
+        assert!(!*am.frozen.lock().unwrap());
+        for u in [0x29, 0xE2, 0xE0] {
+            assert_eq!(hub.on_input(key(u, false), &am), CaptureVerdict::Pass);
+        }
+        assert!(pump3(&mut agent_b, &mut agent_c, &mut hub, &|_, _, _| {
+            let log = injected(&cm);
+            log.contains(&Injected::Button(1, false))
+                && log.contains(&Injected::Key(0xE0, false))
+                && log.contains(&Injected::Key(0xE2, false))
+        }));
+        assert!(
+            !injected(&cm).iter().any(|e| matches!(e, Injected::Key(0x29, _))),
+            "紧急退出键 Esc 绝不能发给 C"
+        );
+
+        // 6. 单台 C 断线：hub 自动卸载 C（带 ever_active 供重连），B 保持在线可继续越边控制且右边缘不再切往已断开的 C。
+        agent_c.stop();
+        assert!(pump3(&mut agent_b, &mut agent_c, &mut hub, &|_, _, h| {
+            h.peer_count() == 1 && h.peer_ref(dev_b).is_some_and(|p| p.active)
+        }));
+        let closed = hub.take_closed_peers();
+        assert_eq!(closed.len(), 1);
+        assert_eq!(closed[0].dev, dev_c);
+        assert!(closed[0].ever_active);
+
+        assert_eq!(hub.on_input(mv_xy(999.0, 300.0, 10, 0), &am), CaptureVerdict::Swallow);
+        assert_eq!(hub.active_target(), rf_kvm::ActiveTarget::Remote(dev_b));
+        move_steps(&mut hub, 2600);
+        assert_eq!(hub.active_target(), rf_kvm::ActiveTarget::Remote(dev_b));
+        assert_eq!(hub.on_input(key(0x05, true), &am), CaptureVerdict::Swallow);
+        assert_eq!(hub.on_input(key(0x05, false), &am), CaptureVerdict::Swallow);
+        assert!(pump3(&mut agent_b, &mut agent_c, &mut hub, &|_, _, _| {
+            injected(&bm).contains(&Injected::Key(0x05, false))
+        }));
+
+        // 7. 保存 B 的自定义布局（吸附到本机上方），断开后重建新 hub 并验证加载恢复完全一致。
+        hub.return_local(&am);
+        hub.select_peer(dev_b);
+        let (saved_fp, saved_off) = hub
+            .snap_side(crate::layout::SnapSide::Top)
+            .expect("snap B to top");
+        assert_eq!(saved_fp, b_id.fingerprint());
+        save_layout(&layout_path(&dir, saved_fp), saved_off).unwrap();
+        let reloaded = load_layout(&layout_path(&dir, saved_fp)).expect("reload layout");
+        assert_eq!(reloaded, saved_off);
+
+        hub.disconnect(&am);
+        assert!(pump3(&mut agent_b, &mut agent_c, &mut hub, &|ab, _, _| {
+            ab.conn.is_none()
+        }));
+
+        let link_b2 = rf_link::connect(&format!("127.0.0.1:{port_b}"), &a_id, None, None).unwrap();
+        let mut hub2 = ControllerCore::new_hub(local_screens(&am), a_id.fingerprint(), false).unwrap();
+        let dev_b2 = hub2
+            .add_peer(Arc::new(link_b2), "Peer-B".to_owned(), Some(reloaded))
+            .unwrap();
+        assert!(pump(&mut agent_b, &mut hub2, &bm, |ab, _| {
+            ab.conn.as_ref().is_some_and(|c| c.prompt.is_some())
+        }));
+        agent_b.decide(true, &bm);
+        assert!(pump(&mut agent_b, &mut hub2, &bm, |_, h| {
+            h.peer_ref(dev_b2).is_some_and(|p| p.active) && !h.layout().placed(1).is_empty()
+        }));
+        let restored_top = hub2.layout().placed(1).into_iter().find(|s| s.id == 1).unwrap();
+        assert_eq!(restored_top.y + restored_top.h, 0.0, "重启后应还原 B 在本机上方的布局");
+        hub2.disconnect(&am);
+        agent_b.stop();
+
+        // 8. 终态校验：B 与 C 两端每一个按下的键和鼠标按钮都与释放成对，零粘连。
+        for (name, log) in [("B", injected(&bm)), ("C", injected(&cm))] {
+            let mut key_balance: HashMap<u16, i32> = HashMap::new();
+            let mut btn_balance: HashMap<u8, i32> = HashMap::new();
+            for e in &log {
+                match *e {
+                    Injected::Key(u, true) => *key_balance.entry(u).or_insert(0) += 1,
+                    Injected::Key(u, false) => *key_balance.entry(u).or_insert(0) -= 1,
+                    Injected::Button(b, true) => *btn_balance.entry(b).or_insert(0) += 1,
+                    Injected::Button(b, false) => *btn_balance.entry(b).or_insert(0) -= 1,
+                    _ => {}
+                }
+            }
+            for (u, bal) in key_balance {
+                assert_eq!(bal, 0, "{name} 按键 {u:#x} 按下/释放未配平：{log:?}");
+            }
+            for (b, bal) in btn_balance {
+                assert_eq!(bal, 0, "{name} 鼠标键 {b} 按下/释放未配平：{log:?}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

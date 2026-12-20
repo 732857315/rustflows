@@ -189,6 +189,7 @@ const PLATFORMS: &[Platform] = &[
 const USAGE: &str = "\
 用法：
   cargo xtask matrix
+  cargo xtask plugin-matrix
   cargo xtask check [平台...] [--all-arch] [--install]
   cargo xtask build <平台> [--target <三元组>] [--release]
   cargo xtask dist [平台...]
@@ -205,6 +206,7 @@ fn main() -> ExitCode {
     let rest = args.get(1..).unwrap_or_default();
     match args.first().map(String::as_str) {
         Some("matrix") => matrix(),
+        Some("plugin-matrix") => plugin_matrix(),
         Some("check") => check(rest),
         Some("build") => build(rest),
         Some("dist") => dist::dist(rest),
@@ -300,6 +302,66 @@ fn matrix() -> ExitCode {
         println!("  产物      {}", p.artifact.describe());
     }
     ExitCode::SUCCESS
+}
+
+/// 静态插件独立裁剪组合验证矩阵（验证各插件无隐式耦合，尤其是无桌面插件时 KVM 独立可用）。
+const PLUGIN_MATRIX: &[(&str, &str)] = &[
+    ("无功能插件底座（controller+agent）", "controller,agent"),
+    ("纯 KVM 控制端（无 agent/无 desktop）", "controller,plugin-kvm"),
+    ("纯终端控制端（无 agent/无 desktop）", "controller,plugin-terminal"),
+    ("KVM 独立裁剪（无 desktop）", "controller,agent,plugin-kvm"),
+    ("远程桌面独立裁剪（无 kvm）", "controller,agent,plugin-desktop"),
+    ("终端独立裁剪", "controller,agent,plugin-terminal"),
+    ("传输独立裁剪", "controller,agent,plugin-transfer"),
+    ("诊断独立裁剪", "controller,agent,plugin-diagnostics"),
+    ("Rattle 独立裁剪", "controller,agent,plugin-rattle"),
+    ("KVM + 终端组合（无 desktop）", "controller,agent,plugin-kvm,plugin-terminal"),
+    ("无图形极简服务端（agent+server+cli）", "agent,server,cli"),
+    ("无图形 KVM+诊断服务端", "agent,server,cli,plugin-kvm,plugin-diagnostics"),
+];
+
+fn plugin_matrix() -> ExitCode {
+    let mut failed = Vec::new();
+    for (label, features) in PLUGIN_MATRIX {
+        println!("\n=== [plugin-matrix] {label}: {features} ===");
+        let mut check_cmd = cargo();
+        check_cmd.args([
+            "check",
+            "-p",
+            "rustflows",
+            "--no-default-features",
+            "--features",
+            features,
+        ]);
+        if !run(&mut check_cmd) {
+            failed.push((*label, *features, "check"));
+            continue;
+        }
+        let mut test_cmd = cargo();
+        test_cmd.args([
+            "test",
+            "-p",
+            "rustflows",
+            "--lib",
+            "--no-default-features",
+            "--features",
+            features,
+            "host_",
+        ]);
+        if !run(&mut test_cmd) {
+            failed.push((*label, *features, "test"));
+        }
+    }
+    println!("\n=== plugin-matrix 汇总 ({} 组) ===", PLUGIN_MATRIX.len());
+    if failed.is_empty() {
+        println!("全部 {} 组插件裁剪组合编译与宿主生命周期回归通过。", PLUGIN_MATRIX.len());
+        ExitCode::SUCCESS
+    } else {
+        for (label, features, stage) in &failed {
+            eprintln!("失败 [{stage}] {label} ({features})");
+        }
+        ExitCode::FAILURE
+    }
 }
 
 enum Outcome {

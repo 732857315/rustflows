@@ -32,6 +32,13 @@ pub use rf_ui_core::{
 
 type DesktopLaunch = (Option<String>, Option<String>);
 
+/// 内置插件稳定标识（用于跨插件能力探测，不依赖编译期 crate 耦合）。
+pub const PLUGIN_DESKTOP: &str = "rustflows.desktop";
+/// 内置终端插件稳定标识。
+pub const PLUGIN_TERMINAL: &str = "rustflows.terminal";
+/// 内置软件 KVM 插件稳定标识。
+pub const PLUGIN_KVM: &str = "rustflows.kvm";
+
 /// 远程控制活跃位标志：软件 KVM 当前正把输入路由到远端设备。
 pub const BUSY_KVM_CONTROL: u32 = 1 << 0;
 /// 远程控制活跃位标志：本机软件 KVM 被控端近期刚收到远端输入。
@@ -75,6 +82,7 @@ pub struct AppBus {
     start_silent: Arc<AtomicBool>,
     exit_requested: Arc<AtomicBool>,
     pending_orb_pos: Arc<Mutex<Option<(u8, u8)>>>,
+    installed_plugins: Arc<Mutex<BTreeSet<&'static str>>>,
 }
 
 impl std::fmt::Debug for AppBus {
@@ -90,6 +98,24 @@ impl AppBus {
     /// 创建新的应用总线。
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// 记录当前宿主已装配的插件标识集合（由 `HostBuilder::build` 自动注入）。
+    pub fn set_installed_plugins(&self, ids: impl IntoIterator<Item = &'static str>) {
+        let mut set = self
+            .installed_plugins
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        set.clear();
+        set.extend(ids);
+    }
+
+    /// 查询当前构建的宿主是否已装配指定插件（用于跨插件入口裁剪与优雅降级）。
+    pub fn has_plugin(&self, id: &str) -> bool {
+        self.installed_plugins
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(id)
     }
 
     /// 请求跳转到远程桌面并连接目标设备（按指纹或地址）。
@@ -679,6 +705,8 @@ impl HostBuilder {
                 }
             }
         }
+        self.bus
+            .set_installed_plugins(self.plugins.iter().map(|p| p.manifest().id));
         Ok(Host {
             product: self.product,
             version: self.version,
@@ -1657,5 +1685,14 @@ mod tests {
         bus.set_remote_busy(BUSY_TERMINAL, false);
         assert!(!bus.is_remote_busy(Duration::ZERO));
         assert!(bus.is_remote_busy(Duration::from_secs(8)));
+    }
+
+    #[test]
+    fn host_builder_populates_bus_installed_plugins() {
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let host = host(vec![lifecycle(PLUGIN_KVM, log, false)]).unwrap();
+        assert!(host.bus().has_plugin(PLUGIN_KVM));
+        assert!(!host.bus().has_plugin(PLUGIN_DESKTOP));
+        assert!(!host.bus().has_plugin(PLUGIN_TERMINAL));
     }
 }
