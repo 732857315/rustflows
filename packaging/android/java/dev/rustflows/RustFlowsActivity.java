@@ -11,6 +11,7 @@ import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Rect;
 import android.media.AudioManager;
+import android.media.projection.MediaProjectionConfig;
 import android.media.projection.MediaProjectionManager;
 import android.net.Uri;
 import android.os.Build;
@@ -20,6 +21,7 @@ import android.provider.OpenableColumns;
 import android.provider.Settings;
 import android.text.InputType;
 import android.util.DisplayMetrics;
+import android.util.Log;
 import android.view.Display;
 import android.view.InputDevice;
 import android.view.KeyEvent;
@@ -479,10 +481,22 @@ public class RustFlowsActivity extends NativeActivity {
                 return;
             }
             try {
-                Intent intent = mpm.createScreenCaptureIntent();
+                RustFlowsCaptureService.clearLastError();
+                Intent intent;
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                    try {
+                        intent = mpm.createScreenCaptureIntent(
+                                MediaProjectionConfig.createConfigForDefaultDisplay());
+                    } catch (RuntimeException ignored) {
+                        intent = mpm.createScreenCaptureIntent();
+                    }
+                } else {
+                    intent = mpm.createScreenCaptureIntent();
+                }
                 act.startActivityForResult(intent, REQ_MEDIA_PROJECTION);
-            } catch (RuntimeException ignored) {
-                // Ignore if the system cannot display the MediaProjection prompt.
+            } catch (RuntimeException e) {
+                Log.e("RustFlowsActivity", "Failed to launch MediaProjection prompt", e);
+                RustFlowsCaptureService.recordError("无法弹出系统投屏授权框：" + e.getMessage());
             }
         });
         return true;
@@ -864,14 +878,25 @@ public class RustFlowsActivity extends NativeActivity {
     @SuppressWarnings("deprecation")
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
-        if (requestCode == REQ_MEDIA_PROJECTION && resultCode == RESULT_OK && data != null) {
-            Intent svc = new Intent(this, RustFlowsCaptureService.class);
-            svc.putExtra(RustFlowsCaptureService.EXTRA_RESULT_CODE, resultCode);
-            svc.putExtra(RustFlowsCaptureService.EXTRA_DATA, data);
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                startForegroundService(svc);
+        if (requestCode == REQ_MEDIA_PROJECTION) {
+            if (resultCode == RESULT_OK && data != null) {
+                RustFlowsCaptureService.clearLastError();
+                Intent svc = new Intent(this, RustFlowsCaptureService.class);
+                svc.putExtra(RustFlowsCaptureService.EXTRA_RESULT_CODE, resultCode);
+                svc.putExtra(RustFlowsCaptureService.EXTRA_DATA, data);
+                try {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        startForegroundService(svc);
+                    } else {
+                        startService(svc);
+                    }
+                } catch (RuntimeException e) {
+                    Log.e("RustFlowsActivity", "Failed to start RustFlowsCaptureService", e);
+                    RustFlowsCaptureService.recordError("启动屏幕采集前台服务失败：" + e.getMessage());
+                }
             } else {
-                startService(svc);
+                Log.w("RustFlowsActivity", "MediaProjection consent denied/cancelled: resultCode=" + resultCode);
+                RustFlowsCaptureService.recordError("手机 / Quest 端取消了投屏授权，请在对端点击「立即授权投屏」或重新连接");
             }
         } else if (requestCode == REQ_PICK_FILES && resultCode == RESULT_OK && data != null) {
             List<Uri> uris = new ArrayList<>();

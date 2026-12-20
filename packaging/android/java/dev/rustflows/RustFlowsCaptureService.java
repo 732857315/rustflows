@@ -27,6 +27,7 @@ import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.IBinder;
 import android.util.DisplayMetrics;
+import android.util.Log;
 import android.view.Display;
 import android.view.WindowManager;
 
@@ -44,9 +45,10 @@ public class RustFlowsCaptureService extends Service {
     static final String EXTRA_RESULT_CODE = "result_code";
     static final String EXTRA_DATA = "data";
 
+    private static final String TAG = "RustFlowsCapture";
     private static final String CHANNEL_ID = "rustflows_capture";
     private static final int NOTIFICATION_ID = 1001;
-    private static final int MAX_CAPTURE_WIDTH = 1920;
+    private static final int MAX_CAPTURE_DIM = 1920;
     private static final int MAX_FRAME_DIM = 4096;
     private static final int AUDIO_SAMPLE_RATE = 48_000;
     private static final int AUDIO_CHUNK_SHORTS = 960 * 2; // 20ms stereo @ 48kHz
@@ -59,6 +61,7 @@ public class RustFlowsCaptureService extends Service {
     private static volatile boolean audioCapturing = false;
     private static volatile int displayWidth = 0;
     private static volatile int displayHeight = 0;
+    private static volatile String lastError = "";
 
     private MediaProjection projection;
     private VirtualDisplay virtualDisplay;
@@ -99,6 +102,32 @@ public class RustFlowsCaptureService extends Service {
         return displayHeight;
     }
 
+    public static String getLastError() {
+        return lastError != null ? lastError : "";
+    }
+
+    static void clearLastError() {
+        lastError = "";
+    }
+
+    static void recordError(String message) {
+        lastError = message != null ? message : "";
+    }
+
+    private static int[] scaleCaptureDims(int rawW, int rawH) {
+        int w = Math.max(2, rawW);
+        int h = Math.max(2, rawH);
+        int longEdge = Math.max(w, h);
+        if (longEdge > MAX_CAPTURE_DIM) {
+            double scale = (double) MAX_CAPTURE_DIM / (double) longEdge;
+            w = (int) Math.round(w * scale);
+            h = (int) Math.round(h * scale);
+        }
+        w = Math.max(2, Math.min(MAX_FRAME_DIM, w) & ~1);
+        h = Math.max(2, Math.min(MAX_FRAME_DIM, h) & ~1);
+        return new int[] {w, h};
+    }
+
     public static void stopCapture(Context ctx) {
         if (ctx == null) {
             return;
@@ -120,6 +149,8 @@ public class RustFlowsCaptureService extends Service {
         try {
             startForegroundCompat();
         } catch (RuntimeException e) {
+            Log.e(TAG, "startForegroundCompat failed", e);
+            recordError("启动屏幕共享前台通知失败：" + e.getMessage());
             stopSelf();
             return START_NOT_STICKY;
         }
@@ -131,6 +162,7 @@ public class RustFlowsCaptureService extends Service {
         int resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED);
         Intent data = readDataIntent(intent);
         if (resultCode != Activity.RESULT_OK || data == null) {
+            recordError("系统未授予屏幕投射令牌，请重新点击授权");
             stopSelf();
             return START_NOT_STICKY;
         }
@@ -140,6 +172,7 @@ public class RustFlowsCaptureService extends Service {
         MediaProjectionManager mpm =
                 (MediaProjectionManager) getSystemService(Context.MEDIA_PROJECTION_SERVICE);
         if (mpm == null) {
+            recordError("系统不支持 MediaProjection 屏幕投射");
             stopSelf();
             return START_NOT_STICKY;
         }
@@ -148,10 +181,13 @@ public class RustFlowsCaptureService extends Service {
         try {
             mp = mpm.getMediaProjection(resultCode, data);
         } catch (RuntimeException e) {
+            Log.e(TAG, "getMediaProjection failed", e);
+            recordError("获取系统 MediaProjection 失败：" + e.getMessage());
             stopSelf();
             return START_NOT_STICKY;
         }
         if (mp == null) {
+            recordError("系统返回空的 MediaProjection，请重新授权");
             stopSelf();
             return START_NOT_STICKY;
         }
@@ -160,14 +196,9 @@ public class RustFlowsCaptureService extends Service {
         displayWidth = dm.widthPixels;
         displayHeight = dm.heightPixels;
 
-        int width = dm.widthPixels;
-        int height = dm.heightPixels;
-        if (width > MAX_CAPTURE_WIDTH) {
-            height = (int) Math.round((double) height * MAX_CAPTURE_WIDTH / width);
-            width = MAX_CAPTURE_WIDTH;
-        }
-        width = Math.max(2, Math.min(MAX_FRAME_DIM, width) & ~1);
-        height = Math.max(2, Math.min(MAX_FRAME_DIM, height) & ~1);
+        int[] scaled = scaleCaptureDims(dm.widthPixels, dm.heightPixels);
+        int width = scaled[0];
+        int height = scaled[1];
 
         HandlerThread thread = null;
         ImageReader reader = null;
@@ -176,7 +207,7 @@ public class RustFlowsCaptureService extends Service {
             thread.start();
             Handler handler = new Handler(thread.getLooper());
             mp.registerCallback(projectionCallback, handler);
-            reader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2);
+            reader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 3);
             reader.setOnImageAvailableListener(this::onImageAvailable, handler);
             VirtualDisplay vd = mp.createVirtualDisplay(
                     "RustFlowsScreen",
@@ -194,8 +225,13 @@ public class RustFlowsCaptureService extends Service {
                 virtualDisplay = vd;
                 capturing = true;
             }
+            clearLastError();
+            Log.i(TAG, "MediaProjection capture started: " + width + "x" + height
+                    + " (display " + displayWidth + "x" + displayHeight + ")");
             maybeStartAudioCapture(mp);
         } catch (RuntimeException e) {
+            Log.e(TAG, "createVirtualDisplay failed", e);
+            recordError("创建虚拟屏幕采集管线失败：" + e.getMessage());
             synchronized (this) {
                 projection = mp;
                 captureThread = thread;
@@ -311,7 +347,7 @@ public class RustFlowsCaptureService extends Service {
             dm.setTo(getResources().getDisplayMetrics());
         }
         if (dm.widthPixels <= 0 || dm.heightPixels <= 0) {
-            dm.widthPixels = MAX_CAPTURE_WIDTH;
+            dm.widthPixels = MAX_CAPTURE_DIM;
             dm.heightPixels = 720;
         }
         if (dm.densityDpi <= 0) {
@@ -329,14 +365,9 @@ public class RustFlowsCaptureService extends Service {
     }
 
     private void resizeCaptureSurface(int rawW, int rawH) {
-        int w = rawW;
-        int h = rawH;
-        if (w > MAX_CAPTURE_WIDTH) {
-            h = (int) Math.round((double) h * MAX_CAPTURE_WIDTH / w);
-            w = MAX_CAPTURE_WIDTH;
-        }
-        w = Math.max(2, Math.min(MAX_FRAME_DIM, w) & ~1);
-        h = Math.max(2, Math.min(MAX_FRAME_DIM, h) & ~1);
+        int[] scaled = scaleCaptureDims(rawW, rawH);
+        int w = scaled[0];
+        int h = scaled[1];
         synchronized (this) {
             if (!capturing || virtualDisplay == null || captureThread == null) {
                 return;
@@ -347,7 +378,7 @@ public class RustFlowsCaptureService extends Service {
             ImageReader oldReader = imageReader;
             try {
                 Handler handler = new Handler(captureThread.getLooper());
-                ImageReader next = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 2);
+                ImageReader next = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 3);
                 next.setOnImageAvailableListener(this::onImageAvailable, handler);
                 virtualDisplay.resize(w, h, readDisplayMetrics().densityDpi);
                 virtualDisplay.setSurface(next.getSurface());

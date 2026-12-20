@@ -116,9 +116,12 @@ mod backend {
             _max_width: u32,
         ) -> Result<Box<dyn ScreenStream>, PlatformError> {
             if !host::is_capturing() {
+                if let Some(err) = host::capture_last_error() {
+                    return Err(PlatformError::Failed(err));
+                }
                 return Err(PlatformError::PermissionDenied(Permission::ScreenCapture));
             }
-            Ok(Box::new(host::AndroidScreenStream))
+            Ok(Box::new(host::AndroidScreenStream::default()))
         }
 
         fn stop_screen_capture(&self) {

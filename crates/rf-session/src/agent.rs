@@ -33,7 +33,7 @@ use crate::audio::{AudioStream, decode_audio_set};
 use crate::file_browser::{
     FileBrowserMsg, OP_DELETE_REQ, OP_MKDIR_REQ, OP_RENAME_REQ, OP_SET_UPLOAD_DIR,
     decode_file_browser, delete_local, encode_list_resp, encode_op_resp, is_file_browser_message,
-    list_local_dir, mkdir_local, rename_local,
+    list_local_dir_in, mkdir_local, rename_local,
 };
 use crate::files::{FileReceiver, Outbox};
 use crate::prefs::Prefs;
@@ -788,7 +788,8 @@ impl Agent {
         let allow_shell = cfg!(any(
             target_os = "macos",
             target_os = "linux",
-            target_os = "windows"
+            target_os = "windows",
+            target_os = "android"
         )) && conn.same_account
             && prefs.as_ref().is_some_and(|p| p.allow_remote_shell);
         if !allow_shell {
@@ -882,7 +883,8 @@ impl Agent {
         let allow_shell = cfg!(any(
             target_os = "macos",
             target_os = "linux",
-            target_os = "windows"
+            target_os = "windows",
+            target_os = "android"
         )) && conn.same_account
             && prefs.as_ref().is_some_and(|p| p.allow_remote_shell);
         if !allow_shell {
@@ -1136,7 +1138,10 @@ impl Agent {
                                 match msg {
                                     FileBrowserMsg::ListReq(path) => {
                                         if conn.granted.contains(Capability::FileOut) {
-                                            let listing = list_local_dir(&path);
+                                            let listing = list_local_dir_in(
+                                                &path,
+                                                self.files_dir.as_deref(),
+                                            );
                                             let _ = conn.link.send(
                                                 ChannelKind::Data,
                                                 encode_list_resp(&listing),
@@ -1627,7 +1632,10 @@ impl Agent {
                                 match msg {
                                     FileBrowserMsg::ListReq(path) => {
                                         if conn.granted.contains(Capability::FileOut) {
-                                            let listing = list_local_dir(&path);
+                                            let listing = list_local_dir_in(
+                                                &path,
+                                                files_dir.as_deref(),
+                                            );
                                             let _ = conn.link.send(
                                                 ChannelKind::Data,
                                                 encode_list_resp(&listing),

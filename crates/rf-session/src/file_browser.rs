@@ -5,9 +5,7 @@
 //! - 文件下载直接复用 [`crate::Outbox`]（逐块 + 整文件 SHA-256 校验，经 `ChannelKind::File` 回传，
 //!   并在控制端写入受保护的下载目录，不覆盖已有文件）。
 
-#[cfg(target_os = "windows")]
-use std::path::Path;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 const MAGIC: &[u8; 4] = b"RFFB";
 const OP_LIST_REQ: u8 = 1;
@@ -256,10 +254,40 @@ pub(crate) fn user_home_dir() -> Option<PathBuf> {
     raw.map(PathBuf::from).filter(|p| p.is_dir())
 }
 
-/// 默认起始目录（用户主目录，找不到时回退当前目录）。
+/// 默认起始目录（桌面为用户主目录；Android/Quest 优先公共下载/共享存储目录，不可读时回退可写沙盒目录）。
 pub fn default_browse_dir() -> PathBuf {
-    user_home_dir()
-        .or_else(|| std::env::current_dir().ok())
+    default_browse_dir_with_fallback(None)
+}
+
+fn default_browse_dir_with_fallback(fallback: Option<&Path>) -> PathBuf {
+    #[cfg(target_os = "android")]
+    {
+        for cand in [
+            Path::new("/storage/emulated/0/Download/RustFlows"),
+            Path::new("/storage/emulated/0/Download"),
+            Path::new("/storage/emulated/0"),
+        ] {
+            if std::fs::read_dir(cand).is_ok() {
+                return cand.to_path_buf();
+            }
+        }
+        if let Some(dir) = fallback {
+            let _ = std::fs::create_dir_all(dir);
+            if std::fs::read_dir(dir).is_ok() {
+                return dir.to_path_buf();
+            }
+        }
+    }
+    if let Some(home) = user_home_dir() {
+        return home;
+    }
+    if let Some(dir) = fallback
+        && std::fs::read_dir(dir).is_ok()
+    {
+        return dir.to_path_buf();
+    }
+    std::env::current_dir()
+        .ok()
         .unwrap_or_else(|| PathBuf::from("/"))
 }
 
@@ -285,6 +313,11 @@ fn is_windows_remote_path(path: &str) -> bool {
 
 /// 在本机安全列举指定目录内容。
 pub fn list_local_dir(requested: &str) -> RemoteDirListing {
+    list_local_dir_in(requested, None)
+}
+
+/// 在本机安全列举指定目录内容，请求为空且系统主目录不可读时优先回退到 `fallback_dir`。
+pub(crate) fn list_local_dir_in(requested: &str, fallback_dir: Option<&Path>) -> RemoteDirListing {
     let req = requested.trim();
     #[cfg(target_os = "windows")]
     if req == WIN_DRIVES_SENTINEL {
@@ -308,7 +341,7 @@ pub fn list_local_dir(requested: &str) -> RemoteDirListing {
     }
 
     let target = if req.is_empty() {
-        default_browse_dir()
+        default_browse_dir_with_fallback(fallback_dir)
     } else {
         PathBuf::from(req)
     };

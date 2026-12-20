@@ -23,7 +23,12 @@ pub const SHELL_CHUNK_BYTES: usize = 16 * 1024;
 /// 单条命令或输入帧的最大字节数。
 const MAX_FRAME_BYTES: usize = 60 * 1024;
 /// 单条连接最多并发运行的终端/命令会话数。
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+#[cfg(any(
+    target_os = "macos",
+    target_os = "linux",
+    target_os = "windows",
+    target_os = "android"
+))]
 const MAX_CONCURRENT_SHELLS: usize = 8;
 
 /// `RFSH` 协议消息。
@@ -542,7 +547,246 @@ mod host {
     }
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+#[cfg(target_os = "android")]
+mod host {
+    use std::collections::BTreeMap;
+    use std::io::{Read, Write};
+    use std::process::{Child, ChildStdin, Command, Stdio};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex, PoisonError};
+    use std::thread;
+
+    use rf_link::{ChannelKind, Link};
+
+    use super::{MAX_CONCURRENT_SHELLS, SHELL_CHUNK_BYTES, ShellMsg, encode_shell, send_exit};
+
+    struct ActiveAndroidShell {
+        child: Arc<Mutex<Child>>,
+        stdin: Option<ChildStdin>,
+        done: Arc<AtomicBool>,
+    }
+
+    impl ActiveAndroidShell {
+        fn is_done(&self) -> bool {
+            self.done.load(Ordering::Acquire)
+        }
+
+        fn terminate(&mut self) {
+            self.stdin = None;
+            if let Ok(mut g) = self.child.lock() {
+                let _ = g.kill();
+            }
+        }
+    }
+
+    /// Android / Meta Quest 被控端受控命令行（复用系统 `/system/bin/sh`，支持交互管道与单次 `ctl exec`）。
+    pub(crate) struct AgentShellHub {
+        link: Arc<Link>,
+        sessions: BTreeMap<u32, ActiveAndroidShell>,
+    }
+
+    impl std::fmt::Debug for AgentShellHub {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("AgentShellHub")
+                .field("active", &self.sessions.len())
+                .finish()
+        }
+    }
+
+    impl AgentShellHub {
+        pub(crate) fn new(link: Arc<Link>) -> Self {
+            Self {
+                link,
+                sessions: BTreeMap::new(),
+            }
+        }
+
+        pub(crate) fn on_message(&mut self, msg: ShellMsg) {
+            self.sessions.retain(|_, s| !s.is_done());
+            match msg {
+                ShellMsg::OpenPty { id, shell, .. } => self.open_shell(id, &shell),
+                ShellMsg::Exec { id, command } => self.exec_once(id, &command),
+                ShellMsg::Stdin { id, data } => {
+                    if let Some(s) = self.sessions.get_mut(&id)
+                        && let Some(stdin) = s.stdin.as_mut()
+                    {
+                        let _ = stdin.write_all(&data);
+                        let _ = stdin.flush();
+                    }
+                }
+                ShellMsg::Close { id } => {
+                    if let Some(mut s) = self.sessions.remove(&id) {
+                        s.terminate();
+                    }
+                }
+                ShellMsg::Resize { .. } | ShellMsg::Stdout { .. } | ShellMsg::Exit { .. } => {}
+            }
+        }
+
+        fn spawn_shell_cmd(shell_override: &str) -> Command {
+            let trimmed = shell_override.trim();
+            let bin = if !trimmed.is_empty() {
+                trimmed
+            } else {
+                "/system/bin/sh"
+            };
+            let mut cmd = Command::new(bin);
+            let cwd = crate::file_browser::default_browse_dir();
+            if cwd.is_dir() {
+                cmd.current_dir(cwd);
+            }
+            cmd.env("TERM", "xterm-256color");
+            cmd
+        }
+
+        fn open_shell(&mut self, id: u32, shell_override: &str) {
+            if self.sessions.len() >= MAX_CONCURRENT_SHELLS && !self.sessions.contains_key(&id) {
+                send_exit(&self.link, id, -1, "并发命令行会话数已达上限");
+                return;
+            }
+            if let Some(mut old) = self.sessions.remove(&id) {
+                old.terminate();
+            }
+            let mut cmd = Self::spawn_shell_cmd(shell_override);
+            cmd.stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            let mut child = match cmd.spawn() {
+                Ok(c) => c,
+                Err(e) => {
+                    send_exit(&self.link, id, -1, format!("无法启动 Android Shell：{e}"));
+                    return;
+                }
+            };
+            let stdin = child.stdin.take();
+            let stdout = child.stdout.take();
+            let stderr = child.stderr.take();
+            let child_arc = Arc::new(Mutex::new(child));
+            let done = Arc::new(AtomicBool::new(false));
+            self.spawn_readers(id, child_arc.clone(), stdout, stderr, done.clone());
+            self.sessions.insert(
+                id,
+                ActiveAndroidShell {
+                    child: child_arc,
+                    stdin,
+                    done,
+                },
+            );
+        }
+
+        fn exec_once(&mut self, id: u32, command: &str) {
+            if self.sessions.len() >= MAX_CONCURRENT_SHELLS && !self.sessions.contains_key(&id) {
+                send_exit(&self.link, id, -1, "并发命令数已达上限");
+                return;
+            }
+            if let Some(mut old) = self.sessions.remove(&id) {
+                old.terminate();
+            }
+            let mut cmd = Self::spawn_shell_cmd("");
+            cmd.args(["-c", command])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            let mut child = match cmd.spawn() {
+                Ok(c) => c,
+                Err(e) => {
+                    send_exit(&self.link, id, -1, format!("无法执行 Android 命令：{e}"));
+                    return;
+                }
+            };
+            let stdout = child.stdout.take();
+            let stderr = child.stderr.take();
+            let child_arc = Arc::new(Mutex::new(child));
+            let done = Arc::new(AtomicBool::new(false));
+            self.spawn_readers(id, child_arc.clone(), stdout, stderr, done.clone());
+            self.sessions.insert(
+                id,
+                ActiveAndroidShell {
+                    child: child_arc,
+                    stdin: None,
+                    done,
+                },
+            );
+        }
+
+        fn spawn_readers(
+            &self,
+            id: u32,
+            child_arc: Arc<Mutex<Child>>,
+            stdout: Option<std::process::ChildStdout>,
+            stderr: Option<std::process::ChildStderr>,
+            done: Arc<AtomicBool>,
+        ) {
+            let link_out = self.link.clone();
+            let link_err = self.link.clone();
+            let link_wait = self.link.clone();
+            let err_thread = stderr.map(|mut err| {
+                thread::Builder::new()
+                    .name(format!("rf-and-sh-err-{id}"))
+                    .spawn(move || pump_reader(&link_err, id, &mut err))
+                    .ok()
+            });
+            let _ = thread::Builder::new()
+                .name(format!("rf-and-sh-out-{id}"))
+                .spawn(move || {
+                    if let Some(mut out) = stdout {
+                        pump_reader(&link_out, id, &mut out);
+                    }
+                    if let Some(Some(t)) = err_thread {
+                        let _ = t.join();
+                    }
+                    let code = child_arc
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .wait()
+                        .ok()
+                        .and_then(|s| s.code())
+                        .unwrap_or(0);
+                    done.store(true, Ordering::Release);
+                    send_exit(&link_wait, id, code, "");
+                });
+        }
+    }
+
+    impl Drop for AgentShellHub {
+        fn drop(&mut self) {
+            for (_, mut s) in std::mem::take(&mut self.sessions) {
+                s.terminate();
+            }
+        }
+    }
+
+    fn pump_reader<R: Read>(link: &Link, id: u32, reader: &mut R) {
+        let mut buf = [0u8; SHELL_CHUNK_BYTES];
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if link
+                        .send(
+                            ChannelKind::Terminal,
+                            encode_shell(&ShellMsg::Stdout {
+                                id,
+                                data: buf[..n].to_vec(),
+                            }),
+                        )
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    }
+}
+
+#[cfg(not(any(
+    target_os = "macos",
+    target_os = "linux",
+    target_os = "windows",
+    target_os = "android"
+)))]
 mod host {
     use std::sync::Arc;
 

@@ -295,6 +295,18 @@ pub fn i420_to_bgra(
 
 /// 将紧凑或带步幅的 BGRA 画面转换为半平面 NV12（Y + UV 交错，尺寸对齐为偶数）。
 pub fn bgra_to_nv12(frame: &ScreenFrame, out_w: usize, out_h: usize) -> Option<Vec<u8>> {
+    bgra_to_nv12_strided(frame, out_w, out_h, out_w, out_h)
+}
+
+/// 将 BGRA 画面转换为按编码器硬件 `dst_stride` / `dst_slice_height` 对齐的半平面 NV12
+/// （适配高通 Snapdragon XR2 / 骁龙手机等 128 字节行对齐的 `c2.qti.avc.encoder` 输入缓冲）。
+pub fn bgra_to_nv12_strided(
+    frame: &ScreenFrame,
+    out_w: usize,
+    out_h: usize,
+    dst_stride: usize,
+    dst_slice_height: usize,
+) -> Option<Vec<u8>> {
     if out_w < 2 || out_h < 2 || (out_w & 1) != 0 || (out_h & 1) != 0 {
         return None;
     }
@@ -307,12 +319,15 @@ pub fn bgra_to_nv12(frame: &ScreenFrame, out_w: usize, out_h: usize) -> Option<V
     if frame.data.len() < need_src {
         return None;
     }
-    let y_size = out_w.checked_mul(out_h)?;
-    let mut out = vec![0u8; y_size + y_size / 2];
+    let stride = dst_stride.max(out_w);
+    let slice_h = dst_slice_height.max(out_h);
+    let y_size = stride.checked_mul(slice_h)?;
+    let uv_size = stride.checked_mul(out_h / 2)?;
+    let mut out = vec![0u8; y_size.checked_add(uv_size)?];
     let (y_plane, uv_plane) = out.split_at_mut(y_size);
     for row in 0..out_h {
         let src_row = &frame.data[row * frame.stride..row * frame.stride + out_w * 4];
-        let dst_y = &mut y_plane[row * out_w..(row + 1) * out_w];
+        let dst_y = &mut y_plane[row * stride..row * stride + out_w];
         for (col, y_out) in dst_y.iter_mut().enumerate().take(out_w) {
             let p = col * 4;
             let b = i32::from(src_row[p]);
@@ -324,7 +339,7 @@ pub fn bgra_to_nv12(frame: &ScreenFrame, out_w: usize, out_h: usize) -> Option<V
     for row in (0..out_h).step_by(2) {
         let r0 = &frame.data[row * frame.stride..row * frame.stride + out_w * 4];
         let r1 = &frame.data[(row + 1) * frame.stride..(row + 1) * frame.stride + out_w * 4];
-        let dst_uv = &mut uv_plane[(row / 2) * out_w..(row / 2 + 1) * out_w];
+        let dst_uv = &mut uv_plane[(row / 2) * stride..(row / 2) * stride + out_w];
         for col in (0..out_w).step_by(2) {
             let p0 = col * 4;
             let p1 = p0 + 4;
@@ -351,6 +366,17 @@ pub fn bgra_to_nv12(frame: &ScreenFrame, out_w: usize, out_h: usize) -> Option<V
 
 /// 将紧凑或带步幅的 BGRA 画面转换为全平面 I420（Y + U + V，尺寸对齐为偶数）。
 pub fn bgra_to_i420(frame: &ScreenFrame, out_w: usize, out_h: usize) -> Option<Vec<u8>> {
+    bgra_to_i420_strided(frame, out_w, out_h, out_w, out_h)
+}
+
+/// 将 BGRA 画面转换为按编码器硬件 `dst_stride` / `dst_slice_height` 对齐的全平面 I420。
+pub fn bgra_to_i420_strided(
+    frame: &ScreenFrame,
+    out_w: usize,
+    out_h: usize,
+    dst_stride: usize,
+    dst_slice_height: usize,
+) -> Option<Vec<u8>> {
     if out_w < 2 || out_h < 2 || (out_w & 1) != 0 || (out_h & 1) != 0 {
         return None;
     }
@@ -363,14 +389,18 @@ pub fn bgra_to_i420(frame: &ScreenFrame, out_w: usize, out_h: usize) -> Option<V
     if frame.data.len() < need_src {
         return None;
     }
-    let y_size = out_w.checked_mul(out_h)?;
-    let uv_size = y_size / 4;
-    let mut out = vec![0u8; y_size + uv_size * 2];
+    let stride = dst_stride.max(out_w);
+    let slice_h = dst_slice_height.max(out_h);
+    let y_size = stride.checked_mul(slice_h)?;
+    let uv_stride = stride.div_ceil(2);
+    let uv_slice_h = slice_h.div_ceil(2);
+    let uv_size = uv_stride.checked_mul(uv_slice_h)?;
+    let mut out = vec![0u8; y_size.checked_add(uv_size.checked_mul(2)?)?];
     let (y_plane, rest) = out.split_at_mut(y_size);
     let (u_plane, v_plane) = rest.split_at_mut(uv_size);
     for row in 0..out_h {
         let src_row = &frame.data[row * frame.stride..row * frame.stride + out_w * 4];
-        let dst_y = &mut y_plane[row * out_w..(row + 1) * out_w];
+        let dst_y = &mut y_plane[row * stride..row * stride + out_w];
         for (col, y_out) in dst_y.iter_mut().enumerate().take(out_w) {
             let p = col * 4;
             let b = i32::from(src_row[p]);
@@ -383,8 +413,8 @@ pub fn bgra_to_i420(frame: &ScreenFrame, out_w: usize, out_h: usize) -> Option<V
     for row in (0..out_h).step_by(2) {
         let r0 = &frame.data[row * frame.stride..row * frame.stride + out_w * 4];
         let r1 = &frame.data[(row + 1) * frame.stride..(row + 1) * frame.stride + out_w * 4];
-        let ur = &mut u_plane[(row / 2) * uv_w..(row / 2 + 1) * uv_w];
-        let vr = &mut v_plane[(row / 2) * uv_w..(row / 2 + 1) * uv_w];
+        let ur = &mut u_plane[(row / 2) * uv_stride..(row / 2) * uv_stride + uv_w];
+        let vr = &mut v_plane[(row / 2) * uv_stride..(row / 2) * uv_stride + uv_w];
         for col in (0..out_w).step_by(2) {
             let p0 = col * 4;
             let p1 = p0 + 4;
@@ -418,7 +448,8 @@ mod native {
     use rf_platform_api::{EncodedVideo, PlatformError, ScreenFrame, VideoDecoder, VideoEncoder};
 
     use super::{
-        bgra_to_i420, bgra_to_nv12, i420_to_bgra, nv12_to_bgra, parse_sps_dimensions, split_nals,
+        bgra_to_i420, bgra_to_i420_strided, bgra_to_nv12, bgra_to_nv12_strided, i420_to_bgra,
+        nv12_to_bgra, parse_sps_dimensions, split_nals,
     };
 
     type AMediaCodec = c_void;
@@ -432,6 +463,7 @@ mod native {
         *mut i32,
         *mut i32,
     ) -> bool;
+    type GetInputFormatFn = unsafe extern "C" fn(*mut AMediaCodec) -> *mut AMediaFormat;
 
     const AMEDIA_OK: MediaStatus = 0;
     const AMEDIACODEC_CONFIGURE_FLAG_ENCODE: u32 = 1;
@@ -472,6 +504,22 @@ mod native {
             } else {
                 // SAFETY: libmediandk.so 中 AMediaFormat_getRect 的 C ABI 签名与 GetRectFn 完全一致。
                 Some(unsafe { std::mem::transmute::<*mut c_void, GetRectFn>(ptr) })
+            }
+        })
+    }
+
+    /// API 28+ `AMediaCodec_getInputFormat` 动态查找：精确读取硬件编码器的 `stride` 与 `slice-height`，
+    /// 避免高通骁龙 / Quest 3 XR2 硬件编码器 128 字节行对齐导致绿条花屏。
+    fn get_input_format_fn() -> Option<GetInputFormatFn> {
+        static FN: OnceLock<Option<GetInputFormatFn>> = OnceLock::new();
+        *FN.get_or_init(|| {
+            // SAFETY: RTLD_DEFAULT 与静态 NUL 结尾符号名均合法。
+            let ptr = unsafe { dlsym(RTLD_DEFAULT, c"AMediaCodec_getInputFormat".as_ptr()) };
+            if ptr.is_null() {
+                None
+            } else {
+                // SAFETY: libmediandk.so 中 AMediaCodec_getInputFormat 的 C ABI 签名与 GetInputFormatFn 完全一致。
+                Some(unsafe { std::mem::transmute::<*mut c_void, GetInputFormatFn>(ptr) })
             }
         })
     }
@@ -1036,6 +1084,8 @@ mod native {
         codec: *mut AMediaCodec,
         width: usize,
         height: usize,
+        in_stride: usize,
+        in_slice_height: usize,
         fps: u32,
         color_format: i32,
         pts_us: u64,
@@ -1127,14 +1177,52 @@ mod native {
             Some(codec)
         }
 
+        fn query_input_layout(codec: *mut AMediaCodec, w: usize, h: usize) -> (usize, usize) {
+            let Some(get_fmt) = get_input_format_fn() else {
+                return (w, h);
+            };
+            // SAFETY: codec 已启动，get_input_format 返回需要 AMediaFormat_delete 释放的格式对象或 null。
+            let fmt = unsafe { get_fmt(codec) };
+            if fmt.is_null() {
+                return (w, h);
+            }
+            let mut stride = 0i32;
+            let mut slice_h = 0i32;
+            // SAFETY: fmt 有效，键名为静态 NUL 结尾 C 字符串。
+            let has_stride = unsafe { AMediaFormat_getInt32(fmt, c"stride".as_ptr(), &mut stride) };
+            // SAFETY: fmt 有效，键名为静态 NUL 结尾 C 字符串。
+            let has_slice =
+                unsafe { AMediaFormat_getInt32(fmt, c"slice-height".as_ptr(), &mut slice_h) };
+            // SAFETY: 释放由 AMediaCodec_getInputFormat 创建的格式对象。
+            unsafe { AMediaFormat_delete(fmt) };
+            let out_stride = if has_stride && stride >= w as i32 {
+                stride as usize
+            } else {
+                w
+            };
+            let out_slice = if has_slice && slice_h >= h as i32 {
+                slice_h as usize
+            } else {
+                h
+            };
+            (out_stride, out_slice)
+        }
+
         pub(crate) fn new(
             width: u32,
             height: u32,
             fps: u32,
             bitrate: u32,
         ) -> Result<Self, PlatformError> {
-            let w = (width & !1).clamp(64, 3840) as usize;
-            let h = (height & !1).clamp(64, 2160) as usize;
+            let w = (width & !1) as usize;
+            let h = (height & !1) as usize;
+            let long_edge = w.max(h);
+            let short_edge = w.min(h);
+            if w < 64 || h < 64 || long_edge > 3840 || short_edge > 2160 {
+                return Err(PlatformError::Failed(format!(
+                    "Android MediaCodec 不支持编码尺寸 {width}x{height}"
+                )));
+            }
             let fps_clamped = fps.clamp(15, 120);
             let br = bitrate.clamp(500_000, 40_000_000) as i32;
             let attempts: &[(Option<&CStr>, i32, bool)] = &[
@@ -1156,10 +1244,13 @@ mod native {
                 if let Some(codec) =
                     Self::try_open(sw, cf, w as i32, h as i32, fps_clamped as i32, br, ll)
                 {
+                    let (in_stride, in_slice_height) = Self::query_input_layout(codec, w, h);
                     return Ok(Self {
                         codec,
                         width: w,
                         height: h,
+                        in_stride,
+                        in_slice_height,
                         fps: fps_clamped,
                         color_format: cf,
                         pts_us: 0,
@@ -1208,13 +1299,6 @@ mod native {
             frame: &ScreenFrame,
             force_keyframe: bool,
         ) -> Result<Option<EncodedVideo>, PlatformError> {
-            let yuv = if self.color_format == COLOR_FORMAT_YUV420_PLANAR {
-                bgra_to_i420(frame, self.width, self.height)
-            } else {
-                bgra_to_nv12(frame, self.width, self.height)
-            }
-            .ok_or_else(|| PlatformError::Failed("输入画面尺寸与编码器不匹配".to_owned()))?;
-
             if force_keyframe {
                 self.request_sync_frame();
             }
@@ -1226,19 +1310,62 @@ mod native {
                 let mut cap = 0usize;
                 // SAFETY: idx 来自刚刚成功的 dequeueInputBuffer。
                 let ptr = unsafe { AMediaCodec_getInputBuffer(self.codec, idx, &mut cap) };
-                if !ptr.is_null() && cap >= yuv.len() {
-                    // SAFETY: ptr 指向长度 cap >= yuv.len() 的可写缓冲。
-                    unsafe { std::ptr::copy_nonoverlapping(yuv.as_ptr(), ptr, yuv.len()) };
-                    let step_us = (1_000_000u64 / u64::from(self.fps.max(1))).max(8_000);
-                    self.pts_us = self.pts_us.saturating_add(step_us);
-                    // SAFETY: 提交已填充 YUV 输入缓冲。
-                    let rc = unsafe {
-                        AMediaCodec_queueInputBuffer(self.codec, idx, 0, yuv.len(), self.pts_us, 0)
+                if !ptr.is_null() {
+                    let yuv_strided = if self.color_format == COLOR_FORMAT_YUV420_PLANAR {
+                        bgra_to_i420_strided(
+                            frame,
+                            self.width,
+                            self.height,
+                            self.in_stride,
+                            self.in_slice_height,
+                        )
+                    } else {
+                        bgra_to_nv12_strided(
+                            frame,
+                            self.width,
+                            self.height,
+                            self.in_stride,
+                            self.in_slice_height,
+                        )
                     };
-                    if rc != AMEDIA_OK {
-                        return Err(PlatformError::Failed(format!(
-                            "MediaCodec 编码提交失败（状态 {rc}）"
-                        )));
+                    let yuv = match yuv_strided {
+                        Some(buf) if buf.len() <= cap => buf,
+                        _ => {
+                            let tight = if self.color_format == COLOR_FORMAT_YUV420_PLANAR {
+                                bgra_to_i420(frame, self.width, self.height)
+                            } else {
+                                bgra_to_nv12(frame, self.width, self.height)
+                            };
+                            tight.ok_or_else(|| {
+                                PlatformError::Failed("输入画面尺寸与编码器不匹配".to_owned())
+                            })?
+                        }
+                    };
+                    if cap >= yuv.len() {
+                        // SAFETY: ptr 指向长度 cap >= yuv.len() 的可写缓冲。
+                        unsafe { std::ptr::copy_nonoverlapping(yuv.as_ptr(), ptr, yuv.len()) };
+                        let step_us = (1_000_000u64 / u64::from(self.fps.max(1))).max(8_000);
+                        self.pts_us = self.pts_us.saturating_add(step_us);
+                        // SAFETY: 提交已填充 YUV 输入缓冲。
+                        let rc = unsafe {
+                            AMediaCodec_queueInputBuffer(
+                                self.codec,
+                                idx,
+                                0,
+                                yuv.len(),
+                                self.pts_us,
+                                0,
+                            )
+                        };
+                        if rc != AMEDIA_OK {
+                            return Err(PlatformError::Failed(format!(
+                                "MediaCodec 编码提交失败（状态 {rc}）"
+                            )));
+                        }
+                    } else {
+                        return Err(PlatformError::Failed(
+                            "MediaCodec 输入缓冲容量小于帧字节数".to_owned(),
+                        ));
                     }
                 }
             }
@@ -1385,5 +1512,16 @@ mod tests {
         assert_eq!(i420.len(), 24);
         let back2 = i420_to_bgra(&i420, 4, 4, 4, 4, 0, 0).expect("back2");
         assert_eq!(back2.data, back1.data);
+
+        // 带高通硬件 stride=16 / slice_height=8 对齐的 NV12 与 I420 往返验证。
+        let nv12_pad = bgra_to_nv12_strided(&frame, 4, 4, 16, 8).expect("nv12 strided");
+        assert_eq!(nv12_pad.len(), 16 * 8 + 16 * 2);
+        let back3 = nv12_to_bgra(&nv12_pad, 4, 4, 16, 8, 0, 0, false).expect("back3");
+        assert_eq!(back3.data, back1.data);
+
+        let i420_pad = bgra_to_i420_strided(&frame, 4, 4, 16, 8).expect("i420 strided");
+        assert_eq!(i420_pad.len(), 16 * 8 + 8 * 4 * 2);
+        let back4 = i420_to_bgra(&i420_pad, 4, 4, 16, 8, 0, 0).expect("back4");
+        assert_eq!(back4.data, back1.data);
     }
 }

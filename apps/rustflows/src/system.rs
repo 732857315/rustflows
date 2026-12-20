@@ -1041,7 +1041,7 @@ impl Plugin for SystemPlugin {
                 View::new()
                     .section("头显空间工作站（Meta Quest / PICO / Android XR）")
                     .toolbar(badges, actions)
-                    .text("支持最多 6 块实时屏幕（同电脑多显示器并行 + 多设备并排/三屏环幕/主副焦点/宫格）与 Horizon OS 独立 3D 空间浮窗；在远程桌面顶栏点击「属性」或按手柄 Y 键可实时调节画质、分辨率、帧率、码率、亮度、对比度、饱和度、护眼色温、锐化、缩放、旋转、环幕曲率、界面缩放与手柄摇杆模式。如需将头显画面投屏到电脑查看，点击上方「授权屏幕共享」即可。")
+                    .text("支持最多 6 块实时屏幕与 Horizon OS 独立 3D 空间浮窗；本头显已自动开启被控监听（端口 47802），同账号电脑端可直接看到并一键发起远程连接，首次被控时会自动弹出系统投屏确认框（也可在此提前点击「授权屏幕共享」）。")
             } else {
                 let screen_badge = if screen_ok {
                     Badge::new("屏幕共享：已开启", Tone::Positive)
@@ -1073,7 +1073,7 @@ impl Plugin for SystemPlugin {
                         ],
                         actions,
                     )
-                    .text("使用本设备远程控制电脑无需开启被控权限；若需用电脑查看或反控本机画面与声音，授权上方屏幕共享与无障碍触控即可。")
+                    .text("本机已自动开启被控监听（端口 47802），同账号电脑端可直接发现并一键连接查看画面、传文件与执行命令；首次被控会自动弹出系统投屏确认框，开启上方「无障碍触控」后电脑即可直接点击、滑动与输入控制手机。")
             };
             sections.push(("常规".to_owned(), general));
         }
@@ -1212,10 +1212,11 @@ impl Plugin for SystemPlugin {
             }
             ANDROID_REQ_SCREEN => {
                 self.perms_checked_ms = None;
+                self.bus.request_desktop_start_sharing();
                 if rf_platform::platform_backend()
                     .request_permission(rf_platform::Permission::ScreenCapture)
                 {
-                    self.bus.toast("请在系统弹窗中确认允许屏幕共享");
+                    self.bus.toast("请在系统弹窗中点击「立即开始」允许屏幕共享");
                 } else {
                     self.bus.toast("当前无法调起系统屏幕共享弹窗，请重试");
                 }

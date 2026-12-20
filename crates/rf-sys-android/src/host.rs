@@ -272,7 +272,7 @@ pub use native::{
 };
 #[cfg(target_os = "android")]
 pub(crate) use native::{
-    AndroidGestureInjector, AndroidScreenStream, clipboard_gen, clipboard_png,
+    AndroidGestureInjector, AndroidScreenStream, capture_last_error, clipboard_gen, clipboard_png,
     close_all_spatial_panels, close_spatial_panel, display_size, drain_ime_events,
     drain_picked_files, drain_platform_input_events, drain_spatial_panel_events, ensure_jni_linked,
     install_apk, is_accessibility_enabled, is_audio_capturing, is_capturing, is_spatial_panel_open,
@@ -318,7 +318,8 @@ mod native {
 
     type ImeWaker = Arc<dyn Fn() + Send + Sync>;
 
-    static LATEST_FRAME: Mutex<Option<ScreenFrame>> = Mutex::new(None);
+    static LATEST_FRAME: Mutex<Option<(u64, ScreenFrame)>> = Mutex::new(None);
+    static FRAME_SEQ: AtomicU64 = AtomicU64::new(0);
     static LAST_FRAME_DIM: AtomicU64 = AtomicU64::new(0);
     static IME_QUEUE: Mutex<VecDeque<PlatformImeEvent>> = Mutex::new(VecDeque::new());
     static EXTRA_INPUT_QUEUE: Mutex<VecDeque<PlatformInputEvent>> = Mutex::new(VecDeque::new());
@@ -485,9 +486,10 @@ mod native {
         if let Some(frame) = converted {
             let packed = (u64::from(frame.width) << 32) | u64::from(frame.height);
             LAST_FRAME_DIM.store(packed, Ordering::Relaxed);
+            let seq = FRAME_SEQ.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
             *LATEST_FRAME
                 .lock()
-                .unwrap_or_else(PoisonError::into_inner) = Some(frame);
+                .unwrap_or_else(PoisonError::into_inner) = Some((seq, frame));
         }
     }
 
@@ -927,6 +929,18 @@ mod native {
         call_static_bool(CAPTURE_CLASS, c"isCapturing", c"()Z", &[])
     }
 
+    pub(crate) fn capture_last_error() -> Option<String> {
+        let (env, act) = EnvGuard::attach()?;
+        let cls = env.load_app_class(act, CAPTURE_CLASS)?;
+        let mid = env.static_method_id(cls, c"getLastError", c"()Ljava/lang/String;");
+        let obj = mid.and_then(|m| env.call_static_obj(cls, m, &[]));
+        env.delete_local(cls);
+        let js = obj?;
+        let text = env.read_string(js);
+        env.delete_local(js);
+        text.filter(|s| !s.trim().is_empty())
+    }
+
     pub(crate) fn is_audio_capturing() -> bool {
         call_static_bool(CAPTURE_CLASS, c"isAudioCapturing", c"()Z", &[])
     }
@@ -1212,6 +1226,9 @@ mod native {
     }
 
     pub(crate) fn stop_screen_capture() {
+        *LATEST_FRAME
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
         let Some((env, act)) = EnvGuard::attach() else {
             return;
         };
@@ -1320,14 +1337,21 @@ mod native {
     }
 
     #[derive(Debug, Default)]
-    pub(crate) struct AndroidScreenStream;
+    pub(crate) struct AndroidScreenStream {
+        last_seq: u64,
+    }
 
     impl ScreenStream for AndroidScreenStream {
         fn latest(&mut self) -> Option<ScreenFrame> {
-            LATEST_FRAME
+            let guard = LATEST_FRAME
                 .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .take()
+                .unwrap_or_else(PoisonError::into_inner);
+            let (seq, frame) = guard.as_ref()?;
+            if *seq == self.last_seq {
+                return None;
+            }
+            self.last_seq = *seq;
+            Some(frame.clone())
         }
     }
 

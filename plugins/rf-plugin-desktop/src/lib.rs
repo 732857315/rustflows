@@ -18,7 +18,8 @@ use std::time::{Duration, Instant};
 use rf_link::{Fingerprint, Identity, LinkError, PathKind, RelayService};
 use rf_personal::{DeviceRecord, Personal, lan_addresses};
 use rf_platform::{
-    FormFactor, PlatformBackend, SpatialPanelEvent, SpatialPanelPropKind, SystemAction,
+    FormFactor, Permission, PermissionState, PlatformBackend, SpatialPanelEvent,
+    SpatialPanelPropKind, SystemAction,
 };
 use rf_plugin::{
     ActionId, AppBus, Badge, Capability, CapabilitySet, DeviceKind, FieldId, GridLayout, ListRow,
@@ -191,6 +192,8 @@ const CANCEL_STOP_SHARE: ActionId = ActionId("desktop-cancel-stop-share");
 const COPY_LOCAL_IP: ActionId = ActionId("desktop-copy-ip");
 const COPY_LOCAL_FP: ActionId = ActionId("desktop-copy-fp");
 const TOGGLE_SHARE_QUICK: ActionId = ActionId("desktop-share-quick");
+const REQ_SCREEN_CAPTURE: ActionId = ActionId("desktop-req-screen-capture");
+const REQ_ACCESSIBILITY: ActionId = ActionId("desktop-req-accessibility");
 const SYNC_DEVICES: ActionId = ActionId("desktop-sync-devices");
 const CONFIRM_WINDOW: Duration = Duration::from_secs(5);
 const MAX_VIEWERS: usize = 6;
@@ -521,7 +524,7 @@ fn platform() -> impl PlatformBackend {
     rf_platform::platform_backend()
 }
 
-/// 本机能否被查看（需要屏幕采集；手机与头显默认不自动开启，可在「设置 → 常规」按需手动授权）。
+/// 本机能否被查看（桌面、Android 手机/平板与 Meta Quest 头显均支持作为被控端监听与投屏）。
 fn can_share() -> bool {
     platform().info().capabilities.capture
 }
@@ -706,8 +709,9 @@ impl DesktopPlugin {
             personal,
             agent: AgentWorker::new(agent),
             share_off,
-            // 仅桌面计算机默认自动广播被控端；Android 手机与头显按需在「设置 → 常规」手动授权后再开启共享。
-            auto_share: !share_off && rf_platform::device_profile().form == FormFactor::Computer,
+            // 全平台（桌面电脑、Android 手机/平板、Meta Quest 头显）在未手动关闭共享时均自动监听 47802 并广播 desktop 服务，
+            // 这样电脑端可直接看到并一键连接手机与 Quest；Android/Quest 端在被控时会按系统规则自动弹出投屏授权框。
+            auto_share: !share_off,
             recent,
             addr: String::new(),
             connecting: None,
@@ -1763,7 +1767,7 @@ impl DesktopPlugin {
                     };
                     view = view.notice(
                         Tone::Accent,
-                        format!("{} 想查看这台电脑的屏幕", conn.remote()),
+                        format!("{} 想查看本机屏幕", conn.remote()),
                         format!("{known}请确认对方屏幕上显示的是同一个验证码。"),
                         Some(conn.code()),
                         vec![
@@ -1777,25 +1781,50 @@ impl DesktopPlugin {
                         .clone()
                         .map_or_else(|| conn.remote(), |n| format!("你的设备「{n}」"));
                     let what = if conn.granted.contains(Capability::Input) {
-                        "正在查看并控制这台电脑"
+                        "正在查看并控制本机"
                     } else {
-                        "正在查看这台电脑的屏幕"
+                        "正在查看本机屏幕"
                     };
+                    let p = platform();
+                    let need_screen = cfg!(target_os = "android")
+                        && p.permission(Permission::ScreenCapture) != PermissionState::Granted;
+                    let need_a11y = cfg!(target_os = "android")
+                        && !conn.granted.contains(Capability::Input)
+                        && p.permission(Permission::Accessibility) == PermissionState::Denied;
+                    let detail = if need_screen {
+                        "尚未授权系统投屏，点击下方「立即授权投屏」并在系统弹窗点「立即开始」后画面即刻同步到对方。"
+                    } else if need_a11y {
+                        "当前为仅观看模式；如需对方点击/滑动控制本机，可点击「开启无障碍触控」后重新连接。"
+                    } else {
+                        ""
+                    };
+                    let mut actions = Vec::new();
+                    if need_screen {
+                        actions.push(("立即授权投屏".to_owned(), REQ_SCREEN_CAPTURE, true));
+                    }
+                    if need_a11y {
+                        actions.push(("开启无障碍触控".to_owned(), REQ_ACCESSIBILITY, false));
+                    }
+                    actions.push((
+                        if self.is_armed(DROP_PEER) {
+                            "确认断开对方?"
+                        } else {
+                            "断开"
+                        }
+                        .to_owned(),
+                        DROP_PEER,
+                        false,
+                    ));
                     view = view.notice(
-                        Tone::Positive,
+                        if need_screen {
+                            Tone::Warning
+                        } else {
+                            Tone::Positive
+                        },
                         format!("{who} {what}"),
-                        "",
+                        detail,
                         None,
-                        vec![(
-                            if self.is_armed(DROP_PEER) {
-                                "确认断开对方?"
-                            } else {
-                                "断开"
-                            }
-                            .to_owned(),
-                            DROP_PEER,
-                            false,
-                        )],
+                        actions,
                     );
                 }
             }
@@ -2715,7 +2744,12 @@ impl DesktopPlugin {
                     }
                 }
                 if !can_ctrl {
-                    badges.push(Badge::new("只读", Tone::Warning));
+                    let badge_txt = if !v.read_only && !v.granted.contains(Capability::Input) {
+                        "仅观看（对端未开触控/无障碍）"
+                    } else {
+                        "只读"
+                    };
+                    badges.push(Badge::new(badge_txt, Tone::Warning));
                 }
                 if v.panel_slot.is_some() {
                     badges.push(Badge::new("3D独立窗", Tone::Accent));
@@ -2988,10 +3022,13 @@ impl DesktopPlugin {
                 if v.settings_open {
                     view = self.remote_settings_panel(view, v);
                 }
-                if let Some(err) = &v.capture_error
-                    && w_px == 0
-                {
-                    view = view.notice(Tone::Warning, "暂未收到远端画面", err.clone(), None, vec![]);
+                if let Some(err) = &v.capture_error {
+                    let title = if w_px == 0 {
+                        "暂未收到远端画面"
+                    } else {
+                        "远端屏幕采集已暂停"
+                    };
+                    view = view.notice(Tone::Warning, title, err.clone(), None, vec![]);
                 }
                 if self.grid_mode && self.viewers.len() > 1 {
                     let tiles = self
@@ -3982,7 +4019,31 @@ impl Plugin for DesktopPlugin {
                 } else {
                     self.confirm_stop_share = false;
                     self.start_sharing();
-                    self.bus.toast("已开启本机桌面共享");
+                    if cfg!(target_os = "android")
+                        && p.permission(Permission::ScreenCapture) != PermissionState::Granted
+                    {
+                        let _ = p.request_permission(Permission::ScreenCapture);
+                        self.bus.toast("已开启共享，请在系统弹窗中确认允许屏幕投射");
+                    } else {
+                        self.bus.toast("已开启本机桌面共享");
+                    }
+                }
+            }
+            REQ_SCREEN_CAPTURE => {
+                if self.agent.listening().is_none() {
+                    self.start_sharing();
+                }
+                if p.request_permission(Permission::ScreenCapture) {
+                    self.bus.toast("请在系统弹窗中点击「立即开始」允许屏幕共享");
+                } else {
+                    self.bus.toast("当前无法调起系统投屏授权框，请返回前台重试");
+                }
+            }
+            REQ_ACCESSIBILITY => {
+                if p.request_permission(Permission::Accessibility) {
+                    self.bus.toast("请在系统无障碍设置中启用 RustFlows 远程触控服务");
+                } else {
+                    self.bus.toast("无法打开系统无障碍设置，请在系统设置中手动启用 RustFlows");
                 }
             }
             CONFIRM_STOP_SHARE => {
@@ -4148,6 +4209,9 @@ impl Plugin for DesktopPlugin {
 
     fn tick(&mut self, now_ms: u64) {
         if std::mem::take(&mut self.auto_share) {
+            self.start_sharing();
+        }
+        if self.bus.take_desktop_start_sharing() && self.agent.listening().is_none() {
             self.start_sharing();
         }
         if !self.restore_checked && self.waker.is_some() {
@@ -4509,10 +4573,15 @@ impl Plugin for DesktopPlugin {
         if can_share() {
             let detail = match rf_platform::device_profile().form {
                 FormFactor::Computer => "本人设备直连；其他设备需本机同意",
-                _ => "",
+                FormFactor::Headset => {
+                    "本人电脑可直接看到并一键连接本头显；首次查看自动弹出系统投屏授权"
+                }
+                FormFactor::Phone | FormFactor::Tablet => {
+                    "本人电脑可直接看到并一键连接本机；开启无障碍服务后支持远程触控操作"
+                }
             };
             view = view.toggle(
-                "允许查看这台电脑的屏幕",
+                "允许其他设备远程查看本机屏幕",
                 detail,
                 self.agent.listening().is_some(),
                 TOGGLE_SHARE,
@@ -4563,7 +4632,15 @@ impl Plugin for DesktopPlugin {
                     self.bus.toast("已暂停本机桌面共享");
                 } else {
                     self.start_sharing();
-                    self.bus.toast("已开启本机桌面共享");
+                    if cfg!(target_os = "android")
+                        && platform().permission(Permission::ScreenCapture)
+                            != PermissionState::Granted
+                    {
+                        let _ = platform().request_permission(Permission::ScreenCapture);
+                        self.bus.toast("已开启本机屏幕共享，请在系统弹窗中确认授权");
+                    } else {
+                        self.bus.toast("已开启本机桌面共享");
+                    }
                 }
             }
             TOGGLE_ALLOW_REMOTE_SETTINGS => {

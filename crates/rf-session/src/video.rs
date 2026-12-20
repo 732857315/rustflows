@@ -528,6 +528,7 @@ struct H264State {
     window_start: Instant,
     sent_frames: u32,
     congested_frames: u32,
+    consecutive_empty: u32,
 }
 
 fn run(link: &Link, controls: &Controls, media: &Media) {
@@ -556,6 +557,8 @@ fn run(link: &Link, controls: &Controls, media: &Media) {
     let mut last_heavy_motion = Instant::now();
     let mut retry_at = Instant::now();
     let mut last_capture_err: Option<String> = None;
+    #[cfg(target_os = "android")]
+    let mut auto_prompted_capture = false;
     let mut pending = false;
     let mut need_key = true;
     while !controls.stop.load(Ordering::SeqCst) && !link.is_closed() {
@@ -613,15 +616,49 @@ fn run(link: &Link, controls: &Controls, media: &Media) {
                     current = Some((want, want_width, s));
                     tiles.reset();
                     need_key = true;
+                    #[cfg(target_os = "android")]
+                    {
+                        auto_prompted_capture = false;
+                    }
                     if last_capture_err.take().is_some() {
                         let _ = link.send(ChannelKind::Data, encode_capture_error(""));
                     }
                 }
                 Err(e) => {
+                    #[cfg(target_os = "android")]
+                    let retry_delay = if matches!(
+                        e,
+                        PlatformError::PermissionDenied(Permission::ScreenCapture)
+                    ) {
+                        if !auto_prompted_capture {
+                            auto_prompted_capture = true;
+                            let _ = rf_platform::platform_backend()
+                                .request_permission(Permission::ScreenCapture);
+                        }
+                        Duration::from_millis(500)
+                    } else {
+                        Duration::from_millis(800)
+                    };
+                    #[cfg(not(target_os = "android"))]
+                    let retry_delay = Duration::from_secs(1);
+
                     let msg = match e {
                         PlatformError::PermissionDenied(Permission::ScreenCapture) => {
-                            "被控端缺少「屏幕录制」权限：请在被控端「系统设置 → 隐私与安全性 → 录屏与系统录音」中勾选 RustFlows 并重启"
-                                .to_owned()
+                            #[cfg(target_os = "android")]
+                            {
+                                "等待手机 / Quest 授权投屏：已在对方设备弹出确认框，请点击「立即开始」允许共享屏幕（或在对端「设置 → 常规」点击「授权屏幕共享」）"
+                                    .to_owned()
+                            }
+                            #[cfg(target_os = "linux")]
+                            {
+                                "被控端缺少「屏幕共享」权限：请在 Linux 桌面弹出的系统屏幕共享授权框中允许 RustFlows"
+                                    .to_owned()
+                            }
+                            #[cfg(not(any(target_os = "android", target_os = "linux")))]
+                            {
+                                "被控端缺少「屏幕录制」权限：请在被控端「系统设置 → 隐私与安全性 → 录屏与系统录音」中勾选 RustFlows 并重启"
+                                    .to_owned()
+                            }
                         }
                         other => format!("被控端屏幕采集失败：{other}"),
                     };
@@ -629,7 +666,7 @@ fn run(link: &Link, controls: &Controls, media: &Media) {
                         let _ = link.send(ChannelKind::Data, encode_capture_error(&msg));
                         last_capture_err = Some(msg);
                     }
-                    retry_at = Instant::now() + Duration::from_secs(1);
+                    retry_at = Instant::now() + retry_delay;
                 }
             }
         }
@@ -712,6 +749,7 @@ fn run(link: &Link, controls: &Controls, media: &Media) {
                                     window_start: Instant::now(),
                                     sent_frames: 0,
                                     congested_frames: 0,
+                                    consecutive_empty: 0,
                                 });
                                 need_key = true;
                             }
@@ -722,6 +760,7 @@ fn run(link: &Link, controls: &Controls, media: &Media) {
                 if let Some(state) = &mut h264 {
                     match state.encoder.encode(f, need_key) {
                         Ok(Some(e)) => {
+                            state.consecutive_empty = 0;
                             let packet = encode_h264(f.width, f.height, e.keyframe, &e.data);
                             if link.send(ChannelKind::Video, packet).is_ok() {
                                 state.sent_frames = state.sent_frames.saturating_add(1);
@@ -733,11 +772,20 @@ fn run(link: &Link, controls: &Controls, media: &Media) {
                                 need_key = true;
                             }
                         }
-                        Ok(None) => {}
+                        Ok(None) => {
+                            state.consecutive_empty = state.consecutive_empty.saturating_add(1);
+                            if state.consecutive_empty >= 30 {
+                                h264 = None;
+                                h264_failed = true;
+                                tiles.reset();
+                                continue;
+                            }
+                        }
                         Err(_) => {
                             h264 = None;
                             h264_failed = true;
                             tiles.reset();
+                            continue;
                         }
                     }
                     if let Some(state) = &mut h264
@@ -906,5 +954,83 @@ mod tests {
         assert_eq!(bitrate(1920, 1080), 10_368_000);
         assert_eq!(bitrate(2560, 1600), 20_480_000);
         assert_eq!(bitrate(100, 100), 2_000_000);
+    }
+
+    #[test]
+    fn stalled_h264_encoder_falls_back_to_tiles() {
+        use rf_link::{Identity, LinkEvent, Listener, connect};
+        use rf_platform::EncodedVideo;
+
+        struct ConstStream(u32);
+        impl ScreenStream for ConstStream {
+            fn latest(&mut self) -> Option<ScreenFrame> {
+                self.0 = self.0.wrapping_add(1);
+                let mut data = vec![0x80u8; 64 * 64 * 4];
+                data[0] = (self.0 & 0xFF) as u8;
+                Some(ScreenFrame {
+                    width: 64,
+                    height: 64,
+                    stride: 64 * 4,
+                    data,
+                })
+            }
+        }
+
+        #[derive(Debug)]
+        struct StalledEncoder;
+        impl VideoEncoder for StalledEncoder {
+            fn encode(
+                &mut self,
+                _frame: &ScreenFrame,
+                _force_keyframe: bool,
+            ) -> Result<Option<EncodedVideo>, PlatformError> {
+                Ok(None)
+            }
+            fn set_bitrate(&mut self, _bitrate: u32) {}
+        }
+
+        let sid = Identity::generate().unwrap();
+        let cid = Identity::generate().unwrap();
+        let listener = Listener::bind("127.0.0.1:0".parse().unwrap(), &sid).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let exp = sid.fingerprint();
+        let h = std::thread::spawn(move || listener.accept(None).unwrap());
+        let client = connect(&addr.to_string(), &cid, Some(exp), None).unwrap();
+        let server = Arc::new(h.join().unwrap());
+
+        let media = Media {
+            capture: Arc::new(|_, _| Ok(Box::new(ConstStream(0)))),
+            encoder: Some(Arc::new(|_, _, _, _| Ok(Box::new(StalledEncoder)))),
+            decoder: None,
+        };
+        let screens = vec![Screen {
+            id: 1,
+            x: 0.0,
+            y: 0.0,
+            w: 64.0,
+            h: 64.0,
+            primary: true,
+        }];
+        let mut stream = start_stream(server, &screens, media, false).unwrap();
+        stream.on_data(&encode_caps(CAP_TILES | CAP_TILES_V2 | CAP_H264));
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut got_tiles = false;
+        while Instant::now() < deadline {
+            if let Some(LinkEvent::Frame {
+                kind: ChannelKind::Video,
+                payload,
+            }) = client.recv_timeout(Duration::from_millis(50))
+                && (payload.starts_with(b"RFT1") || payload.starts_with(b"RFT2"))
+            {
+                got_tiles = true;
+                break;
+            }
+        }
+        drop(stream);
+        assert!(
+            got_tiles,
+            "stalled H.264 encoder returning Ok(None) must fall back to RFT1/RFT2 tiles"
+        );
     }
 }

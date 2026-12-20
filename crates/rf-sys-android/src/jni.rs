@@ -286,7 +286,7 @@ impl EnvGuard {
         }
     }
 
-    fn read_string(&self, js: JString) -> Option<String> {
+    pub(crate) fn read_string(&self, js: JString) -> Option<String> {
         if js.is_null() {
             return None;
         }

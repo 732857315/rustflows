@@ -70,6 +70,7 @@ pub struct AppBus {
     remote_busy_mask: Arc<AtomicU32>,
     last_remote_busy_ms: Arc<AtomicU64>,
     runtime_config: Arc<Mutex<UiRuntimeConfig>>,
+    desktop_start_sharing: Arc<AtomicBool>,
 }
 
 impl std::fmt::Debug for AppBus {
@@ -101,6 +102,20 @@ impl AppBus {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .pop_front()
+    }
+
+    /// 请求远程桌面插件确保本机已开启被控共享监听（用于 Android / Quest 一键授权屏幕共享后联动广播）。
+    pub fn request_desktop_start_sharing(&self) {
+        self.desktop_start_sharing.store(true, Ordering::SeqCst);
+        let w = self.waker.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        if let Some(waker) = w {
+            waker();
+        }
+    }
+
+    /// 取出并清除“确保开启桌面被控共享”请求。
+    pub fn take_desktop_start_sharing(&self) -> bool {
+        self.desktop_start_sharing.swap(false, Ordering::SeqCst)
     }
 
     /// 请求跳转到 SSH 终端并连接目标（如 `user@host` 或 `user@rf://...`）。
