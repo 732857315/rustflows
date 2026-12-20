@@ -84,7 +84,7 @@ impl PcmRingBuffer {
 }
 
 #[cfg(target_os = "android")]
-pub(crate) use native::open_playback;
+pub(crate) use native::{open_capture, open_playback, push_captured_pcm};
 
 #[cfg(target_os = "android")]
 mod native {
@@ -92,10 +92,60 @@ mod native {
     use std::sync::{Arc, Mutex, PoisonError};
 
     use rf_platform_api::{
-        AUDIO_CHANNELS, AUDIO_SAMPLE_RATE, AudioPlayback, PlatformError,
+        AUDIO_CHANNELS, AUDIO_FRAME_SAMPLES, AUDIO_SAMPLE_RATE, AudioCapture, AudioPlayback,
+        PlatformError,
     };
 
     use super::PcmRingBuffer;
+
+    static CAPTURE_RING: std::sync::OnceLock<Mutex<PcmRingBuffer>> = std::sync::OnceLock::new();
+
+    fn capture_ring() -> &'static Mutex<PcmRingBuffer> {
+        CAPTURE_RING.get_or_init(|| Mutex::new(PcmRingBuffer::default()))
+    }
+
+    /// 由 `RustFlowsCaptureService` 的 `AudioPlaybackCaptureConfiguration` 采集线程推入 48 kHz 立体声 PCM。
+    pub(crate) fn push_captured_pcm(samples: &[i16]) {
+        if samples.is_empty() {
+            return;
+        }
+        let mut guard = capture_ring().lock().unwrap_or_else(PoisonError::into_inner);
+        guard.push(samples);
+    }
+
+    #[derive(Debug)]
+    struct AndroidAudioCapture {
+        chunk: Vec<i16>,
+    }
+
+    impl AudioCapture for AndroidAudioCapture {
+        fn next_frame(&mut self) -> Option<Vec<i16>> {
+            let want = AUDIO_FRAME_SAMPLES * usize::from(AUDIO_CHANNELS);
+            let mut guard = capture_ring().lock().unwrap_or_else(PoisonError::into_inner);
+            if guard.len() < want {
+                return None;
+            }
+            self.chunk.resize(want, 0);
+            let read = guard.pop_into(&mut self.chunk);
+            if read == 0 {
+                None
+            } else {
+                Some(self.chunk[..read].to_vec())
+            }
+        }
+    }
+
+    pub(crate) fn open_capture() -> Result<Box<dyn AudioCapture>, PlatformError> {
+        if !crate::host::is_audio_capturing() {
+            return Err(PlatformError::Failed(
+                "尚未开启 Android 屏幕与系统音频共享（需 Android 10+ 且授予麦克风/音频捕获权限）"
+                    .to_owned(),
+            ));
+        }
+        Ok(Box::new(AndroidAudioCapture {
+            chunk: Vec::with_capacity(AUDIO_FRAME_SAMPLES * usize::from(AUDIO_CHANNELS)),
+        }))
+    }
 
     #[repr(C)]
     struct AAudioStreamBuilder {

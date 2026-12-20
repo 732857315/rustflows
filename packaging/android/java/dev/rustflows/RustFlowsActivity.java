@@ -1,20 +1,29 @@
 package dev.rustflows;
 
 import android.app.NativeActivity;
+import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.res.Configuration;
+import android.database.Cursor;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.graphics.Rect;
+import android.media.AudioManager;
 import android.media.projection.MediaProjectionManager;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.PowerManager;
+import android.provider.OpenableColumns;
 import android.provider.Settings;
 import android.text.InputType;
 import android.util.DisplayMetrics;
 import android.view.Display;
+import android.view.InputDevice;
 import android.view.KeyEvent;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowInsets;
@@ -26,10 +35,15 @@ import android.view.inputmethod.InputConnection;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.FrameLayout;
 
+import java.io.ByteArrayOutputStream;
 import java.io.File;
+import java.io.FileOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.lang.ref.WeakReference;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
@@ -53,6 +67,13 @@ public class RustFlowsActivity extends NativeActivity {
     }
 
     private static final int REQ_MEDIA_PROJECTION = 0x5246;
+    private static final int REQ_PICK_FILES = 0x5247;
+    private static final int SHORTCUT_PREV_SCREEN = 1;
+    private static final int SHORTCUT_NEXT_SCREEN = 2;
+    private static final int SHORTCUT_TOGGLE_KEYBOARD = 3;
+    private static final int SHORTCUT_TOGGLE_PROPS = 4;
+    private static final int SHORTCUT_TOGGLE_LAYOUT = 5;
+    private static final int SHORTCUT_RIGHT_CLICK = 6;
 
     // Key codes shared with rf-sys-android/src/host.rs (nativeOnImeKey).
     private static final int IME_KEY_BACKSPACE = 1;
@@ -80,6 +101,22 @@ public class RustFlowsActivity extends NativeActivity {
     private static native void nativeOnImeCommit(byte[] utf8);
 
     private static native void nativeOnImeKey(int keyCode, int count);
+
+    private static native void nativeOnScroll(int dx, int dy);
+
+    private static native void nativeOnMouseButton(int button, boolean pressed);
+
+    private static native void nativeOnThumbstick(float x, float y, boolean rightStick);
+
+    private static native void nativeOnShortcut(int code);
+
+    private static native void nativeOnFilesPicked(String[] paths);
+
+    private int lastMouseButtons = 0;
+
+    static RustFlowsActivity currentActivity() {
+        return current.get();
+    }
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -129,10 +166,124 @@ public class RustFlowsActivity extends NativeActivity {
         windowFocused = false;
         imeRequested = false;
         unregisterClipboardListener();
+        RustFlowsPanelActivity.closeAllPanels();
         if (current.get() == this) {
             current = new WeakReference<>(null);
         }
         super.onDestroy();
+    }
+
+    @Override
+    public boolean onGenericMotionEvent(MotionEvent event) {
+        if (event != null) {
+            int action = event.getActionMasked();
+            if (action == MotionEvent.ACTION_SCROLL) {
+                float v = event.getAxisValue(MotionEvent.AXIS_VSCROLL);
+                float h = event.getAxisValue(MotionEvent.AXIS_HSCROLL);
+                int dy = Math.round(v * 64f);
+                int dx = Math.round(-h * 64f);
+                if (dx != 0 || dy != 0) {
+                    try {
+                        nativeOnScroll(dx, dy);
+                    } catch (UnsatisfiedLinkError ignored) {
+                        // Native library not yet bound.
+                    }
+                    return true;
+                }
+            } else if ((event.getSource() & InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK
+                    && action == MotionEvent.ACTION_MOVE) {
+                float lx = deadzoneAxis(event.getAxisValue(MotionEvent.AXIS_X));
+                float ly = deadzoneAxis(event.getAxisValue(MotionEvent.AXIS_Y));
+                float rx = deadzoneAxis(event.getAxisValue(MotionEvent.AXIS_Z));
+                float ry = deadzoneAxis(event.getAxisValue(MotionEvent.AXIS_RZ));
+                try {
+                    if (lx != 0f || ly != 0f) {
+                        nativeOnThumbstick(lx, ly, false);
+                    }
+                    if (rx != 0f || ry != 0f) {
+                        nativeOnThumbstick(rx, ry, true);
+                    }
+                } catch (UnsatisfiedLinkError ignored) {
+                    // Native library not yet bound.
+                }
+            }
+        }
+        return super.onGenericMotionEvent(event);
+    }
+
+    @Override
+    public boolean dispatchTouchEvent(MotionEvent event) {
+        if (event != null && (event.getSource() & InputDevice.SOURCE_MOUSE) == InputDevice.SOURCE_MOUSE) {
+            int buttons = event.getButtonState();
+            int changed = buttons ^ lastMouseButtons;
+            if (changed != 0) {
+                lastMouseButtons = buttons;
+                emitMouseButtonDelta(changed, buttons, MotionEvent.BUTTON_SECONDARY, 2);
+                emitMouseButtonDelta(changed, buttons, MotionEvent.BUTTON_TERTIARY, 3);
+                emitMouseButtonDelta(changed, buttons, MotionEvent.BUTTON_BACK, 4);
+                emitMouseButtonDelta(changed, buttons, MotionEvent.BUTTON_FORWARD, 5);
+                if ((changed & (MotionEvent.BUTTON_SECONDARY | MotionEvent.BUTTON_TERTIARY)) != 0
+                        && (buttons & MotionEvent.BUTTON_PRIMARY) == 0) {
+                    return true;
+                }
+            }
+        }
+        return super.dispatchTouchEvent(event);
+    }
+
+    @Override
+    public boolean dispatchKeyEvent(KeyEvent event) {
+        if (event != null && event.getAction() == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0) {
+            int sc = 0;
+            switch (event.getKeyCode()) {
+                case KeyEvent.KEYCODE_BUTTON_L1:
+                    sc = SHORTCUT_PREV_SCREEN;
+                    break;
+                case KeyEvent.KEYCODE_BUTTON_R1:
+                    sc = SHORTCUT_NEXT_SCREEN;
+                    break;
+                case KeyEvent.KEYCODE_BUTTON_X:
+                    sc = SHORTCUT_TOGGLE_KEYBOARD;
+                    break;
+                case KeyEvent.KEYCODE_BUTTON_Y:
+                    sc = SHORTCUT_TOGGLE_PROPS;
+                    break;
+                case KeyEvent.KEYCODE_BUTTON_SELECT:
+                    sc = SHORTCUT_TOGGLE_LAYOUT;
+                    break;
+                case KeyEvent.KEYCODE_BUTTON_B:
+                    if ((event.getSource() & InputDevice.SOURCE_GAMEPAD) != 0) {
+                        sc = SHORTCUT_RIGHT_CLICK;
+                    }
+                    break;
+                default:
+                    break;
+            }
+            if (sc != 0) {
+                try {
+                    nativeOnShortcut(sc);
+                } catch (UnsatisfiedLinkError ignored) {
+                    // Native library not yet bound.
+                }
+                return true;
+            }
+        }
+        return super.dispatchKeyEvent(event);
+    }
+
+    private static float deadzoneAxis(float v) {
+        return Math.abs(v) < 0.16f ? 0f : v;
+    }
+
+    private static void emitMouseButtonDelta(int changed, int currentBits, int mask, int btnId) {
+        if ((changed & mask) == 0) {
+            return;
+        }
+        try {
+            nativeOnMouseButton(btnId, (currentBits & mask) != 0);
+        } catch (UnsatisfiedLinkError ignored) {
+            // Native library not yet bound.
+        }
     }
 
     private void registerClipboardListener() {
@@ -427,6 +578,288 @@ public class RustFlowsActivity extends NativeActivity {
         }
     }
 
+    public static void setKeepScreenOn(boolean enabled) {
+        RustFlowsActivity act = current.get();
+        if (act == null || act.isFinishing()) {
+            return;
+        }
+        act.runOnUiThread(() -> {
+            if (act.isFinishing() || act.getWindow() == null) {
+                return;
+            }
+            if (enabled) {
+                act.getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+            } else {
+                act.getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+            }
+        });
+    }
+
+    public static int getSystemVolumePacked() {
+        RustFlowsActivity act = current.get();
+        if (act == null) {
+            return -1;
+        }
+        try {
+            AudioManager am = (AudioManager) act.getSystemService(Context.AUDIO_SERVICE);
+            if (am == null) {
+                return -1;
+            }
+            int max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
+            if (max <= 0) {
+                return -1;
+            }
+            int cur = am.getStreamVolume(AudioManager.STREAM_MUSIC);
+            int pct = Math.max(0, Math.min(100, (int) Math.round(cur * 100.0 / max)));
+            boolean muted = am.isStreamMute(AudioManager.STREAM_MUSIC) || cur == 0;
+            return pct | (muted ? 0x100 : 0);
+        } catch (RuntimeException e) {
+            return -1;
+        }
+    }
+
+    public static int setSystemVolumePacked(int percent, int muted) {
+        RustFlowsActivity act = current.get();
+        if (act == null) {
+            return -1;
+        }
+        try {
+            AudioManager am = (AudioManager) act.getSystemService(Context.AUDIO_SERVICE);
+            if (am == null) {
+                return -1;
+            }
+            int max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
+            if (max <= 0) {
+                return -1;
+            }
+            if (muted >= 0) {
+                am.adjustStreamVolume(
+                        AudioManager.STREAM_MUSIC,
+                        muted != 0 ? AudioManager.ADJUST_MUTE : AudioManager.ADJUST_UNMUTE,
+                        0);
+            }
+            if (percent >= 0) {
+                int target = (int) Math.round(Math.max(0, Math.min(100, percent)) * max / 100.0);
+                am.setStreamVolume(AudioManager.STREAM_MUSIC, target, 0);
+            }
+            return getSystemVolumePacked();
+        } catch (RuntimeException e) {
+            return -1;
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    public static boolean wakeDisplay() {
+        RustFlowsActivity act = current.get();
+        if (act == null) {
+            return false;
+        }
+        try {
+            PowerManager pm = (PowerManager) act.getSystemService(Context.POWER_SERVICE);
+            if (pm == null) {
+                return false;
+            }
+            PowerManager.WakeLock wl = pm.newWakeLock(
+                    PowerManager.SCREEN_BRIGHT_WAKE_LOCK | PowerManager.ACQUIRE_CAUSES_WAKEUP,
+                    "rustflows:wake");
+            wl.acquire(1500L);
+            return true;
+        } catch (RuntimeException e) {
+            return false;
+        }
+    }
+
+    public static boolean openFilePicker() {
+        RustFlowsActivity act = current.get();
+        if (act == null || act.isFinishing()) {
+            return false;
+        }
+        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.setType("*/*");
+        intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+        act.runOnUiThread(() -> {
+            if (!act.isFinishing()) {
+                try {
+                    act.startActivityForResult(intent, REQ_PICK_FILES);
+                } catch (RuntimeException ignored) {
+                    // Document picker unavailable on this device.
+                }
+            }
+        });
+        return true;
+    }
+
+    public static boolean openLocalFile(String rawPath) {
+        RustFlowsActivity act = current.get();
+        if (act == null || act.isFinishing() || rawPath == null || rawPath.isEmpty()) {
+            return false;
+        }
+        File src = new File(rawPath);
+        if (!src.isFile()) {
+            return false;
+        }
+        try {
+            File dlDir = new File(act.getFilesDir(), "downloads");
+            if (!dlDir.isDirectory() && !dlDir.mkdirs()) {
+                return false;
+            }
+            String safeName = sanitizeFilename(src.getName());
+            File exposed = new File(dlDir, safeName);
+            if (!src.getCanonicalFile().equals(exposed.getCanonicalFile())) {
+                copyFileBytes(src, exposed);
+            }
+            Uri uri = new Uri.Builder()
+                    .scheme("content")
+                    .authority(RustFlowsApkProvider.AUTHORITY)
+                    .appendPath("downloads")
+                    .appendPath(exposed.getName())
+                    .build();
+            String mime = act.getContentResolver().getType(uri);
+            Intent view = new Intent(Intent.ACTION_VIEW);
+            view.setDataAndType(uri, mime != null ? mime : "*/*");
+            view.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+            act.startActivity(view);
+            return true;
+        } catch (IOException | RuntimeException e) {
+            return false;
+        }
+    }
+
+    public static byte[] readClipboardPng() {
+        RustFlowsActivity act = current.get();
+        if (act == null || !windowFocused) {
+            return null;
+        }
+        try {
+            ClipboardManager cm = (ClipboardManager) act.getSystemService(Context.CLIPBOARD_SERVICE);
+            if (cm == null || !cm.hasPrimaryClip()) {
+                return null;
+            }
+            ClipData clip = cm.getPrimaryClip();
+            if (clip == null || clip.getItemCount() == 0) {
+                return null;
+            }
+            Uri uri = clip.getItemAt(0).getUri();
+            if (uri == null) {
+                return null;
+            }
+            String mime = act.getContentResolver().getType(uri);
+            if (mime == null || !mime.startsWith("image/")) {
+                return null;
+            }
+            try (InputStream in = act.getContentResolver().openInputStream(uri)) {
+                if (in == null) {
+                    return null;
+                }
+                Bitmap bmp = BitmapFactory.decodeStream(in);
+                if (bmp == null) {
+                    return null;
+                }
+                ByteArrayOutputStream out = new ByteArrayOutputStream();
+                bmp.compress(Bitmap.CompressFormat.PNG, 100, out);
+                bmp.recycle();
+                return out.toByteArray();
+            }
+        } catch (IOException | RuntimeException e) {
+            return null;
+        }
+    }
+
+    public static boolean writeClipboardPng(byte[] png) {
+        RustFlowsActivity act = current.get();
+        if (act == null || png == null || png.length == 0) {
+            return false;
+        }
+        try {
+            File dir = new File(act.getFilesDir(), "clipboard");
+            if (!dir.isDirectory() && !dir.mkdirs()) {
+                return false;
+            }
+            File out = new File(dir, "clip.png");
+            try (FileOutputStream fos = new FileOutputStream(out)) {
+                fos.write(png);
+            }
+            Uri uri = new Uri.Builder()
+                    .scheme("content")
+                    .authority(RustFlowsApkProvider.AUTHORITY)
+                    .appendPath("clipboard")
+                    .appendPath("clip.png")
+                    .build();
+            ClipboardManager cm = (ClipboardManager) act.getSystemService(Context.CLIPBOARD_SERVICE);
+            if (cm == null) {
+                return false;
+            }
+            ClipData clip = ClipData.newUri(act.getContentResolver(), "RustFlows Image", uri);
+            cm.setPrimaryClip(clip);
+            return true;
+        } catch (IOException | RuntimeException e) {
+            return false;
+        }
+    }
+
+    private static String sanitizeFilename(String name) {
+        if (name == null || name.isEmpty()) {
+            return "file.bin";
+        }
+        String clean = name.replace('/', '_').replace('\\', '_').replace("..", "_").trim();
+        return clean.isEmpty() ? "file.bin" : clean;
+    }
+
+    private static void copyFileBytes(File src, File dst) throws IOException {
+        try (InputStream in = new java.io.FileInputStream(src);
+             FileOutputStream out = new FileOutputStream(dst)) {
+            byte[] buf = new byte[65536];
+            int n;
+            while ((n = in.read(buf)) > 0) {
+                out.write(buf, 0, n);
+            }
+        }
+    }
+
+    private String stagePickedUri(Uri uri, int index) {
+        if (uri == null) {
+            return null;
+        }
+        String displayName = null;
+        try (Cursor c = getContentResolver().query(uri, null, null, null, null)) {
+            if (c != null && c.moveToFirst()) {
+                int col = c.getColumnIndex(OpenableColumns.DISPLAY_NAME);
+                if (col >= 0) {
+                    displayName = c.getString(col);
+                }
+            }
+        } catch (RuntimeException ignored) {
+            // Fall back to URI last path segment.
+        }
+        if (displayName == null || displayName.isEmpty()) {
+            displayName = uri.getLastPathSegment();
+        }
+        String safe = sanitizeFilename(displayName);
+        if (safe.equals("file.bin")) {
+            safe = "upload_" + index + ".bin";
+        }
+        File dir = new File(getCacheDir(), "upload_staging");
+        if (!dir.isDirectory() && !dir.mkdirs()) {
+            return null;
+        }
+        File dst = new File(dir, safe);
+        try (InputStream in = getContentResolver().openInputStream(uri);
+             FileOutputStream out = new FileOutputStream(dst)) {
+            if (in == null) {
+                return null;
+            }
+            byte[] buf = new byte[65536];
+            int n;
+            while ((n = in.read(buf)) > 0) {
+                out.write(buf, 0, n);
+            }
+            return dst.getAbsolutePath();
+        } catch (IOException | RuntimeException e) {
+            return null;
+        }
+    }
+
     @Override
     @SuppressWarnings("deprecation")
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
@@ -439,6 +872,37 @@ public class RustFlowsActivity extends NativeActivity {
                 startForegroundService(svc);
             } else {
                 startService(svc);
+            }
+        } else if (requestCode == REQ_PICK_FILES && resultCode == RESULT_OK && data != null) {
+            List<Uri> uris = new ArrayList<>();
+            ClipData clip = data.getClipData();
+            if (clip != null) {
+                for (int i = 0; i < clip.getItemCount(); i++) {
+                    Uri u = clip.getItemAt(i).getUri();
+                    if (u != null) {
+                        uris.add(u);
+                    }
+                }
+            } else if (data.getData() != null) {
+                uris.add(data.getData());
+            }
+            if (!uris.isEmpty()) {
+                new Thread(() -> {
+                    List<String> staged = new ArrayList<>();
+                    for (int i = 0; i < uris.size(); i++) {
+                        String p = stagePickedUri(uris.get(i), i);
+                        if (p != null) {
+                            staged.add(p);
+                        }
+                    }
+                    if (!staged.isEmpty()) {
+                        try {
+                            nativeOnFilesPicked(staged.toArray(new String[0]));
+                        } catch (UnsatisfiedLinkError ignored) {
+                            // Native library not yet bound.
+                        }
+                    }
+                }, "rustflows-stage-upload").start();
             }
         }
     }

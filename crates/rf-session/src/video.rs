@@ -161,6 +161,8 @@ const PRIVACY_STATE_MAGIC: &[u8; 6] = b"RFDPVS";
 const SLEEP_END_SET_MAGIC: &[u8; 6] = b"RFDSLP";
 const SLEEP_END_STATE_MAGIC: &[u8; 6] = b"RFDSLS";
 const CAPTURE_ERR_MAGIC: &[u8; 6] = b"RFDERR";
+/// 流参数配置：`"RFDCFG"` + max_width(u32 BE, 0=自动) + target_fps(u32 BE, 0=自动60) + max_bitrate_kbps(u32 BE, 0=自动)。
+const STREAM_CFG_MAGIC: &[u8; 6] = b"RFDCFG";
 /// H.264 视频包：`"RFH1"`、宽 u32、高 u32、标志 u8（位 0 为关键帧），然后是 Annex B 字节流。
 pub const H264_MAGIC: &[u8; 4] = b"RFH1";
 
@@ -200,6 +202,28 @@ pub fn encode_quality(mode: QualityMode) -> Vec<u8> {
     let mut out = QUALITY_MAGIC.to_vec();
     out.extend_from_slice(&(mode as u32).to_be_bytes());
     out
+}
+
+/// 观看端动态调整推流参数（分辨率上限、目标帧率、码率上限 kbps；0 表示由发送端按链路自动决策，向后兼容旧版被控端）。
+pub fn encode_stream_config(max_width: u32, target_fps: u32, max_bitrate_kbps: u32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(18);
+    out.extend_from_slice(STREAM_CFG_MAGIC);
+    out.extend_from_slice(&max_width.to_be_bytes());
+    out.extend_from_slice(&target_fps.to_be_bytes());
+    out.extend_from_slice(&max_bitrate_kbps.to_be_bytes());
+    out
+}
+
+/// 解析观看端发来的流参数配置 `(max_width, target_fps, max_bitrate_kbps)`。
+pub fn decode_stream_config(bytes: &[u8]) -> Option<(u32, u32, u32)> {
+    let rest = bytes.strip_prefix(STREAM_CFG_MAGIC.as_slice())?;
+    if rest.len() != 12 {
+        return None;
+    }
+    let mw = u32::from_be_bytes([rest[0], rest[1], rest[2], rest[3]]);
+    let fps = u32::from_be_bytes([rest[4], rest[5], rest[6], rest[7]]);
+    let kbps = u32::from_be_bytes([rest[8], rest[9], rest[10], rest[11]]);
+    Some((mw, fps, kbps))
 }
 
 /// 观看端按需暂停或恢复画面推流（用于 KVM 远程无缝切屏：本机时暂停省流，越边时瞬间恢复）。
@@ -372,6 +396,9 @@ struct Controls {
     selected: AtomicU32,
     caps: AtomicU32,
     quality: AtomicU32,
+    max_width: AtomicU32,
+    target_fps: AtomicU32,
+    max_bitrate_kbps: AtomicU32,
     keyframe: AtomicBool,
     wake_mu: Mutex<()>,
     wake_cv: Condvar,
@@ -423,6 +450,12 @@ impl ViewStream for ScreenVideoStream {
             self.controls.caps.store(caps, Ordering::SeqCst);
         } else if let Some(q) = decode_u32(payload, QUALITY_MAGIC) {
             self.controls.quality.store(q, Ordering::SeqCst);
+        } else if let Some((mw, fps, kbps)) = decode_stream_config(payload) {
+            self.controls.max_width.store(mw, Ordering::SeqCst);
+            self.controls.target_fps.store(fps, Ordering::SeqCst);
+            self.controls.max_bitrate_kbps.store(kbps, Ordering::SeqCst);
+            self.controls.keyframe.store(true, Ordering::SeqCst);
+            self.controls.notify();
         } else if let Some(ts) = decode_u64(payload, PING_MAGIC) {
             let _ = self.link.send(ChannelKind::Data, encode_pong(ts));
         } else if payload == KEY_MAGIC.as_slice() {
@@ -489,6 +522,8 @@ struct H264State {
     encoder: Box<dyn VideoEncoder>,
     size: (u32, u32),
     quality: QualityMode,
+    fps: u32,
+    rate_cap: u32,
     estimator: BitrateEstimator,
     window_start: Instant,
     sent_frames: u32,
@@ -551,7 +586,17 @@ fn run(link: &Link, controls: &Controls, media: &Media) {
         }
         let want = controls.selected.load(Ordering::SeqCst);
         let quality = QualityMode::from_wire(controls.quality.load(Ordering::SeqCst));
-        let want_width = if quality == QualityMode::Fast {
+        let req_width = controls.max_width.load(Ordering::SeqCst);
+        let req_fps = controls.target_fps.load(Ordering::SeqCst);
+        let req_kbps = controls.max_bitrate_kbps.load(Ordering::SeqCst);
+        let effective_fps = if req_fps == 0 {
+            FPS
+        } else {
+            req_fps.clamp(15, 120)
+        };
+        let want_width = if req_width > 0 && !git_mode {
+            req_width.clamp(640, 3840)
+        } else if quality == QualityMode::Fast {
             max_width.min(MAX_WIDTH_RELAY)
         } else {
             max_width
@@ -621,23 +666,29 @@ fn run(link: &Link, controls: &Controls, media: &Media) {
                     thread::sleep(POLL_BACKLOG);
                     continue;
                 }
-                if h264
-                    .as_ref()
-                    .is_none_or(|s| s.size != (f.width, f.height) || s.quality != quality)
-                {
+                if h264.as_ref().is_none_or(|s| {
+                    s.size != (f.width, f.height)
+                        || s.quality != quality
+                        || s.fps != effective_fps
+                        || s.rate_cap != req_kbps
+                }) {
                     h264 = None;
                     // 走硬件 H.264 时不再需要 8MB+ 的软件图块参考帧，立即归还内存。
                     tiles.release_memory();
                     if let Some(make) = &media.encoder {
-                        let base_rate = match path {
-                            PathKind::Relay => (bitrate(f.width, f.height) / 2).max(1_500_000),
-                            _ => bitrate(f.width, f.height),
+                        let base_rate = if req_kbps > 0 {
+                            req_kbps.saturating_mul(1_000).clamp(1_000_000, 50_000_000)
+                        } else {
+                            match path {
+                                PathKind::Relay => (bitrate(f.width, f.height) / 2).max(1_500_000),
+                                _ => bitrate(f.width, f.height),
+                            }
                         };
                         let rate = match quality {
-                            QualityMode::Fast => (base_rate / 2).max(1_000_000),
-                            QualityMode::Smart | QualityMode::Lossless => base_rate,
+                            QualityMode::Fast if req_kbps == 0 => (base_rate / 2).max(1_000_000),
+                            _ => base_rate,
                         };
-                        match make(f.width, f.height, FPS, rate) {
+                        match make(f.width, f.height, effective_fps, rate) {
                             Ok(encoder) => {
                                 let est = BitrateEstimator::new(BitrateConfig {
                                     min_bps: (rate / 4).max(500_000),
@@ -655,6 +706,8 @@ fn run(link: &Link, controls: &Controls, media: &Media) {
                                     encoder,
                                     size: (f.width, f.height),
                                     quality,
+                                    fps: effective_fps,
+                                    rate_cap: req_kbps,
                                     estimator: est,
                                     window_start: Instant::now(),
                                     sent_frames: 0,
@@ -768,7 +821,14 @@ fn run(link: &Link, controls: &Controls, media: &Media) {
                 |p| link.send(ChannelKind::Video, p).is_ok(),
             );
         }
-        thread::sleep(if pending { POLL_BACKLOG } else { POLL_IDLE });
+        let idle_sleep = if effective_fps > 60 {
+            Duration::from_millis(2)
+        } else if effective_fps <= 30 {
+            Duration::from_millis(12)
+        } else {
+            POLL_IDLE
+        };
+        thread::sleep(if pending { POLL_BACKLOG } else { idle_sleep });
     }
 }
 
@@ -831,6 +891,11 @@ mod tests {
             decode_u32(&encode_quality(QualityMode::Fast), QUALITY_MAGIC),
             Some(2)
         );
+        assert_eq!(
+            decode_stream_config(&encode_stream_config(2560, 90, 24_000)),
+            Some((2560, 90, 24_000))
+        );
+        assert_eq!(decode_stream_config(b"RFDCFG\x00"), None);
         assert_eq!(decode_pong(&encode_pong(123_456)), Some(123_456));
         let p = encode_h264(1280, 800, true, &[0, 0, 0, 1, 0x65]);
         assert_eq!(

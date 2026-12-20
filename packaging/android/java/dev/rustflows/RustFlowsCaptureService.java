@@ -1,5 +1,6 @@
 package dev.rustflows;
 
+import android.Manifest;
 import android.app.Activity;
 import android.app.Notification;
 import android.app.NotificationChannel;
@@ -7,11 +8,16 @@ import android.app.NotificationManager;
 import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.content.pm.ServiceInfo;
 import android.graphics.PixelFormat;
 import android.graphics.Rect;
 import android.hardware.display.DisplayManager;
 import android.hardware.display.VirtualDisplay;
+import android.media.AudioAttributes;
+import android.media.AudioFormat;
+import android.media.AudioPlaybackCaptureConfiguration;
+import android.media.AudioRecord;
 import android.media.Image;
 import android.media.ImageReader;
 import android.media.projection.MediaProjection;
@@ -40,12 +46,17 @@ public class RustFlowsCaptureService extends Service {
 
     private static final String CHANNEL_ID = "rustflows_capture";
     private static final int NOTIFICATION_ID = 1001;
-    private static final int MAX_CAPTURE_WIDTH = 1280;
+    private static final int MAX_CAPTURE_WIDTH = 1920;
     private static final int MAX_FRAME_DIM = 4096;
+    private static final int AUDIO_SAMPLE_RATE = 48_000;
+    private static final int AUDIO_CHUNK_SHORTS = 960 * 2; // 20ms stereo @ 48kHz
 
     private static native void nativeOnScreenFrame(byte[] rgba, int width, int height, int rowStride);
 
+    private static native void nativeOnAudioPcm(short[] pcm);
+
     private static volatile boolean capturing = false;
+    private static volatile boolean audioCapturing = false;
     private static volatile int displayWidth = 0;
     private static volatile int displayHeight = 0;
 
@@ -53,6 +64,8 @@ public class RustFlowsCaptureService extends Service {
     private VirtualDisplay virtualDisplay;
     private ImageReader imageReader;
     private HandlerThread captureThread;
+    private AudioRecord audioRecord;
+    private Thread audioThread;
     private byte[] frameBuffer;
 
     private final MediaProjection.Callback projectionCallback = new MediaProjection.Callback() {
@@ -61,10 +74,21 @@ public class RustFlowsCaptureService extends Service {
             teardown();
             stopSelf();
         }
+
+        @Override
+        public void onCapturedContentResize(int width, int height) {
+            if (width >= 2 && height >= 2) {
+                resizeCaptureSurface(width, height);
+            }
+        }
     };
 
     public static boolean isCapturing() {
         return capturing;
+    }
+
+    public static boolean isAudioCapturing() {
+        return audioCapturing;
     }
 
     public static int getDisplayWidth() {
@@ -170,6 +194,7 @@ public class RustFlowsCaptureService extends Service {
                 virtualDisplay = vd;
                 capturing = true;
             }
+            maybeStartAudioCapture(mp);
         } catch (RuntimeException e) {
             synchronized (this) {
                 projection = mp;
@@ -303,13 +328,122 @@ public class RustFlowsCaptureService extends Service {
         }
     }
 
+    private void resizeCaptureSurface(int rawW, int rawH) {
+        int w = rawW;
+        int h = rawH;
+        if (w > MAX_CAPTURE_WIDTH) {
+            h = (int) Math.round((double) h * MAX_CAPTURE_WIDTH / w);
+            w = MAX_CAPTURE_WIDTH;
+        }
+        w = Math.max(2, Math.min(MAX_FRAME_DIM, w) & ~1);
+        h = Math.max(2, Math.min(MAX_FRAME_DIM, h) & ~1);
+        synchronized (this) {
+            if (!capturing || virtualDisplay == null || captureThread == null) {
+                return;
+            }
+            if (imageReader != null && imageReader.getWidth() == w && imageReader.getHeight() == h) {
+                return;
+            }
+            ImageReader oldReader = imageReader;
+            try {
+                Handler handler = new Handler(captureThread.getLooper());
+                ImageReader next = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 2);
+                next.setOnImageAvailableListener(this::onImageAvailable, handler);
+                virtualDisplay.resize(w, h, readDisplayMetrics().densityDpi);
+                virtualDisplay.setSurface(next.getSurface());
+                imageReader = next;
+                displayWidth = rawW;
+                displayHeight = rawH;
+            } catch (RuntimeException ignored) {
+                return;
+            }
+            if (oldReader != null) {
+                try {
+                    oldReader.setOnImageAvailableListener(null, null);
+                    oldReader.close();
+                } catch (RuntimeException ignored) {
+                    // Best-effort cleanup.
+                }
+            }
+        }
+    }
+
+    private void maybeStartAudioCapture(MediaProjection mp) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            return;
+        }
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            return;
+        }
+        try {
+            AudioPlaybackCaptureConfiguration cfg =
+                    new AudioPlaybackCaptureConfiguration.Builder(mp)
+                            .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
+                            .addMatchingUsage(AudioAttributes.USAGE_GAME)
+                            .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
+                            .build();
+            AudioFormat fmt = new AudioFormat.Builder()
+                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                    .setSampleRate(AUDIO_SAMPLE_RATE)
+                    .setChannelMask(AudioFormat.CHANNEL_IN_STEREO)
+                    .build();
+            int minBuf = AudioRecord.getMinBufferSize(
+                    AUDIO_SAMPLE_RATE, AudioFormat.CHANNEL_IN_STEREO, AudioFormat.ENCODING_PCM_16BIT);
+            int bufBytes = Math.max(minBuf * 2, AUDIO_CHUNK_SHORTS * 4);
+            AudioRecord rec = new AudioRecord.Builder()
+                    .setAudioFormat(fmt)
+                    .setBufferSizeInBytes(bufBytes)
+                    .setAudioPlaybackCaptureConfig(cfg)
+                    .build();
+            if (rec.getState() != AudioRecord.STATE_INITIALIZED) {
+                rec.release();
+                return;
+            }
+            rec.startRecording();
+            Thread t = new Thread(() -> {
+                short[] chunk = new short[AUDIO_CHUNK_SHORTS];
+                while (audioCapturing) {
+                    int n = rec.read(chunk, 0, chunk.length);
+                    if (n <= 0) {
+                        if (n < 0) {
+                            break;
+                        }
+                        continue;
+                    }
+                    try {
+                        if (n == chunk.length) {
+                            nativeOnAudioPcm(chunk);
+                        } else {
+                            short[] slice = new short[n];
+                            System.arraycopy(chunk, 0, slice, 0, n);
+                            nativeOnAudioPcm(slice);
+                        }
+                    } catch (UnsatisfiedLinkError ignored) {
+                        break;
+                    }
+                }
+            }, "rustflows-audio-cap");
+            synchronized (this) {
+                audioRecord = rec;
+                audioThread = t;
+                audioCapturing = true;
+            }
+            t.start();
+        } catch (RuntimeException ignored) {
+            audioCapturing = false;
+        }
+    }
+
     private void teardown() {
         VirtualDisplay vd;
         ImageReader reader;
         MediaProjection mp;
         HandlerThread thread;
+        AudioRecord rec;
+        Thread aThread;
         synchronized (this) {
             capturing = false;
+            audioCapturing = false;
             vd = virtualDisplay;
             virtualDisplay = null;
             reader = imageReader;
@@ -318,7 +452,30 @@ public class RustFlowsCaptureService extends Service {
             projection = null;
             thread = captureThread;
             captureThread = null;
+            rec = audioRecord;
+            audioRecord = null;
+            aThread = audioThread;
+            audioThread = null;
             frameBuffer = null;
+        }
+        if (rec != null) {
+            try {
+                rec.stop();
+            } catch (RuntimeException ignored) {
+                // Best-effort cleanup.
+            }
+            try {
+                rec.release();
+            } catch (RuntimeException ignored) {
+                // Best-effort cleanup.
+            }
+        }
+        if (aThread != null && Thread.currentThread() != aThread) {
+            try {
+                aThread.join(300L);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
         }
         if (vd != null) {
             try {

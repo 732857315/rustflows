@@ -13,8 +13,8 @@ use rf_codec::tiles::TileDecoder;
 use rf_core::{ControllerOutput, ControllerSession};
 use rf_input::{DisplayId, HidUsage, InputEvent, MouseButton};
 use rf_link::{ChannelKind, Link, LinkEvent};
-use rf_platform::{AudioVolume, PlatformBackend, SystemAction};
-use rf_plugin::{VideoInput, VideoSurface};
+use rf_platform::{AudioVolume, PlatformBackend, SpatialPanelProps, SystemAction};
+use rf_plugin::{VideoAdjust, VideoInput, VideoSurface};
 use rf_proto::msg::{CloseReason, control_message::Body as Control};
 use rf_proto::{Capability, CapabilitySet};
 use rf_session::{
@@ -31,7 +31,7 @@ use crate::stream::{
     CAP_H264, CAP_TILES, CAP_TILES_V2, DecoderFactory, QualityMode, decode_capture_error,
     decode_h264, decode_pong, decode_privacy_state, decode_sleep_on_disconnect_state, encode_caps,
     encode_keyframe_request, encode_ping, encode_privacy_set, encode_quality, encode_select,
-    encode_sleep_on_disconnect_set,
+    encode_sleep_on_disconnect_set, encode_stream_config,
 };
 use rf_platform::VideoDecoder;
 
@@ -63,6 +63,18 @@ pub(crate) struct Viewer {
     pub(crate) surface: VideoSurface,
     pub(crate) displays: Vec<Screen>,
     pub(crate) display: Option<u32>,
+    /// 多屏打开同一主机副屏时的目标显示器 ID，待显示器列表到达后自动切换。
+    pub(crate) preferred_display: Option<u32>,
+    /// 该屏幕独立的 GPU 视觉调校、旋转、缩放与环幕属性。
+    pub(crate) adjust: VideoAdjust,
+    /// 实时流编码上限（0 表示自动）。
+    pub(crate) stream_max_width: u32,
+    pub(crate) stream_fps: u32,
+    pub(crate) stream_bitrate_mbps: u32,
+    /// 若已弹出为 Horizon OS / Android 独立 3D 空间窗口，记录占用的槽位号（0..6）。
+    pub(crate) panel_slot: Option<usize>,
+    /// 上次推送到独立 3D 空间窗口的画面序号（避免重复上传同一帧）。
+    pub(crate) panel_pushed_seq: u64,
     pub(crate) active: bool,
     /// 会话是否曾进入激活态（用于区分“已连接后因对端更新重启断开”与“握手未通过即关闭”）。
     pub(crate) ever_active: bool,
@@ -182,6 +194,13 @@ impl Viewer {
             surface: VideoSurface::new(),
             displays: Vec::new(),
             display: None,
+            preferred_display: None,
+            adjust: VideoAdjust::default(),
+            stream_max_width: 0,
+            stream_fps: 0,
+            stream_bitrate_mbps: 0,
+            panel_slot: None,
+            panel_pushed_seq: 0,
             active: false,
             ever_active: false,
             reconnect_attempt: None,
@@ -266,6 +285,12 @@ impl Viewer {
                         let _ = self
                             .link
                             .send(ChannelKind::Data, encode_quality(self.quality));
+                        if self.stream_max_width > 0
+                            || self.stream_fps > 0
+                            || self.stream_bitrate_mbps > 0
+                        {
+                            self.apply_stream_config();
+                        }
                         self.send_ping();
                     } else {
                         self.closed = Some("对方没有允许查看屏幕".to_owned());
@@ -465,7 +490,13 @@ impl Viewer {
                 payload,
             } => {
                 if let Some(screens) = wire::decode_displays(&payload) {
-                    if self
+                    if let Some(pref) = self.preferred_display
+                        && screens.iter().any(|s| s.id == pref)
+                    {
+                        self.preferred_display = None;
+                        self.display = Some(pref);
+                        let _ = self.link.send(ChannelKind::Data, encode_select(pref));
+                    } else if self
                         .display
                         .is_none_or(|d| !screens.iter().any(|s| s.id == d))
                     {
@@ -781,6 +812,48 @@ impl Viewer {
         self.quality
     }
 
+    /// 实时下发分辨率/帧率/码率流参数到被控端（`RFDCFG`，兼容旧版被控端）。
+    pub(crate) fn apply_stream_config(&mut self) {
+        if self.active {
+            let bitrate_kbps = self.stream_bitrate_mbps.saturating_mul(1000);
+            let _ = self.link.send(
+                ChannelKind::Data,
+                encode_stream_config(self.stream_max_width, self.stream_fps, bitrate_kbps),
+            );
+        }
+    }
+
+    /// 生成供 Horizon OS / Android 独立 3D 空间窗口同步的属性快照。
+    pub(crate) fn spatial_panel_props(&self, trackpad: bool) -> SpatialPanelProps {
+        SpatialPanelProps {
+            brightness: (self.adjust.brightness * 100.0).round().clamp(-40.0, 40.0) as i8,
+            contrast: (self.adjust.contrast * 100.0).round().clamp(70.0, 140.0) as u8,
+            saturation: (self.adjust.saturation * 100.0).round().clamp(50.0, 150.0) as u8,
+            color_temp: (self.adjust.color_temp * 100.0)
+                .round()
+                .clamp(-100.0, 100.0) as i8,
+            sharpness: (self.adjust.sharpness * 100.0).round().clamp(0.0, 100.0) as u8,
+            rotation_deg: self.adjust.rotation_deg,
+            zoom_pct: (self.adjust.zoom * 100.0).round().clamp(100.0, 400.0) as u16,
+            pan_x_milli: (self.adjust.pan_x * 1000.0).round().clamp(-500.0, 500.0) as i16,
+            pan_y_milli: (self.adjust.pan_y * 1000.0).round().clamp(-500.0, 500.0) as i16,
+            fill: self.adjust.fill,
+            trackpad,
+            read_only: self.read_only,
+            curvature: (self.adjust.curvature * 100.0).round().clamp(0.0, 100.0) as u8,
+        }
+    }
+
+    /// 当目标主机有多个显示器时，返回当前观看显示器的短标识（如 `屏2`）。
+    pub(crate) fn display_short_label(&self) -> Option<String> {
+        if self.displays.len() <= 1 {
+            return None;
+        }
+        let cur = self.display?;
+        let idx = self.displays.iter().position(|s| s.id == cur)?;
+        Some(format!("屏{}", idx + 1))
+    }
+
     fn send_ping(&mut self) {
         if self.active {
             self.last_ping = Some(Instant::now());
@@ -806,28 +879,36 @@ impl Viewer {
         let _ = self.send_system_action(SystemAction::LockScreen);
     }
 
-    /// 触控 / VR 手柄单手势快捷右键（在当前光标处点击右键）。
-    pub(crate) fn send_right_click(&mut self) {
+    /// 触控 / XR 快捷单键轻点（支持携带粘滞修饰键 Ctrl / Alt / Shift / Win）。
+    pub(crate) fn send_key_with_mods(
+        &mut self,
+        usage: u16,
+        ctrl: bool,
+        alt: bool,
+        shift: bool,
+        meta: bool,
+    ) {
         if !self.active || self.read_only || !self.granted.contains(Capability::Input) {
             return;
         }
-        self.flush_pending_pointer();
-        if let Ok(b) = MouseButton::from_wire(2) {
-            self.send_raw(InputEvent::Button {
-                button: b,
+        let mut mods = Vec::new();
+        if ctrl {
+            mods.push(HidUsage::LEFT_CTRL);
+        }
+        if alt {
+            mods.push(HidUsage::LEFT_ALT);
+        }
+        if shift {
+            mods.push(HidUsage::LEFT_SHIFT);
+        }
+        if meta {
+            mods.push(HidUsage::LEFT_GUI);
+        }
+        for &m in &mods {
+            self.send_raw(InputEvent::Key {
+                usage: m,
                 pressed: true,
             });
-            self.send_raw(InputEvent::Button {
-                button: b,
-                pressed: false,
-            });
-        }
-    }
-
-    /// 触控 / XR 快捷单键轻点（如 Esc `0x29`、Win/⌘ `0xE3`）。
-    pub(crate) fn send_key_tap(&mut self, usage: u16) {
-        if !self.active || self.read_only || !self.granted.contains(Capability::Input) {
-            return;
         }
         if let Ok(u) = HidUsage::new(usage) {
             self.send_raw(InputEvent::Key {
@@ -836,6 +917,12 @@ impl Viewer {
             });
             self.send_raw(InputEvent::Key {
                 usage: u,
+                pressed: false,
+            });
+        }
+        for &m in mods.iter().rev() {
+            self.send_raw(InputEvent::Key {
+                usage: m,
                 pressed: false,
             });
         }
@@ -1112,9 +1199,14 @@ impl Viewer {
 
     /// 画面上的输入。
     pub(crate) fn input(&mut self, input: VideoInput) {
+        self.input_on_display(None, input);
+    }
+
+    /// 画面上的输入（支持覆盖目标显示器 ID，用于同主机多显示器副屏借道主会话输入租约）。
+    pub(crate) fn input_on_display(&mut self, display_override: Option<u32>, input: VideoInput) {
         match input {
             VideoInput::PointerMove { x, y } => {
-                let Some(display) = self.display else {
+                let Some(display) = display_override.or(self.display) else {
                     return;
                 };
                 let n = |v: f64| (v.clamp(0.0, 1.0) * 65535.0).round() as u16;

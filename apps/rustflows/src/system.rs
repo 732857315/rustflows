@@ -1016,20 +1016,33 @@ impl Plugin for SystemPlugin {
         } else if cfg!(target_os = "android") {
             let is_headset =
                 rf_platform::device_profile().form == rf_platform::FormFactor::Headset;
+            let (screen_ok, a11y_ok) = self.cached_perms;
             let general = if is_headset {
+                let mut actions = vec![if screen_ok {
+                    ToolbarAction::new("停止投屏共享", ANDROID_STOP_SCREEN)
+                } else {
+                    ToolbarAction::new("授权屏幕共享（投屏到电脑）", ANDROID_REQ_SCREEN)
+                }];
+                let mut badges = vec![
+                    Badge::new("多屏工作区 & 3D 独立窗", Tone::Positive),
+                    Badge::new("60/90 FPS H.264 硬编硬解", Tone::Positive),
+                    Badge::new("GPU 色彩/护眼/缩放", Tone::Positive),
+                    Badge::new("手柄 & 外接键鼠", Tone::Positive),
+                    Badge::new("原生文件上传", Tone::Positive),
+                ];
+                if screen_ok {
+                    badges.push(Badge::new("投屏共享：已开启", Tone::Accent));
+                }
+                if a11y_ok {
+                    badges.push(Badge::new("ADB 远程触控：已开启", Tone::Positive));
+                } else {
+                    actions.push(ToolbarAction::new("检查无障碍", ANDROID_REQ_A11Y));
+                }
                 View::new()
-                    .section("头显控制端模式（Meta Quest / PICO / Android XR）")
-                    .toolbar(
-                        vec![
-                            Badge::new("60 FPS H.264 硬解", Tone::Positive),
-                            Badge::new("AAudio 远程音频", Tone::Positive),
-                            Badge::new("原生软键盘输入", Tone::Positive),
-                        ],
-                        vec![],
-                    )
-                    .text("头显端专注作为大屏远程控制端（支持远程桌面、2×2 多机宫格、内置终端与文件管理）。Meta Horizon OS 未向第三方应用开放无障碍触控设置，因此不再显示无效的被控授权跳转。")
+                    .section("头显空间工作站（Meta Quest / PICO / Android XR）")
+                    .toolbar(badges, actions)
+                    .text("支持最多 6 块实时屏幕（同电脑多显示器并行 + 多设备并排/三屏环幕/主副焦点/宫格）与 Horizon OS 独立 3D 空间浮窗；在远程桌面顶栏点击「属性」或按手柄 Y 键可实时调节画质、分辨率、帧率、码率、亮度、对比度、饱和度、护眼色温、锐化、缩放、旋转、环幕曲率、界面缩放与手柄摇杆模式。如需将头显画面投屏到电脑查看，点击上方「授权屏幕共享」即可。")
             } else {
-                let (screen_ok, a11y_ok) = self.cached_perms;
                 let screen_badge = if screen_ok {
                     Badge::new("屏幕共享：已开启", Tone::Positive)
                 } else {
@@ -1049,9 +1062,18 @@ impl Plugin for SystemPlugin {
                     actions.push(ToolbarAction::new("开启无障碍触控", ANDROID_REQ_A11Y));
                 }
                 View::new()
-                    .section("被控权限（可选 · 仅当需要用电脑反控本手机时开启）")
-                    .toolbar(vec![screen_badge, a11y_badge], actions)
-                    .text("仅在需要用 Mac / Windows 查看或操作本手机画面时才需要授权；使用本手机远程控制电脑无需开启上述权限。")
+                    .section("移动工作站与被控权限（Android）")
+                    .toolbar(
+                        vec![
+                            Badge::new("6 屏多视窗 & 分屏独立窗", Tone::Positive),
+                            Badge::new("H.264 硬编硬解 & 音频采集", Tone::Positive),
+                            Badge::new("原生文件上传 & 剪贴板图片", Tone::Positive),
+                            screen_badge,
+                            a11y_badge,
+                        ],
+                        actions,
+                    )
+                    .text("使用本设备远程控制电脑无需开启被控权限；若需用电脑查看或反控本机画面与声音，授权上方屏幕共享与无障碍触控即可。")
             };
             sections.push(("常规".to_owned(), general));
         }

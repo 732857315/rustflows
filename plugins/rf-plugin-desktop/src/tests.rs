@@ -565,7 +565,7 @@ fn multi_device_grid_routes_input_only_to_active_tile() {
     // 宫格视图渲染出 2 个图块，仅第 0 个为活动状态。
     let view = plugin.home();
     let grid = view.blocks.iter().find_map(|b| match b {
-        rf_plugin::Block::VideoGrid(tiles) => Some(tiles),
+        rf_plugin::Block::VideoGrid { tiles, .. } => Some(tiles),
         _ => None,
     });
     let tiles = grid.expect("应渲染多设备宫格");

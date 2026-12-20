@@ -18,10 +18,15 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
 
     <!-- VR / XR 及无触控设备可选特性声明（required="false" 以确保同一套清单完全兼容手机、平板、Quest 与 Android XR）。 -->
     <uses-feature
         android:name="android.hardware.touchscreen"
+        android:required="false" />
+    <uses-feature
+        android:name="android.hardware.microphone"
         android:required="false" />
     <uses-feature
         android:name="android.hardware.vr.headtracking"
@@ -48,10 +53,10 @@
             android:exported="true"
             android:resizeableActivity="true"
             android:windowSoftInputMode="adjustResize">
-            <!-- Horizon OS / PICO / Android XR 2D 空间面板默认与最小尺寸（宽屏适配 2×2 多机远程桌面）。 -->
+            <!-- Horizon OS / PICO / Android XR 2D 空间主面板默认与最小尺寸（宽幅适配多屏工作区）。 -->
             <layout
-                android:defaultWidth="1280dp"
-                android:defaultHeight="760dp"
+                android:defaultWidth="1440dp"
+                android:defaultHeight="860dp"
                 android:minWidth="360dp"
                 android:minHeight="400dp" />
             <meta-data
@@ -61,6 +66,23 @@
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
+        </activity>
+        <!-- Meta Quest Horizon OS / Android 自由多窗口独立 3D 空间远程屏幕面板（每个屏幕可自由摆放、缩放与调色）。 -->
+        <activity
+            android:name=".RustFlowsPanelActivity"
+            android:allowEmbedded="true"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|keyboard|navigation|density|uiMode"
+            android:documentLaunchMode="always"
+            android:exported="false"
+            android:launchMode="standard"
+            android:resizeableActivity="true"
+            android:theme="@android:style/Theme.DeviceDefault.NoActionBar"
+            android:windowSoftInputMode="adjustResize">
+            <layout
+                android:defaultWidth="1280dp"
+                android:defaultHeight="760dp"
+                android:minWidth="400dp"
+                android:minHeight="280dp" />
         </activity>
         <service
             android:name=".RustFlowsCaptureService"

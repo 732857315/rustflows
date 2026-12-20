@@ -36,6 +36,48 @@ pub struct Prefs {
     pub relay: String,
     /// 可选的中继访问口令（仅保存在本机，权限 0600，不上传到 Git）。
     pub relay_token: String,
+    /// 界面缩放百分比（`0` 自动：头显 125% / 其他 100%；或 `85..=160`）。
+    pub ui_zoom_pct: u16,
+    /// 多屏布局模式（`auto` / `side` / `triptych` / `focus` / `2x2` / `3x2` / `stacked`）。
+    pub grid_layout: String,
+    /// 多屏间距（逻辑像素：`0` / `4` / `10` / `18`）。
+    pub grid_gap: u16,
+    /// 多屏是否显示屏幕标题栏。
+    pub grid_headers: bool,
+    /// 影院背景暗度档位（`0` 跟随主题、`1` 暗夜影院、`2` 纯黑沉浸）。
+    pub cinema_backdrop: u8,
+    /// 默认画面亮度偏移（`-40..=40`）。
+    pub video_brightness: i8,
+    /// 默认画面对比度百分比（`70..=140`）。
+    pub video_contrast: u8,
+    /// 默认画面饱和度百分比（`50..=150`）。
+    pub video_saturation: u8,
+    /// 默认画面色温偏移（`-100` 暖色护眼 .. `0` 标准 .. `+100` 冷白）。
+    pub video_color_temp: i8,
+    /// 默认画面锐化百分比（`0..=100`）。
+    pub video_sharpness: u8,
+    /// 默认弧面环幕弯曲效果（`0..=100`）。
+    pub video_curvature: u8,
+    /// 推流最大宽度上限（`0` 自动，或 `1280` / `1920` / `2560` / `3840`）。
+    pub stream_max_width: u32,
+    /// 推流目标帧率（`0` 自动 60，或 `30` / `60` / `72` / `90`）。
+    pub stream_fps: u32,
+    /// 推流目标码率上限（Mbps，`0` 自动，或 `4` / `12` / `24` / `40`）。
+    pub stream_bitrate_mbps: u32,
+    /// 触控/射线防抖死区（逻辑像素：`0` 自动，或 `6` / `14` / `22`）。
+    pub xr_deadzone: u16,
+    /// 触控板与摇杆光标灵敏度百分比（`70..=240`，默认 `135`）。
+    pub xr_sensitivity_pct: u16,
+    /// 滚轮缩放速度百分比（`50..=200`，默认 `100`）。
+    pub xr_wheel_pct: u16,
+    /// 触控/射线长按触发右键时长（毫秒：`300` / `450` / `650`）。
+    pub xr_long_press_ms: u16,
+    /// VR 手柄摇杆功能（`0` 滚动页面、`1` 移动光标、`2` 缩放平移）。
+    pub xr_thumbstick_mode: u8,
+    /// 远程桌面连接期间保持设备屏幕常亮。
+    pub keep_screen_on: bool,
+    /// 画面顶栏/悬浮条展示实时帧率与延迟统计。
+    pub show_hud_stats: bool,
 }
 
 impl Default for Prefs {
@@ -55,6 +97,27 @@ impl Default for Prefs {
             sleep_display_on_disconnect: false,
             relay: String::new(),
             relay_token: String::new(),
+            ui_zoom_pct: 0,
+            grid_layout: "auto".to_owned(),
+            grid_gap: 10,
+            grid_headers: true,
+            cinema_backdrop: 0,
+            video_brightness: 0,
+            video_contrast: 100,
+            video_saturation: 100,
+            video_color_temp: 0,
+            video_sharpness: 42,
+            video_curvature: 0,
+            stream_max_width: 0,
+            stream_fps: 0,
+            stream_bitrate_mbps: 0,
+            xr_deadzone: 0,
+            xr_sensitivity_pct: 135,
+            xr_wheel_pct: 100,
+            xr_long_press_ms: 450,
+            xr_thumbstick_mode: 0,
+            keep_screen_on: true,
+            show_hud_stats: true,
         }
     }
 }
@@ -115,6 +178,102 @@ impl Prefs {
                 "sleep_display_on_disconnect" => p.sleep_display_on_disconnect = val == "1",
                 "relay" => p.relay = val.to_owned(),
                 "relay_token" => p.relay_token = val.to_owned(),
+                "ui_zoom_pct" => {
+                    if let Ok(v) = val.parse::<u16>() {
+                        p.ui_zoom_pct = if v == 0 { 0 } else { v.clamp(85, 160) };
+                    }
+                }
+                "grid_layout" => {
+                    if matches!(
+                        val,
+                        "auto" | "side" | "triptych" | "focus" | "2x2" | "3x2" | "stacked"
+                    ) {
+                        p.grid_layout = val.to_owned();
+                    }
+                }
+                "grid_gap" => {
+                    if let Ok(v) = val.parse::<u16>() {
+                        p.grid_gap = v.min(24);
+                    }
+                }
+                "grid_headers" => p.grid_headers = val == "1",
+                "cinema_backdrop" => {
+                    if let Ok(v) = val.parse::<u8>() {
+                        p.cinema_backdrop = v.min(2);
+                    }
+                }
+                "video_brightness" => {
+                    if let Ok(v) = val.parse::<i8>() {
+                        p.video_brightness = v.clamp(-40, 40);
+                    }
+                }
+                "video_contrast" => {
+                    if let Ok(v) = val.parse::<u8>() {
+                        p.video_contrast = v.clamp(70, 140);
+                    }
+                }
+                "video_saturation" => {
+                    if let Ok(v) = val.parse::<u8>() {
+                        p.video_saturation = v.clamp(50, 150);
+                    }
+                }
+                "video_color_temp" => {
+                    if let Ok(v) = val.parse::<i8>() {
+                        p.video_color_temp = v.clamp(-100, 100);
+                    }
+                }
+                "video_sharpness" => {
+                    if let Ok(v) = val.parse::<u8>() {
+                        p.video_sharpness = v.min(100);
+                    }
+                }
+                "video_curvature" => {
+                    if let Ok(v) = val.parse::<u8>() {
+                        p.video_curvature = v.min(100);
+                    }
+                }
+                "stream_max_width" => {
+                    if let Ok(v) = val.parse::<u32>() {
+                        p.stream_max_width = if v == 0 { 0 } else { v.clamp(640, 3840) };
+                    }
+                }
+                "stream_fps" => {
+                    if let Ok(v) = val.parse::<u32>() {
+                        p.stream_fps = if v == 0 { 0 } else { v.clamp(15, 120) };
+                    }
+                }
+                "stream_bitrate_mbps" => {
+                    if let Ok(v) = val.parse::<u32>() {
+                        p.stream_bitrate_mbps = if v == 0 { 0 } else { v.clamp(1, 50) };
+                    }
+                }
+                "xr_deadzone" => {
+                    if let Ok(v) = val.parse::<u16>() {
+                        p.xr_deadzone = v.min(36);
+                    }
+                }
+                "xr_sensitivity_pct" => {
+                    if let Ok(v) = val.parse::<u16>() {
+                        p.xr_sensitivity_pct = v.clamp(70, 240);
+                    }
+                }
+                "xr_wheel_pct" => {
+                    if let Ok(v) = val.parse::<u16>() {
+                        p.xr_wheel_pct = v.clamp(50, 200);
+                    }
+                }
+                "xr_long_press_ms" => {
+                    if let Ok(v) = val.parse::<u16>() {
+                        p.xr_long_press_ms = v.clamp(250, 900);
+                    }
+                }
+                "xr_thumbstick_mode" => {
+                    if let Ok(v) = val.parse::<u8>() {
+                        p.xr_thumbstick_mode = v.min(2);
+                    }
+                }
+                "keep_screen_on" => p.keep_screen_on = val == "1",
+                "show_hud_stats" => p.show_hud_stats = val == "1",
                 _ => {}
             }
         }
@@ -151,7 +310,21 @@ impl Prefs {
         let b = |v: bool| if v { 1 } else { 0 };
         let clean = |s: &str| s.replace(['\r', '\n'], "");
         let content = format!(
-            "clipboard={}\nreceive_files={}\nswap_shortcut_keys={}\nkeymap_profile={}\nkeymap_swap_alt_gui={}\nkeymap_caps_lock={}\nkeymap_invert_wheel={}\nkeymap_local_style={}\nkeymap_local_apply_extras={}\nallow_remote_settings={}\nallow_remote_shell={}\ndefault_view_only={}\nkvm_edge_dwell_ms={}\nkvm_pointer_scale={}\nkvm_remote_screen={}\nprivacy_screen_on_remote={}\nsleep_display_on_disconnect={}\nrelay={}\nrelay_token={}\n",
+            concat!(
+                "clipboard={}\nreceive_files={}\nswap_shortcut_keys={}\n",
+                "keymap_profile={}\nkeymap_swap_alt_gui={}\nkeymap_caps_lock={}\n",
+                "keymap_invert_wheel={}\nkeymap_local_style={}\nkeymap_local_apply_extras={}\n",
+                "allow_remote_settings={}\nallow_remote_shell={}\ndefault_view_only={}\n",
+                "kvm_edge_dwell_ms={}\nkvm_pointer_scale={}\nkvm_remote_screen={}\n",
+                "privacy_screen_on_remote={}\nsleep_display_on_disconnect={}\n",
+                "relay={}\nrelay_token={}\n",
+                "ui_zoom_pct={}\ngrid_layout={}\ngrid_gap={}\ngrid_headers={}\ncinema_backdrop={}\n",
+                "video_brightness={}\nvideo_contrast={}\nvideo_saturation={}\n",
+                "video_color_temp={}\nvideo_sharpness={}\nvideo_curvature={}\n",
+                "stream_max_width={}\nstream_fps={}\nstream_bitrate_mbps={}\n",
+                "xr_deadzone={}\nxr_sensitivity_pct={}\nxr_wheel_pct={}\n",
+                "xr_long_press_ms={}\nxr_thumbstick_mode={}\nkeep_screen_on={}\nshow_hud_stats={}\n"
+            ),
             b(self.clipboard),
             b(self.receive_files),
             b(self.swap_shortcut_keys),
@@ -171,6 +344,27 @@ impl Prefs {
             b(self.sleep_display_on_disconnect),
             clean(&self.relay),
             clean(&self.relay_token),
+            self.ui_zoom_pct,
+            clean(&self.grid_layout),
+            self.grid_gap.min(24),
+            b(self.grid_headers),
+            self.cinema_backdrop.min(2),
+            self.video_brightness.clamp(-40, 40),
+            self.video_contrast.clamp(70, 140),
+            self.video_saturation.clamp(50, 150),
+            self.video_color_temp.clamp(-100, 100),
+            self.video_sharpness.min(100),
+            self.video_curvature.min(100),
+            self.stream_max_width,
+            self.stream_fps,
+            self.stream_bitrate_mbps,
+            self.xr_deadzone.min(36),
+            self.xr_sensitivity_pct.clamp(70, 240),
+            self.xr_wheel_pct.clamp(50, 200),
+            self.xr_long_press_ms.clamp(250, 900),
+            self.xr_thumbstick_mode.min(2),
+            b(self.keep_screen_on),
+            b(self.show_hud_stats),
         );
         let mut opts = std::fs::OpenOptions::new();
         opts.write(true).create(true).truncate(true);
@@ -215,6 +409,27 @@ mod tests {
             sleep_display_on_disconnect: true,
             relay: "relay.example.com".to_owned(),
             relay_token: "s3cr3t".to_owned(),
+            ui_zoom_pct: 135,
+            grid_layout: "triptych".to_owned(),
+            grid_gap: 18,
+            grid_headers: false,
+            cinema_backdrop: 2,
+            video_brightness: 20,
+            video_contrast: 120,
+            video_saturation: 110,
+            video_color_temp: -50,
+            video_sharpness: 80,
+            video_curvature: 60,
+            stream_max_width: 2560,
+            stream_fps: 90,
+            stream_bitrate_mbps: 24,
+            xr_deadzone: 14,
+            xr_sensitivity_pct: 160,
+            xr_wheel_pct: 150,
+            xr_long_press_ms: 350,
+            xr_thumbstick_mode: 1,
+            keep_screen_on: false,
+            show_hud_stats: false,
         };
         p.save(&path).unwrap();
         let loaded = Prefs::load(&path);

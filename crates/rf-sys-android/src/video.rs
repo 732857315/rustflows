@@ -293,17 +293,133 @@ pub fn i420_to_bgra(
     })
 }
 
+/// 将紧凑或带步幅的 BGRA 画面转换为半平面 NV12（Y + UV 交错，尺寸对齐为偶数）。
+pub fn bgra_to_nv12(frame: &ScreenFrame, out_w: usize, out_h: usize) -> Option<Vec<u8>> {
+    if out_w < 2 || out_h < 2 || (out_w & 1) != 0 || (out_h & 1) != 0 {
+        return None;
+    }
+    let src_w = frame.width as usize;
+    let src_h = frame.height as usize;
+    if src_w < out_w || src_h < out_h || frame.stride < out_w * 4 {
+        return None;
+    }
+    let need_src = (out_h - 1).checked_mul(frame.stride)?.checked_add(out_w * 4)?;
+    if frame.data.len() < need_src {
+        return None;
+    }
+    let y_size = out_w.checked_mul(out_h)?;
+    let mut out = vec![0u8; y_size + y_size / 2];
+    let (y_plane, uv_plane) = out.split_at_mut(y_size);
+    for row in 0..out_h {
+        let src_row = &frame.data[row * frame.stride..row * frame.stride + out_w * 4];
+        let dst_y = &mut y_plane[row * out_w..(row + 1) * out_w];
+        for (col, y_out) in dst_y.iter_mut().enumerate().take(out_w) {
+            let p = col * 4;
+            let b = i32::from(src_row[p]);
+            let g = i32::from(src_row[p + 1]);
+            let r = i32::from(src_row[p + 2]);
+            *y_out = (((66 * r + 129 * g + 25 * b + 128) >> 8) + 16).clamp(16, 235) as u8;
+        }
+    }
+    for row in (0..out_h).step_by(2) {
+        let r0 = &frame.data[row * frame.stride..row * frame.stride + out_w * 4];
+        let r1 = &frame.data[(row + 1) * frame.stride..(row + 1) * frame.stride + out_w * 4];
+        let dst_uv = &mut uv_plane[(row / 2) * out_w..(row / 2 + 1) * out_w];
+        for col in (0..out_w).step_by(2) {
+            let p0 = col * 4;
+            let p1 = p0 + 4;
+            let b = (i32::from(r0[p0]) + i32::from(r0[p1]) + i32::from(r1[p0]) + i32::from(r1[p1]))
+                >> 2;
+            let g = (i32::from(r0[p0 + 1])
+                + i32::from(r0[p1 + 1])
+                + i32::from(r1[p0 + 1])
+                + i32::from(r1[p1 + 1]))
+                >> 2;
+            let r = (i32::from(r0[p0 + 2])
+                + i32::from(r0[p1 + 2])
+                + i32::from(r1[p0 + 2])
+                + i32::from(r1[p1 + 2]))
+                >> 2;
+            let u = (((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128).clamp(16, 240) as u8;
+            let v = (((112 * r - 94 * g - 18 * b + 128) >> 8) + 128).clamp(16, 240) as u8;
+            dst_uv[col] = u;
+            dst_uv[col + 1] = v;
+        }
+    }
+    Some(out)
+}
+
+/// 将紧凑或带步幅的 BGRA 画面转换为全平面 I420（Y + U + V，尺寸对齐为偶数）。
+pub fn bgra_to_i420(frame: &ScreenFrame, out_w: usize, out_h: usize) -> Option<Vec<u8>> {
+    if out_w < 2 || out_h < 2 || (out_w & 1) != 0 || (out_h & 1) != 0 {
+        return None;
+    }
+    let src_w = frame.width as usize;
+    let src_h = frame.height as usize;
+    if src_w < out_w || src_h < out_h || frame.stride < out_w * 4 {
+        return None;
+    }
+    let need_src = (out_h - 1).checked_mul(frame.stride)?.checked_add(out_w * 4)?;
+    if frame.data.len() < need_src {
+        return None;
+    }
+    let y_size = out_w.checked_mul(out_h)?;
+    let uv_size = y_size / 4;
+    let mut out = vec![0u8; y_size + uv_size * 2];
+    let (y_plane, rest) = out.split_at_mut(y_size);
+    let (u_plane, v_plane) = rest.split_at_mut(uv_size);
+    for row in 0..out_h {
+        let src_row = &frame.data[row * frame.stride..row * frame.stride + out_w * 4];
+        let dst_y = &mut y_plane[row * out_w..(row + 1) * out_w];
+        for (col, y_out) in dst_y.iter_mut().enumerate().take(out_w) {
+            let p = col * 4;
+            let b = i32::from(src_row[p]);
+            let g = i32::from(src_row[p + 1]);
+            let r = i32::from(src_row[p + 2]);
+            *y_out = (((66 * r + 129 * g + 25 * b + 128) >> 8) + 16).clamp(16, 235) as u8;
+        }
+    }
+    let uv_w = out_w / 2;
+    for row in (0..out_h).step_by(2) {
+        let r0 = &frame.data[row * frame.stride..row * frame.stride + out_w * 4];
+        let r1 = &frame.data[(row + 1) * frame.stride..(row + 1) * frame.stride + out_w * 4];
+        let ur = &mut u_plane[(row / 2) * uv_w..(row / 2 + 1) * uv_w];
+        let vr = &mut v_plane[(row / 2) * uv_w..(row / 2 + 1) * uv_w];
+        for col in (0..out_w).step_by(2) {
+            let p0 = col * 4;
+            let p1 = p0 + 4;
+            let b = (i32::from(r0[p0]) + i32::from(r0[p1]) + i32::from(r1[p0]) + i32::from(r1[p1]))
+                >> 2;
+            let g = (i32::from(r0[p0 + 1])
+                + i32::from(r0[p1 + 1])
+                + i32::from(r1[p0 + 1])
+                + i32::from(r1[p1 + 1]))
+                >> 2;
+            let r = (i32::from(r0[p0 + 2])
+                + i32::from(r0[p1 + 2])
+                + i32::from(r1[p0 + 2])
+                + i32::from(r1[p1 + 2]))
+                >> 2;
+            ur[col / 2] = (((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128).clamp(16, 240) as u8;
+            vr[col / 2] = (((112 * r - 94 * g - 18 * b + 128) >> 8) + 128).clamp(16, 240) as u8;
+        }
+    }
+    Some(out)
+}
+
 #[cfg(target_os = "android")]
-pub(crate) use native::MediaCodecDecoder;
+pub(crate) use native::{MediaCodecDecoder, MediaCodecEncoder};
 
 #[cfg(target_os = "android")]
 mod native {
     use std::ffi::{CStr, c_char, c_void};
     use std::sync::OnceLock;
 
-    use rf_platform_api::{PlatformError, ScreenFrame, VideoDecoder};
+    use rf_platform_api::{EncodedVideo, PlatformError, ScreenFrame, VideoDecoder, VideoEncoder};
 
-    use super::{i420_to_bgra, nv12_to_bgra, parse_sps_dimensions, split_nals};
+    use super::{
+        bgra_to_i420, bgra_to_nv12, i420_to_bgra, nv12_to_bgra, parse_sps_dimensions, split_nals,
+    };
 
     type AMediaCodec = c_void;
     type AMediaFormat = c_void;
@@ -318,6 +434,8 @@ mod native {
     ) -> bool;
 
     const AMEDIA_OK: MediaStatus = 0;
+    const AMEDIACODEC_CONFIGURE_FLAG_ENCODE: u32 = 1;
+    const AMEDIACODEC_BUFFER_FLAG_KEY_FRAME: u32 = 1;
     const AMEDIACODEC_BUFFER_FLAG_CODEC_CONFIG: u32 = 2;
     const AMEDIACODEC_INFO_OUTPUT_BUFFERS_CHANGED: isize = -3;
     const AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED: isize = -2;
@@ -361,8 +479,13 @@ mod native {
     #[link(name = "mediandk")]
     unsafe extern "C" {
         fn AMediaCodec_createDecoderByType(mime_type: *const c_char) -> *mut AMediaCodec;
+        fn AMediaCodec_createEncoderByType(mime_type: *const c_char) -> *mut AMediaCodec;
         fn AMediaCodec_createCodecByName(name: *const c_char) -> *mut AMediaCodec;
         fn AMediaCodec_delete(codec: *mut AMediaCodec) -> MediaStatus;
+        fn AMediaCodec_setParameters(
+            codec: *mut AMediaCodec,
+            params: *const AMediaFormat,
+        ) -> MediaStatus;
         fn AMediaCodec_configure(
             codec: *mut AMediaCodec,
             format: *const AMediaFormat,
@@ -904,6 +1027,300 @@ mod native {
             self.drain_output()
         }
     }
+
+    /// Android / Meta Quest 硬件 H.264 视频编码器（NDK `libmediandk.so` `AMediaCodec`）。
+    ///
+    /// 优先硬件 `video/avc` NV12 低延迟编码，不支持时自动回退 I420 与 `c2.android.avc.encoder`；
+    /// 自动缓存 SPS/PPS 并在每个 IDR 关键帧前附带，确保观看端中途接入立即可解码。
+    pub(crate) struct MediaCodecEncoder {
+        codec: *mut AMediaCodec,
+        width: usize,
+        height: usize,
+        fps: u32,
+        color_format: i32,
+        pts_us: u64,
+        csd: Vec<u8>,
+    }
+
+    impl std::fmt::Debug for MediaCodecEncoder {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("MediaCodecEncoder")
+                .field("width", &self.width)
+                .field("height", &self.height)
+                .field("fps", &self.fps)
+                .field("color_format", &self.color_format)
+                .finish()
+        }
+    }
+
+    // SAFETY: AMediaCodec 仅在持有 `&mut self` 的编码线程中顺序访问，Drop 时独占释放。
+    unsafe impl Send for MediaCodecEncoder {}
+
+    impl MediaCodecEncoder {
+        fn try_open(
+            software_name: Option<&CStr>,
+            color_format: i32,
+            width: i32,
+            height: i32,
+            fps: i32,
+            bitrate: i32,
+            low_latency: bool,
+        ) -> Option<*mut AMediaCodec> {
+            let codec = match software_name {
+                // SAFETY: 静态 NUL 结尾编码器名，返回新实例或 null。
+                Some(name) => unsafe { AMediaCodec_createCodecByName(name.as_ptr()) },
+                // SAFETY: 静态 NUL 结尾 MIME 类型。
+                None => unsafe { AMediaCodec_createEncoderByType(c"video/avc".as_ptr()) },
+            };
+            if codec.is_null() {
+                return None;
+            }
+            // SAFETY: 创建临时 AMediaFormat，退出前释放。
+            let fmt = unsafe { AMediaFormat_new() };
+            if fmt.is_null() {
+                // SAFETY: codec 尚未启动，直接释放。
+                unsafe { AMediaCodec_delete(codec) };
+                return None;
+            }
+            // SAFETY: fmt 有效，键值均为静态 NUL 结尾 C 字符串。
+            unsafe { AMediaFormat_setString(fmt, c"mime".as_ptr(), c"video/avc".as_ptr()) };
+            // SAFETY: fmt 有效。
+            unsafe { AMediaFormat_setInt32(fmt, c"width".as_ptr(), width) };
+            // SAFETY: fmt 有效。
+            unsafe { AMediaFormat_setInt32(fmt, c"height".as_ptr(), height) };
+            // SAFETY: fmt 有效。
+            unsafe { AMediaFormat_setInt32(fmt, c"color-format".as_ptr(), color_format) };
+            // SAFETY: fmt 有效。
+            unsafe { AMediaFormat_setInt32(fmt, c"bitrate".as_ptr(), bitrate) };
+            // SAFETY: fmt 有效。
+            unsafe { AMediaFormat_setInt32(fmt, c"frame-rate".as_ptr(), fps) };
+            // SAFETY: fmt 有效，每 2 秒自动插入一个关键帧。
+            unsafe { AMediaFormat_setInt32(fmt, c"i-frame-interval".as_ptr(), 2) };
+            if low_latency {
+                // SAFETY: fmt 有效，API 30+ 支持低延迟编码，不支持时由外层尝试回退关闭。
+                unsafe { AMediaFormat_setInt32(fmt, c"low-latency".as_ptr(), 1) };
+            }
+            // SAFETY: codec 与 fmt 有效，flags = ENCODE。
+            let cfg_rc = unsafe {
+                AMediaCodec_configure(
+                    codec,
+                    fmt,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    AMEDIACODEC_CONFIGURE_FLAG_ENCODE,
+                )
+            };
+            // SAFETY: configure 已复制参数，释放 fmt。
+            unsafe { AMediaFormat_delete(fmt) };
+            if cfg_rc != AMEDIA_OK {
+                // SAFETY: 配置失败释放 codec。
+                unsafe { AMediaCodec_delete(codec) };
+                return None;
+            }
+            // SAFETY: codec 已配置完毕。
+            let start_rc = unsafe { AMediaCodec_start(codec) };
+            if start_rc != AMEDIA_OK {
+                // SAFETY: 启动失败释放 codec。
+                unsafe { AMediaCodec_delete(codec) };
+                return None;
+            }
+            Some(codec)
+        }
+
+        pub(crate) fn new(
+            width: u32,
+            height: u32,
+            fps: u32,
+            bitrate: u32,
+        ) -> Result<Self, PlatformError> {
+            let w = (width & !1).clamp(64, 3840) as usize;
+            let h = (height & !1).clamp(64, 2160) as usize;
+            let fps_clamped = fps.clamp(15, 120);
+            let br = bitrate.clamp(500_000, 40_000_000) as i32;
+            let attempts: &[(Option<&CStr>, i32, bool)] = &[
+                (None, COLOR_FORMAT_YUV420_SEMIPLANAR, true),
+                (None, COLOR_FORMAT_YUV420_SEMIPLANAR, false),
+                (None, COLOR_FORMAT_YUV420_PLANAR, false),
+                (
+                    Some(c"c2.android.avc.encoder"),
+                    COLOR_FORMAT_YUV420_SEMIPLANAR,
+                    false,
+                ),
+                (
+                    Some(c"c2.android.avc.encoder"),
+                    COLOR_FORMAT_YUV420_PLANAR,
+                    false,
+                ),
+            ];
+            for &(sw, cf, ll) in attempts {
+                if let Some(codec) =
+                    Self::try_open(sw, cf, w as i32, h as i32, fps_clamped as i32, br, ll)
+                {
+                    return Ok(Self {
+                        codec,
+                        width: w,
+                        height: h,
+                        fps: fps_clamped,
+                        color_format: cf,
+                        pts_us: 0,
+                        csd: Vec::new(),
+                    });
+                }
+            }
+            Err(PlatformError::Failed(
+                "Android MediaCodec 无法启动 video/avc 编码器".to_owned(),
+            ))
+        }
+
+        fn request_sync_frame(&self) {
+            if self.codec.is_null() {
+                return;
+            }
+            // SAFETY: 创建临时 AMediaFormat 携带 request-sync 参数。
+            let params = unsafe { AMediaFormat_new() };
+            if params.is_null() {
+                return;
+            }
+            // SAFETY: params 有效。
+            unsafe { AMediaFormat_setInt32(params, c"request-sync".as_ptr(), 0) };
+            // SAFETY: codec 与 params 均有效。
+            let _ = unsafe { AMediaCodec_setParameters(self.codec, params) };
+            // SAFETY: 释放临时 params。
+            unsafe { AMediaFormat_delete(params) };
+        }
+    }
+
+    impl Drop for MediaCodecEncoder {
+        fn drop(&mut self) {
+            if !self.codec.is_null() {
+                // SAFETY: codec 已启动且尚未释放。
+                unsafe { AMediaCodec_stop(self.codec) };
+                // SAFETY: stop 后释放同一编码器实例。
+                unsafe { AMediaCodec_delete(self.codec) };
+                self.codec = std::ptr::null_mut();
+            }
+        }
+    }
+
+    impl VideoEncoder for MediaCodecEncoder {
+        fn encode(
+            &mut self,
+            frame: &ScreenFrame,
+            force_keyframe: bool,
+        ) -> Result<Option<EncodedVideo>, PlatformError> {
+            let yuv = if self.color_format == COLOR_FORMAT_YUV420_PLANAR {
+                bgra_to_i420(frame, self.width, self.height)
+            } else {
+                bgra_to_nv12(frame, self.width, self.height)
+            }
+            .ok_or_else(|| PlatformError::Failed("输入画面尺寸与编码器不匹配".to_owned()))?;
+
+            if force_keyframe {
+                self.request_sync_frame();
+            }
+
+            // SAFETY: codec 已启动，等待最多 10ms 取空闲输入缓冲。
+            let in_idx = unsafe { AMediaCodec_dequeueInputBuffer(self.codec, 10_000) };
+            if in_idx >= 0 {
+                let idx = in_idx as usize;
+                let mut cap = 0usize;
+                // SAFETY: idx 来自刚刚成功的 dequeueInputBuffer。
+                let ptr = unsafe { AMediaCodec_getInputBuffer(self.codec, idx, &mut cap) };
+                if !ptr.is_null() && cap >= yuv.len() {
+                    // SAFETY: ptr 指向长度 cap >= yuv.len() 的可写缓冲。
+                    unsafe { std::ptr::copy_nonoverlapping(yuv.as_ptr(), ptr, yuv.len()) };
+                    let step_us = (1_000_000u64 / u64::from(self.fps.max(1))).max(8_000);
+                    self.pts_us = self.pts_us.saturating_add(step_us);
+                    // SAFETY: 提交已填充 YUV 输入缓冲。
+                    let rc = unsafe {
+                        AMediaCodec_queueInputBuffer(self.codec, idx, 0, yuv.len(), self.pts_us, 0)
+                    };
+                    if rc != AMEDIA_OK {
+                        return Err(PlatformError::Failed(format!(
+                            "MediaCodec 编码提交失败（状态 {rc}）"
+                        )));
+                    }
+                }
+            }
+
+            let mut out_data = Vec::new();
+            let mut is_key = false;
+            for iter in 0..8 {
+                let mut info = AMediaCodecBufferInfo::default();
+                let wait = if iter == 0 { 12_000 } else { 0 };
+                // SAFETY: codec 已启动，取出编码后字节流。
+                let out_idx = unsafe { AMediaCodec_dequeueOutputBuffer(self.codec, &mut info, wait) };
+                if out_idx == AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED
+                    || out_idx == AMEDIACODEC_INFO_OUTPUT_BUFFERS_CHANGED
+                {
+                    continue;
+                }
+                if out_idx == AMEDIACODEC_INFO_TRY_AGAIN_LATER || out_idx < 0 {
+                    break;
+                }
+                let idx = out_idx as usize;
+                let mut out_cap = 0usize;
+                // SAFETY: idx 来自本次成功的 dequeueOutputBuffer。
+                let ptr = unsafe { AMediaCodec_getOutputBuffer(self.codec, idx, &mut out_cap) };
+                if !ptr.is_null() && info.size > 0 {
+                    let start = info.offset.max(0) as usize;
+                    let end = start.saturating_add(info.size as usize).min(out_cap);
+                    if end > start {
+                        // SAFETY: start < end <= out_cap。
+                        let data_ptr = unsafe { ptr.add(start) };
+                        // SAFETY: 在 releaseOutputBuffer 前切片有效。
+                        let slice = unsafe { std::slice::from_raw_parts(data_ptr, end - start) };
+                        if info.flags & AMEDIACODEC_BUFFER_FLAG_CODEC_CONFIG != 0 {
+                            self.csd.clear();
+                            self.csd.extend_from_slice(slice);
+                        } else {
+                            let has_idr = (info.flags & AMEDIACODEC_BUFFER_FLAG_KEY_FRAME != 0)
+                                || split_nals(slice).iter().any(|n| (n[0] & 0x1F) == 5);
+                            let has_sps = split_nals(slice).iter().any(|n| (n[0] & 0x1F) == 7);
+                            if has_idr && !has_sps && !self.csd.is_empty() {
+                                out_data.extend_from_slice(&self.csd);
+                            }
+                            out_data.extend_from_slice(slice);
+                            if has_idr {
+                                is_key = true;
+                            }
+                        }
+                    }
+                }
+                // SAFETY: 归还输出缓冲。
+                unsafe { AMediaCodec_releaseOutputBuffer(self.codec, idx, false) };
+                if !out_data.is_empty() {
+                    break;
+                }
+            }
+            if out_data.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(EncodedVideo {
+                    keyframe: is_key,
+                    data: out_data,
+                }))
+            }
+        }
+
+        fn set_bitrate(&mut self, bitrate: u32) {
+            if self.codec.is_null() {
+                return;
+            }
+            // SAFETY: 创建临时 AMediaFormat 携带动态码率参数。
+            let params = unsafe { AMediaFormat_new() };
+            if params.is_null() {
+                return;
+            }
+            let clamped = bitrate.clamp(500_000, 40_000_000) as i32;
+            // SAFETY: params 有效。
+            unsafe { AMediaFormat_setInt32(params, c"video-bitrate".as_ptr(), clamped) };
+            // SAFETY: codec 与 params 均有效。
+            let _ = unsafe { AMediaCodec_setParameters(self.codec, params) };
+            // SAFETY: 释放临时 params。
+            unsafe { AMediaFormat_delete(params) };
+        }
+    }
 }
 
 #[cfg(test)]
@@ -948,5 +1365,25 @@ mod tests {
         ];
         assert_eq!(parse_sps_dimensions(sps_720p), Some((1280, 720)));
         assert_eq!(parse_sps_dimensions(&[0x68, 0xCE, 0x38, 0x80]), None);
+    }
+
+    #[test]
+    fn converts_bgra_to_nv12_and_i420_roundtrip() {
+        // 4x4 白色 BGRA 画面转为 NV12 与 I420，再转回 BGRA 应保持亮白。
+        let frame = ScreenFrame {
+            width: 4,
+            height: 4,
+            stride: 16,
+            data: vec![255u8; 4 * 4 * 4],
+        };
+        let nv12 = bgra_to_nv12(&frame, 4, 4).expect("nv12");
+        assert_eq!(nv12.len(), 24);
+        let back1 = nv12_to_bgra(&nv12, 4, 4, 4, 4, 0, 0, false).expect("back1");
+        assert!(back1.data[0] >= 250 && back1.data[1] >= 250 && back1.data[2] >= 250);
+
+        let i420 = bgra_to_i420(&frame, 4, 4).expect("i420");
+        assert_eq!(i420.len(), 24);
+        let back2 = i420_to_bgra(&i420, 4, 4, 4, 4, 0, 0).expect("back2");
+        assert_eq!(back2.data, back1.data);
     }
 }

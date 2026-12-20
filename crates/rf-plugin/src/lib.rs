@@ -22,10 +22,11 @@ use std::time::{Duration, Instant};
 pub use rf_platform::Os;
 pub use rf_proto::{Capability, CapabilitySet};
 pub use rf_ui_core::{
-    ActionId, ArrangeScreen, ArrangeView, Badge, Block, DeviceKind, FieldId, Item, Key, KeyInput,
-    ListRow, MetricCard, Modifiers, PageIcon, PageId, PageSpec, RemoteOverlay, SHOW_SOFT_KEYBOARD,
-    TOGGLE_FULLSCREEN, TabItem, TermRun, TerminalView, Tile, Tone, ToolbarAction, ToolbarTone,
-    UiHost, VideoGridTile, VideoInput, VideoSurface, View, Waker, set_hang_breadcrumb,
+    ActionId, ArrangeScreen, ArrangeView, Badge, Block, DeviceKind, FieldId, GridLayout, Item, Key,
+    KeyInput, ListRow, MetricCard, Modifiers, PageIcon, PageId, PageSpec, PlatformExtraEvent,
+    RemoteOverlay, SHOW_SOFT_KEYBOARD, TOGGLE_FULLSCREEN, TabItem, TermRun, TerminalView, Tile,
+    Tone, ToolbarAction, ToolbarTone, UiHost, UiRuntimeConfig, UiShortcut, VideoAdjust,
+    VideoGridStyle, VideoGridTile, VideoInput, VideoSurface, View, Waker, set_hang_breadcrumb,
 };
 
 type DesktopLaunch = (Option<String>, Option<String>);
@@ -68,6 +69,7 @@ pub struct AppBus {
     open_settings_tab: Arc<Mutex<Option<&'static str>>>,
     remote_busy_mask: Arc<AtomicU32>,
     last_remote_busy_ms: Arc<AtomicU64>,
+    runtime_config: Arc<Mutex<UiRuntimeConfig>>,
 }
 
 impl std::fmt::Debug for AppBus {
@@ -290,6 +292,22 @@ impl AppBus {
             .take()
     }
 
+    /// 更新实时 UI / XR 运行时操控与缩放参数（即时生效，无需重启）。
+    pub fn set_runtime_config(&self, cfg: UiRuntimeConfig) {
+        *self
+            .runtime_config
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = cfg;
+    }
+
+    /// 读取当前 UI / XR 运行时操控与缩放参数。
+    pub fn runtime_config(&self) -> UiRuntimeConfig {
+        *self
+            .runtime_config
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// 复制文本到系统剪贴板并自动弹出浮动提示。
     pub fn copy_text(&self, text: &str, label: &str) -> bool {
         use rf_platform::PlatformBackend;
@@ -462,6 +480,9 @@ pub trait Plugin {
     fn remote_overlay(&mut self) -> Option<RemoteOverlay> {
         None
     }
+
+    /// 处理移动/头显外设触发的快捷操作（切屏、键盘、属性面板、布局、右键）。
+    fn platform_shortcut(&mut self, _page: PageId, _shortcut: UiShortcut) {}
 }
 
 /// 构建宿主失败。
@@ -1133,6 +1154,47 @@ impl UiHost for Host {
                 },
             })
             .collect()
+    }
+
+    fn drain_platform_extra_events(&mut self) -> Vec<PlatformExtraEvent> {
+        use rf_platform::{PlatformBackend, PlatformInputEvent, PlatformShortcut};
+        rf_platform::platform_backend()
+            .drain_platform_input_events()
+            .into_iter()
+            .map(|ev| match ev {
+                PlatformInputEvent::Scroll { dx, dy } => PlatformExtraEvent::Scroll { dx, dy },
+                PlatformInputEvent::MouseButton { button, pressed } => {
+                    PlatformExtraEvent::MouseButton { button, pressed }
+                }
+                PlatformInputEvent::Thumbstick {
+                    x,
+                    y,
+                    right_stick,
+                } => PlatformExtraEvent::Thumbstick {
+                    x,
+                    y,
+                    right_stick,
+                },
+                PlatformInputEvent::Shortcut(s) => PlatformExtraEvent::Shortcut(match s {
+                    PlatformShortcut::PrevScreen => UiShortcut::PrevScreen,
+                    PlatformShortcut::NextScreen => UiShortcut::NextScreen,
+                    PlatformShortcut::ToggleKeyboard => UiShortcut::ToggleKeyboard,
+                    PlatformShortcut::TogglePropsPanel => UiShortcut::TogglePropsPanel,
+                    PlatformShortcut::ToggleLayout => UiShortcut::ToggleLayout,
+                    PlatformShortcut::RightClick => UiShortcut::RightClick,
+                }),
+            })
+            .collect()
+    }
+
+    fn runtime_config(&self) -> UiRuntimeConfig {
+        self.bus.runtime_config()
+    }
+
+    fn platform_shortcut(&mut self, page: PageId, shortcut: UiShortcut) {
+        if let Some(p) = self.owner(page) {
+            p.platform_shortcut(page, shortcut);
+        }
     }
 }
 

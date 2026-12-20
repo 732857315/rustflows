@@ -32,36 +32,51 @@ public class RustFlowsApkProvider extends ContentProvider {
         return true;
     }
 
-    private File resolveApk(Uri uri) throws FileNotFoundException {
+    private File resolveFile(Uri uri) throws FileNotFoundException {
         Context ctx = getContext();
         if (ctx == null || uri == null) {
             throw new FileNotFoundException("Missing provider context or URI");
         }
         List<String> segments = uri.getPathSegments();
-        if (segments == null || segments.size() != 2 || !"updates".equals(segments.get(0))) {
-            throw new FileNotFoundException("Invalid update URI path");
+        if (segments == null || segments.size() != 2) {
+            throw new FileNotFoundException("Invalid provider URI path");
         }
+        String bucket = segments.get(0);
         String name = segments.get(1);
         if (name == null
                 || name.isEmpty()
                 || name.contains("/")
                 || name.contains("\\")
-                || name.contains("..")
-                || !name.endsWith(".apk")) {
-            throw new FileNotFoundException("Invalid APK file name");
+                || name.contains("..")) {
+            throw new FileNotFoundException("Invalid file name");
         }
-        File updatesDir = new File(ctx.getFilesDir(), "updates");
-        File candidate = new File(updatesDir, name);
+        File baseDir;
+        if ("updates".equals(bucket)) {
+            if (!name.endsWith(".apk")) {
+                throw new FileNotFoundException("Invalid APK file name");
+            }
+            baseDir = new File(ctx.getFilesDir(), "updates");
+        } else if ("clipboard".equals(bucket)) {
+            if (!name.endsWith(".png")) {
+                throw new FileNotFoundException("Invalid clipboard PNG name");
+            }
+            baseDir = new File(ctx.getFilesDir(), "clipboard");
+        } else if ("downloads".equals(bucket)) {
+            baseDir = new File(ctx.getFilesDir(), "downloads");
+        } else {
+            throw new FileNotFoundException("Unsupported URI bucket");
+        }
+        File candidate = new File(baseDir, name);
         try {
-            File canonicalDir = updatesDir.getCanonicalFile();
+            File canonicalDir = baseDir.getCanonicalFile();
             File canonicalFile = candidate.getCanonicalFile();
             File parent = canonicalFile.getParentFile();
             if (parent == null || !parent.equals(canonicalDir) || !canonicalFile.isFile()) {
-                throw new FileNotFoundException("APK not found in updates directory");
+                throw new FileNotFoundException("File not found in allowed directory");
             }
             return canonicalFile;
         } catch (IOException e) {
-            throw new FileNotFoundException("Cannot resolve APK path");
+            throw new FileNotFoundException("Cannot resolve file path");
         }
     }
 
@@ -70,13 +85,32 @@ public class RustFlowsApkProvider extends ContentProvider {
         if (mode == null || !"r".equals(mode)) {
             throw new SecurityException("RustFlowsApkProvider is read-only");
         }
-        File file = resolveApk(uri);
+        File file = resolveFile(uri);
         return ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY);
     }
 
     @Override
     public String getType(Uri uri) {
-        return APK_MIME;
+        if (uri == null) {
+            return APK_MIME;
+        }
+        String s = uri.toString().toLowerCase(java.util.Locale.ROOT);
+        if (s.endsWith(".png")) {
+            return "image/png";
+        }
+        if (s.endsWith(".jpg") || s.endsWith(".jpeg")) {
+            return "image/jpeg";
+        }
+        if (s.endsWith(".pdf")) {
+            return "application/pdf";
+        }
+        if (s.endsWith(".txt") || s.endsWith(".log") || s.endsWith(".md")) {
+            return "text/plain";
+        }
+        if (s.endsWith(".apk")) {
+            return APK_MIME;
+        }
+        return "application/octet-stream";
     }
 
     @Override
@@ -88,7 +122,7 @@ public class RustFlowsApkProvider extends ContentProvider {
             String sortOrder) {
         File file;
         try {
-            file = resolveApk(uri);
+            file = resolveFile(uri);
         } catch (FileNotFoundException e) {
             return new MatrixCursor(DEFAULT_COLUMNS, 0);
         }

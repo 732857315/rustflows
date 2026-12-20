@@ -97,7 +97,7 @@ fn run_loop_zoomed(
     }));
     let _watchdog = watchdog::Watchdog::start(host.version());
     let mut app = app::App::new(host, wake_pending, _watchdog.handle());
-    app.zoom = zoom.clamp(0.5, 3.0);
+    app.set_base_zoom(zoom);
     event_loop.run_app(&mut app)?;
     app.error.map_or(Ok(()), Err)
 }

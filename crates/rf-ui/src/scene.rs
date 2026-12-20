@@ -6,9 +6,10 @@
 //! [`WIDE_BREAKPOINT`] 时用左侧导航，否则（手机竖屏等）用底部标签栏。
 
 use rf_ui_core::{
-    Action, ActionId, ArrangeView, Badge, Block, DeviceKind, FieldId, Item, ListRow, MetricCard,
-    PageIcon, PageId, PageSpec, RemoteOverlay, TOGGLE_FULLSCREEN, TabItem, TerminalView, Tile,
-    Tone, ToolbarAction, ToolbarTone, VideoGridTile, VideoSurface, VideoView, View,
+    Action, ActionId, ArrangeView, Badge, Block, DeviceKind, FieldId, GridLayout, Item, ListRow,
+    MetricCard, PageIcon, PageId, PageSpec, RemoteOverlay, TOGGLE_FULLSCREEN, TabItem,
+    TerminalView, Tile, Tone, ToolbarAction, ToolbarTone, VideoAdjust, VideoGridStyle,
+    VideoGridTile, VideoSurface, VideoView, View,
 };
 
 use crate::text::{Laid, Style, TextEngine};
@@ -124,6 +125,10 @@ pub(crate) struct ImageQuad {
     pub(crate) surface: VideoSurface,
     /// `true` 表示远端视频帧（GPU 强制不透明 alpha=1.0）；`false` 保留源 PNG 透明通道。
     pub(crate) opaque: bool,
+    /// GPU 实时视觉调校、旋转、缩放与环幕属性。
+    pub(crate) adjust: VideoAdjust,
+    /// 铺满模式下的 UV 比例裁切（默认 `(1.0, 1.0)`）。
+    pub(crate) uv_scale: (f32, f32),
 }
 
 /// 视频画面在屏幕上的区域（已裁剪到可见部分），用于把指针位置换算成画面坐标。
@@ -138,15 +143,59 @@ pub(crate) struct VideoArea {
     pub(crate) hide_local_cursor: bool,
     /// 是否启用移动端虚拟触控板模式（单指相对移动光标、轻点左键、双击按住拖动）。
     pub(crate) trackpad_mode: bool,
+    /// 与 GPU 着色器一致的几何变换属性（用于反向精确映射触控/射线/鼠标点击坐标）。
+    pub(crate) adjust: VideoAdjust,
+    /// 铺满模式下的 UV 比例裁切。
+    pub(crate) uv_scale: (f32, f32),
 }
 
 impl VideoArea {
-    /// 屏幕坐标换算成画面中的归一化坐标。
+    /// 屏幕坐标换算成远端画面中的归一化坐标（与 `image.wgsl` 的环幕/铺满/缩放/平移/旋转完全同步）。
     pub(crate) fn normalize(&self, x: f32, y: f32) -> (f64, f64) {
-        let nx = ((x - self.rect.x) / self.rect.w.max(1.0)).clamp(0.0, 1.0);
-        let ny = ((y - self.rect.y) / self.rect.h.max(1.0)).clamp(0.0, 1.0);
-        (f64::from(nx), f64::from(ny))
+        let mut u = ((x - self.rect.x) / self.rect.w.max(1.0)).clamp(0.0, 1.0);
+        let mut v = ((y - self.rect.y) / self.rect.h.max(1.0)).clamp(0.0, 1.0);
+
+        let curv = self.adjust.curvature.clamp(0.0, 1.0);
+        if curv > 0.001 {
+            let cx = u - 0.5;
+            let cy = v - 0.5;
+            let r2 = cx * cx + cy * cy;
+            let factor = 1.0 + curv * 0.12 * r2;
+            u = (0.5 + cx * factor).clamp(0.0, 1.0);
+            v = (0.5 + cy * factor).clamp(0.0, 1.0);
+        }
+
+        u = (u - 0.5) * self.uv_scale.0.clamp(0.1, 1.0) + 0.5;
+        v = (v - 0.5) * self.uv_scale.1.clamp(0.1, 1.0) + 0.5;
+
+        let zoom = self.adjust.zoom.clamp(1.0, 4.0);
+        let max_pan = (0.5 - 0.5 / zoom).max(0.0);
+        let pan_x = self.adjust.pan_x.clamp(-max_pan, max_pan);
+        let pan_y = self.adjust.pan_y.clamp(-max_pan, max_pan);
+        u = (u - 0.5) / zoom + 0.5 + pan_x;
+        v = (v - 0.5) / zoom + 0.5 + pan_y;
+
+        let (ru, rv) = match (self.adjust.rotation_deg / 90) % 4 {
+            1 => (v, 1.0 - u),
+            2 => (1.0 - u, 1.0 - v),
+            3 => (1.0 - v, u),
+            _ => (u, v),
+        };
+        (
+            f64::from(ru.clamp(0.0, 1.0)),
+            f64::from(rv.clamp(0.0, 1.0)),
+        )
     }
+}
+
+struct RawVideoArea {
+    rect: Rect,
+    page: PageId,
+    clip: Rect,
+    hide_local_cursor: bool,
+    trackpad_mode: bool,
+    adjust: VideoAdjust,
+    uv_scale: (f32, f32),
 }
 
 /// 一帧的绘制内容。
@@ -236,7 +285,7 @@ struct Builder<'a> {
     quads: Vec<Quad>,
     texts: Vec<TextItem>,
     images: Vec<ImageQuad>,
-    videos: Vec<(Rect, PageId, Rect, bool, bool)>,
+    videos: Vec<RawVideoArea>,
     /// 原始点击区域、目标及其裁剪矩形；滚动平移之后再裁剪。
     hits: Vec<(Rect, Target, Rect)>,
     terminal_size: Option<(PageId, u16, u16)>,
@@ -371,7 +420,7 @@ pub(crate) fn build(f: &Frame<'_>, text: &mut TextEngine) -> Scene {
         .view
         .blocks
         .iter()
-        .any(|b| matches!(b, Block::Video(_) | Block::VideoGrid(_)));
+        .any(|b| matches!(b, Block::Video(_) | Block::VideoGrid { .. }));
     let has_single_video = f.view.blocks.iter().any(|b| matches!(b, Block::Video(_)));
     let extra_toolbars = f
         .view
@@ -388,7 +437,7 @@ pub(crate) fn build(f: &Frame<'_>, text: &mut TextEngine) -> Scene {
                     | Block::ListRows(_)
                     | Block::Field { .. }
                     | Block::Notice { .. }
-                    | Block::VideoGrid(_)
+                    | Block::VideoGrid { .. }
             )
         });
     // 纯净专业全屏：隐藏侧栏、隐藏常驻顶栏与边框，视频 100% 满屏铺满，仅鼠标触及顶部居中时浮现半透明控制胶囊。
@@ -493,8 +542,8 @@ pub(crate) fn build(f: &Frame<'_>, text: &mut TextEngine) -> Scene {
     for img in &mut b.images {
         img.rect.y -= scroll;
     }
-    for (rect, _, _, _, _) in &mut b.videos {
-        rect.y -= scroll;
+    for v in &mut b.videos {
+        v.rect.y -= scroll;
     }
 
     // 滚动条指示器（仅在可滚动时绘制）。
@@ -675,14 +724,16 @@ pub(crate) fn build(f: &Frame<'_>, text: &mut TextEngine) -> Scene {
     let video_areas = b
         .videos
         .iter()
-        .filter_map(|(rect, page, clip, hide_local_cursor, trackpad_mode)| {
-            let visible = rect.intersect(clip);
+        .filter_map(|v| {
+            let visible = v.rect.intersect(&v.clip);
             (visible.w > 0.0 && visible.h > 0.0).then_some(VideoArea {
-                rect: *rect,
+                rect: v.rect,
                 visible,
-                page: *page,
-                hide_local_cursor: *hide_local_cursor,
-                trackpad_mode: *trackpad_mode,
+                page: v.page,
+                hide_local_cursor: v.hide_local_cursor,
+                trackpad_mode: v.trackpad_mode,
+                adjust: v.adjust,
+                uv_scale: v.uv_scale,
             })
         })
         .collect();
@@ -722,6 +773,8 @@ fn compact_sidebar(b: &mut Builder<'_>, f: &Frame<'_>, nav_w: f32, h: f32, px: f
             clip: b.clip,
             surface,
             opaque: false,
+            adjust: VideoAdjust::default(),
+            uv_scale: (1.0, 1.0),
         });
     }
     let mut y = ly + logo_sz + 18.0 * s;
@@ -791,6 +844,8 @@ fn sidebar(b: &mut Builder<'_>, f: &Frame<'_>, nav_w: f32, h: f32, px: f32) {
             clip: b.clip,
             surface,
             opaque: false,
+            adjust: VideoAdjust::default(),
+            uv_scale: (1.0, 1.0),
         });
     }
     let brand = b.layout(f.product, Style::Brand, None, false);
@@ -1025,6 +1080,8 @@ pub(crate) fn build_overlay(
             clip: full,
             surface: overlay.surface.clone(),
             opaque: true,
+            adjust: VideoAdjust::default(),
+            uv_scale: (1.0, 1.0),
         });
     }
     let overlay_quad_start = b.quads.len();
@@ -2402,8 +2459,8 @@ fn render_view(
                 y += video(b, f, page.id, view, Rect::new(x, y, w, 0.0), pure_fullscreen)
                     + if pure_fullscreen { 0.0 } else { gap };
             }
-            Block::VideoGrid(tiles) => {
-                y += video_grid(b, f, page.id, tiles, x, y, w) + gap;
+            Block::VideoGrid { tiles, style } => {
+                y += video_grid(b, f, page.id, tiles, *style, x, y, w) + gap;
             }
             Block::Tabs(items) => {
                 if !pure_fullscreen {
@@ -2613,8 +2670,55 @@ fn field(
     lh + bx.h + extra_btns_h
 }
 
-/// 视频画面：按比例放进可用区域（宽度为内容列宽，高度不超过可视区域），居中显示。
-/// 点击获得键盘焦点；获得焦点时画一圈强调色描边。返回高度。
+/// 根据旋转角度与铺满/适应模式计算视频在舞台内的最终矩形与 UV 裁切比例。
+fn fit_video_rect(
+    stage: Rect,
+    width: u32,
+    height: u32,
+    fit: bool,
+    adjust: VideoAdjust,
+) -> (Rect, (f32, f32)) {
+    let swapped = (adjust.rotation_deg / 90) % 2 == 1;
+    let (src_w, src_h) = if swapped {
+        (height, width)
+    } else {
+        (width, height)
+    };
+    if adjust.fill && src_w > 0 && src_h > 0 {
+        let stage_aspect = stage.w / stage.h.max(1.0);
+        let vid_aspect = src_w as f32 / src_h as f32;
+        let uv_scale = if vid_aspect > stage_aspect {
+            ((stage_aspect / vid_aspect).clamp(0.1, 1.0), 1.0)
+        } else {
+            (1.0, (vid_aspect / stage_aspect).clamp(0.1, 1.0))
+        };
+        return (stage, uv_scale);
+    }
+    let aspect = if src_w > 0 && src_h > 0 {
+        src_h as f32 / src_w as f32
+    } else {
+        9.0 / 16.0
+    };
+    let (mut vw, mut vh) = if !fit && src_w > 0 && src_h > 0 {
+        let nat_w = (src_w as f32).min(stage.w);
+        (nat_w, nat_w * aspect)
+    } else {
+        (stage.w, stage.w * aspect)
+    };
+    if fit && vh > stage.h {
+        vh = stage.h;
+        vw = vh / aspect;
+    }
+    let rect = Rect::new(
+        (stage.x + (stage.w - vw) / 2.0).round(),
+        (stage.y + (stage.h - vh).max(0.0) / 2.0).round(),
+        vw.round().max(1.0),
+        vh.round().max(1.0),
+    );
+    (rect, (1.0, 1.0))
+}
+
+/// 视频画面：按比例或铺满放进可用区域，支持实时色彩/护眼/锐化/旋转/缩放/环幕属性。返回高度。
 fn video(
     b: &mut Builder<'_>,
     f: &Frame<'_>,
@@ -2626,35 +2730,26 @@ fn video(
     let (x, y, w) = (area.x, area.y, area.w);
     let s = b.s;
     let th = f.theme;
-    let aspect = if view.width > 0 && view.height > 0 {
-        view.height as f32 / view.width as f32
-    } else {
-        10.0 / 16.0
-    };
     let avail_h = (b.content_bottom - y).max(240.0 * s);
-    let (mut vw, mut vh) = if !view.fit && view.width > 0 && view.height > 0 {
-        let nat_w = (view.width as f32).min(w);
-        (nat_w, nat_w * aspect)
+    let stage = Rect::new(x.round(), y.round(), w.round(), avail_h.round());
+    let (rect, uv_scale) = fit_video_rect(stage, view.width, view.height, view.fit, view.adjust);
+    let stage = if !view.fit && rect.h > stage.h {
+        Rect::new(stage.x, stage.y, stage.w, rect.h.round())
     } else {
-        (w, w * aspect)
+        stage
     };
-    if view.fit && vh > avail_h {
-        vh = avail_h;
-        vw = vh / aspect;
-    }
-    let stage = Rect::new(x.round(), y.round(), w.round(), avail_h.max(vh).round());
-    let rect = Rect::new(
-        (stage.x + (stage.w - vw) / 2.0).round(),
-        (stage.y + (stage.h - vh).max(0.0) / 2.0).round(),
-        vw.round(),
-        vh.round(),
-    );
+    let bg_color = if pure_fullscreen || view.backdrop_dim >= 0.85 {
+        [0.0, 0.0, 0.0, 1.0]
+    } else if view.backdrop_dim >= 0.3 {
+        [0.02, 0.025, 0.04, 1.0]
+    } else {
+        [0.04, 0.05, 0.08, 1.0]
+    };
     if pure_fullscreen {
         b.rect(stage, [0.0, 0.0, 0.0, 1.0], 0.0);
     } else {
-        // 窗口模式：纯暗影院画布居中呈现远端画面，用克制 1px 细边取代厚重蓝色焦点框。
         let t = s.max(1.0).round();
-        outline(b, stage, 8.0 * s, t, th.border, [0.04, 0.05, 0.08, 1.0]);
+        outline(b, stage, 8.0 * s, t, th.border, bg_color);
     }
     if view.width == 0 {
         let laid = b.layout("正在等待画面…", Style::Muted, None, false);
@@ -2668,25 +2763,127 @@ fn video(
     } else {
         b.images.push(ImageQuad {
             rect,
-            clip: b.clip,
+            clip: b.clip.intersect(&stage),
             surface: view.surface.clone(),
             opaque: true,
+            adjust: view.adjust,
+            uv_scale,
         });
     }
     b.focus_area(rect, Focus::Video(page));
-    let clip = b.clip;
+    let clip = b.clip.intersect(&stage);
     let hide_local_cursor = view.width > 0 && view.height > 0 && view.interactive;
-    b.videos
-        .push((rect, page, clip, hide_local_cursor, view.trackpad_mode));
+    b.videos.push(RawVideoArea {
+        rect,
+        page,
+        clip,
+        hide_local_cursor,
+        trackpad_mode: view.trackpad_mode,
+        adjust: view.adjust,
+        uv_scale,
+    });
     stage.h
 }
 
-/// 多设备视频宫格：桌面宽屏 2 列，窄屏 1 列；只有活动图块绑定视频输入，非活动图块只读且点击切换焦点。
+/// 计算多屏工作区中每个屏幕的位置与尺寸（支持 7 种布局模式并占满可视高度）。
+fn compute_grid_rects(
+    count: usize,
+    layout: GridLayout,
+    bounds: Rect,
+    gap: f32,
+    s: f32,
+) -> (Vec<Rect>, f32) {
+    if count == 0 {
+        return (Vec::new(), 0.0);
+    }
+    let (x, y, w, avail_h) = (bounds.x, bounds.y, bounds.w, bounds.h);
+    let narrow = w < 520.0 * s;
+    let effective = match layout {
+        GridLayout::Auto => {
+            if count == 1 {
+                GridLayout::SideBySide
+            } else if narrow {
+                GridLayout::Stacked
+            } else if count == 2 {
+                GridLayout::SideBySide
+            } else if count == 3 {
+                if w >= 860.0 * s {
+                    GridLayout::Triptych
+                } else {
+                    GridLayout::FocusSide
+                }
+            } else if count == 4 {
+                GridLayout::Grid2x2
+            } else {
+                GridLayout::Grid3x2
+            }
+        }
+        other => other,
+    };
+
+    if effective == GridLayout::FocusSide && count >= 2 && w >= 540.0 * s {
+        let side_n = count - 1;
+        let main_w = ((w - gap) * 0.66).floor().max(180.0 * s);
+        let side_w = (w - gap - main_w).floor().max(120.0 * s);
+        let total_h = avail_h.max((side_n as f32) * 150.0 * s + gap * (side_n - 1) as f32);
+        let side_h = ((total_h - gap * (side_n - 1) as f32) / side_n as f32).floor();
+        let mut out = Vec::with_capacity(count);
+        out.push(Rect::new(x, y, main_w, total_h));
+        for i in 0..side_n {
+            out.push(Rect::new(
+                x + main_w + gap,
+                y + i as f32 * (side_h + gap),
+                side_w,
+                side_h,
+            ));
+        }
+        return (out, total_h);
+    }
+
+    let cols = match effective {
+        GridLayout::Stacked => 1,
+        GridLayout::SideBySide => 2.min(count),
+        GridLayout::Triptych => 3.min(count),
+        GridLayout::Grid2x2 => 2.min(count),
+        GridLayout::Grid3x2 => 3.min(count),
+        GridLayout::FocusSide | GridLayout::Auto => 1,
+    };
+    let rows = count.div_ceil(cols);
+    let cell_w = ((w - gap * (cols.saturating_sub(1)) as f32) / cols as f32)
+        .floor()
+        .max(100.0 * s);
+    let cell_h = if effective == GridLayout::Stacked {
+        (cell_w * 9.0 / 16.0)
+            .clamp(210.0 * s, (avail_h * 0.72).max(260.0 * s))
+            .round()
+    } else {
+        ((avail_h - gap * (rows.saturating_sub(1)) as f32) / rows as f32)
+            .floor()
+            .max(190.0 * s)
+    };
+    let mut out = Vec::with_capacity(count);
+    for idx in 0..count {
+        let col = idx % cols;
+        let row = idx / cols;
+        out.push(Rect::new(
+            x + col as f32 * (cell_w + gap),
+            y + row as f32 * (cell_h + gap),
+            cell_w,
+            cell_h,
+        ));
+    }
+    let total_h = rows as f32 * cell_h + (rows.saturating_sub(1)) as f32 * gap;
+    (out, total_h)
+}
+
+/// 多设备/多显示器全景视频工作区：支持 7 种专业布局、最高 6 块实时屏幕与独立 GPU 调校属性。
+#[allow(clippy::too_many_arguments)]
 fn video_grid(
     b: &mut Builder<'_>,
     f: &Frame<'_>,
     page: PageId,
     tiles: &[VideoGridTile],
+    style: VideoGridStyle,
     x: f32,
     y: f32,
     w: f32,
@@ -2696,25 +2893,32 @@ fn video_grid(
     }
     let s = b.s;
     let th = f.theme;
-    let cols = if w >= 560.0 * s && tiles.len() > 1 {
-        2usize
-    } else {
-        1usize
-    };
-    let gutter = 12.0 * s;
-    let cell_w = ((w - gutter * (cols as f32 - 1.0)) / cols as f32).floor();
-    let header_h = 28.0 * s;
-    let vid_h = (cell_w * 9.0 / 16.0).clamp(160.0 * s, 320.0 * s).round();
-    let cell_h = header_h + vid_h + 10.0 * s;
+    let gap = style.gap.clamp(0.0, 24.0) * s;
+    let avail_h = (b.content_bottom - y).max(300.0 * s);
+    let (rects, total_h) = compute_grid_rects(
+        tiles.len(),
+        style.layout,
+        Rect::new(x, y, w, avail_h),
+        gap,
+        s,
+    );
     let clip = b.clip;
 
-    for (idx, tile) in tiles.iter().enumerate() {
-        let col = idx % cols;
-        let row = idx / cols;
-        let cx = x + col as f32 * (cell_w + gutter);
-        let cy = y + row as f32 * (cell_h + gutter);
-        let card_rect = Rect::new(cx, cy, cell_w, cell_h);
+    let cinema_mode = style.backdrop_dim >= 0.25;
+    if cinema_mode {
+        let bg = if style.backdrop_dim >= 0.85 {
+            [0.0, 0.0, 0.0, 1.0]
+        } else {
+            [0.02, 0.025, 0.04, 1.0]
+        };
+        b.rect(Rect::new(x, y, w, total_h), bg, 8.0 * s);
+    }
 
+    let header_h = if style.show_headers { 26.0 * s } else { 0.0 };
+    let inner_pad = if style.gap <= 1.0 { 0.0 } else { 3.0 * s };
+    let radius = if style.gap <= 1.0 { 2.0 * s } else { 7.0 * s };
+
+    for (tile, card_rect) in tiles.iter().zip(rects) {
         let focused = tile.active && f.focus == Some(Focus::Video(page));
         let border_w = if tile.active {
             2.0 * s
@@ -2723,56 +2927,73 @@ fn video_grid(
         };
         let border_color = if focused || tile.active {
             th.accent
+        } else if cinema_mode {
+            [0.16, 0.19, 0.26, 1.0]
         } else {
             th.border
         };
-        b.rect(
-            Rect::new(
-                card_rect.x - border_w,
-                card_rect.y - border_w,
-                card_rect.w + 2.0 * border_w,
-                card_rect.h + 2.0 * border_w,
-            ),
-            border_color,
-            8.0 * s,
-        );
-        b.rect(card_rect, th.surface, 6.0 * s);
-
-        let pad_x = 10.0 * s;
-        let title_text = format!("{} · {}", tile.title, tile.subtitle);
-        let title = b.layout(
-            &title_text,
-            Style::Small,
-            Some((cell_w - 2.0 * pad_x).max(40.0 * s)),
-            false,
-        );
-        let ty = cy + ((header_h - title.height) / 2.0).max(2.0 * s);
-        b.place(
-            title,
-            cx + pad_x,
-            ty,
-            if tile.active { th.accent } else { th.muted },
-        );
-
-        let v_box = Rect::new(cx + 5.0 * s, cy + header_h, cell_w - 10.0 * s, vid_h);
-        b.rect(v_box, th.term_bg, 3.0 * s);
-
-        let aspect = if tile.width > 0 && tile.height > 0 {
-            tile.height as f32 / tile.width as f32
+        let card_bg = if cinema_mode {
+            [0.03, 0.04, 0.06, 1.0]
         } else {
-            9.0 / 16.0
+            th.surface
         };
-        let (mut vw, mut vh) = (v_box.w, v_box.w * aspect);
-        if vh > v_box.h {
-            vh = v_box.h;
-            vw = vh / aspect;
+        outline(b, card_rect, radius, border_w, border_color, card_bg);
+
+        if style.show_headers {
+            let pad_x = 10.0 * s;
+            let dot_sz = 6.5 * s;
+            let mut tx = card_rect.x + pad_x;
+            if tile.active {
+                b.rect(
+                    Rect::new(
+                        tx,
+                        card_rect.y + (header_h - dot_sz) / 2.0,
+                        dot_sz,
+                        dot_sz,
+                    ),
+                    th.success,
+                    dot_sz / 2.0,
+                );
+                tx += dot_sz + 6.0 * s;
+            }
+            let title_text = if tile.subtitle.is_empty() {
+                tile.title.clone()
+            } else {
+                format!("{} · {}", tile.title, tile.subtitle)
+            };
+            let title = b.layout(
+                &title_text,
+                Style::Small,
+                Some((card_rect.right() - tx - pad_x).max(40.0 * s)),
+                false,
+            );
+            let ty = card_rect.y + ((header_h - title.height) / 2.0).max(2.0 * s);
+            let title_color = if tile.active {
+                th.accent
+            } else if cinema_mode {
+                [0.78, 0.82, 0.88, 1.0]
+            } else {
+                th.muted
+            };
+            b.place(title, tx, ty, title_color);
         }
-        let img_rect = Rect::new(
-            (v_box.x + (v_box.w - vw) / 2.0).round(),
-            (v_box.y + (v_box.h - vh) / 2.0).round(),
-            vw.round(),
-            vh.round(),
+
+        let inset = border_w + inner_pad;
+        let v_box = Rect::new(
+            card_rect.x + inset,
+            card_rect.y + header_h.max(inset),
+            (card_rect.w - 2.0 * inset).max(16.0),
+            (card_rect.h - header_h.max(inset) - inset).max(16.0),
         );
+        let stage_bg = if style.backdrop_dim >= 0.85 {
+            [0.0, 0.0, 0.0, 1.0]
+        } else {
+            [0.03, 0.04, 0.07, 1.0]
+        };
+        b.rect(v_box, stage_bg, if style.gap <= 1.0 { 0.0 } else { 3.0 * s });
+
+        let (img_rect, uv_scale) = fit_video_rect(v_box, tile.width, tile.height, true, tile.adjust);
+        let tile_clip = clip.intersect(&v_box);
         if tile.width == 0 {
             let waiting = b.layout("等待画面…", Style::Small, None, false);
             let (lw, lh) = (waiting.width, waiting.height);
@@ -2785,23 +3006,32 @@ fn video_grid(
         } else {
             b.images.push(ImageQuad {
                 rect: img_rect,
-                clip,
+                clip: tile_clip,
                 surface: tile.surface.clone(),
                 opaque: true,
+                adjust: tile.adjust,
+                uv_scale,
             });
         }
 
         if tile.active {
             b.focus_area(img_rect, Focus::Video(page));
             let hide_local_cursor = tile.width > 0 && tile.height > 0 && tile.interactive;
-            b.videos.push((img_rect, page, clip, hide_local_cursor, false));
+            b.videos.push(RawVideoArea {
+                rect: img_rect,
+                page,
+                clip: tile_clip,
+                hide_local_cursor,
+                trackpad_mode: tile.trackpad_mode,
+                adjust: tile.adjust,
+                uv_scale,
+            });
         } else {
             b.hit(card_rect, Action::Invoke(page, tile.select));
         }
     }
 
-    let rows = tiles.len().div_ceil(cols);
-    rows as f32 * cell_h + (rows.saturating_sub(1)) as f32 * gutter + 2.0 * s
+    total_h + 2.0 * s
 }
 
 /// 屏幕排列工作台：按比例画出全部屏幕，支持当前活动屏高亮、实时光标点与拖拽吸附。返回高度。
@@ -3299,6 +3529,73 @@ mod tests {
             top.hits
                 .iter()
                 .any(|h| matches!(h.action, Action::Invoke(..)))
+        );
+    }
+
+    #[test]
+    fn video_area_normalize_respects_zoom_pan_and_rotation() {
+        let mut area = VideoArea {
+            rect: Rect::new(0.0, 0.0, 200.0, 100.0),
+            visible: Rect::new(0.0, 0.0, 200.0, 100.0),
+            page: PageId("desktop"),
+            hide_local_cursor: true,
+            trackpad_mode: false,
+            adjust: VideoAdjust {
+                zoom: 2.0,
+                pan_x: 0.1,
+                pan_y: 0.0,
+                ..VideoAdjust::default()
+            },
+            uv_scale: (1.0, 1.0),
+        };
+        let (x, y) = area.normalize(100.0, 50.0);
+        assert!((x - 0.6).abs() < 1e-4 && (y - 0.5).abs() < 1e-4);
+
+        area.adjust.zoom = 1.0;
+        area.adjust.pan_x = 0.0;
+        area.adjust.rotation_deg = 90;
+        // 顺时针 90° 后，屏幕右上角 (200, 0) 对应原图左上角 (0, 0)。
+        let (rx, ry) = area.normalize(200.0, 0.0);
+        assert!(rx.abs() < 1e-4 && ry.abs() < 1e-4);
+    }
+
+    #[test]
+    fn multi_screen_grid_layouts_fill_height_without_clamp() {
+        let mut text = TextEngine::new();
+        let pages = pages();
+        let make_tile = |i: usize| {
+            let surf = VideoSurface::new();
+            {
+                let mut b = surf.lock();
+                b.width = 1920;
+                b.height = 1080;
+                b.pixels = vec![0; 1920 * 1080 * 4];
+                b.seq = 1;
+            }
+            VideoGridTile::new(format!("PC-{i}"), "直连", surf, i == 0, RUN)
+        };
+        let tiles = vec![make_tile(0), make_tile(1), make_tile(2)];
+        let style = VideoGridStyle {
+            layout: GridLayout::FocusSide,
+            gap: 8.0,
+            show_headers: true,
+            backdrop_dim: 0.65,
+        };
+        let view = View::new().video_grid_styled(tiles, style);
+        let scene = build(&frame(&pages, 0, &view, 1440.0, 860.0, 0.0), &mut text);
+        // 主副焦点：render_view 在侧栏之前绘制，scene.images[0] 为左主屏，宽度约 66% 且高度突破旧 320px 上限（> 450px）。
+        let main_img = &scene.images[0];
+        let side_img = &scene.images[1];
+        assert!(
+            main_img.rect.h > 450.0,
+            "主屏高度应充分利用画布：{}",
+            main_img.rect.h
+        );
+        assert!(
+            main_img.rect.w > side_img.rect.w,
+            "主副焦点主屏应宽于副屏：main={} side={}",
+            main_img.rect.w,
+            side_img.rect.w
         );
     }
 }

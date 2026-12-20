@@ -23,9 +23,10 @@ pub use jni::init_android_app;
 #[cfg(target_os = "android")]
 mod backend {
     use rf_platform_api::{
-        AudioPlayback, BackendCapabilities, BackendInfo, DeviceProfile, DisplayDesc, FormFactor,
-        InputInjector, Permission, PermissionState, PlatformError, PlatformImeEvent, ScreenRect,
-        ScreenStream, VideoDecoder,
+        AudioCapture, AudioPlayback, AudioVolume, BackendCapabilities, BackendInfo, DeviceProfile,
+        DisplayDesc, FormFactor, InputInjector, Permission, PermissionState, PlatformError,
+        PlatformImeEvent, PlatformInputEvent, ScreenRect, ScreenStream, SpatialPanelEvent,
+        SpatialPanelProps, SystemAction, VideoDecoder, VideoEncoder,
     };
 
     use crate::{audio, device, host, jni, video};
@@ -33,7 +34,8 @@ mod backend {
     /// 后端名称。
     pub const NAME: &str = "rf-sys-android";
 
-    /// Android / Meta Quest 完整平台能力已实现（硬解 H.264、AAudio 播放、MediaProjection 录屏、无障碍触控与文本注入、剪贴板、APK 安装器）。
+    /// Android / Meta Quest 完整平台能力已实现（硬编/硬解 H.264、AAudio 播放与系统音频捕获、
+    /// MediaProjection 录屏、无障碍触控与快捷键注入、剪贴板图文、原生文件选择器、独立 3D 空间多屏窗口与 APK 安装器）。
     pub const IMPLEMENTED: bool = true;
 
     /// 后端静态能力清单：运行时权限状态通过 `permission()` 查询，不再用能力开关隐藏被控入口。
@@ -42,8 +44,10 @@ mod backend {
         implemented: IMPLEMENTED,
         capabilities: BackendCapabilities {
             capture: true,
+            hardware_encode: true,
             hardware_decode: true,
             inject_gestures: true,
+            audio_capture: true,
             audio_playback: true,
             terminal: true,
             file_transfer: true,
@@ -71,11 +75,13 @@ mod backend {
             match permission {
                 Permission::ScreenCapture => granted(host::is_capturing()),
                 Permission::Accessibility => {
-                    // Meta Quest / Horizon OS 与多数 XR 头显未开放第三方无障碍服务设置入口，诚实回报 Unsupported。
-                    if device::profile().form == FormFactor::Headset {
+                    // 若用户通过 ADB 或无障碍设置启用了服务，即便在 Quest 头显上也如实回报 Granted。
+                    if host::is_accessibility_enabled() {
+                        PermissionState::Granted
+                    } else if device::profile().form == FormFactor::Headset {
                         PermissionState::Unsupported
                     } else {
-                        granted(host::is_accessibility_enabled())
+                        PermissionState::Denied
                     }
                 }
                 _ => PermissionState::Unsupported,
@@ -130,8 +136,24 @@ mod backend {
             Some(device::profile())
         }
 
+        fn h264_encoder(
+            &self,
+            width: u32,
+            height: u32,
+            fps: u32,
+            bitrate: u32,
+        ) -> Result<Box<dyn VideoEncoder>, PlatformError> {
+            Ok(Box::new(video::MediaCodecEncoder::new(
+                width, height, fps, bitrate,
+            )?))
+        }
+
         fn h264_decoder(&self) -> Result<Box<dyn VideoDecoder>, PlatformError> {
             Ok(Box::new(video::MediaCodecDecoder::new()))
+        }
+
+        fn audio_capture(&self) -> Result<Box<dyn AudioCapture>, PlatformError> {
+            audio::open_capture()
         }
 
         fn audio_playback(&self) -> Result<Box<dyn AudioPlayback>, PlatformError> {
@@ -148,6 +170,14 @@ mod backend {
 
         fn set_clipboard_text(&self, text: &str) -> Result<(), PlatformError> {
             jni::set_clipboard_text(text)
+        }
+
+        fn clipboard_png(&self) -> Option<Vec<u8>> {
+            host::clipboard_png()
+        }
+
+        fn set_clipboard_png(&self, png: &[u8]) -> Result<(), PlatformError> {
+            host::set_clipboard_png(png)
         }
 
         fn open_url(&self, url: &str) -> Result<(), PlatformError> {
@@ -170,8 +200,93 @@ mod backend {
             host::drain_ime_events()
         }
 
+        fn drain_platform_input_events(&self) -> Vec<PlatformInputEvent> {
+            host::drain_platform_input_events()
+        }
+
+        fn set_keep_screen_on(&self, enabled: bool) {
+            host::set_keep_screen_on(enabled);
+        }
+
+        fn wake_display(&self) -> Result<(), PlatformError> {
+            host::wake_display()
+        }
+
+        fn perform_system_action(&self, action: SystemAction) -> Result<(), PlatformError> {
+            match action {
+                SystemAction::LockScreen => host::lock_screen(),
+                _ => Err(PlatformError::Unsupported),
+            }
+        }
+
+        fn system_volume(&self) -> Option<AudioVolume> {
+            host::system_volume()
+        }
+
+        fn set_system_volume(
+            &self,
+            percent: Option<u8>,
+            muted: Option<bool>,
+        ) -> Result<AudioVolume, PlatformError> {
+            host::set_system_volume(percent, muted)
+        }
+
         fn install_package(&self, path: &str) -> Result<(), PlatformError> {
             host::install_apk(path)
+        }
+
+        fn supports_file_picker(&self) -> bool {
+            true
+        }
+
+        fn open_file_picker(&self) -> Result<(), PlatformError> {
+            host::open_file_picker()
+        }
+
+        fn drain_picked_files(&self) -> Vec<std::path::PathBuf> {
+            host::drain_picked_files()
+        }
+
+        fn open_local_file(&self, path: &str) -> Result<(), PlatformError> {
+            host::open_local_file(path)
+        }
+
+        fn supports_spatial_panels(&self) -> bool {
+            true
+        }
+
+        fn open_spatial_panel(&self, slot: usize, title: &str) -> Result<(), PlatformError> {
+            host::open_spatial_panel(slot, title)
+        }
+
+        fn close_spatial_panel(&self, slot: usize) {
+            host::close_spatial_panel(slot);
+        }
+
+        fn close_all_spatial_panels(&self) {
+            host::close_all_spatial_panels();
+        }
+
+        fn is_spatial_panel_open(&self, slot: usize) -> bool {
+            host::is_spatial_panel_open(slot)
+        }
+
+        fn update_spatial_panel_meta(
+            &self,
+            slot: usize,
+            title: &str,
+            subtitle: &str,
+            props: SpatialPanelProps,
+        ) {
+            host::update_spatial_panel_meta(slot, title, subtitle, props);
+        }
+
+        fn push_spatial_panel_frame(&self, slot: usize, width: u32, height: u32, bgra: &[u8]) {
+            host::push_spatial_panel_frame(slot, width, height, bgra);
+        }
+
+        fn drain_spatial_panel_events(&self) -> Vec<SpatialPanelEvent> {
+            host::drain_spatial_panel_events()
         }
     }
 }

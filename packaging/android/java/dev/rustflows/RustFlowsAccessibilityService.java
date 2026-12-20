@@ -211,6 +211,107 @@ public class RustFlowsAccessibilityService extends AccessibilityService {
         }
     }
 
+    /**
+     * Performs rich editing and cursor navigation actions on the focused editable field:
+     * 2=Delete, 3=SelectAll, 4=Copy, 5=Paste, 6=Cut, 8=Home, 9=End, 10=Left, 11=Right, 12=Tab.
+     */
+    public static boolean injectEditAction(int op) {
+        RustFlowsAccessibilityService svc = instance.get();
+        if (svc == null) {
+            return false;
+        }
+        if (op == 12) {
+            return injectText("    ");
+        }
+        AccessibilityNodeInfo focused = findFocusedInput(svc);
+        if (focused == null) {
+            return false;
+        }
+        try {
+            String cur = readEditableText(focused);
+            int len = cur.length();
+            int selStart = Math.max(0, Math.min(len, focused.getTextSelectionStart()));
+            int selEnd = Math.max(0, Math.min(len, focused.getTextSelectionEnd()));
+            if (selStart > selEnd) {
+                int tmp = selStart;
+                selStart = selEnd;
+                selEnd = tmp;
+            }
+            switch (op) {
+                case 2: { // Delete forward
+                    if (selStart < selEnd) {
+                        String next = cur.substring(0, selStart) + cur.substring(selEnd);
+                        return replaceEditableText(focused, next, selStart);
+                    } else if (selEnd < len) {
+                        int cut = cur.offsetByCodePoints(selEnd, 1);
+                        String next = cur.substring(0, selEnd) + cur.substring(cut);
+                        return replaceEditableText(focused, next, selEnd);
+                    }
+                    return true;
+                }
+                case 3: { // Select all
+                    Bundle sel = new Bundle();
+                    sel.putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, 0);
+                    sel.putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, len);
+                    return focused.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, sel);
+                }
+                case 4: // Copy
+                    return focused.performAction(AccessibilityNodeInfo.ACTION_COPY);
+                case 5: // Paste
+                    return focused.performAction(AccessibilityNodeInfo.ACTION_PASTE);
+                case 6: // Cut
+                    return focused.performAction(AccessibilityNodeInfo.ACTION_CUT);
+                case 8: { // Home
+                    Bundle sel = new Bundle();
+                    sel.putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, 0);
+                    sel.putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, 0);
+                    return focused.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, sel);
+                }
+                case 9: { // End
+                    Bundle sel = new Bundle();
+                    sel.putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, len);
+                    sel.putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, len);
+                    return focused.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, sel);
+                }
+                case 10: { // Left
+                    int pos = selStart > 0 ? cur.offsetByCodePoints(selStart, -1) : 0;
+                    Bundle sel = new Bundle();
+                    sel.putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, pos);
+                    sel.putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, pos);
+                    return focused.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, sel);
+                }
+                case 11: { // Right
+                    int pos = selEnd < len ? cur.offsetByCodePoints(selEnd, 1) : len;
+                    Bundle sel = new Bundle();
+                    sel.putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, pos);
+                    sel.putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, pos);
+                    return focused.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, sel);
+                }
+                default:
+                    return false;
+            }
+        } catch (RuntimeException e) {
+            return false;
+        } finally {
+            recycleCompat(focused);
+        }
+    }
+
+    private static boolean replaceEditableText(
+            AccessibilityNodeInfo node, String next, int caret) {
+        Bundle args = new Bundle();
+        args.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, next);
+        boolean ok = node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args);
+        if (ok) {
+            int pos = Math.max(0, Math.min(next.length(), caret));
+            Bundle sel = new Bundle();
+            sel.putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, pos);
+            sel.putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, pos);
+            node.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, sel);
+        }
+        return ok;
+    }
+
     private static AccessibilityNodeInfo findFocusedInput(RustFlowsAccessibilityService svc) {
         AccessibilityNodeInfo root = svc.getRootInActiveWindow();
         if (root == null) {

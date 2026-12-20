@@ -70,8 +70,15 @@ const TOGGLE_SNIPPETS: ActionId = ActionId("terminal-snippets");
 const TERM_KEY_ESC: ActionId = ActionId("terminal-key-esc");
 const TERM_KEY_TAB: ActionId = ActionId("terminal-key-tab");
 const TERM_KEY_CTRL_C: ActionId = ActionId("terminal-key-ctrl-c");
+const TERM_KEY_CTRL_D: ActionId = ActionId("terminal-key-ctrl-d");
+const TERM_KEY_CTRL_Z: ActionId = ActionId("terminal-key-ctrl-z");
+const TERM_KEY_LEFT: ActionId = ActionId("terminal-key-left");
+const TERM_KEY_RIGHT: ActionId = ActionId("terminal-key-right");
 const TERM_KEY_UP: ActionId = ActionId("terminal-key-up");
 const TERM_KEY_DOWN: ActionId = ActionId("terminal-key-down");
+const TERM_KEY_PIPE: ActionId = ActionId("terminal-key-pipe");
+const TERM_KEY_TILDE: ActionId = ActionId("terminal-key-tilde");
+const TERM_KEY_SLASH: ActionId = ActionId("terminal-key-slash");
 const REFRESH_CONFIG: ActionId = ActionId("terminal-refresh-config");
 const RECONNECT: ActionId = ActionId("terminal-reconnect");
 const ENABLE_AND_RECONNECT: ActionId = ActionId("terminal-enable-reconnect");
@@ -998,11 +1005,6 @@ impl TerminalPlugin {
             if running {
                 if !DESKTOP {
                     actions.push(ToolbarAction::primary("键盘", SHOW_SOFT_KEYBOARD));
-                    actions.push(ToolbarAction::new("Esc", TERM_KEY_ESC));
-                    actions.push(ToolbarAction::new("Tab", TERM_KEY_TAB));
-                    actions.push(ToolbarAction::new("Ctrl+C", TERM_KEY_CTRL_C));
-                    actions.push(ToolbarAction::new("↑", TERM_KEY_UP));
-                    actions.push(ToolbarAction::new("↓", TERM_KEY_DOWN));
                 }
                 actions.push(ToolbarAction::new("清屏", CLEAR_SCREEN));
                 actions.push(
@@ -1021,6 +1023,25 @@ impl TerminalPlugin {
                 actions.push(ToolbarAction::new("关闭标签", CLOSE));
             }
             view = view.toolbar(badges, actions);
+            if !DESKTOP && running {
+                view = view.toolbar(
+                    vec![Badge::new("终端快捷键", Tone::Neutral)],
+                    vec![
+                        ToolbarAction::new("Esc", TERM_KEY_ESC),
+                        ToolbarAction::new("Tab", TERM_KEY_TAB),
+                        ToolbarAction::new("Ctrl+C", TERM_KEY_CTRL_C),
+                        ToolbarAction::new("Ctrl+D", TERM_KEY_CTRL_D),
+                        ToolbarAction::new("Ctrl+Z", TERM_KEY_CTRL_Z),
+                        ToolbarAction::new("←", TERM_KEY_LEFT),
+                        ToolbarAction::new("↑", TERM_KEY_UP),
+                        ToolbarAction::new("↓", TERM_KEY_DOWN),
+                        ToolbarAction::new("→", TERM_KEY_RIGHT),
+                        ToolbarAction::new("|", TERM_KEY_PIPE),
+                        ToolbarAction::new("~", TERM_KEY_TILDE),
+                        ToolbarAction::new("/", TERM_KEY_SLASH),
+                    ],
+                );
+            }
             if self.snippets_open && running {
                 let snip_actions: Vec<ToolbarAction> = hosts::SNIPPETS
                     .iter()
@@ -1342,6 +1363,26 @@ impl Plugin for TerminalPlugin {
                     a.session.write(&[0x03]);
                 }
             }
+            TERM_KEY_CTRL_D => {
+                if let Some(a) = self.current_session_mut() {
+                    a.session.write(&[0x04]);
+                }
+            }
+            TERM_KEY_CTRL_Z => {
+                if let Some(a) = self.current_session_mut() {
+                    a.session.write(&[0x1A]);
+                }
+            }
+            TERM_KEY_LEFT => {
+                if let Some(a) = self.current_session_mut() {
+                    a.session.write(b"\x1B[D");
+                }
+            }
+            TERM_KEY_RIGHT => {
+                if let Some(a) = self.current_session_mut() {
+                    a.session.write(b"\x1B[C");
+                }
+            }
             TERM_KEY_UP => {
                 if let Some(a) = self.current_session_mut() {
                     a.session.write(b"\x1B[A");
@@ -1350,6 +1391,21 @@ impl Plugin for TerminalPlugin {
             TERM_KEY_DOWN => {
                 if let Some(a) = self.current_session_mut() {
                     a.session.write(b"\x1B[B");
+                }
+            }
+            TERM_KEY_PIPE => {
+                if let Some(a) = self.current_session_mut() {
+                    a.session.write(b"|");
+                }
+            }
+            TERM_KEY_TILDE => {
+                if let Some(a) = self.current_session_mut() {
+                    a.session.write(b"~");
+                }
+            }
+            TERM_KEY_SLASH => {
+                if let Some(a) = self.current_session_mut() {
+                    a.session.write(b"/");
                 }
             }
             other => {

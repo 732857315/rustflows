@@ -67,8 +67,13 @@ const IDX_NEW_STRING_UTF: usize = 167;
 const IDX_GET_STRING_UTF_CHARS: usize = 169;
 const IDX_RELEASE_STRING_UTF_CHARS: usize = 170;
 const IDX_GET_ARRAY_LENGTH: usize = 171;
+const IDX_GET_OBJECT_ARRAY_ELEMENT: usize = 173;
+const IDX_NEW_BYTE_ARRAY: usize = 176;
 const IDX_GET_BYTE_ARRAY_ELEMENTS: usize = 184;
+const IDX_GET_SHORT_ARRAY_ELEMENTS: usize = 186;
 const IDX_RELEASE_BYTE_ARRAY_ELEMENTS: usize = 192;
+const IDX_RELEASE_SHORT_ARRAY_ELEMENTS: usize = 194;
+const IDX_SET_BYTE_ARRAY_REGION: usize = 208;
 
 #[repr(C)]
 #[derive(Copy, Clone)]
@@ -352,7 +357,12 @@ impl EnvGuard {
         !self.clear_exception()
     }
 
-    fn call_static_obj(&self, cls: JClass, mid: JMethodID, args: &[JValue]) -> Option<JObject> {
+    pub(crate) fn call_static_obj(
+        &self,
+        cls: JClass,
+        mid: JMethodID,
+        args: &[JValue],
+    ) -> Option<JObject> {
         // SAFETY: CallStaticObjectMethodA 槽位签名固定。
         let f: unsafe extern "C" fn(*mut JniEnv, JClass, JMethodID, *const JValue) -> JObject =
             unsafe { self.fn_ptr(IDX_CALL_STATIC_OBJECT_METHOD_A) };
@@ -465,6 +475,91 @@ impl EnvGuard {
         f(slice);
         // SAFETY: 与上方 GetByteArrayElements 成对调用，使用 JNI_ABORT 避免无意义回拷。
         unsafe { rel_elems(self.env, array, ptr, JNI_ABORT) };
+    }
+
+    pub(crate) unsafe fn with_short_array<F: FnOnce(&[i16])>(&self, array: JObject, f: F) {
+        if array.is_null() {
+            return;
+        }
+        // SAFETY: GetArrayLength 槽位签名固定。
+        let get_len: unsafe extern "C" fn(*mut JniEnv, JObject) -> JInt =
+            unsafe { self.fn_ptr(IDX_GET_ARRAY_LENGTH) };
+        // SAFETY: array 为有效 jshortArray。
+        let len = unsafe { get_len(self.env, array) };
+        if self.clear_exception() || len <= 0 {
+            return;
+        }
+        // SAFETY: GetShortArrayElements 槽位签名固定。
+        let get_elems: unsafe extern "C" fn(*mut JniEnv, JObject, *mut JBoolean) -> *mut i16 =
+            unsafe { self.fn_ptr(IDX_GET_SHORT_ARRAY_ELEMENTS) };
+        // SAFETY: ReleaseShortArrayElements 槽位签名固定。
+        let rel_elems: unsafe extern "C" fn(*mut JniEnv, JObject, *mut i16, JInt) =
+            unsafe { self.fn_ptr(IDX_RELEASE_SHORT_ARRAY_ELEMENTS) };
+        // SAFETY: array 为有效 jshortArray，isCopy 传空指针。
+        let ptr = unsafe { get_elems(self.env, array, std::ptr::null_mut()) };
+        if ptr.is_null() {
+            self.clear_exception();
+            return;
+        }
+        // SAFETY: ptr 在 Release 前指向 len 个连续 i16 样本。
+        let slice = unsafe { std::slice::from_raw_parts(ptr, len as usize) };
+        f(slice);
+        // SAFETY: 与上方 GetShortArrayElements 成对调用。
+        unsafe { rel_elems(self.env, array, ptr, JNI_ABORT) };
+    }
+
+    pub(crate) fn new_byte_array(&self, bytes: &[u8]) -> Option<JObject> {
+        let len = i32::try_from(bytes.len()).ok()?;
+        // SAFETY: NewByteArray 槽位签名固定。
+        let alloc: unsafe extern "C" fn(*mut JniEnv, JInt) -> JObject =
+            unsafe { self.fn_ptr(IDX_NEW_BYTE_ARRAY) };
+        // SAFETY: self.env 有效且 len >= 0。
+        let arr = unsafe { alloc(self.env, len) };
+        if self.clear_exception() || arr.is_null() {
+            return None;
+        }
+        if !bytes.is_empty() {
+            // SAFETY: SetByteArrayRegion 槽位签名固定。
+            let set_region: unsafe extern "C" fn(*mut JniEnv, JObject, JInt, JInt, *const i8) =
+                unsafe { self.fn_ptr(IDX_SET_BYTE_ARRAY_REGION) };
+            // SAFETY: arr 长度为 len，bytes.as_ptr() 包含 len 字节且 u8/i8 布局一致。
+            unsafe { set_region(self.env, arr, 0, len, bytes.as_ptr().cast::<i8>()) };
+            if self.clear_exception() {
+                self.delete_local(arr);
+                return None;
+            }
+        }
+        Some(arr)
+    }
+
+    pub(crate) unsafe fn read_string_array(&self, array: JObject) -> Vec<String> {
+        if array.is_null() {
+            return Vec::new();
+        }
+        // SAFETY: GetArrayLength 槽位签名固定。
+        let get_len: unsafe extern "C" fn(*mut JniEnv, JObject) -> JInt =
+            unsafe { self.fn_ptr(IDX_GET_ARRAY_LENGTH) };
+        // SAFETY: GetObjectArrayElement 槽位签名固定。
+        let get_elem: unsafe extern "C" fn(*mut JniEnv, JObject, JInt) -> JObject =
+            unsafe { self.fn_ptr(IDX_GET_OBJECT_ARRAY_ELEMENT) };
+        // SAFETY: array 为有效 jobjectArray（String[]）。
+        let len = unsafe { get_len(self.env, array) };
+        if self.clear_exception() || len <= 0 {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(len as usize);
+        for i in 0..len {
+            // SAFETY: 0 <= i < len。
+            let obj = unsafe { get_elem(self.env, array, i) };
+            if self.clear_exception() || obj.is_null() {
+                continue;
+            }
+            if let Some(s) = self.read_string(obj) {
+                out.push(s);
+            }
+            self.delete_local(obj);
+        }
+        out
     }
 
     /// 确保当前线程具备 Android Looper（`ClipboardManager` 需要）。

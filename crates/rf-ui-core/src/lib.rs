@@ -143,6 +143,149 @@ impl VideoSurface {
     }
 }
 
+/// 单块远端视频画面的 GPU 实时视觉调校与几何变换属性。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VideoAdjust {
+    /// 亮度偏移（`-0.40..=+0.40`，`0.0` 默认）。
+    pub brightness: f32,
+    /// 对比度倍率（`0.70..=1.40`，`1.0` 默认）。
+    pub contrast: f32,
+    /// 饱和度倍率（`0.50..=1.50`，`1.0` 默认）。
+    pub saturation: f32,
+    /// 色温偏移（`-1.0` 暖色护眼 .. `0.0` 标准 6500K .. `+1.0` 冷白 7500K）。
+    pub color_temp: f32,
+    /// 锐化强度（`0.0` 关闭 .. `1.0` 极锐代码，默认 `0.42`）。
+    pub sharpness: f32,
+    /// 顺时针旋转角度（`0` / `90` / `180` / `270`）。
+    pub rotation_deg: u16,
+    /// 缩放倍率（`1.0` 默认，`1.25` / `1.5` / `2.0` 局部放大）。
+    pub zoom: f32,
+    /// 放大后的归一化横向平移偏移（`-0.5..=+0.5`）。
+    pub pan_x: f32,
+    /// 放大后的归一化纵向平移偏移（`-0.5..=+0.5`）。
+    pub pan_y: f32,
+    /// `true` 表示铺满裁切无黑边，`false` 表示保持比例完整显示。
+    pub fill: bool,
+    /// 弧面环幕弯曲视觉与影院暗角强度（`0.0` 平面 .. `1.0` 影院环幕）。
+    pub curvature: f32,
+}
+
+impl Default for VideoAdjust {
+    fn default() -> Self {
+        Self {
+            brightness: 0.0,
+            contrast: 1.0,
+            saturation: 1.0,
+            color_temp: 0.0,
+            sharpness: 0.42,
+            rotation_deg: 0,
+            zoom: 1.0,
+            pan_x: 0.0,
+            pan_y: 0.0,
+            fill: false,
+            curvature: 0.0,
+        }
+    }
+}
+
+/// 多屏显示排布模式（支持 Quest 3 超宽环幕、主副屏焦点、宫格与上下叠屏）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GridLayout {
+    /// 智能排布（2 屏并排、3 屏环幕、4 屏 2×2、5–6 屏 3×2）。
+    #[default]
+    Auto,
+    /// 双屏并排（2×1 宽屏）。
+    SideBySide,
+    /// 三屏环幕（3×1 超宽全景）。
+    Triptych,
+    /// 主副焦点（左侧 66% 主屏 + 右侧纵列副屏）。
+    FocusSide,
+    /// 四屏宫格（2×2）。
+    Grid2x2,
+    /// 六屏监控墙（3×2）。
+    Grid3x2,
+    /// 上下叠屏（1×N 纵向堆叠）。
+    Stacked,
+}
+
+/// 多屏工作区样式属性（间距、顶栏、影院暗背景）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VideoGridStyle {
+    /// 多屏布局模式。
+    pub layout: GridLayout,
+    /// 屏幕间逻辑像素间距（`0` / `4` / `10` / `18`）。
+    pub gap: f32,
+    /// 是否显示每块屏幕顶部的标题与帧率状态条。
+    pub show_headers: bool,
+    /// 影院背景暗度（`0.0` 跟随主题、`0.65` 暗夜影院、`1.0` 纯黑沉浸）。
+    pub backdrop_dim: f32,
+}
+
+impl Default for VideoGridStyle {
+    fn default() -> Self {
+        Self {
+            layout: GridLayout::Auto,
+            gap: 10.0,
+            show_headers: true,
+            backdrop_dim: 0.0,
+        }
+    }
+}
+
+/// 统一 UI 运行时可调属性（实时生效，无需重启）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct UiRuntimeConfig {
+    /// 动态界面缩放覆盖倍率（`None` 沿用启动默认值，`Some(0.85..=1.6)` 实时生效）。
+    pub ui_zoom: Option<f32>,
+    /// 视频画面触摸/射线拖动防抖阈值（逻辑像素）。
+    pub video_drag_slop: Option<f32>,
+    /// 虚拟触控板灵敏度倍率（默认 `1.35`）。
+    pub trackpad_sensitivity: f64,
+    /// 滚轮速度倍率（默认 `1.0`，负值表示反向自然滚动）。
+    pub wheel_scale: f32,
+    /// 触控/射线长按触发右键的时长（毫秒，默认 `450`）。
+    pub long_press_ms: u64,
+    /// VR 手柄摇杆功能：`0` 滚动页面、`1` 移动远端光标、`2` 缩放/平移画面。
+    pub thumbstick_mode: u8,
+}
+
+impl Default for UiRuntimeConfig {
+    fn default() -> Self {
+        Self {
+            ui_zoom: None,
+            video_drag_slop: None,
+            trackpad_sensitivity: 1.35,
+            wheel_scale: 1.0,
+            long_press_ms: 450,
+            thumbstick_mode: 0,
+        }
+    }
+}
+
+/// 移动/头显外设触发的界面快捷操作。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum UiShortcut {
+    PrevScreen,
+    NextScreen,
+    ToggleKeyboard,
+    TogglePropsPanel,
+    ToggleLayout,
+    RightClick,
+}
+
+/// 平台桥接的额外指针/手柄事件（外接鼠标右键与滚轮、Quest 手柄摇杆与快捷键）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum PlatformExtraEvent {
+    Scroll { dx: i32, dy: i32 },
+    MouseButton { button: u8, pressed: bool },
+    Thumbstick {
+        x: f32,
+        y: f32,
+        right_stick: bool,
+    },
+    Shortcut(UiShortcut),
+}
+
 /// 页面中的视频画面（例如远程桌面）。`seq`、宽高随内容变化，使页面在新画面到达时重绘。
 #[derive(Debug, Clone, PartialEq)]
 pub struct VideoView {
@@ -160,6 +303,10 @@ pub struct VideoView {
     pub interactive: bool,
     /// `true` 表示使用虚拟触控板模式（单指滑动相对移动远端光标、轻点左键、双击按住拖动），适合手机小屏精准点按。
     pub trackpad_mode: bool,
+    /// GPU 实时视觉调校、旋转、缩放与环幕属性。
+    pub adjust: VideoAdjust,
+    /// 影院背景暗度（`0.0` 默认、`0.65` 暗夜、`1.0` 纯黑沉浸）。
+    pub backdrop_dim: f32,
 }
 
 /// 远程无缝切屏全屏叠加层（软件 KVM 模式二）：鼠标越边进入不在身边的远端电脑时，
@@ -668,8 +815,13 @@ pub enum Block {
     /// 视频画面（例如远程桌面）。点击后获得键盘焦点，输入通过 [`UiHost::video_input`] 送给插件。
     /// 每页最多一个。
     Video(VideoView),
-    /// 多设备视频宫格：所有连接同时呈现，仅活动图块接收键鼠输入，点击其他图块切换焦点。
-    VideoGrid(Vec<VideoGridTile>),
+    /// 多设备/多显示器视频工作区：所有屏幕同时实时呈现，仅活动屏幕接收键鼠输入，点击其他屏幕切换焦点。
+    VideoGrid {
+        /// 全部实时屏幕图块。
+        tiles: Vec<VideoGridTile>,
+        /// 多屏排布、间距与背景样式。
+        style: VideoGridStyle,
+    },
     /// 分段/多会话标签栏（设置分类、SSH 多标签、远程桌面会话切换等）。
     Tabs(Vec<TabItem>),
     /// 紧凑水平工具栏：左侧状态徽章、右侧操作按钮。
@@ -706,6 +858,10 @@ pub struct VideoGridTile {
     pub interactive: bool,
     /// 点击非活动图块时触发的选择操作。
     pub select: ActionId,
+    /// 该屏幕独立的 GPU 视觉调校、旋转、缩放与环幕属性。
+    pub adjust: VideoAdjust,
+    /// 是否使用虚拟触控板模式。
+    pub trackpad_mode: bool,
 }
 
 impl VideoGridTile {
@@ -731,6 +887,8 @@ impl VideoGridTile {
             active,
             interactive: active,
             select,
+            adjust: VideoAdjust::default(),
+            trackpad_mode: false,
         }
     }
 
@@ -738,6 +896,20 @@ impl VideoGridTile {
     #[must_use]
     pub fn with_interactive(mut self, interactive: bool) -> Self {
         self.interactive = interactive;
+        self
+    }
+
+    /// 设置该屏幕独立的视觉调校与几何属性。
+    #[must_use]
+    pub fn with_adjust(mut self, adjust: VideoAdjust) -> Self {
+        self.adjust = adjust;
+        self
+    }
+
+    /// 设置该屏幕是否启用虚拟触控板模式。
+    #[must_use]
+    pub fn with_trackpad_mode(mut self, trackpad_mode: bool) -> Self {
+        self.trackpad_mode = trackpad_mode;
         self
     }
 }
@@ -989,11 +1161,32 @@ impl View {
     /// 追加视频画面并指定缩放模式、交互性与移动端触控板模式。
     #[must_use]
     pub fn video_with_mode(
+        self,
+        surface: VideoSurface,
+        fit: bool,
+        interactive: bool,
+        trackpad_mode: bool,
+    ) -> Self {
+        self.video_configured(
+            surface,
+            fit,
+            interactive,
+            trackpad_mode,
+            VideoAdjust::default(),
+            0.0,
+        )
+    }
+
+    /// 追加带完整视觉调校与影院背景设置的视频画面。
+    #[must_use]
+    pub fn video_configured(
         mut self,
         surface: VideoSurface,
         fit: bool,
         interactive: bool,
         trackpad_mode: bool,
+        adjust: VideoAdjust,
+        backdrop_dim: f32,
     ) -> Self {
         let (seq, width, height) = {
             let b = surface.lock();
@@ -1007,14 +1200,26 @@ impl View {
             fit,
             interactive,
             trackpad_mode,
+            adjust,
+            backdrop_dim,
         }));
         self
     }
 
-    /// 追加多设备视频宫格。
+    /// 追加多设备视频宫格（使用默认智能布局）。
     #[must_use]
-    pub fn video_grid(mut self, tiles: Vec<VideoGridTile>) -> Self {
-        self.blocks.push(Block::VideoGrid(tiles));
+    pub fn video_grid(self, tiles: Vec<VideoGridTile>) -> Self {
+        self.video_grid_styled(tiles, VideoGridStyle::default())
+    }
+
+    /// 追加带布局、间距与影院样式的多屏视频工作区。
+    #[must_use]
+    pub fn video_grid_styled(
+        mut self,
+        tiles: Vec<VideoGridTile>,
+        style: VideoGridStyle,
+    ) -> Self {
+        self.blocks.push(Block::VideoGrid { tiles, style });
         self
     }
 
@@ -1082,7 +1287,7 @@ impl View {
                         out.extend(t.secondary_actions.iter().map(|(_, a)| *a));
                     }
                 }
-                Block::VideoGrid(tiles) => {
+                Block::VideoGrid { tiles, .. } => {
                     out.extend(tiles.iter().map(|t| t.select));
                 }
                 Block::Tabs(tabs) => {
@@ -1180,6 +1385,16 @@ pub trait UiHost {
     fn drain_platform_input(&mut self) -> Vec<KeyInput> {
         Vec::new()
     }
+    /// 取出外接鼠标滚轮/右键与 Quest 手柄摇杆/快捷键桥接事件。
+    fn drain_platform_extra_events(&mut self) -> Vec<PlatformExtraEvent> {
+        Vec::new()
+    }
+    /// 读取实时可调的 UI 与 XR 操控运行时参数（缩放、防抖、灵敏度、滚轮等）。
+    fn runtime_config(&self) -> UiRuntimeConfig {
+        UiRuntimeConfig::default()
+    }
+    /// 将头显手柄或外设触发的快捷操作分发给当前页面所属插件。
+    fn platform_shortcut(&mut self, _page: PageId, _shortcut: UiShortcut) {}
 }
 
 /// 用户操作。

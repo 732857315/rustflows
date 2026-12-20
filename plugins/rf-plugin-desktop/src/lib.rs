@@ -17,11 +17,14 @@ use std::time::{Duration, Instant};
 
 use rf_link::{Fingerprint, Identity, LinkError, PathKind, RelayService};
 use rf_personal::{DeviceRecord, Personal, lan_addresses};
-use rf_platform::{FormFactor, PlatformBackend, SystemAction};
+use rf_platform::{
+    FormFactor, PlatformBackend, SpatialPanelEvent, SpatialPanelPropKind, SystemAction,
+};
 use rf_plugin::{
-    ActionId, AppBus, Badge, Capability, CapabilitySet, DeviceKind, FieldId, ListRow, Manifest,
-    Maturity, PageIcon, PageId, PageSpec, Plugin, TOGGLE_FULLSCREEN, TabItem, Tile, Tone,
-    ToolbarAction, VideoGridTile, VideoInput, View, Waker,
+    ActionId, AppBus, Badge, Capability, CapabilitySet, DeviceKind, FieldId, GridLayout, ListRow,
+    Manifest, Maturity, PageIcon, PageId, PageSpec, Plugin, TOGGLE_FULLSCREEN, TabItem, Tile, Tone,
+    ToolbarAction, UiRuntimeConfig, UiShortcut, VideoAdjust, VideoGridStyle, VideoGridTile,
+    VideoInput, View, Waker,
 };
 use rf_session::{
     Agent, AgentOptions, AgentWorker, AllowedControllers, Connecting, GitConnector, KnownPeers,
@@ -89,8 +92,77 @@ const SEND_ENTER: ActionId = ActionId("desktop-send-enter");
 const SEND_BACKSPACE: ActionId = ActionId("desktop-send-backspace");
 const SEND_TAB: ActionId = ActionId("desktop-send-tab");
 const SEND_SWITCH_APP: ActionId = ActionId("desktop-send-switch-app");
+const MOD_CTRL: ActionId = ActionId("desktop-mod-ctrl");
+const MOD_ALT: ActionId = ActionId("desktop-mod-alt");
+const MOD_SHIFT: ActionId = ActionId("desktop-mod-shift");
+const MOD_META: ActionId = ActionId("desktop-mod-meta");
+const SEND_DEL: ActionId = ActionId("desktop-send-del");
+const SEND_LEFT: ActionId = ActionId("desktop-send-left");
+const SEND_UP: ActionId = ActionId("desktop-send-up");
+const SEND_DOWN: ActionId = ActionId("desktop-send-down");
+const SEND_RIGHT: ActionId = ActionId("desktop-send-right");
+const SEND_HOME: ActionId = ActionId("desktop-send-home");
+const SEND_END: ActionId = ActionId("desktop-send-end");
+const SEND_PGUP: ActionId = ActionId("desktop-send-pgup");
+const SEND_PGDN: ActionId = ActionId("desktop-send-pgdn");
 const SCREENSHOT: ActionId = ActionId("desktop-screenshot");
 const TOGGLE_FILES: ActionId = ActionId("desktop-files");
+const FILES_UPLOAD_PICK: ActionId = ActionId("desktop-files-upload-pick");
+const FILES_OPEN_LAST: ActionId = ActionId("desktop-files-open-last");
+const TOGGLE_PROPS: ActionId = ActionId("desktop-props");
+const LAYOUT_AUTO: ActionId = ActionId("desktop-layout-auto");
+const LAYOUT_SIDE: ActionId = ActionId("desktop-layout-side");
+const LAYOUT_TRIPTYCH: ActionId = ActionId("desktop-layout-triptych");
+const LAYOUT_FOCUS: ActionId = ActionId("desktop-layout-focus");
+const LAYOUT_2X2: ActionId = ActionId("desktop-layout-2x2");
+const LAYOUT_3X2: ActionId = ActionId("desktop-layout-3x2");
+const LAYOUT_STACKED: ActionId = ActionId("desktop-layout-stacked");
+const SCREEN_MOVE_LEFT: ActionId = ActionId("desktop-screen-left");
+const SCREEN_MOVE_RIGHT: ActionId = ActionId("desktop-screen-right");
+const SCREEN_PROMOTE_MAIN: ActionId = ActionId("desktop-screen-main");
+const ADD_EXTRA_DISPLAY: ActionId = ActionId("desktop-add-extra-display");
+const EXPAND_ALL_DISPLAYS: ActionId = ActionId("desktop-expand-all-displays");
+const POPOUT_PANEL: ActionId = ActionId("desktop-popout-panel");
+const POPOUT_ALL_PANELS: ActionId = ActionId("desktop-popout-all-panels");
+const RECALL_ALL_PANELS: ActionId = ActionId("desktop-recall-all-panels");
+const CYCLE_GRID_GAP: ActionId = ActionId("desktop-grid-gap");
+const TOGGLE_GRID_HEADERS: ActionId = ActionId("desktop-grid-headers");
+const CYCLE_BACKDROP: ActionId = ActionId("desktop-backdrop");
+const CYCLE_STREAM_RES: ActionId = ActionId("desktop-stream-res");
+const CYCLE_STREAM_FPS: ActionId = ActionId("desktop-stream-fps");
+const CYCLE_STREAM_BITRATE: ActionId = ActionId("desktop-stream-bitrate");
+const TOGGLE_FILL: ActionId = ActionId("desktop-video-fill");
+const CYCLE_ZOOM: ActionId = ActionId("desktop-video-zoom");
+const ROTATE_CW: ActionId = ActionId("desktop-video-rotate");
+const PAN_LEFT: ActionId = ActionId("desktop-pan-left");
+const PAN_RIGHT: ActionId = ActionId("desktop-pan-right");
+const PAN_UP: ActionId = ActionId("desktop-pan-up");
+const PAN_DOWN: ActionId = ActionId("desktop-pan-down");
+const PAN_RESET: ActionId = ActionId("desktop-pan-reset");
+const PRESET_STANDARD: ActionId = ActionId("desktop-preset-std");
+const PRESET_CODE: ActionId = ActionId("desktop-preset-code");
+const PRESET_CINEMA: ActionId = ActionId("desktop-preset-cinema");
+const PRESET_EYECARE: ActionId = ActionId("desktop-preset-eyecare");
+const PRESET_HIGH_CONTRAST: ActionId = ActionId("desktop-preset-hc");
+const BRIGHT_DOWN: ActionId = ActionId("desktop-bright-down");
+const BRIGHT_UP: ActionId = ActionId("desktop-bright-up");
+const CONTRAST_DOWN: ActionId = ActionId("desktop-contrast-down");
+const CONTRAST_UP: ActionId = ActionId("desktop-contrast-up");
+const SAT_DOWN: ActionId = ActionId("desktop-sat-down");
+const SAT_UP: ActionId = ActionId("desktop-sat-up");
+const CYCLE_COLOR_TEMP: ActionId = ActionId("desktop-color-temp");
+const CYCLE_SHARPNESS: ActionId = ActionId("desktop-sharpness");
+const CYCLE_CURVATURE: ActionId = ActionId("desktop-curvature");
+const RESET_VISUAL: ActionId = ActionId("desktop-reset-visual");
+const CYCLE_UI_ZOOM: ActionId = ActionId("desktop-ui-zoom");
+const CYCLE_XR_DEADZONE: ActionId = ActionId("desktop-xr-deadzone");
+const XR_SENS_DOWN: ActionId = ActionId("desktop-xr-sens-down");
+const XR_SENS_UP: ActionId = ActionId("desktop-xr-sens-up");
+const CYCLE_WHEEL_SPEED: ActionId = ActionId("desktop-wheel-speed");
+const CYCLE_LONG_PRESS: ActionId = ActionId("desktop-long-press");
+const CYCLE_THUMBSTICK_MODE: ActionId = ActionId("desktop-thumbstick-mode");
+const TOGGLE_KEEP_SCREEN_ON: ActionId = ActionId("desktop-keep-screen-on");
+const TOGGLE_HUD_STATS: ActionId = ActionId("desktop-hud-stats");
 const FILES_HOME: ActionId = ActionId("desktop-files-home");
 const FILES_UP: ActionId = ActionId("desktop-files-up");
 const FILES_REFRESH: ActionId = ActionId("desktop-files-refresh");
@@ -121,18 +193,30 @@ const COPY_LOCAL_FP: ActionId = ActionId("desktop-copy-fp");
 const TOGGLE_SHARE_QUICK: ActionId = ActionId("desktop-share-quick");
 const SYNC_DEVICES: ActionId = ActionId("desktop-sync-devices");
 const CONFIRM_WINDOW: Duration = Duration::from_secs(5);
-const MAX_VIEWERS: usize = 4;
+const MAX_VIEWERS: usize = 6;
 const SELECT_VIEWER: [ActionId; MAX_VIEWERS] = [
     ActionId("desktop-viewer-0"),
     ActionId("desktop-viewer-1"),
     ActionId("desktop-viewer-2"),
     ActionId("desktop-viewer-3"),
+    ActionId("desktop-viewer-4"),
+    ActionId("desktop-viewer-5"),
+];
+const FOCUS_VIEWER: [ActionId; MAX_VIEWERS] = [
+    ActionId("desktop-focus-0"),
+    ActionId("desktop-focus-1"),
+    ActionId("desktop-focus-2"),
+    ActionId("desktop-focus-3"),
+    ActionId("desktop-focus-4"),
+    ActionId("desktop-focus-5"),
 ];
 const CLOSE_VIEWER: [ActionId; MAX_VIEWERS] = [
     ActionId("desktop-close-0"),
     ActionId("desktop-close-1"),
     ActionId("desktop-close-2"),
     ActionId("desktop-close-3"),
+    ActionId("desktop-close-4"),
+    ActionId("desktop-close-5"),
 ];
 const CONNECT_RECENT: [ActionId; 6] = [
     ActionId("desktop-recent-0"),
@@ -314,20 +398,33 @@ struct DesktopPlugin {
     connecting: Option<Connecting>,
     session_addr: Option<String>,
     mismatch: Option<String>,
-    /// 已连接的远端桌面会话（最多 4 路并发，支持单屏放大或 2×2 宫格同时观看）。
+    /// 已连接的远端桌面会话（最多 6 路并发，支持同主机多显示器并行与多设备 7 种全景布局）。
     viewers: Vec<Viewer>,
-    /// 当前持有键鼠输入焦点的会话下标（其余会话明确只读）。
+    /// 当前持有键鼠输入焦点的会话下标（其余会话明确只读或点击切换）。
     active_viewer: usize,
-    /// 多设备时是否使用宫格视图。
+    /// 多设备/多显示器时是否使用多屏工作区视图。
     grid_mode: bool,
     /// 已在观看时是否展开“添加设备”面板。
     adding_peer: bool,
     /// 工具栏折叠的扩展操作抽屉（缩放/只读/组合键/截图/远程设置）是否展开。
     more_open: bool,
+    /// 多屏与画面属性工作室（布局、3D 独立窗、分辨率/帧率/码率、色彩/护眼/锐化/环幕、XR 操控）是否展开。
+    props_open: bool,
     /// 移动端 / XR 头显快捷按键条与系统软键盘是否处于展开态（输入文字直接发往远端电脑）。
     mobile_kbd_open: bool,
+    /// 虚拟键盘粘滞修饰键（Ctrl / Alt / Shift / Win），发送一次按键后自动释放。
+    kbd_ctrl: bool,
+    kbd_alt: bool,
+    kbd_shift: bool,
+    kbd_meta: bool,
     /// 移动端虚拟触控板模式（手机默认开启，Quest 3 / 平板默认直接射线点击，支持一键切换）。
     trackpad_mode: bool,
+    /// 正在拨号连接的同主机额外副屏目标显示器 ID。
+    connecting_display: Option<u32>,
+    /// 待批量展开的同主机副屏队列 `(peer_fp, direct_addr, display_id)`。
+    pending_extra_displays: VecDeque<(Fingerprint, Option<String>, u32)>,
+    /// 当前已应用到平台层的屏幕常亮状态（避免重复调用 JNI）。
+    keep_screen_on_applied: bool,
     /// 上次同步中继偏好的时间戳（毫秒），避免每次视频帧唤醒都读磁盘。
     relay_synced_ms: Option<u64>,
     /// 上次刷新本机网卡 IP 的时间戳（毫秒），避免 `view()` 内触发系统调用。
@@ -424,10 +521,92 @@ fn platform() -> impl PlatformBackend {
     rf_platform::platform_backend()
 }
 
-/// 本机能否被查看（需要屏幕采集；XR 头显专注做控制端，不主动开启易劫持 VR 路由的录屏服务）。
+/// 本机能否被查看（需要屏幕采集；手机与头显默认不自动开启，可在「设置 → 常规」按需手动授权）。
 fn can_share() -> bool {
     platform().info().capabilities.capture
-        && rf_platform::device_profile().form != FormFactor::Headset
+}
+
+fn grid_layout_from_str(s: &str) -> GridLayout {
+    match s {
+        "side" => GridLayout::SideBySide,
+        "triptych" => GridLayout::Triptych,
+        "focus" => GridLayout::FocusSide,
+        "2x2" => GridLayout::Grid2x2,
+        "3x2" => GridLayout::Grid3x2,
+        "stacked" => GridLayout::Stacked,
+        _ => GridLayout::Auto,
+    }
+}
+
+fn grid_layout_to_str(g: GridLayout) -> &'static str {
+    match g {
+        GridLayout::Auto => "auto",
+        GridLayout::SideBySide => "side",
+        GridLayout::Triptych => "triptych",
+        GridLayout::FocusSide => "focus",
+        GridLayout::Grid2x2 => "2x2",
+        GridLayout::Grid3x2 => "3x2",
+        GridLayout::Stacked => "stacked",
+    }
+}
+
+fn next_grid_layout(g: GridLayout) -> GridLayout {
+    match g {
+        GridLayout::Auto => GridLayout::SideBySide,
+        GridLayout::SideBySide => GridLayout::Triptych,
+        GridLayout::Triptych => GridLayout::FocusSide,
+        GridLayout::FocusSide => GridLayout::Grid2x2,
+        GridLayout::Grid2x2 => GridLayout::Grid3x2,
+        GridLayout::Grid3x2 => GridLayout::Stacked,
+        GridLayout::Stacked => GridLayout::Auto,
+    }
+}
+
+fn grid_layout_label(g: GridLayout) -> &'static str {
+    match g {
+        GridLayout::Auto => "智能多屏",
+        GridLayout::SideBySide => "双屏并排",
+        GridLayout::Triptych => "三屏环幕",
+        GridLayout::FocusSide => "主副焦点",
+        GridLayout::Grid2x2 => "2×2 宫格",
+        GridLayout::Grid3x2 => "3×2 六屏",
+        GridLayout::Stacked => "上下叠屏",
+    }
+}
+
+fn backdrop_dim_from_u8(mode: u8) -> f32 {
+    match mode {
+        1 => 0.65,
+        2 => 1.0,
+        _ => 0.0,
+    }
+}
+
+fn default_adjust_from_prefs(prefs: &Prefs) -> VideoAdjust {
+    VideoAdjust {
+        brightness: f32::from(prefs.video_brightness) / 100.0,
+        contrast: f32::from(prefs.video_contrast) / 100.0,
+        saturation: f32::from(prefs.video_saturation) / 100.0,
+        color_temp: f32::from(prefs.video_color_temp) / 100.0,
+        sharpness: f32::from(prefs.video_sharpness) / 100.0,
+        rotation_deg: 0,
+        zoom: 1.0,
+        pan_x: 0.0,
+        pan_y: 0.0,
+        fill: false,
+        curvature: f32::from(prefs.video_curvature) / 100.0,
+    }
+}
+
+fn runtime_config_from_prefs(prefs: &Prefs) -> UiRuntimeConfig {
+    UiRuntimeConfig {
+        ui_zoom: (prefs.ui_zoom_pct > 0).then(|| f32::from(prefs.ui_zoom_pct) / 100.0),
+        video_drag_slop: (prefs.xr_deadzone > 0).then(|| f32::from(prefs.xr_deadzone)),
+        trackpad_sensitivity: f64::from(prefs.xr_sensitivity_pct) / 100.0,
+        wheel_scale: f32::from(prefs.xr_wheel_pct) / 100.0,
+        long_press_ms: u64::from(prefs.xr_long_press_ms),
+        thumbstick_mode: prefs.xr_thumbstick_mode,
+    }
 }
 
 fn share_off_path(data_dir: &Path) -> PathBuf {
@@ -514,6 +693,7 @@ impl DesktopPlugin {
             .with_remote_settings_host(Arc::new(PersonalSettingsHost(personal.clone())))
             .with_concurrent_sessions(8);
         let recent = load_recent(&data_dir);
+        bus.set_runtime_config(runtime_config_from_prefs(&cached_prefs));
         Self {
             known: KnownPeers::load(data_dir.join("devices").join("known.txt")),
             allowed: AllowedControllers::load(data_dir.join("devices").join("allowed.txt")),
@@ -526,7 +706,7 @@ impl DesktopPlugin {
             personal,
             agent: AgentWorker::new(agent),
             share_off,
-            // 仅桌面计算机默认自动广播被控端；Android 手机按需在「设置 → 常规」手动授权后再开启共享。
+            // 仅桌面计算机默认自动广播被控端；Android 手机与头显按需在「设置 → 常规」手动授权后再开启共享。
             auto_share: !share_off && rf_platform::device_profile().form == FormFactor::Computer,
             recent,
             addr: String::new(),
@@ -538,8 +718,16 @@ impl DesktopPlugin {
             grid_mode: false,
             adding_peer: false,
             more_open: false,
+            props_open: false,
             mobile_kbd_open: false,
+            kbd_ctrl: false,
+            kbd_alt: false,
+            kbd_shift: false,
+            kbd_meta: false,
             trackpad_mode: rf_platform::device_profile().form == FormFactor::Phone,
+            connecting_display: None,
+            pending_extra_displays: VecDeque::new(),
+            keep_screen_on_applied: false,
             relay_synced_ms: None,
             env_synced_ms: None,
             cached_local_ip,
@@ -623,6 +811,8 @@ impl DesktopPlugin {
     fn sync_relay(&mut self, id: &Arc<Identity>) {
         let prefs = Prefs::load(&prefs_path(&self.data_dir));
         self.cached_prefs = prefs.clone();
+        self.bus
+            .set_runtime_config(runtime_config_from_prefs(&self.cached_prefs));
         for v in &mut self.viewers {
             v.set_keymap(prefs.keymap);
         }
@@ -953,12 +1143,289 @@ impl DesktopPlugin {
         }
     }
 
+    fn save_pref_edit(&mut self, edit: impl FnOnce(&mut Prefs)) {
+        let path = prefs_path(&self.data_dir);
+        let mut prefs = Prefs::load(&path);
+        edit(&mut prefs);
+        let _ = prefs.save(&path);
+        self.cached_prefs = prefs;
+        self.bus
+            .set_runtime_config(runtime_config_from_prefs(&self.cached_prefs));
+    }
+
+    fn grid_style(&self) -> VideoGridStyle {
+        VideoGridStyle {
+            layout: grid_layout_from_str(&self.cached_prefs.grid_layout),
+            gap: f32::from(self.cached_prefs.grid_gap),
+            show_headers: self.cached_prefs.grid_headers,
+            backdrop_dim: backdrop_dim_from_u8(self.cached_prefs.cinema_backdrop),
+        }
+    }
+
+    /// 检查第 `idx` 路屏幕是否可交互（自身持有输入租约，或同主机主会话持有输入租约可借道转发）。
+    fn viewer_can_control(&self, idx: usize) -> bool {
+        let Some(v) = self.viewers.get(idx) else {
+            return false;
+        };
+        if !v.active || v.read_only {
+            return false;
+        }
+        if v.granted.contains(Capability::Input) {
+            return true;
+        }
+        let fp = v.link().peer_fingerprint();
+        self.viewers
+            .iter()
+            .any(|s| s.active && s.link().peer_fingerprint() == fp && s.granted.contains(Capability::Input))
+    }
+
+    /// 将输入发送到第 `idx` 路屏幕；若其为同主机多显示器辅助会话，自动借道主会话输入租约并指定目标显示器 ID。
+    fn send_viewer_input(&mut self, idx: usize, input: VideoInput) {
+        let Some(v) = self.viewers.get(idx) else {
+            return;
+        };
+        if !v.active || v.read_only {
+            return;
+        }
+        if v.granted.contains(Capability::Input) {
+            self.viewers[idx].input(input);
+            return;
+        }
+        let fp = v.link().peer_fingerprint();
+        let target_display = v.display;
+        if let Some(primary_idx) = self.viewers.iter().position(|s| {
+            s.active && s.link().peer_fingerprint() == fp && s.granted.contains(Capability::Input)
+        }) {
+            self.viewers[primary_idx].input_on_display(target_display, input);
+        }
+    }
+
+    /// 借道主会话或自身向第 `idx` 路屏幕发送单键轻点（自动携带粘滞 Ctrl/Alt/Shift/Win 并释放）。
+    fn send_active_key_with_sticky(&mut self, usage: u16) {
+        let (c, a, sh, m) = (
+            std::mem::take(&mut self.kbd_ctrl),
+            std::mem::take(&mut self.kbd_alt),
+            std::mem::take(&mut self.kbd_shift),
+            std::mem::take(&mut self.kbd_meta),
+        );
+        let idx = self.active_viewer;
+        let Some(v) = self.viewers.get(idx) else {
+            return;
+        };
+        if !v.active || v.read_only {
+            return;
+        }
+        if v.granted.contains(Capability::Input) {
+            self.viewers[idx].send_key_with_mods(usage, c, a, sh, m);
+            return;
+        }
+        let fp = v.link().peer_fingerprint();
+        if let Some(primary_idx) = self.viewers.iter().position(|s| {
+            s.active && s.link().peer_fingerprint() == fp && s.granted.contains(Capability::Input)
+        }) {
+            self.viewers[primary_idx].send_key_with_mods(usage, c, a, sh, m);
+        }
+    }
+
+    /// 分配一个尚未使用的 Horizon OS / Android 独立 3D 空间窗口槽位（0..6）。
+    fn alloc_panel_slot(&self) -> Option<usize> {
+        (0..MAX_VIEWERS).find(|&slot| !self.viewers.iter().any(|v| v.panel_slot == Some(slot)))
+    }
+
+    /// 把指定下标的屏幕弹出为 Horizon OS / Android 独立 3D 空间浮窗（或同步更新其标题/属性）。
+    fn open_or_sync_panel(&mut self, idx: usize, open_if_closed: bool) -> bool {
+        let p = platform();
+        if !p.supports_spatial_panels() {
+            return false;
+        }
+        let Some(v) = self.viewers.get(idx) else {
+            return false;
+        };
+        let (name, path, codec) = self.viewer_meta(v);
+        let disp = v
+            .display_short_label()
+            .map(|d| format!(" · {d}"))
+            .unwrap_or_default();
+        let title = format!("{name}{disp}");
+        let mut sub = format!("{path} · {codec}");
+        if v.fps > 0 {
+            sub.push_str(&format!(" · {} FPS", v.fps));
+        }
+        if let Some(rtt) = v.rtt_ms {
+            sub.push_str(&format!(" · {rtt}ms"));
+        }
+        let props = v.spatial_panel_props(self.trackpad_mode);
+        let existing = v.panel_slot;
+        if let Some(slot) = existing {
+            p.update_spatial_panel_meta(slot, &title, &sub, props);
+            return true;
+        }
+        if !open_if_closed {
+            return false;
+        }
+        let Some(slot) = self.alloc_panel_slot() else {
+            return false;
+        };
+        if p.open_spatial_panel(slot, &title).is_ok() {
+            p.update_spatial_panel_meta(slot, &title, &sub, props);
+            if let Some(v) = self.viewers.get_mut(idx) {
+                v.panel_slot = Some(slot);
+                v.panel_pushed_seq = 0;
+            }
+            return true;
+        }
+        false
+    }
+
+    /// 针对同一台主机再建立一路并发视频连接，并自动锁定到目标显示器 ID（实现同 PC 多显示器同时观看与操控）。
+    fn dial_extra_display(&mut self, fp: Fingerprint, direct_addr: Option<String>, display_id: u32) {
+        if !self.can_add_viewer() {
+            return;
+        }
+        self.connecting_display = Some(display_id);
+        let Some(identity) = self.identity() else {
+            self.connecting_display = None;
+            return;
+        };
+        let mut targets = Vec::new();
+        if let Some(a) = direct_addr
+            && !a.is_empty()
+        {
+            targets.push(a);
+        }
+        if let Some(dev) = self
+            .my_devices()
+            .into_iter()
+            .find(|d| Fingerprint::parse(&d.fingerprint).ok() == Some(fp))
+        {
+            let port = dev.services.get("desktop").copied().unwrap_or(DEFAULT_PORT);
+            for a in rf_personal::sort_peer_addrs(&dev.addrs) {
+                if let Some(hp) = format_host_port(&a, port)
+                    && !targets.contains(&hp)
+                {
+                    targets.push(hp);
+                }
+            }
+        }
+        let prefs = Prefs::load(&prefs_path(&self.data_dir));
+        let relay = prefs.relay_addr().map(|addr| RelayTarget {
+            addr,
+            service: RelayService::Desktop,
+            token: prefs.relay_secret(),
+        });
+        let git_connector: Option<GitConnector> = self.personal.clone().map(|personal| {
+            Box::new(
+                move |id: Arc<Identity>,
+                      target: Fingerprint,
+                      waker: Option<Waker>,
+                      relay_opt: Option<RelayTarget>| {
+                    let relay_cb = relay_opt.map(|r| {
+                        let id2 = id.clone();
+                        let w2 = waker.clone();
+                        move || {
+                            rf_link::connect_via_relay(
+                                &r.addr,
+                                target,
+                                r.service,
+                                r.token.as_deref(),
+                                &id2,
+                                w2,
+                            )
+                        }
+                    });
+                    personal.connect_via_git("desktop", target, &id, waker, relay_cb)
+                },
+            ) as GitConnector
+        });
+        match connect_smart(
+            targets,
+            relay,
+            git_connector,
+            identity,
+            Some(fp),
+            self.waker.clone(),
+            String::new(),
+        ) {
+            Ok(c) => {
+                self.connecting = Some(c);
+                self.adding_peer = false;
+                self.message = None;
+            }
+            Err(e) => {
+                self.connecting_display = None;
+                self.message = Some(e.to_string());
+            }
+        }
+    }
+
+    fn viewer_direct_addr(v: &Viewer) -> Option<String> {
+        let remote = v.link().remote_addr();
+        if v.link().path_kind() == PathKind::Direct
+            && !remote.ip().is_unspecified()
+            && remote.port() != 0
+        {
+            format_host_port(&remote.ip().to_string(), remote.port())
+        } else {
+            None
+        }
+    }
+
+    /// 把当前主机的下一块未展示副屏加入多屏工作区（或全部展开）。
+    fn queue_extra_displays(&mut self, all: bool) {
+        let Some(v) = self.current_viewer() else {
+            return;
+        };
+        if v.displays.len() <= 1 {
+            self.bus.toast("当前远端主机仅检测到 1 块显示器");
+            return;
+        }
+        let fp = v.link().peer_fingerprint();
+        let direct = Self::viewer_direct_addr(v);
+        let used: std::collections::HashSet<u32> = self
+            .viewers
+            .iter()
+            .filter(|peer| peer.link().peer_fingerprint() == fp)
+            .filter_map(|peer| peer.display.or(peer.preferred_display))
+            .collect();
+        let capacity = MAX_VIEWERS.saturating_sub(self.viewers.len() + self.pending_extra_displays.len());
+        if capacity == 0 {
+            self.bus.toast(format!("已达到最多 {MAX_VIEWERS} 屏并发上限"));
+            return;
+        }
+        let mut added = 0usize;
+        for s in v.displays.clone() {
+            if used.contains(&s.id)
+                || self
+                    .pending_extra_displays
+                    .iter()
+                    .any(|(pfp, _, did)| *pfp == fp && *did == s.id)
+            {
+                continue;
+            }
+            self.pending_extra_displays
+                .push_back((fp, direct.clone(), s.id));
+            added += 1;
+            if !all || added >= capacity {
+                break;
+            }
+        }
+        if added == 0 {
+            self.bus.toast("该主机的全部显示器均已在多屏工作区中打开");
+        } else {
+            self.grid_mode = true;
+            self.bus.toast(format!("正在为该主机并发连接 {added} 块副屏…"));
+        }
+    }
+
     /// 关闭指定下标的会话。
     fn close_viewer_at(&mut self, index: usize) {
         if index >= self.viewers.len() {
             return;
         }
         let mut v = self.viewers.remove(index);
+        if let Some(slot) = v.panel_slot.take() {
+            platform().close_spatial_panel(slot);
+        }
         v.disconnect();
         if self.active_viewer > index {
             self.active_viewer -= 1;
@@ -1088,10 +1555,14 @@ impl DesktopPlugin {
     fn disconnect_all(&mut self) {
         self.reconnect = None;
         self.pending_restore.clear();
+        self.pending_extra_displays.clear();
+        self.connecting_display = None;
         self.connecting = None;
         self.adding_peer = false;
         self.grid_mode = false;
+        platform().close_all_spatial_panels();
         for mut v in self.viewers.drain(..) {
+            v.panel_slot = None;
             v.disconnect();
         }
         self.active_viewer = 0;
@@ -1136,6 +1607,11 @@ impl DesktopPlugin {
                     );
                     viewer.read_only = prefs.default_view_only;
                     viewer.reconnect_attempt = reconnected.map(|r| r.attempt);
+                    viewer.preferred_display = self.connecting_display.take();
+                    viewer.adjust = default_adjust_from_prefs(&prefs);
+                    viewer.stream_max_width = prefs.stream_max_width;
+                    viewer.stream_fps = prefs.stream_fps;
+                    viewer.stream_bitrate_mbps = prefs.stream_bitrate_mbps;
                     self.viewers.push(viewer);
                     self.active_viewer = self.viewers.len() - 1;
                     if self.viewers.len() > 1 {
@@ -1149,16 +1625,19 @@ impl DesktopPlugin {
                 }
                 Ok(Err(LinkError::FingerprintMismatch)) if pending.addr.is_empty() => {
                     self.connecting = None;
+                    self.connecting_display = None;
                     self.reconnect = None;
                     self.message = Some("该地址上现在是另一台设备，请稍后再试".to_owned());
                 }
                 Ok(Err(LinkError::FingerprintMismatch)) => {
                     self.mismatch = Some(pending.addr.clone());
                     self.connecting = None;
+                    self.connecting_display = None;
                     self.reconnect = None;
                 }
                 Ok(Err(e)) => {
                     self.connecting = None;
+                    self.connecting_display = None;
                     if let Some(r) = &mut self.reconnect {
                         if r.attempt < RECONNECT_MAX_ATTEMPTS {
                             r.next_at = Instant::now() + Self::reconnect_delay(r.attempt);
@@ -1206,7 +1685,10 @@ impl DesktopPlugin {
             }
         }
         for (idx, reason) in closed_indices.into_iter().rev() {
-            let v = self.viewers.remove(idx);
+            let mut v = self.viewers.remove(idx);
+            if let Some(slot) = v.panel_slot.take() {
+                p.close_spatial_panel(slot);
+            }
             let fp = v.link().peer_fingerprint();
             let remote = v.link().remote_addr();
             let direct_addr = if v.link().path_kind() == PathKind::Direct
@@ -1657,6 +2139,12 @@ impl DesktopPlugin {
         if v.remote_dir.as_ref().is_some_and(|d| !d.parent.is_empty()) {
             bar_actions.insert(1, ToolbarAction::new("上级目录", FILES_UP));
         }
+        if platform().supports_file_picker() && v.can_send_files() {
+            bar_actions.push(ToolbarAction::primary("上传本机文件", FILES_UPLOAD_PICK));
+        }
+        if !v.downloaded.is_empty() {
+            bar_actions.push(ToolbarAction::new("打开最近下载", FILES_OPEN_LAST));
+        }
         bar_actions.push(ToolbarAction::new("收起文件", TOGGLE_FILES));
         view = view.section("远端文件管理（下载保存至 下载/RustFlows；展开此面板时拖入文件将直接上传到当前目录）");
         view = view.toolbar(vec![Badge::new(cur_path, Tone::Accent)], bar_actions);
@@ -1881,6 +2369,227 @@ impl DesktopPlugin {
         view
     }
 
+    /// 多屏工作区、3D 独立空间窗、实时传输、GPU 色彩/护眼/几何与 XR 手柄属性面板。
+    fn props_panel(&self, mut view: View, v: &Viewer) -> View {
+        let p = platform();
+        let prefs = &self.cached_prefs;
+        let cur_layout = grid_layout_from_str(&prefs.grid_layout);
+
+        // 1. 多屏排布与 3D 空间窗口
+        let mut screen_acts = vec![
+            ToolbarAction::new("智能", LAYOUT_AUTO).with_active(cur_layout == GridLayout::Auto),
+            ToolbarAction::new("双屏并排", LAYOUT_SIDE)
+                .with_active(cur_layout == GridLayout::SideBySide),
+            ToolbarAction::new("三屏环幕", LAYOUT_TRIPTYCH)
+                .with_active(cur_layout == GridLayout::Triptych),
+            ToolbarAction::new("主副焦点", LAYOUT_FOCUS)
+                .with_active(cur_layout == GridLayout::FocusSide),
+            ToolbarAction::new("2×2", LAYOUT_2X2).with_active(cur_layout == GridLayout::Grid2x2),
+            ToolbarAction::new("3×2六屏", LAYOUT_3X2)
+                .with_active(cur_layout == GridLayout::Grid3x2),
+            ToolbarAction::new("叠屏", LAYOUT_STACKED)
+                .with_active(cur_layout == GridLayout::Stacked),
+        ];
+        if self.viewers.len() > 1 {
+            screen_acts.push(
+                ToolbarAction::new(if self.grid_mode { "切单屏" } else { "切多屏" }, TOGGLE_GRID)
+                    .with_active(self.grid_mode),
+            );
+            screen_acts.push(ToolbarAction::new("←左移", SCREEN_MOVE_LEFT));
+            screen_acts.push(ToolbarAction::new("右移→", SCREEN_MOVE_RIGHT));
+            if self.active_viewer > 0 {
+                screen_acts.push(ToolbarAction::new("置为主屏", SCREEN_PROMOTE_MAIN));
+            }
+        }
+        if v.displays.len() > 1 && self.can_add_viewer() {
+            screen_acts.push(ToolbarAction::primary("+ 添加副屏", ADD_EXTRA_DISPLAY));
+            screen_acts.push(ToolbarAction::new("展开全屏组", EXPAND_ALL_DISPLAYS));
+        }
+        if p.supports_spatial_panels() {
+            screen_acts.push(
+                ToolbarAction::primary(
+                    if v.panel_slot.is_some() {
+                        "收回本屏3D窗"
+                    } else {
+                        "弹出3D独立窗"
+                    },
+                    POPOUT_PANEL,
+                )
+                .with_active(v.panel_slot.is_some()),
+            );
+            if self.viewers.len() > 1 {
+                screen_acts.push(ToolbarAction::new("全部弹出3D窗", POPOUT_ALL_PANELS));
+            }
+            if self.viewers.iter().any(|peer| peer.panel_slot.is_some()) {
+                screen_acts.push(ToolbarAction::new("收回全部3D", RECALL_ALL_PANELS));
+            }
+        }
+        let backdrop_lbl = match prefs.cinema_backdrop {
+            1 => "暗夜影院",
+            2 => "纯黑沉浸",
+            _ => "跟随主题",
+        };
+        screen_acts.push(ToolbarAction::new(
+            format!("间距:{}", prefs.grid_gap),
+            CYCLE_GRID_GAP,
+        ));
+        screen_acts.push(
+            ToolbarAction::new(
+                if prefs.grid_headers { "屏标题:开" } else { "屏标题:关" },
+                TOGGLE_GRID_HEADERS,
+            )
+            .with_active(prefs.grid_headers),
+        );
+        screen_acts.push(ToolbarAction::new(
+            format!("背景:{backdrop_lbl}"),
+            CYCLE_BACKDROP,
+        ));
+        view = view.toolbar(
+            vec![Badge::new(
+                format!("多屏与空间 ({}/{MAX_VIEWERS})", self.viewers.len()),
+                Tone::Accent,
+            )],
+            screen_acts,
+        );
+
+        // 2. 流编码参数（分辨率/帧率/码率）与几何变换（适应/铺满/缩放/平移/旋转）
+        let res_lbl = match v.stream_max_width {
+            0 => "自动".to_owned(),
+            1280 => "720p".to_owned(),
+            1920 => "1080p".to_owned(),
+            2560 => "2K".to_owned(),
+            3840 => "4K".to_owned(),
+            other => format!("{other}w"),
+        };
+        let fps_lbl = if v.stream_fps == 0 {
+            "自动".to_owned()
+        } else {
+            format!("{}Hz", v.stream_fps)
+        };
+        let br_lbl = if v.stream_bitrate_mbps == 0 {
+            "自动".to_owned()
+        } else {
+            format!("{}M", v.stream_bitrate_mbps)
+        };
+        let zoom_pct = (v.adjust.zoom * 100.0).round() as u32;
+        let mut geom_acts = vec![
+            ToolbarAction::new(format!("画质:{}", v.quality.label()), CYCLE_QUALITY),
+            ToolbarAction::new(format!("分辨率:{res_lbl}"), CYCLE_STREAM_RES),
+            ToolbarAction::new(format!("帧率:{fps_lbl}"), CYCLE_STREAM_FPS),
+            ToolbarAction::new(format!("码率:{br_lbl}"), CYCLE_STREAM_BITRATE),
+            ToolbarAction::new(
+                if v.adjust.fill { "裁切铺满" } else { "等比完整" },
+                TOGGLE_FILL,
+            )
+            .with_active(v.adjust.fill),
+            ToolbarAction::new(format!("画面缩放:{zoom_pct}%"), CYCLE_ZOOM)
+                .with_active(v.adjust.zoom > 1.01),
+            ToolbarAction::new(format!("旋转:{}°", v.adjust.rotation_deg), ROTATE_CW)
+                .with_active(v.adjust.rotation_deg != 0),
+        ];
+        if v.adjust.zoom > 1.01 {
+            geom_acts.push(ToolbarAction::new("←", PAN_LEFT));
+            geom_acts.push(ToolbarAction::new("↑", PAN_UP));
+            geom_acts.push(ToolbarAction::new("↓", PAN_DOWN));
+            geom_acts.push(ToolbarAction::new("→", PAN_RIGHT));
+            geom_acts.push(ToolbarAction::new("居中", PAN_RESET));
+        }
+        view = view.toolbar(vec![Badge::new("传输与几何", Tone::Neutral)], geom_acts);
+
+        // 3. GPU 实时色彩调校、护眼色温、代码锐化与环幕曲率
+        let bright_pct = (v.adjust.brightness * 100.0).round() as i32;
+        let contrast_pct = (v.adjust.contrast * 100.0).round() as i32;
+        let sat_pct = (v.adjust.saturation * 100.0).round() as i32;
+        let temp_lbl = if v.adjust.color_temp <= -0.6 {
+            "护眼暖光"
+        } else if v.adjust.color_temp <= -0.15 {
+            "微暖"
+        } else if v.adjust.color_temp >= 0.2 {
+            "冷白清晰"
+        } else {
+            "标准6500K"
+        };
+        let sharp_lbl = if v.adjust.sharpness <= 0.05 {
+            "关"
+        } else if v.adjust.sharpness <= 0.5 {
+            "标准"
+        } else if v.adjust.sharpness <= 0.8 {
+            "代码锐"
+        } else {
+            "极锐"
+        };
+        let curv_lbl = if v.adjust.curvature <= 0.05 {
+            "平面"
+        } else if v.adjust.curvature <= 0.65 {
+            "微曲"
+        } else {
+            "影院环幕"
+        };
+        let color_acts = vec![
+            ToolbarAction::new("标准", PRESET_STANDARD),
+            ToolbarAction::new("代码锐利", PRESET_CODE),
+            ToolbarAction::new("影院鲜艳", PRESET_CINEMA),
+            ToolbarAction::new("护眼夜读", PRESET_EYECARE),
+            ToolbarAction::new("高对比", PRESET_HIGH_CONTRAST),
+            ToolbarAction::new("亮-", BRIGHT_DOWN),
+            ToolbarAction::new(format!("亮{bright_pct:+}%"), BRIGHT_UP),
+            ToolbarAction::new("对比-", CONTRAST_DOWN),
+            ToolbarAction::new(format!("对比{contrast_pct}%"), CONTRAST_UP),
+            ToolbarAction::new("饱和-", SAT_DOWN),
+            ToolbarAction::new(format!("饱和{sat_pct}%"), SAT_UP),
+            ToolbarAction::new(format!("色温:{temp_lbl}"), CYCLE_COLOR_TEMP)
+                .with_active(v.adjust.color_temp.abs() > 0.1),
+            ToolbarAction::new(format!("锐化:{sharp_lbl}"), CYCLE_SHARPNESS)
+                .with_active(v.adjust.sharpness > 0.5),
+            ToolbarAction::new(format!("环幕:{curv_lbl}"), CYCLE_CURVATURE)
+                .with_active(v.adjust.curvature > 0.05),
+            ToolbarAction::new("重置视觉", RESET_VISUAL),
+        ];
+        view = view.toolbar(vec![Badge::new("色彩与护眼", Tone::Neutral)], color_acts);
+
+        // 4. 界面缩放、防抖、触控灵敏度、滚轮、长按、手柄摇杆与常亮
+        let ui_zoom_lbl = if prefs.ui_zoom_pct == 0 {
+            "自动".to_owned()
+        } else {
+            format!("{}%", prefs.ui_zoom_pct)
+        };
+        let dz_lbl = match prefs.xr_deadzone {
+            0 => "自动",
+            1..=8 => "精细6",
+            9..=16 => "标准14",
+            _ => "稳健22",
+        };
+        let wheel_lbl = format!("{}%", prefs.xr_wheel_pct);
+        let stick_lbl = match prefs.xr_thumbstick_mode {
+            1 => "光标",
+            2 => "左光标右滚",
+            _ => "滚屏",
+        };
+        let xr_acts = vec![
+            ToolbarAction::new(format!("界面缩放:{ui_zoom_lbl}"), CYCLE_UI_ZOOM)
+                .with_active(prefs.ui_zoom_pct > 0),
+            ToolbarAction::new(format!("防抖:{dz_lbl}"), CYCLE_XR_DEADZONE),
+            ToolbarAction::new("灵敏度-", XR_SENS_DOWN),
+            ToolbarAction::new(format!("灵敏度{}%", prefs.xr_sensitivity_pct), XR_SENS_UP),
+            ToolbarAction::new(format!("滚轮:{wheel_lbl}"), CYCLE_WHEEL_SPEED),
+            ToolbarAction::new(format!("长按:{}ms", prefs.xr_long_press_ms), CYCLE_LONG_PRESS),
+            ToolbarAction::new(format!("摇杆:{stick_lbl}"), CYCLE_THUMBSTICK_MODE),
+            ToolbarAction::new(
+                if prefs.keep_screen_on { "常亮:开" } else { "常亮:关" },
+                TOGGLE_KEEP_SCREEN_ON,
+            )
+            .with_active(prefs.keep_screen_on),
+            ToolbarAction::new(
+                if prefs.show_hud_stats { "状态栏:开" } else { "状态栏:关" },
+                TOGGLE_HUD_STATS,
+            )
+            .with_active(prefs.show_hud_stats),
+            ToolbarAction::new("收起属性", TOGGLE_PROPS),
+        ];
+        view = view.toolbar(vec![Badge::new("界面与XR操控", Tone::Neutral)], xr_acts);
+        view
+    }
+
     fn home(&self) -> View {
         let mut view = View::new();
         if let (None, Some(e)) = (&self.identity, &self.identity_error) {
@@ -1919,13 +2628,24 @@ impl DesktopPlugin {
                         .enumerate()
                         .map(|(i, peer)| {
                             let (pname, ppath, _) = self.viewer_meta(peer);
+                            let label = match peer.display_short_label() {
+                                Some(d) => format!("{pname}·{d}"),
+                                None => pname,
+                            };
+                            let badge_text = if peer.panel_slot.is_some() {
+                                format!("3D·{ppath}")
+                            } else {
+                                ppath.to_owned()
+                            };
                             TabItem {
-                                label: pname,
+                                label,
                                 active: i == self.active_viewer && !self.grid_mode,
                                 action: SELECT_VIEWER[i],
                                 badge: Some(Badge::new(
-                                    ppath,
-                                    if peer.link().path_kind() == PathKind::Git {
+                                    badge_text,
+                                    if peer.panel_slot.is_some() {
+                                        Tone::Accent
+                                    } else if peer.link().path_kind() == PathKind::Git {
                                         Tone::Warning
                                     } else {
                                         Tone::Positive
@@ -1935,11 +2655,13 @@ impl DesktopPlugin {
                             }
                         })
                         .collect();
+                    let layout_lbl =
+                        grid_layout_label(grid_layout_from_str(&self.cached_prefs.grid_layout));
                     tab_items.push(TabItem {
-                        label: "2×2 宫格".to_owned(),
+                        label: layout_lbl.to_owned(),
                         active: self.grid_mode,
                         action: TOGGLE_GRID,
-                        badge: Some(Badge::new(format!("{}", self.viewers.len()), Tone::Accent)),
+                        badge: Some(Badge::new(format!("{}屏", self.viewers.len()), Tone::Accent)),
                         close: None,
                     });
                     if self.can_add_viewer() {
@@ -1954,11 +2676,12 @@ impl DesktopPlugin {
                     view = view.tabs(tab_items);
                 }
 
-                // 极简单行远程桌面控制条：设备名 + 实时帧率/延迟 + 核心 5 键，其余低频工具收纳进「更多」抽屉。
+                // 极简单行远程桌面控制条：设备名 + 实时帧率/延迟 + 核心按键，其余收纳进「属性」「更多」。
                 let (w_px, h_px) = {
                     let b = v.surface.lock();
                     (b.width, b.height)
                 };
+                let can_ctrl = self.viewer_can_control(self.active_viewer);
                 let path_tone = match v.link().path_kind() {
                     PathKind::Git => Tone::Warning,
                     PathKind::Direct | PathKind::P2p | PathKind::Relay => Tone::Positive,
@@ -1967,26 +2690,35 @@ impl DesktopPlugin {
                 if self.viewers.len() == 1 {
                     badges.push(Badge::new(format!("{name} · {path}"), path_tone));
                 } else {
-                    badges.push(Badge::new(format!("{path} · {codec}"), path_tone));
+                    let disp = v
+                        .display_short_label()
+                        .map(|d| format!(" · {d}"))
+                        .unwrap_or_default();
+                    badges.push(Badge::new(format!("{name}{disp} · {path}"), path_tone));
                 }
-                let mut stat_parts = Vec::new();
-                if self.viewers.len() == 1 {
-                    stat_parts.push(codec.to_owned());
+                if self.cached_prefs.show_hud_stats {
+                    let mut stat_parts = Vec::new();
+                    if self.viewers.len() == 1 {
+                        stat_parts.push(codec.to_owned());
+                    }
+                    if w_px > 0 && h_px > 0 {
+                        stat_parts.push(format!("{w_px}×{h_px}"));
+                    }
+                    if v.fps > 0 {
+                        stat_parts.push(format!("{} FPS", v.fps));
+                    }
+                    if let Some(rtt) = v.rtt_ms {
+                        stat_parts.push(format!("{rtt}ms"));
+                    }
+                    if !stat_parts.is_empty() {
+                        badges.push(Badge::new(stat_parts.join(" · "), Tone::Neutral));
+                    }
                 }
-                if w_px > 0 && h_px > 0 {
-                    stat_parts.push(format!("{w_px}×{h_px}"));
-                }
-                if v.fps > 0 {
-                    stat_parts.push(format!("{} FPS", v.fps));
-                }
-                if let Some(rtt) = v.rtt_ms {
-                    stat_parts.push(format!("{rtt}ms"));
-                }
-                if !stat_parts.is_empty() {
-                    badges.push(Badge::new(stat_parts.join(" · "), Tone::Neutral));
-                }
-                if v.read_only || !v.granted.contains(Capability::Input) {
+                if !can_ctrl {
                     badges.push(Badge::new("只读", Tone::Warning));
+                }
+                if v.panel_slot.is_some() {
+                    badges.push(Badge::new("3D独立窗", Tone::Accent));
                 }
                 if v.peer_privacy_active {
                     badges.push(Badge::new("黑屏防窥中", Tone::Accent));
@@ -1996,6 +2728,7 @@ impl DesktopPlugin {
                 }
 
                 let form = rf_platform::device_profile().form;
+                let is_headset = form == FormFactor::Headset;
                 let mobile_or_xr = matches!(
                     form,
                     FormFactor::Phone | FormFactor::Tablet | FormFactor::Headset
@@ -2013,9 +2746,11 @@ impl DesktopPlugin {
                                 .with_active(v.display == Some(s.id)),
                         );
                     }
+                    if self.can_add_viewer() {
+                        actions.push(ToolbarAction::new("+副屏", ADD_EXTRA_DISPLAY));
+                    }
                 }
-                if mobile_or_xr && v.granted.contains(Capability::Input) && !v.read_only {
-                    // 手机 / 平板 / Meta Quest 精简高频操控栏：单行放置触控模式、软键盘、右键，最大化画面空间。
+                if mobile_or_xr && can_ctrl {
                     actions.push(
                         ToolbarAction::new(
                             if self.trackpad_mode { "触控板" } else { "直触" },
@@ -2031,6 +2766,20 @@ impl DesktopPlugin {
                         .with_active(self.mobile_kbd_open),
                     );
                     actions.push(ToolbarAction::new("右键", SEND_RIGHT_CLICK));
+                    if is_headset && platform().supports_spatial_panels() {
+                        actions.push(
+                            ToolbarAction::new(
+                                if v.panel_slot.is_some() { "收回3D" } else { "弹出3D" },
+                                POPOUT_PANEL,
+                            )
+                            .with_active(v.panel_slot.is_some()),
+                        );
+                    }
+                    if is_headset && self.can_add_viewer() && self.viewers.len() == 1 {
+                        actions.push(
+                            ToolbarAction::new("+多屏", TOGGLE_ADD).with_active(self.adding_peer),
+                        );
+                    }
                 } else {
                     actions.push(ToolbarAction::new(
                         format!("画质:{}", v.quality.label()),
@@ -2064,6 +2813,10 @@ impl DesktopPlugin {
                     }
                 }
                 actions.push(
+                    ToolbarAction::new(if self.props_open { "收起属性" } else { "属性" }, TOGGLE_PROPS)
+                        .with_active(self.props_open),
+                );
+                actions.push(
                     ToolbarAction::new(if self.more_open { "收起" } else { "更多" }, TOGGLE_MORE)
                         .with_active(self.more_open),
                 );
@@ -2078,25 +2831,38 @@ impl DesktopPlugin {
                 ));
                 view = view.toolbar(badges, actions);
 
-                // 移动端 / XR 展开「键盘」时显示单行高频功能键，系统软键盘输入的中英文直接发往远端电脑。
-                if mobile_or_xr
-                    && self.mobile_kbd_open
-                    && v.granted.contains(Capability::Input)
-                    && !v.read_only
-                {
+                // 移动端 / XR 展开「键盘」时显示含粘滞修饰键与方向/编辑键的完整功能键条。
+                if mobile_or_xr && self.mobile_kbd_open && can_ctrl {
                     view = view.toolbar(
-                        vec![Badge::new("直输远端 · 软键盘已唤起", Tone::Accent)],
+                        vec![Badge::new("直输远端 · 软键盘", Tone::Accent)],
                         vec![
+                            ToolbarAction::new("Ctrl", MOD_CTRL).with_active(self.kbd_ctrl),
+                            ToolbarAction::new("Alt", MOD_ALT).with_active(self.kbd_alt),
+                            ToolbarAction::new("Shift", MOD_SHIFT).with_active(self.kbd_shift),
+                            ToolbarAction::new("Win/⌘", MOD_META).with_active(self.kbd_meta),
                             ToolbarAction::new("Esc", SEND_ESC),
                             ToolbarAction::new("Tab", SEND_TAB),
                             ToolbarAction::new("回车", SEND_ENTER),
                             ToolbarAction::new("退格", SEND_BACKSPACE),
+                            ToolbarAction::new("Del", SEND_DEL),
+                            ToolbarAction::new("←", SEND_LEFT),
+                            ToolbarAction::new("↑", SEND_UP),
+                            ToolbarAction::new("↓", SEND_DOWN),
+                            ToolbarAction::new("→", SEND_RIGHT),
+                            ToolbarAction::new("Home", SEND_HOME),
+                            ToolbarAction::new("End", SEND_END),
+                            ToolbarAction::new("PgUp", SEND_PGUP),
+                            ToolbarAction::new("PgDn", SEND_PGDN),
                             ToolbarAction::new("复制", SEND_COPY),
                             ToolbarAction::new("粘贴", SEND_PASTE),
-                            ToolbarAction::new("Win / ⌘", SEND_SUPER),
+                            ToolbarAction::new("Win点按", SEND_SUPER),
                             ToolbarAction::new("切窗", SEND_SWITCH_APP),
                         ],
                     );
+                }
+
+                if self.props_open {
+                    view = self.props_panel(view, v);
                 }
 
                 if self.more_open {
@@ -2234,33 +3000,45 @@ impl DesktopPlugin {
                         .enumerate()
                         .map(|(i, peer)| {
                             let (pname, ppath, pcodec) = self.viewer_meta(peer);
+                            let disp = peer
+                                .display_short_label()
+                                .map(|d| format!(" · {d}"))
+                                .unwrap_or_default();
                             let active = i == self.active_viewer;
-                            let sub = if active {
-                                format!("活动中 · {ppath} · {pcodec}")
-                            } else {
-                                format!("只读预览（点击切换）· {ppath}")
-                            };
-                            let interactive = active
-                                && !peer.read_only
-                                && peer.granted.contains(Capability::Input);
+                            let mut sub_parts = vec![
+                                if active { "活动中" } else { "点击切换" }.to_owned(),
+                                ppath.to_owned(),
+                                pcodec.to_owned(),
+                            ];
+                            if peer.fps > 0 {
+                                sub_parts.push(format!("{}FPS", peer.fps));
+                            }
+                            if peer.panel_slot.is_some() {
+                                sub_parts.push("3D独立窗".to_owned());
+                            }
+                            let interactive = active && self.viewer_can_control(i);
                             VideoGridTile::new(
-                                pname,
-                                sub,
+                                format!("{pname}{disp}"),
+                                sub_parts.join(" · "),
                                 peer.surface.clone(),
                                 active,
-                                SELECT_VIEWER[i],
+                                FOCUS_VIEWER[i],
                             )
                             .with_interactive(interactive)
+                            .with_adjust(peer.adjust)
+                            .with_trackpad_mode(mobile_or_xr && self.trackpad_mode)
                         })
                         .collect();
-                    view = view.video_grid(tiles);
+                    view = view.video_grid_styled(tiles, self.grid_style());
                 } else {
-                    let interactive = !v.read_only && v.granted.contains(Capability::Input);
-                    view = view.video_with_mode(
+                    let interactive = self.viewer_can_control(self.active_viewer);
+                    view = view.video_configured(
                         v.surface.clone(),
                         v.fit,
                         interactive,
                         mobile_or_xr && self.trackpad_mode,
+                        v.adjust,
+                        backdrop_dim_from_u8(self.cached_prefs.cinema_backdrop),
                     );
                 }
                 view = self.transfers(view);
@@ -2498,20 +3276,28 @@ impl Plugin for DesktopPlugin {
                 }
             }
             SEND_RIGHT_CLICK => {
-                if let Some(v) = self.current_viewer_mut() {
-                    v.send_right_click();
-                }
+                let idx = self.active_viewer;
+                self.send_viewer_input(
+                    idx,
+                    VideoInput::Button {
+                        button: 2,
+                        pressed: true,
+                    },
+                );
+                self.send_viewer_input(
+                    idx,
+                    VideoInput::Button {
+                        button: 2,
+                        pressed: false,
+                    },
+                );
             }
-            SEND_ESC => {
-                if let Some(v) = self.current_viewer_mut() {
-                    v.send_key_tap(0x29);
-                }
-            }
-            SEND_SUPER => {
-                if let Some(v) = self.current_viewer_mut() {
-                    v.send_key_tap(0xE3);
-                }
-            }
+            MOD_CTRL => self.kbd_ctrl = !self.kbd_ctrl,
+            MOD_ALT => self.kbd_alt = !self.kbd_alt,
+            MOD_SHIFT => self.kbd_shift = !self.kbd_shift,
+            MOD_META => self.kbd_meta = !self.kbd_meta,
+            SEND_ESC => self.send_active_key_with_sticky(0x29),
+            SEND_SUPER => self.send_active_key_with_sticky(0xE3),
             SEND_COPY => {
                 if let Some(v) = self.current_viewer_mut() {
                     v.send_peer_primary_shortcut(0x06);
@@ -2526,34 +3312,420 @@ impl Plugin for DesktopPlugin {
             }
             SHOW_SOFT_KBD => {
                 self.mobile_kbd_open = !self.mobile_kbd_open;
+                if !self.mobile_kbd_open {
+                    self.kbd_ctrl = false;
+                    self.kbd_alt = false;
+                    self.kbd_shift = false;
+                    self.kbd_meta = false;
+                }
                 rf_platform::platform_backend().set_soft_keyboard(self.mobile_kbd_open);
             }
             TOGGLE_TOUCH_MODE => {
                 self.trackpad_mode = !self.trackpad_mode;
+                for i in 0..self.viewers.len() {
+                    let _ = self.open_or_sync_panel(i, false);
+                }
                 self.bus.toast(if self.trackpad_mode {
                     "触控板模式：单指滑动移动光标 · 轻点左键 · 双击拖动 · 双指右键/滚轮"
                 } else {
                     "直接触控/射线模式：点哪按哪 · 长按或双指右键 · 双指滚轮"
                 });
             }
-            SEND_ENTER => {
-                if let Some(v) = self.current_viewer_mut() {
-                    v.send_key_tap(0x28);
-                }
-            }
-            SEND_BACKSPACE => {
-                if let Some(v) = self.current_viewer_mut() {
-                    v.send_key_tap(0x2A);
-                }
-            }
-            SEND_TAB => {
-                if let Some(v) = self.current_viewer_mut() {
-                    v.send_key_tap(0x2B);
-                }
-            }
+            SEND_ENTER => self.send_active_key_with_sticky(0x28),
+            SEND_BACKSPACE => self.send_active_key_with_sticky(0x2A),
+            SEND_TAB => self.send_active_key_with_sticky(0x2B),
+            SEND_DEL => self.send_active_key_with_sticky(0x4C),
+            SEND_RIGHT => self.send_active_key_with_sticky(0x4F),
+            SEND_LEFT => self.send_active_key_with_sticky(0x50),
+            SEND_DOWN => self.send_active_key_with_sticky(0x51),
+            SEND_UP => self.send_active_key_with_sticky(0x52),
+            SEND_HOME => self.send_active_key_with_sticky(0x4A),
+            SEND_END => self.send_active_key_with_sticky(0x4D),
+            SEND_PGUP => self.send_active_key_with_sticky(0x4B),
+            SEND_PGDN => self.send_active_key_with_sticky(0x4E),
             SEND_SWITCH_APP => {
                 if let Some(v) = self.current_viewer_mut() {
                     v.send_app_switch();
+                }
+            }
+            TOGGLE_PROPS => {
+                self.props_open = !self.props_open;
+            }
+            LAYOUT_AUTO | LAYOUT_SIDE | LAYOUT_TRIPTYCH | LAYOUT_FOCUS | LAYOUT_2X2
+            | LAYOUT_3X2 | LAYOUT_STACKED => {
+                let layout = match action {
+                    LAYOUT_SIDE => GridLayout::SideBySide,
+                    LAYOUT_TRIPTYCH => GridLayout::Triptych,
+                    LAYOUT_FOCUS => GridLayout::FocusSide,
+                    LAYOUT_2X2 => GridLayout::Grid2x2,
+                    LAYOUT_3X2 => GridLayout::Grid3x2,
+                    LAYOUT_STACKED => GridLayout::Stacked,
+                    _ => GridLayout::Auto,
+                };
+                self.save_pref_edit(|prefs| {
+                    prefs.grid_layout = grid_layout_to_str(layout).to_owned();
+                });
+                if self.viewers.len() > 1 {
+                    self.grid_mode = true;
+                }
+                self.bus
+                    .toast(format!("多屏布局：{}", grid_layout_label(layout)));
+            }
+            SCREEN_MOVE_LEFT => {
+                if self.active_viewer > 0 && self.active_viewer < self.viewers.len() {
+                    let prev = self.active_viewer - 1;
+                    self.viewers.swap(prev, self.active_viewer);
+                    self.active_viewer = prev;
+                }
+            }
+            SCREEN_MOVE_RIGHT => {
+                if self.active_viewer + 1 < self.viewers.len() {
+                    let next = self.active_viewer + 1;
+                    self.viewers.swap(self.active_viewer, next);
+                    self.active_viewer = next;
+                }
+            }
+            SCREEN_PROMOTE_MAIN => {
+                if self.active_viewer > 0 && self.active_viewer < self.viewers.len() {
+                    let v = self.viewers.remove(self.active_viewer);
+                    self.viewers.insert(0, v);
+                    self.active_viewer = 0;
+                    self.bus.toast("已将当前屏幕置为主屏（左侧大屏槽位）");
+                }
+            }
+            ADD_EXTRA_DISPLAY => self.queue_extra_displays(false),
+            EXPAND_ALL_DISPLAYS => self.queue_extra_displays(true),
+            POPOUT_PANEL => {
+                let idx = self.active_viewer;
+                if let Some(slot) = self.viewers.get(idx).and_then(|v| v.panel_slot) {
+                    p.close_spatial_panel(slot);
+                    if let Some(v) = self.viewers.get_mut(idx) {
+                        v.panel_slot = None;
+                    }
+                    self.bus.toast("已收回当前屏幕的 3D 独立空间窗口");
+                } else if self.open_or_sync_panel(idx, true) {
+                    self.bus.toast("已弹出独立 3D 空间窗口，可在空间中自由拖拽摆放与缩放");
+                } else {
+                    self.bus.toast("当前系统或窗口模式暂不支持弹出独立空间窗口");
+                }
+            }
+            POPOUT_ALL_PANELS => {
+                let mut opened = 0usize;
+                for i in 0..self.viewers.len() {
+                    if self.open_or_sync_panel(i, true) {
+                        opened += 1;
+                    }
+                }
+                self.bus
+                    .toast(format!("已将 {opened} 块屏幕弹出为独立 3D 空间窗口"));
+            }
+            RECALL_ALL_PANELS => {
+                p.close_all_spatial_panels();
+                for v in &mut self.viewers {
+                    v.panel_slot = None;
+                }
+                self.bus.toast("已收回全部 3D 独立空间窗口");
+            }
+            CYCLE_GRID_GAP => {
+                let next = match self.cached_prefs.grid_gap {
+                    0 => 4,
+                    1..=6 => 10,
+                    7..=14 => 18,
+                    _ => 0,
+                };
+                self.save_pref_edit(|prefs| prefs.grid_gap = next);
+            }
+            TOGGLE_GRID_HEADERS => {
+                self.save_pref_edit(|prefs| prefs.grid_headers = !prefs.grid_headers);
+            }
+            CYCLE_BACKDROP => {
+                let next = (self.cached_prefs.cinema_backdrop + 1) % 3;
+                self.save_pref_edit(|prefs| prefs.cinema_backdrop = next);
+            }
+            CYCLE_STREAM_RES => {
+                let next = self
+                    .current_viewer()
+                    .map_or(0, |v| match v.stream_max_width {
+                        0 => 1280,
+                        1..=1400 => 1920,
+                        1401..=2100 => 2560,
+                        2101..=3000 => 3840,
+                        _ => 0,
+                    });
+                if let Some(v) = self.current_viewer_mut() {
+                    v.stream_max_width = next;
+                    v.apply_stream_config();
+                }
+                self.save_pref_edit(|prefs| prefs.stream_max_width = next);
+            }
+            CYCLE_STREAM_FPS => {
+                let next = self.current_viewer().map_or(0, |v| match v.stream_fps {
+                    0 => 30,
+                    1..=45 => 60,
+                    46..=68 => 72,
+                    69..=84 => 90,
+                    _ => 0,
+                });
+                if let Some(v) = self.current_viewer_mut() {
+                    v.stream_fps = next;
+                    v.apply_stream_config();
+                }
+                self.save_pref_edit(|prefs| prefs.stream_fps = next);
+            }
+            CYCLE_STREAM_BITRATE => {
+                let next = self
+                    .current_viewer()
+                    .map_or(0, |v| match v.stream_bitrate_mbps {
+                        0 => 4,
+                        1..=8 => 12,
+                        9..=18 => 24,
+                        19..=32 => 40,
+                        _ => 0,
+                    });
+                if let Some(v) = self.current_viewer_mut() {
+                    v.stream_bitrate_mbps = next;
+                    v.apply_stream_config();
+                }
+                self.save_pref_edit(|prefs| prefs.stream_bitrate_mbps = next);
+            }
+            TOGGLE_FILL => {
+                let idx = self.active_viewer;
+                if let Some(v) = self.viewers.get_mut(idx) {
+                    v.adjust.fill = !v.adjust.fill;
+                }
+                let _ = self.open_or_sync_panel(idx, false);
+            }
+            CYCLE_ZOOM => {
+                let idx = self.active_viewer;
+                if let Some(v) = self.viewers.get_mut(idx) {
+                    v.adjust.zoom = if v.adjust.zoom < 1.15 {
+                        1.25
+                    } else if v.adjust.zoom < 1.4 {
+                        1.5
+                    } else if v.adjust.zoom < 1.8 {
+                        2.0
+                    } else {
+                        1.0
+                    };
+                    if v.adjust.zoom <= 1.01 {
+                        v.adjust.pan_x = 0.0;
+                        v.adjust.pan_y = 0.0;
+                    }
+                }
+                let _ = self.open_or_sync_panel(idx, false);
+            }
+            ROTATE_CW => {
+                let idx = self.active_viewer;
+                if let Some(v) = self.viewers.get_mut(idx) {
+                    v.adjust.rotation_deg = (v.adjust.rotation_deg + 90) % 360;
+                }
+                let _ = self.open_or_sync_panel(idx, false);
+            }
+            PAN_LEFT | PAN_RIGHT | PAN_UP | PAN_DOWN | PAN_RESET => {
+                let idx = self.active_viewer;
+                if let Some(v) = self.viewers.get_mut(idx) {
+                    let max_pan = (0.5 - 0.5 / v.adjust.zoom.max(1.0)).max(0.0);
+                    match action {
+                        PAN_LEFT => v.adjust.pan_x = (v.adjust.pan_x - 0.08).clamp(-max_pan, max_pan),
+                        PAN_RIGHT => v.adjust.pan_x = (v.adjust.pan_x + 0.08).clamp(-max_pan, max_pan),
+                        PAN_UP => v.adjust.pan_y = (v.adjust.pan_y - 0.08).clamp(-max_pan, max_pan),
+                        PAN_DOWN => v.adjust.pan_y = (v.adjust.pan_y + 0.08).clamp(-max_pan, max_pan),
+                        _ => {
+                            v.adjust.pan_x = 0.0;
+                            v.adjust.pan_y = 0.0;
+                        }
+                    }
+                }
+                let _ = self.open_or_sync_panel(idx, false);
+            }
+            PRESET_STANDARD | PRESET_CODE | PRESET_CINEMA | PRESET_EYECARE
+            | PRESET_HIGH_CONTRAST | RESET_VISUAL => {
+                let idx = self.active_viewer;
+                let (b, c, sat, temp, sharp, curv, toast) = match action {
+                    PRESET_CODE => (0.0, 1.08, 1.0, 0.15, 0.90, 0.0, "已应用「代码锐利」视觉预设"),
+                    PRESET_CINEMA => (0.02, 1.12, 1.22, -0.05, 0.35, 0.55, "已应用「影院鲜艳」视觉预设"),
+                    PRESET_EYECARE => (-0.05, 0.96, 0.92, -0.75, 0.35, 0.0, "已应用「护眼夜读」暖色滤蓝光预设"),
+                    PRESET_HIGH_CONTRAST => (0.04, 1.28, 1.05, 0.10, 0.85, 0.0, "已应用「高对比」清晰预设"),
+                    _ => (0.0, 1.0, 1.0, 0.0, 0.42, 0.0, "已重置为「标准」画面参数"),
+                };
+                if let Some(v) = self.viewers.get_mut(idx) {
+                    v.adjust.brightness = b;
+                    v.adjust.contrast = c;
+                    v.adjust.saturation = sat;
+                    v.adjust.color_temp = temp;
+                    v.adjust.sharpness = sharp;
+                    v.adjust.curvature = curv;
+                    if action == RESET_VISUAL {
+                        v.adjust.rotation_deg = 0;
+                        v.adjust.zoom = 1.0;
+                        v.adjust.pan_x = 0.0;
+                        v.adjust.pan_y = 0.0;
+                        v.adjust.fill = false;
+                    }
+                }
+                self.save_pref_edit(|prefs| {
+                    prefs.video_brightness = (b * 100.0).round() as i8;
+                    prefs.video_contrast = (c * 100.0).round() as u8;
+                    prefs.video_saturation = (sat * 100.0).round() as u8;
+                    prefs.video_color_temp = (temp * 100.0).round() as i8;
+                    prefs.video_sharpness = (sharp * 100.0).round() as u8;
+                    prefs.video_curvature = (curv * 100.0).round() as u8;
+                });
+                let _ = self.open_or_sync_panel(idx, false);
+                self.bus.toast(toast);
+            }
+            BRIGHT_DOWN | BRIGHT_UP => {
+                let idx = self.active_viewer;
+                let delta = if action == BRIGHT_UP { 0.05 } else { -0.05 };
+                if let Some(v) = self.viewers.get_mut(idx) {
+                    v.adjust.brightness = (v.adjust.brightness + delta).clamp(-0.4, 0.4);
+                    let val = (v.adjust.brightness * 100.0).round() as i8;
+                    self.save_pref_edit(|prefs| prefs.video_brightness = val);
+                }
+                let _ = self.open_or_sync_panel(idx, false);
+            }
+            CONTRAST_DOWN | CONTRAST_UP => {
+                let idx = self.active_viewer;
+                let delta = if action == CONTRAST_UP { 0.05 } else { -0.05 };
+                if let Some(v) = self.viewers.get_mut(idx) {
+                    v.adjust.contrast = (v.adjust.contrast + delta).clamp(0.7, 1.4);
+                    let val = (v.adjust.contrast * 100.0).round() as u8;
+                    self.save_pref_edit(|prefs| prefs.video_contrast = val);
+                }
+                let _ = self.open_or_sync_panel(idx, false);
+            }
+            SAT_DOWN | SAT_UP => {
+                let idx = self.active_viewer;
+                let delta = if action == SAT_UP { 0.1 } else { -0.1 };
+                if let Some(v) = self.viewers.get_mut(idx) {
+                    v.adjust.saturation = (v.adjust.saturation + delta).clamp(0.5, 1.5);
+                    let val = (v.adjust.saturation * 100.0).round() as u8;
+                    self.save_pref_edit(|prefs| prefs.video_saturation = val);
+                }
+                let _ = self.open_or_sync_panel(idx, false);
+            }
+            CYCLE_COLOR_TEMP => {
+                let idx = self.active_viewer;
+                if let Some(v) = self.viewers.get_mut(idx) {
+                    v.adjust.color_temp = if v.adjust.color_temp > 0.2 {
+                        -0.8
+                    } else if v.adjust.color_temp < -0.55 {
+                        -0.35
+                    } else if v.adjust.color_temp < -0.1 {
+                        0.0
+                    } else {
+                        0.4
+                    };
+                    let val = (v.adjust.color_temp * 100.0).round() as i8;
+                    self.save_pref_edit(|prefs| prefs.video_color_temp = val);
+                }
+                let _ = self.open_or_sync_panel(idx, false);
+            }
+            CYCLE_SHARPNESS => {
+                let idx = self.active_viewer;
+                if let Some(v) = self.viewers.get_mut(idx) {
+                    v.adjust.sharpness = if v.adjust.sharpness <= 0.05 {
+                        0.42
+                    } else if v.adjust.sharpness <= 0.5 {
+                        0.72
+                    } else if v.adjust.sharpness <= 0.85 {
+                        1.0
+                    } else {
+                        0.0
+                    };
+                    let val = (v.adjust.sharpness * 100.0).round() as u8;
+                    self.save_pref_edit(|prefs| prefs.video_sharpness = val);
+                }
+            }
+            CYCLE_CURVATURE => {
+                let idx = self.active_viewer;
+                if let Some(v) = self.viewers.get_mut(idx) {
+                    v.adjust.curvature = if v.adjust.curvature <= 0.05 {
+                        0.45
+                    } else if v.adjust.curvature <= 0.65 {
+                        1.0
+                    } else {
+                        0.0
+                    };
+                    let val = (v.adjust.curvature * 100.0).round() as u8;
+                    self.save_pref_edit(|prefs| prefs.video_curvature = val);
+                }
+                let _ = self.open_or_sync_panel(idx, false);
+            }
+            CYCLE_UI_ZOOM => {
+                let next = match self.cached_prefs.ui_zoom_pct {
+                    0 => 85,
+                    1..=92 => 100,
+                    93..=108 => 115,
+                    109..=120 => 125,
+                    121..=132 => 140,
+                    133..=150 => 160,
+                    _ => 0,
+                };
+                self.save_pref_edit(|prefs| prefs.ui_zoom_pct = next);
+            }
+            CYCLE_XR_DEADZONE => {
+                let next = match self.cached_prefs.xr_deadzone {
+                    0 => 6,
+                    1..=8 => 14,
+                    9..=16 => 22,
+                    _ => 0,
+                };
+                self.save_pref_edit(|prefs| prefs.xr_deadzone = next);
+            }
+            XR_SENS_DOWN | XR_SENS_UP => {
+                let cur = self.cached_prefs.xr_sensitivity_pct;
+                let next = if action == XR_SENS_UP {
+                    cur.saturating_add(15).min(240)
+                } else {
+                    cur.saturating_sub(15).max(70)
+                };
+                self.save_pref_edit(|prefs| prefs.xr_sensitivity_pct = next);
+            }
+            CYCLE_WHEEL_SPEED => {
+                let next = match self.cached_prefs.xr_wheel_pct {
+                    0..=75 => 100,
+                    76..=125 => 150,
+                    126..=175 => 200,
+                    _ => 50,
+                };
+                self.save_pref_edit(|prefs| prefs.xr_wheel_pct = next);
+            }
+            CYCLE_LONG_PRESS => {
+                let next = match self.cached_prefs.xr_long_press_ms {
+                    0..=350 => 450,
+                    351..=550 => 650,
+                    _ => 300,
+                };
+                self.save_pref_edit(|prefs| prefs.xr_long_press_ms = next);
+            }
+            CYCLE_THUMBSTICK_MODE => {
+                let next = (self.cached_prefs.xr_thumbstick_mode + 1) % 3;
+                self.save_pref_edit(|prefs| prefs.xr_thumbstick_mode = next);
+                self.bus.toast(match next {
+                    1 => "手柄摇杆：直接移动远端光标",
+                    2 => "手柄摇杆：左摇杆光标 · 右摇杆滚动页面",
+                    _ => "手柄摇杆：滚动远端画面与列表",
+                });
+            }
+            TOGGLE_KEEP_SCREEN_ON => {
+                self.save_pref_edit(|prefs| prefs.keep_screen_on = !prefs.keep_screen_on);
+            }
+            TOGGLE_HUD_STATS => {
+                self.save_pref_edit(|prefs| prefs.show_hud_stats = !prefs.show_hud_stats);
+            }
+            FILES_UPLOAD_PICK => {
+                if p.open_file_picker().is_ok() {
+                    self.bus.toast("请在系统文件选择器中选取要上传的文件");
+                } else {
+                    self.bus.toast("当前平台不支持原生文件选择器，可直接拖放文件到窗口");
+                }
+            }
+            FILES_OPEN_LAST => {
+                if let Some(last) = self.current_viewer().and_then(|v| v.downloaded.last())
+                    && p.open_local_file(&last.to_string_lossy()).is_err()
+                {
+                    self.bus.toast(format!("已保存至 {}", last.display()));
                 }
             }
             SCREENSHOT => {
@@ -2888,6 +4060,8 @@ impl Plugin for DesktopPlugin {
                 } else if let Some(i) = SELECT_VIEWER.iter().position(|a| *a == other) {
                     self.grid_mode = false;
                     self.select_viewer(i);
+                } else if let Some(i) = FOCUS_VIEWER.iter().position(|a| *a == other) {
+                    self.select_viewer(i);
                 } else if let Some(i) = CLOSE_VIEWER.iter().position(|a| *a == other) {
                     self.close_viewer_at(i);
                 } else if let Some(i) = CONNECT_RECENT.iter().position(|a| *a == other) {
@@ -3061,7 +4235,154 @@ impl Plugin for DesktopPlugin {
         {
             self.confirm = None;
         }
+        if self.connecting.is_none()
+            && self.can_add_viewer()
+            && let Some((fp, direct, disp_id)) = self.pending_extra_displays.pop_front()
+        {
+            self.dial_extra_display(fp, direct, disp_id);
+        }
         self.viewer_tick();
+        let plat = platform();
+        let want_keep = self.cached_prefs.keep_screen_on && !self.viewers.is_empty();
+        if want_keep != self.keep_screen_on_applied {
+            self.keep_screen_on_applied = want_keep;
+            plat.set_keep_screen_on(want_keep);
+        }
+        let picked = plat.drain_picked_files();
+        if !picked.is_empty() {
+            let n = picked.len();
+            self.files_dropped(PAGE, picked);
+            self.bus.toast(format!("已开始上传 {n} 个文件…"));
+        }
+        if plat.supports_spatial_panels() {
+            for v in &mut self.viewers {
+                if let Some(slot) = v.panel_slot {
+                    if !plat.is_spatial_panel_open(slot) {
+                        v.panel_slot = None;
+                        continue;
+                    }
+                    let buf = v.surface.lock();
+                    if buf.seq != v.panel_pushed_seq
+                        && buf.width > 0
+                        && buf.height > 0
+                        && buf.pixels.len() >= (buf.width as usize) * (buf.height as usize) * 4
+                    {
+                        plat.push_spatial_panel_frame(slot, buf.width, buf.height, &buf.pixels);
+                        v.panel_pushed_seq = buf.seq;
+                    }
+                }
+            }
+            for ev in plat.drain_spatial_panel_events() {
+                match ev {
+                    SpatialPanelEvent::PointerMove { slot, x, y } => {
+                        if let Some(idx) = self.viewers.iter().position(|v| v.panel_slot == Some(slot)) {
+                            self.send_viewer_input(idx, VideoInput::PointerMove { x, y });
+                        }
+                    }
+                    SpatialPanelEvent::Button {
+                        slot,
+                        button,
+                        pressed,
+                    } => {
+                        if let Some(idx) = self.viewers.iter().position(|v| v.panel_slot == Some(slot)) {
+                            self.send_viewer_input(idx, VideoInput::Button { button, pressed });
+                        }
+                    }
+                    SpatialPanelEvent::Wheel { slot, dx, dy } => {
+                        if let Some(idx) = self.viewers.iter().position(|v| v.panel_slot == Some(slot)) {
+                            self.send_viewer_input(idx, VideoInput::Wheel { dx, dy });
+                        }
+                    }
+                    SpatialPanelEvent::Key {
+                        slot,
+                        usage,
+                        pressed,
+                    } => {
+                        if let Some(idx) = self.viewers.iter().position(|v| v.panel_slot == Some(slot)) {
+                            self.send_viewer_input(idx, VideoInput::Key { usage, pressed });
+                        }
+                    }
+                    SpatialPanelEvent::Text { slot, text } => {
+                        if let Some(idx) = self.viewers.iter().position(|v| v.panel_slot == Some(slot)) {
+                            self.send_viewer_input(idx, VideoInput::Text(text));
+                        }
+                    }
+                    SpatialPanelEvent::Focused { slot } => {
+                        if let Some(idx) = self.viewers.iter().position(|v| v.panel_slot == Some(slot)) {
+                            self.select_viewer(idx);
+                        }
+                    }
+                    SpatialPanelEvent::Closed { slot } => {
+                        if let Some(v) = self.viewers.iter_mut().find(|v| v.panel_slot == Some(slot)) {
+                            v.panel_slot = None;
+                        }
+                    }
+                    SpatialPanelEvent::AdjustProp { slot, kind, delta } => {
+                        if let Some(idx) = self.viewers.iter().position(|v| v.panel_slot == Some(slot)) {
+                            let step = f32::from(delta);
+                            let v = &mut self.viewers[idx];
+                            match kind {
+                                SpatialPanelPropKind::Brightness => {
+                                    v.adjust.brightness =
+                                        (v.adjust.brightness + step * 0.05).clamp(-0.4, 0.4);
+                                }
+                                SpatialPanelPropKind::Contrast => {
+                                    v.adjust.contrast =
+                                        (v.adjust.contrast + step * 0.05).clamp(0.7, 1.4);
+                                }
+                                SpatialPanelPropKind::Zoom => {
+                                    v.adjust.zoom = if delta > 0 {
+                                        (v.adjust.zoom + 0.25).min(2.5)
+                                    } else if delta < 0 {
+                                        (v.adjust.zoom - 0.25).max(1.0)
+                                    } else if v.adjust.zoom < 1.15 {
+                                        1.25
+                                    } else if v.adjust.zoom < 1.4 {
+                                        1.5
+                                    } else if v.adjust.zoom < 1.8 {
+                                        2.0
+                                    } else {
+                                        1.0
+                                    };
+                                    if v.adjust.zoom <= 1.01 {
+                                        v.adjust.pan_x = 0.0;
+                                        v.adjust.pan_y = 0.0;
+                                    }
+                                }
+                                SpatialPanelPropKind::Rotate => {
+                                    let turns = if delta < 0 { 270 } else { 90 };
+                                    v.adjust.rotation_deg = (v.adjust.rotation_deg + turns) % 360;
+                                }
+                                SpatialPanelPropKind::ToggleFitFill => {
+                                    v.adjust.fill = !v.adjust.fill;
+                                }
+                                SpatialPanelPropKind::ToggleTrackpad => {
+                                    self.trackpad_mode = !self.trackpad_mode;
+                                }
+                                SpatialPanelPropKind::ToggleKeyboard => {
+                                    self.mobile_kbd_open = !self.mobile_kbd_open;
+                                }
+                                SpatialPanelPropKind::CycleColorTemp => {
+                                    v.adjust.color_temp = if v.adjust.color_temp > 0.2 {
+                                        -0.8
+                                    } else if v.adjust.color_temp < -0.55 {
+                                        -0.35
+                                    } else if v.adjust.color_temp < -0.1 {
+                                        0.0
+                                    } else {
+                                        0.4
+                                    };
+                                }
+                                SpatialPanelPropKind::Reset => {
+                                    v.adjust = VideoAdjust::default();
+                                }
+                            }
+                            let _ = self.open_or_sync_panel(idx, false);
+                        }
+                    }
+                }
+            }
+        }
         for v in &mut self.viewers {
             if let Some((_, msg)) = v.remote_settings_feedback.take() {
                 self.bus.toast(msg);
@@ -3110,8 +4431,71 @@ impl Plugin for DesktopPlugin {
     }
 
     fn video_input(&mut self, _page: PageId, input: VideoInput) {
-        if let Some(v) = self.current_viewer_mut() {
-            v.input(input);
+        let idx = self.active_viewer;
+        if self.kbd_ctrl || self.kbd_alt || self.kbd_shift || self.kbd_meta {
+            match &input {
+                VideoInput::Text(s) if s.chars().count() == 1 => {
+                    if let Some(ch) = s.chars().next()
+                        && let Some((usage, shift)) = crate::viewer::ascii_char_to_hid(ch)
+                    {
+                        self.kbd_shift |= shift;
+                        self.send_active_key_with_sticky(usage);
+                        return;
+                    }
+                }
+                VideoInput::Key {
+                    usage,
+                    pressed: true,
+                } if !matches!(*usage, 0xE0..=0xE7) => {
+                    self.send_active_key_with_sticky(*usage);
+                    return;
+                }
+                _ => {}
+            }
+        }
+        self.send_viewer_input(idx, input);
+    }
+
+    fn platform_shortcut(&mut self, _page: PageId, shortcut: UiShortcut) {
+        match shortcut {
+            UiShortcut::PrevScreen => {
+                if self.viewers.len() > 1 {
+                    let prev = if self.active_viewer == 0 {
+                        self.viewers.len() - 1
+                    } else {
+                        self.active_viewer - 1
+                    };
+                    self.select_viewer(prev);
+                    if let Some(v) = self.current_viewer() {
+                        let (name, _, _) = self.viewer_meta(v);
+                        self.bus.toast(format!("已切换焦点屏幕：{name}"));
+                    }
+                }
+            }
+            UiShortcut::NextScreen => {
+                if self.viewers.len() > 1 {
+                    let next = (self.active_viewer + 1) % self.viewers.len();
+                    self.select_viewer(next);
+                    if let Some(v) = self.current_viewer() {
+                        let (name, _, _) = self.viewer_meta(v);
+                        self.bus.toast(format!("已切换焦点屏幕：{name}"));
+                    }
+                }
+            }
+            UiShortcut::ToggleKeyboard => self.act(PAGE, SHOW_SOFT_KBD),
+            UiShortcut::TogglePropsPanel => {
+                self.props_open = !self.props_open;
+            }
+            UiShortcut::ToggleLayout => {
+                let next = next_grid_layout(grid_layout_from_str(&self.cached_prefs.grid_layout));
+                self.save_pref_edit(|prefs| prefs.grid_layout = grid_layout_to_str(next).to_owned());
+                if self.viewers.len() > 1 {
+                    self.grid_mode = true;
+                }
+                let lbl = grid_layout_label(next);
+                self.bus.toast(format!("多屏布局：{lbl}"));
+            }
+            UiShortcut::RightClick => self.act(PAGE, SEND_RIGHT_CLICK),
         }
     }
 
@@ -3261,6 +4645,10 @@ impl Plugin for DesktopPlugin {
         }
         self.reconnect = None;
         self.pending_restore.clear();
+        if self.keep_screen_on_applied {
+            self.keep_screen_on_applied = false;
+            platform().set_keep_screen_on(false);
+        }
         self.disconnect_all();
         self.agent.stop();
     }

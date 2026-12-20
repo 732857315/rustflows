@@ -501,6 +501,138 @@ pub enum PlatformImeEvent {
     Key(PlatformImeKey),
 }
 
+/// 移动/头显手柄与外设触发的界面快捷操作。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PlatformShortcut {
+    /// 切换到上一块远端屏幕。
+    PrevScreen,
+    /// 切换到下一块远端屏幕。
+    NextScreen,
+    /// 唤起或收起软键盘/功能键栏。
+    ToggleKeyboard,
+    /// 展开或收起多屏与画面属性面板。
+    TogglePropsPanel,
+    /// 切换多屏排布布局。
+    ToggleLayout,
+    /// 在当前位置触发一次右键点击。
+    RightClick,
+}
+
+/// Android / Meta Quest 外接鼠标与 VR 手柄桥接事件。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum PlatformInputEvent {
+    /// 外接鼠标滚轮或触控板滚动（像素，正值向上/向右）。
+    Scroll { dx: i32, dy: i32 },
+    /// 外接鼠标右键/中键/侧键（1左 2右 3中 4后退 5前进）。
+    MouseButton { button: u8, pressed: bool },
+    /// Quest 手柄或游戏手柄摇杆位移（归一化 `-1.0..=1.0`）。
+    Thumbstick {
+        x: f32,
+        y: f32,
+        right_stick: bool,
+    },
+    /// 头显手柄快捷动作（L1/R1 切屏、X 键盘、Y 属性面板、B 右键等）。
+    Shortcut(PlatformShortcut),
+}
+
+/// 独立 3D 空间面板（Meta Quest Horizon OS 多窗口）的画面调校与操控属性。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SpatialPanelProps {
+    /// 亮度偏移（`-40..=40`，`0` 默认）。
+    pub brightness: i8,
+    /// 对比度百分比（`70..=140`，`100` 默认）。
+    pub contrast: u8,
+    /// 饱和度百分比（`50..=150`，`100` 默认）。
+    pub saturation: u8,
+    /// 色温偏移（`-100` 暖色护眼 .. `0` 标准 .. `+100` 冷白）。
+    pub color_temp: i8,
+    /// 锐化百分比（`0..=100`，`40` 默认）。
+    pub sharpness: u8,
+    /// 旋转角度（`0` / `90` / `180` / `270`）。
+    pub rotation_deg: u16,
+    /// 缩放百分比（`100..=200`）。
+    pub zoom_pct: u16,
+    /// 平移千分比（`-500..=500`）。
+    pub pan_x_milli: i16,
+    /// 平移千分比（`-500..=500`）。
+    pub pan_y_milli: i16,
+    /// 是否铺满裁切无黑边（`false` 等比适应）。
+    pub fill: bool,
+    /// 是否使用虚拟触控板模式。
+    pub trackpad: bool,
+    /// 是否为只读模式。
+    pub read_only: bool,
+    /// 弧面影院暗角强度（`0..=100`）。
+    pub curvature: u8,
+}
+
+impl Default for SpatialPanelProps {
+    fn default() -> Self {
+        Self {
+            brightness: 0,
+            contrast: 100,
+            saturation: 100,
+            color_temp: 0,
+            sharpness: 42,
+            rotation_deg: 0,
+            zoom_pct: 100,
+            pan_x_milli: 0,
+            pan_y_milli: 0,
+            fill: false,
+            trackpad: false,
+            read_only: false,
+            curvature: 0,
+        }
+    }
+}
+
+/// 独立 3D 空间面板中用户触发的属性微调项。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SpatialPanelPropKind {
+    Brightness,
+    Contrast,
+    Zoom,
+    Rotate,
+    ToggleFitFill,
+    ToggleTrackpad,
+    ToggleKeyboard,
+    CycleColorTemp,
+    Reset,
+}
+
+/// 独立 3D 空间面板回传给 Rust 控制层的交互事件。
+#[derive(Debug, Clone, PartialEq)]
+pub enum SpatialPanelEvent {
+    /// 面板内指针移动到归一化画面坐标（`0.0..=1.0`）。
+    PointerMove { slot: usize, x: f64, y: f64 },
+    /// 面板内鼠标/触控按键。
+    Button {
+        slot: usize,
+        button: u8,
+        pressed: bool,
+    },
+    /// 面板内滚轮或双指滚动。
+    Wheel { slot: usize, dx: i32, dy: i32 },
+    /// 面板内物理键（USB HID usage）。
+    Key {
+        slot: usize,
+        usage: u16,
+        pressed: bool,
+    },
+    /// 面板内软键盘或输入法提交的文字。
+    Text { slot: usize, text: String },
+    /// 面板顶栏直接调整该屏幕属性。
+    AdjustProp {
+        slot: usize,
+        kind: SpatialPanelPropKind,
+        delta: i8,
+    },
+    /// 面板获得焦点（自动切换该屏幕为活动屏幕）。
+    Focused { slot: usize },
+    /// 用户关闭了该独立空间窗口（连接保留在主窗口中）。
+    Closed { slot: usize },
+}
+
 /// 平台后端。输入相关方法默认不支持，后端按能力逐项实现。
 pub trait PlatformBackend {
     fn info(&self) -> BackendInfo;
@@ -690,6 +822,73 @@ pub trait PlatformBackend {
     /// 调起系统安装包安装器安装已校验的本地更新包（Android / Meta Quest APK）；其他平台返回 `Unsupported`。
     fn install_package(&self, _path: &str) -> Result<(), PlatformError> {
         Err(PlatformError::Unsupported)
+    }
+
+    /// 保持前台屏幕常亮（移动/头显长时间观看远程桌面防休眠）。
+    fn set_keep_screen_on(&self, _enabled: bool) {}
+
+    /// 取出外接鼠标与头显手柄桥接事件队列。
+    fn drain_platform_input_events(&self) -> Vec<PlatformInputEvent> {
+        Vec::new()
+    }
+
+    /// 是否支持调起原生文件选择器上传本机文件（Android / Quest `ACTION_OPEN_DOCUMENT`）。
+    fn supports_file_picker(&self) -> bool {
+        false
+    }
+
+    /// 调起系统文件选择器选取待上传的本机文件（结果通过 [`Self::drain_picked_files`] 异步返回）。
+    fn open_file_picker(&self) -> Result<(), PlatformError> {
+        Err(PlatformError::Unsupported)
+    }
+
+    /// 取出用户在系统文件选择器中选定的本地文件路径列表。
+    fn drain_picked_files(&self) -> Vec<std::path::PathBuf> {
+        Vec::new()
+    }
+
+    /// 用系统默认应用打开本机已下载文件（Android / Quest 经安全 `ContentProvider` 授权只读打开）。
+    fn open_local_file(&self, _path: &str) -> Result<(), PlatformError> {
+        Err(PlatformError::Unsupported)
+    }
+
+    /// 是否支持在 3D 空间 / 多窗口环境中弹出独立的远程屏幕面板（Meta Quest Horizon OS / Android 多窗）。
+    fn supports_spatial_panels(&self) -> bool {
+        false
+    }
+
+    /// 为指定槽位弹出独立的 3D 空间屏幕窗口。
+    fn open_spatial_panel(&self, _slot: usize, _title: &str) -> Result<(), PlatformError> {
+        Err(PlatformError::Unsupported)
+    }
+
+    /// 关闭指定槽位的独立空间窗口。
+    fn close_spatial_panel(&self, _slot: usize) {}
+
+    /// 关闭全部独立空间窗口。
+    fn close_all_spatial_panels(&self) {}
+
+    /// 指定槽位的独立空间窗口当前是否已打开。
+    fn is_spatial_panel_open(&self, _slot: usize) -> bool {
+        false
+    }
+
+    /// 更新指定独立空间窗口的标题、状态摘要与画面调校属性。
+    fn update_spatial_panel_meta(
+        &self,
+        _slot: usize,
+        _title: &str,
+        _subtitle: &str,
+        _props: SpatialPanelProps,
+    ) {
+    }
+
+    /// 向已打开的独立空间窗口推送一帧 BGRA 画面。
+    fn push_spatial_panel_frame(&self, _slot: usize, _width: u32, _height: u32, _bgra: &[u8]) {}
+
+    /// 取出全部独立空间窗口回传的指针、按键、属性微调与关闭事件。
+    fn drain_spatial_panel_events(&self) -> Vec<SpatialPanelEvent> {
+        Vec::new()
     }
 }
 

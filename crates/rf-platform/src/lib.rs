@@ -12,8 +12,9 @@ pub use rf_platform_api::{
     AudioPlayback, AudioVolume, BackendCapabilities, BackendInfo, CaptureHandler, CaptureVerdict,
     CapturedInput, DeviceProfile, DisplayDesc, EncodedVideo, FormFactor, InputCapture,
     InputInjector, LocalKeymapSpec, Permission, PermissionState, PlatformBackend, PlatformError,
-    PlatformImeEvent, PlatformImeKey, ScreenFrame, ScreenRect, ScreenStream, SystemAction,
-    VideoDecoder, VideoEncoder,
+    PlatformImeEvent, PlatformImeKey, PlatformInputEvent, PlatformShortcut, ScreenFrame,
+    ScreenRect, ScreenStream, SpatialPanelEvent, SpatialPanelPropKind, SpatialPanelProps,
+    SystemAction, VideoDecoder, VideoEncoder,
 };
 use rf_proto::{Capability, CapabilitySet};
 

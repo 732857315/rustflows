@@ -12,8 +12,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use rf_ui_core::{
-    Action, AppState, Block, Key, KeyInput, Modifiers, PageId, RemoteOverlay, UiHost, VideoInput,
-    View,
+    Action, AppState, Block, Key, KeyInput, Modifiers, PageId, PlatformExtraEvent, RemoteOverlay,
+    UiHost, UiRuntimeConfig, UiShortcut, VideoInput, View,
 };
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
@@ -43,10 +43,6 @@ const VIDEO_DRAG_SLOP: f32 = 10.0;
 const HEADSET_VIDEO_DRAG_SLOP: f32 = 18.0;
 /// 触控板模式下双击按住拖动的双击最大间隔。
 const TRACKPAD_DOUBLE_TAP: Duration = Duration::from_millis(300);
-/// 触控板模式光标相对移动灵敏度倍率。
-const TRACKPAD_SENSITIVITY: f64 = 1.35;
-/// 远程桌面单指静止长按超过该时长触发右键点击（手机/平板/VR 单手势操作必备）。
-const VIDEO_LONG_PRESS: Duration = Duration::from_millis(450);
 /// 远程桌面双指轻点最长持续时间（短于该时间且移动极小视为快捷右键）。
 const VIDEO_TWO_FINGER_TAP: Duration = Duration::from_millis(320);
 /// 滚轮一行对应的逻辑像素。
@@ -519,8 +515,12 @@ pub(crate) struct App {
     terminal_size_sent: Option<(PageId, u16, u16)>,
     retry_at: Option<Instant>,
     clock_start: Instant,
-    /// 额外放大倍数（头显等需要更大的点击目标）。
+    /// 启动默认放大倍数（头显等需要更大的点击目标）。
+    base_zoom: f32,
+    /// 当前生效的界面放大倍数（支持运行时动态调节）。
     pub(crate) zoom: f32,
+    /// 插件下发的运行时可调 UI/XR 属性（缩放、防抖、灵敏度、滚轮倍率、长按与摇杆模式）。
+    runtime_cfg: UiRuntimeConfig,
     wake_pending: Arc<AtomicBool>,
     next_tick: Instant,
     last_view_sync: Option<Instant>,
@@ -582,7 +582,9 @@ impl App {
             terminal_size_sent: None,
             retry_at: None,
             clock_start: now,
+            base_zoom: 1.0,
             zoom: 1.0,
+            runtime_cfg: UiRuntimeConfig::default(),
             wake_pending,
             next_tick: now + TICK_INTERVAL,
             last_view_sync: None,
@@ -590,6 +592,15 @@ impl App {
             watchdog,
             error: None,
         }
+    }
+
+    pub(crate) fn set_base_zoom(&mut self, zoom: f32) {
+        self.base_zoom = zoom.clamp(0.5, 3.0);
+        self.zoom = self
+            .runtime_cfg
+            .ui_zoom
+            .unwrap_or(self.base_zoom)
+            .clamp(0.5, 3.0);
     }
 
     fn request_redraw(&mut self) {
@@ -1017,12 +1028,9 @@ impl App {
         }
     }
 
-    /// 消费平台原生软键盘/输入法桥接队列（Android / Meta Quest / iOS `ImeBridgeView`）。
+    /// 消费平台原生软键盘/输入法、外接键鼠与 Quest 手柄桥接队列。
     fn drain_platform_input(&mut self) {
         let events = self.host.drain_platform_input();
-        if events.is_empty() {
-            return;
-        }
         for input in events {
             match input {
                 KeyInput::Text(text) => {
@@ -1040,6 +1048,100 @@ impl App {
                     self.text_input(&text);
                 }
                 KeyInput::Key { key, mods } => self.handle_platform_key(key, mods),
+            }
+        }
+        let extras = self.host.drain_platform_extra_events();
+        if extras.is_empty() {
+            return;
+        }
+        let ws = self.runtime_cfg.wheel_scale;
+        let sens = self.runtime_cfg.trackpad_sensitivity.clamp(0.3, 4.0);
+        let active_video_page = match self.focus {
+            Some(Focus::Video(p)) => Some(p),
+            _ => self.video_areas.first().map(|a| a.page),
+        };
+        for ev in extras {
+            match ev {
+                PlatformExtraEvent::Scroll { dx, dy } => {
+                    let sdx = (dx as f32 * ws).round() as i32;
+                    let sdy = (dy as f32 * ws).round() as i32;
+                    if let Some(page) = active_video_page {
+                        self.host
+                            .video_input(page, VideoInput::Wheel { dx: sdx, dy: sdy });
+                    } else if let Some(Focus::Terminal(page)) = self.focus {
+                        let lines = if sdy > 0 {
+                            3
+                        } else if sdy < 0 {
+                            -3
+                        } else {
+                            0
+                        };
+                        if lines != 0 {
+                            self.host.terminal_scroll(page, lines);
+                            self.request_redraw();
+                        }
+                    } else {
+                        self.scroll_by(-sdy as f32 * self.scale());
+                    }
+                }
+                PlatformExtraEvent::MouseButton { button, pressed } => {
+                    if let Some(page) = active_video_page {
+                        self.blurred = false;
+                        self.set_focus(Some(Focus::Video(page)));
+                        self.host
+                            .video_input(page, VideoInput::Button { button, pressed });
+                    }
+                }
+                PlatformExtraEvent::Thumbstick { x, y, right_stick } => {
+                    let mode = self.runtime_cfg.thumbstick_mode;
+                    let use_cursor = mode == 1 || (mode == 2 && !right_stick);
+                    if use_cursor {
+                        if let Some(page) = active_video_page {
+                            let nx = (self.trackpad_cursor.0 + f64::from(x) * 0.018 * sens)
+                                .clamp(0.0, 1.0);
+                            let ny = (self.trackpad_cursor.1 + f64::from(y) * 0.018 * sens)
+                                .clamp(0.0, 1.0);
+                            self.trackpad_cursor = (nx, ny);
+                            self.host
+                                .video_input(page, VideoInput::PointerMove { x: nx, y: ny });
+                        }
+                    } else if let Some(page) = active_video_page {
+                        let sdx = (x * 20.0 * ws).round() as i32;
+                        let sdy = (-y * 30.0 * ws).round() as i32;
+                        if sdx != 0 || sdy != 0 {
+                            self.host
+                                .video_input(page, VideoInput::Wheel { dx: sdx, dy: sdy });
+                        }
+                    } else {
+                        self.scroll_by(y * 36.0 * self.scale());
+                    }
+                }
+                PlatformExtraEvent::Shortcut(sc) => {
+                    if sc == UiShortcut::RightClick {
+                        if let Some(page) = active_video_page {
+                            self.host.video_input(
+                                page,
+                                VideoInput::Button {
+                                    button: 2,
+                                    pressed: true,
+                                },
+                            );
+                            self.host.video_input(
+                                page,
+                                VideoInput::Button {
+                                    button: 2,
+                                    pressed: false,
+                                },
+                            );
+                        }
+                    } else if let Some(page) = self.state.current().map(|p| p.id) {
+                        self.host.platform_shortcut(page, sc);
+                        if let Some(msg) = self.host.take_toast() {
+                            self.show_toast(msg);
+                        }
+                        self.request_redraw();
+                    }
+                }
             }
         }
     }
@@ -1154,6 +1256,15 @@ impl App {
         {
             let _guard = self.watchdog.enter(Phase::TickHost);
             self.host.tick(elapsed);
+        }
+        let next_cfg = self.host.runtime_config();
+        if next_cfg != self.runtime_cfg {
+            self.runtime_cfg = next_cfg;
+            let next_zoom = next_cfg.ui_zoom.unwrap_or(self.base_zoom).clamp(0.5, 3.0);
+            if (next_zoom - self.zoom).abs() > 0.001 {
+                self.zoom = next_zoom;
+                self.request_redraw();
+            }
         }
         let overlay_covering = self.overlay_gfx.as_ref().is_some_and(|og| og.visible);
         let visible = !overlay_covering && self.gfx.as_ref().is_some_and(Gfx::is_drawable);
@@ -1780,14 +1891,15 @@ impl App {
         }
     }
 
-    /// 检查单指在远程桌面画面上是否已静止长按超过 450ms，若是则立即触发右键点击。
+    /// 检查单指在远程桌面画面上是否已静止长按超过配置时长，若是则立即触发右键点击。
     fn check_video_long_press(&mut self) {
+        let long_press = Duration::from_millis(self.runtime_cfg.long_press_ms.clamp(200, 1200));
         let trigger = self.video_touch.as_ref().and_then(|vt| {
             if !vt.dragging
                 && !vt.trackpad_moved
                 && !vt.right_clicked
                 && vt.secondary_id.is_none()
-                && vt.started_at.elapsed() >= VIDEO_LONG_PRESS
+                && vt.started_at.elapsed() >= long_press
             {
                 Some((vt.page, vt.trackpad, vt.primary_last))
             } else {
@@ -1827,14 +1939,19 @@ impl App {
 
     fn touch(&mut self, t: Touch) {
         let scale = self.scale().max(0.1);
-        let headset = self.zoom > 1.05;
-        let drag_slop = f64::from(
-            if headset {
-                HEADSET_VIDEO_DRAG_SLOP
-            } else {
-                VIDEO_DRAG_SLOP
-            } * scale,
-        );
+        let headset = self.base_zoom > 1.05 || self.zoom > 1.05;
+        let base_video_slop = self.runtime_cfg.video_drag_slop.unwrap_or(if headset {
+            HEADSET_VIDEO_DRAG_SLOP
+        } else {
+            VIDEO_DRAG_SLOP
+        });
+        let drag_slop = f64::from(base_video_slop * scale);
+        let trackpad_sens = self
+            .runtime_cfg
+            .trackpad_sensitivity
+            .clamp(0.3, 4.0);
+        let wheel_scale = f64::from(self.runtime_cfg.wheel_scale);
+        let long_press = Duration::from_millis(self.runtime_cfg.long_press_ms.clamp(200, 1200));
         // 移动端/XR 纯净全屏下，轻点顶部居中拉环即可展开悬浮控制条（点击画面其他区域时自动收起）。
         if t.phase == TouchPhase::Started
             && let Some(g) = &self.gfx
@@ -1897,8 +2014,8 @@ impl App {
                                 self.host.video_input(
                                     page,
                                     VideoInput::Wheel {
-                                        dx: dx.round() as i32,
-                                        dy: dy.round() as i32,
+                                        dx: (dx * wheel_scale).round() as i32,
+                                        dy: (dy * wheel_scale).round() as i32,
                                     },
                                 );
                             }
@@ -1968,8 +2085,8 @@ impl App {
                                 self.host.video_input(
                                     page,
                                     VideoInput::Wheel {
-                                        dx: dx.round() as i32,
-                                        dy: dy.round() as i32,
+                                        dx: (dx * wheel_scale).round() as i32,
+                                        dy: (dy * wheel_scale).round() as i32,
                                     },
                                 );
                             }
@@ -2000,10 +2117,10 @@ impl App {
                                 if vt.trackpad_moved
                                     && let Some(a) = area
                                 {
-                                    let dnx = (step_dx / f64::from(a.rect.w.max(1.0)))
-                                        * TRACKPAD_SENSITIVITY;
-                                    let dny = (step_dy / f64::from(a.rect.h.max(1.0)))
-                                        * TRACKPAD_SENSITIVITY;
+                                    let dnx =
+                                        (step_dx / f64::from(a.rect.w.max(1.0))) * trackpad_sens;
+                                    let dny =
+                                        (step_dy / f64::from(a.rect.h.max(1.0))) * trackpad_sens;
                                     let nx = (self.trackpad_cursor.0 + dnx).clamp(0.0, 1.0);
                                     let ny = (self.trackpad_cursor.1 + dny).clamp(0.0, 1.0);
                                     self.trackpad_cursor = (nx, ny);
@@ -2061,7 +2178,7 @@ impl App {
                             && !vt.right_clicked
                             && vt.secondary_id.is_none()
                         {
-                            let btn = if vt.started_at.elapsed() >= VIDEO_LONG_PRESS {
+                            let btn = if vt.started_at.elapsed() >= long_press {
                                 2
                             } else {
                                 1
@@ -2545,9 +2662,12 @@ impl ApplicationHandler<Wake> for App {
             {
                 // 视频画面上的滚动发给对方（逻辑像素，正值为向上、向右）。
                 let s = f64::from(self.scale().max(0.1));
+                let ws = f64::from(self.runtime_cfg.wheel_scale);
                 let (dx, dy) = match delta {
-                    MouseScrollDelta::LineDelta(x, y) => (f64::from(x) * 40.0, f64::from(y) * 40.0),
-                    MouseScrollDelta::PixelDelta(p) => (p.x / s, p.y / s),
+                    MouseScrollDelta::LineDelta(x, y) => {
+                        (f64::from(x) * 40.0 * ws, f64::from(y) * 40.0 * ws)
+                    }
+                    MouseScrollDelta::PixelDelta(p) => ((p.x / s) * ws, (p.y / s) * ws),
                 };
                 self.host.video_input(
                     area.page,
@@ -2677,7 +2797,7 @@ fn focus_targets(page: PageId, view: &View) -> Vec<Focus> {
         .filter_map(|b| match b {
             Block::Field { id, .. } => Some(Focus::Field(page, *id)),
             Block::Terminal(_) => Some(Focus::Terminal(page)),
-            Block::Video(_) | Block::VideoGrid(_) => Some(Focus::Video(page)),
+            Block::Video(_) | Block::VideoGrid { .. } => Some(Focus::Video(page)),
             _ => None,
         })
         .collect()

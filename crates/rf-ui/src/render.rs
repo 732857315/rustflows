@@ -304,7 +304,7 @@ impl Renderer {
                 let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
                 let params = device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("rf-ui video params"),
-                    size: 32,
+                    size: 80,
                     usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                     mapped_at_creation: false,
                 });
@@ -373,7 +373,8 @@ impl Renderer {
                 gpu.seq = Some(buf.seq);
                 buf.dirty = None;
             }
-            let mut params = [0u8; 32];
+            let rot_steps = ((img.adjust.rotation_deg / 90) % 4) as f32;
+            let mut params = [0u8; 80];
             for (i, v) in [
                 img.rect.x,
                 img.rect.y,
@@ -382,7 +383,19 @@ impl Renderer {
                 target.0 as f32,
                 target.1 as f32,
                 if img.opaque { 1.0 } else { 0.0 },
-                0.0,
+                img.adjust.sharpness.clamp(0.0, 1.0),
+                img.adjust.brightness.clamp(-0.4, 0.4),
+                img.adjust.contrast.clamp(0.7, 1.4),
+                img.adjust.saturation.clamp(0.5, 1.5),
+                img.adjust.color_temp.clamp(-1.0, 1.0),
+                rot_steps,
+                img.adjust.zoom.clamp(1.0, 4.0),
+                img.adjust.pan_x.clamp(-0.5, 0.5),
+                img.adjust.pan_y.clamp(-0.5, 0.5),
+                img.adjust.curvature.clamp(0.0, 1.0),
+                if img.adjust.fill { 1.0 } else { 0.0 },
+                img.uv_scale.0.clamp(0.1, 1.0),
+                img.uv_scale.1.clamp(0.1, 1.0),
             ]
             .into_iter()
             .enumerate()
