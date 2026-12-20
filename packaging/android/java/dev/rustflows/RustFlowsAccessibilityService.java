@@ -6,6 +6,9 @@ import android.content.Intent;
 import android.graphics.Path;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.util.Log;
 import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
 
@@ -16,7 +19,15 @@ import java.lang.ref.WeakReference;
  * focused text input, and global navigation actions when explicitly enabled by the user.
  */
 public class RustFlowsAccessibilityService extends AccessibilityService {
-    private static final long TAP_DURATION_MS = 25L;
+    private static final String TAG = "RustFlowsA11y";
+    private static final long TAP_DURATION_MS = 48L;
+    private static final Handler MAIN_HANDLER = new Handler(Looper.getMainLooper());
+    private static final GestureResultCallback LOG_CALLBACK = new GestureResultCallback() {
+        @Override
+        public void onCancelled(GestureDescription gestureDescription) {
+            Log.w(TAG, "dispatchGesture cancelled by system");
+        }
+    };
     private static volatile WeakReference<RustFlowsAccessibilityService> instance =
             new WeakReference<>(null);
 
@@ -76,8 +87,9 @@ public class RustFlowsAccessibilityService extends AccessibilityService {
                 new GestureDescription.StrokeDescription(path, 0L, durationMs);
         GestureDescription gesture = new GestureDescription.Builder().addStroke(stroke).build();
         try {
-            return svc.dispatchGesture(gesture, null, null);
+            return svc.dispatchGesture(gesture, LOG_CALLBACK, MAIN_HANDLER);
         } catch (IllegalArgumentException | IllegalStateException e) {
+            Log.w(TAG, "injectHold failed: " + e.getMessage());
             return false;
         }
     }
@@ -87,7 +99,7 @@ public class RustFlowsAccessibilityService extends AccessibilityService {
         if (svc == null || !isValidCoord(x1, y1) || !isValidCoord(x2, y2)) {
             return false;
         }
-        long duration = Math.max(1L, Math.min(durationMs, 60_000));
+        long duration = Math.max(40L, Math.min(durationMs, 60_000));
         Path path = new Path();
         path.moveTo(x1, y1);
         path.lineTo(x2, y2);
@@ -95,8 +107,40 @@ public class RustFlowsAccessibilityService extends AccessibilityService {
                 new GestureDescription.StrokeDescription(path, 0L, duration);
         GestureDescription gesture = new GestureDescription.Builder().addStroke(stroke).build();
         try {
-            return svc.dispatchGesture(gesture, null, null);
+            return svc.dispatchGesture(gesture, LOG_CALLBACK, MAIN_HANDLER);
         } catch (IllegalArgumentException | IllegalStateException e) {
+            Log.w(TAG, "injectSwipe failed: " + e.getMessage());
+            return false;
+        }
+    }
+
+    /**
+     * Dispatches a smooth multi-point drag gesture where {@code coords} holds packed
+     * {@code [x0, y0, x1, y1, ...]} screen coordinates.
+     */
+    public static boolean injectPath(float[] coords, int durationMs) {
+        RustFlowsAccessibilityService svc = instance.get();
+        if (svc == null || coords == null || coords.length < 4 || (coords.length & 1) != 0) {
+            return false;
+        }
+        for (int i = 0; i < coords.length; i += 2) {
+            if (!isValidCoord(coords[i], coords[i + 1])) {
+                return false;
+            }
+        }
+        long duration = Math.max(50L, Math.min(durationMs, 60_000));
+        Path path = new Path();
+        path.moveTo(coords[0], coords[1]);
+        for (int i = 2; i < coords.length; i += 2) {
+            path.lineTo(coords[i], coords[i + 1]);
+        }
+        GestureDescription.StrokeDescription stroke =
+                new GestureDescription.StrokeDescription(path, 0L, duration);
+        GestureDescription gesture = new GestureDescription.Builder().addStroke(stroke).build();
+        try {
+            return svc.dispatchGesture(gesture, LOG_CALLBACK, MAIN_HANDLER);
+        } catch (IllegalArgumentException | IllegalStateException e) {
+            Log.w(TAG, "injectPath failed: " + e.getMessage());
             return false;
         }
     }

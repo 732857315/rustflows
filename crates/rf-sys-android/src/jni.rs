@@ -69,11 +69,13 @@ const IDX_RELEASE_STRING_UTF_CHARS: usize = 170;
 const IDX_GET_ARRAY_LENGTH: usize = 171;
 const IDX_GET_OBJECT_ARRAY_ELEMENT: usize = 173;
 const IDX_NEW_BYTE_ARRAY: usize = 176;
+const IDX_NEW_FLOAT_ARRAY: usize = 181;
 const IDX_GET_BYTE_ARRAY_ELEMENTS: usize = 184;
 const IDX_GET_SHORT_ARRAY_ELEMENTS: usize = 186;
 const IDX_RELEASE_BYTE_ARRAY_ELEMENTS: usize = 192;
 const IDX_RELEASE_SHORT_ARRAY_ELEMENTS: usize = 194;
 const IDX_SET_BYTE_ARRAY_REGION: usize = 208;
+const IDX_SET_FLOAT_ARRAY_REGION: usize = 213;
 
 #[repr(C)]
 #[derive(Copy, Clone)]
@@ -524,6 +526,30 @@ impl EnvGuard {
                 unsafe { self.fn_ptr(IDX_SET_BYTE_ARRAY_REGION) };
             // SAFETY: arr 长度为 len，bytes.as_ptr() 包含 len 字节且 u8/i8 布局一致。
             unsafe { set_region(self.env, arr, 0, len, bytes.as_ptr().cast::<i8>()) };
+            if self.clear_exception() {
+                self.delete_local(arr);
+                return None;
+            }
+        }
+        Some(arr)
+    }
+
+    pub(crate) fn new_float_array(&self, floats: &[f32]) -> Option<JObject> {
+        let len = i32::try_from(floats.len()).ok()?;
+        // SAFETY: NewFloatArray 槽位签名固定。
+        let alloc: unsafe extern "C" fn(*mut JniEnv, JInt) -> JObject =
+            unsafe { self.fn_ptr(IDX_NEW_FLOAT_ARRAY) };
+        // SAFETY: self.env 有效且 len >= 0。
+        let arr = unsafe { alloc(self.env, len) };
+        if self.clear_exception() || arr.is_null() {
+            return None;
+        }
+        if !floats.is_empty() {
+            // SAFETY: SetFloatArrayRegion 槽位签名固定。
+            let set_region: unsafe extern "C" fn(*mut JniEnv, JObject, JInt, JInt, *const f32) =
+                unsafe { self.fn_ptr(IDX_SET_FLOAT_ARRAY_REGION) };
+            // SAFETY: arr 长度为 len，floats.as_ptr() 包含 len 个连续 f32。
+            unsafe { set_region(self.env, arr, 0, len, floats.as_ptr()) };
             if self.clear_exception() {
                 self.delete_local(arr);
                 return None;

@@ -31,7 +31,15 @@ const HID_LEFT: u16 = 0x50;
 #[cfg(target_os = "android")]
 const HID_KP_ENTER: u16 = 0x58;
 #[cfg(any(target_os = "android", test))]
+const HID_PRINT_SCREEN: u16 = 0x46;
+#[cfg(any(target_os = "android", test))]
 const HID_APPLICATION: u16 = 0x65;
+#[cfg(any(target_os = "android", test))]
+const HID_F13: u16 = 0x68;
+#[cfg(any(target_os = "android", test))]
+const HID_F14: u16 = 0x69;
+#[cfg(any(target_os = "android", test))]
+const HID_F15: u16 = 0x6A;
 #[cfg(target_os = "android")]
 const HID_LEFT_CTRL: u16 = 0xE0;
 #[cfg(target_os = "android")]
@@ -50,8 +58,16 @@ const GLOBAL_ACTION_BACK: i32 = 1;
 const GLOBAL_ACTION_HOME: i32 = 2;
 #[cfg(any(target_os = "android", test))]
 const GLOBAL_ACTION_RECENTS: i32 = 3;
+#[cfg(any(target_os = "android", test))]
+const GLOBAL_ACTION_NOTIFICATIONS: i32 = 4;
+#[cfg(any(target_os = "android", test))]
+const GLOBAL_ACTION_QUICK_SETTINGS: i32 = 5;
+#[cfg(any(target_os = "android", test))]
+const GLOBAL_ACTION_POWER_DIALOG: i32 = 6;
 #[cfg(target_os = "android")]
 const GLOBAL_ACTION_LOCK_SCREEN: i32 = 8;
+#[cfg(any(target_os = "android", test))]
+const GLOBAL_ACTION_TAKE_SCREENSHOT: i32 = 9;
 
 #[cfg(target_os = "android")]
 const EDIT_ACT_DELETE: i32 = 2;
@@ -127,6 +143,10 @@ fn hid_to_global_action(usage: u16) -> Option<i32> {
         HID_ESCAPE => Some(GLOBAL_ACTION_BACK),
         HID_LEFT_GUI | HID_RIGHT_GUI => Some(GLOBAL_ACTION_HOME),
         HID_APPLICATION => Some(GLOBAL_ACTION_RECENTS),
+        HID_F13 => Some(GLOBAL_ACTION_NOTIFICATIONS),
+        HID_F14 => Some(GLOBAL_ACTION_QUICK_SETTINGS),
+        HID_F15 => Some(GLOBAL_ACTION_POWER_DIALOG),
+        HID_PRINT_SCREEN => Some(GLOBAL_ACTION_TAKE_SCREENSHOT),
         _ => None,
     }
 }
@@ -176,7 +196,7 @@ pub(crate) fn hid_to_ascii(usage: u16, shift: bool, caps: bool) -> Option<char> 
     }
 }
 
-/// 将桌面鼠标滚轮增量转换为 Android 触摸滑动起止点，并严格钳制在屏幕可视边界内。
+/// 将桌面鼠标滚轮增量转换为 Android 触摸滑动起止点，并确保滑动幅度越过高分屏 `touchSlop` 且严格钳制在屏幕边界内。
 #[cfg(any(target_os = "android", test))]
 pub(crate) fn wheel_to_swipe_segment(
     cx: f32,
@@ -191,12 +211,34 @@ pub(crate) fn wheel_to_swipe_segment(
     }
     let max_x = (width.saturating_sub(4)) as f32;
     let max_y = (height.saturating_sub(4)) as f32;
-    let x1 = cx.clamp(4.0, max_x);
-    let y1 = cy.clamp(4.0, max_y);
-    let step_x = (dx as f32 * 3.0).clamp(-320.0, 320.0);
-    let step_y = (dy as f32 * 3.0).clamp(-360.0, 360.0);
-    let x2 = (x1 + step_x).clamp(4.0, max_x);
-    let y2 = (y1 + step_y).clamp(4.0, max_y);
+    let min_span = (width.min(height) as f32 * 0.14).clamp(72.0, 200.0);
+    let max_span_x = (width as f32 * 0.42).clamp(160.0, 560.0);
+    let max_span_y = (height as f32 * 0.42).clamp(180.0, 720.0);
+
+    let mut step_x = (dx as f32 * 5.0).clamp(-max_span_x, max_span_x);
+    let mut step_y = (dy as f32 * 5.0).clamp(-max_span_y, max_span_y);
+    let mag = (step_x * step_x + step_y * step_y).sqrt();
+    if mag > 0.01 && mag < min_span {
+        let boost = min_span / mag;
+        step_x = (step_x * boost).clamp(-max_span_x, max_span_x);
+        step_y = (step_y * boost).clamp(-max_span_y, max_span_y);
+    }
+
+    let mut x1 = cx.clamp(4.0, max_x);
+    let mut y1 = cy.clamp(4.0, max_y);
+    let mut x2 = (x1 + step_x).clamp(4.0, max_x);
+    let mut y2 = (y1 + step_y).clamp(4.0, max_y);
+
+    // 若光标贴近屏幕边缘导致剩余滑距不足以触发系统滚动，则把起滑点温和挪向屏幕内侧。
+    if step_y.abs() >= 48.0 && (y2 - y1).abs() < 48.0 && height >= 160 {
+        y1 = (height as f32 * 0.5).clamp(4.0, max_y);
+        y2 = (y1 + step_y).clamp(4.0, max_y);
+    }
+    if step_x.abs() >= 48.0 && (x2 - x1).abs() < 48.0 && width >= 160 {
+        x1 = (width as f32 * 0.5).clamp(4.0, max_x);
+        x2 = (x1 + step_x).clamp(4.0, max_x);
+    }
+
     let dist_sq = (x2 - x1) * (x2 - x1) + (y2 - y1) * (y2 - y1);
     if dist_sq < 16.0 {
         return None;
@@ -276,12 +318,12 @@ pub(crate) use native::{
     close_all_spatial_panels, close_spatial_panel, display_size, drain_ime_events,
     drain_picked_files, drain_platform_input_events, drain_spatial_panel_events, ensure_jni_linked,
     has_system_overlay_permission, install_apk, is_accessibility_enabled, is_audio_capturing,
-    is_capturing, is_spatial_panel_open, is_window_focused, lock_screen, mobile_boot_autostart,
-    move_app_to_background, open_accessibility_settings, open_file_picker, open_local_file,
-    open_spatial_panel, push_spatial_panel_frame, request_screen_capture,
+    is_capturing, is_privacy_screen_active, is_spatial_panel_open, is_window_focused, lock_screen,
+    mobile_boot_autostart, move_app_to_background, open_accessibility_settings, open_file_picker,
+    open_local_file, open_spatial_panel, push_spatial_panel_frame, request_screen_capture,
     request_system_overlay_permission, set_clipboard_png, set_ime_waker, set_keep_screen_on,
-    set_mobile_boot_autostart, set_soft_keyboard, set_system_floating_orb, set_system_volume,
-    stop_screen_capture, system_volume, update_spatial_panel_meta, wake_display,
+    set_mobile_boot_autostart, set_privacy_screen, set_soft_keyboard, set_system_floating_orb,
+    set_system_volume, stop_screen_capture, system_volume, update_spatial_panel_meta, wake_display,
 };
 
 #[cfg(target_os = "android")]
@@ -290,8 +332,8 @@ mod native {
     use std::ffi::{CStr, c_void};
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
-    use std::sync::{Arc, Mutex, PoisonError};
-    use std::time::Instant;
+    use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+    use std::time::{Duration, Instant};
 
     use rf_platform_api::{
         AudioVolume, InputInjector, PlatformError, PlatformImeEvent, PlatformInputEvent,
@@ -314,6 +356,9 @@ mod native {
     const A11Y_CLASS: &str = "dev.rustflows.RustFlowsAccessibilityService";
     const PANEL_CLASS: &str = "dev.rustflows.RustFlowsPanelActivity";
     const TAP_SLOP_PX: f32 = 12.0;
+    const LONG_PRESS_THRESHOLD: Duration = Duration::from_millis(420);
+    const WHEEL_COOLDOWN: Duration = Duration::from_millis(145);
+    const MAX_DRAG_POINTS: usize = 16;
     const MAX_IME_QUEUE: usize = 256;
     const MAX_EXTRA_QUEUE: usize = 256;
     const MAX_PANEL_EVENT_QUEUE: usize = 512;
@@ -323,6 +368,21 @@ mod native {
     static LATEST_FRAME: Mutex<Option<(u64, ScreenFrame)>> = Mutex::new(None);
     static FRAME_SEQ: AtomicU64 = AtomicU64::new(0);
     static LAST_FRAME_DIM: AtomicU64 = AtomicU64::new(0);
+    static LAST_STREAM_POLL_MS: AtomicU64 = AtomicU64::new(0);
+    static MONO_EPOCH: OnceLock<Instant> = OnceLock::new();
+
+    fn mono_ms() -> u64 {
+        MONO_EPOCH
+            .get_or_init(Instant::now)
+            .elapsed()
+            .as_millis()
+            .min(u128::from(u64::MAX)) as u64
+    }
+
+    fn is_video_streaming_recently() -> bool {
+        let last = LAST_STREAM_POLL_MS.load(Ordering::Relaxed);
+        last > 0 && mono_ms().saturating_sub(last) < 600
+    }
     static IME_QUEUE: Mutex<VecDeque<PlatformImeEvent>> = Mutex::new(VecDeque::new());
     static EXTRA_INPUT_QUEUE: Mutex<VecDeque<PlatformInputEvent>> = Mutex::new(VecDeque::new());
     static PICKED_FILES_QUEUE: Mutex<VecDeque<PathBuf>> = Mutex::new(VecDeque::new());
@@ -1305,6 +1365,52 @@ mod native {
         env.delete_local(cls);
     }
 
+    pub(crate) fn set_privacy_screen(enabled: bool) -> Result<(), PlatformError> {
+        if call_static_bool(
+            ACTIVITY_CLASS,
+            c"setPrivacyScreen",
+            c"(Z)Z",
+            &[JValue::bool(enabled)],
+        ) {
+            Ok(())
+        } else {
+            Err(PlatformError::Failed(
+                "无法切换 Android / Quest 隐私调暗防窥，请先授予悬浮窗权限或保持应用存活"
+                    .to_owned(),
+            ))
+        }
+    }
+
+    pub(crate) fn is_privacy_screen_active() -> bool {
+        call_static_bool(ACTIVITY_CLASS, c"isPrivacyScreenActive", c"()Z", &[])
+    }
+
+    fn update_remote_cursor(x: f32, y: f32) {
+        let Some((env, act)) = EnvGuard::attach() else {
+            return;
+        };
+        let Some(cls) = env.load_app_class(act, ACTIVITY_CLASS) else {
+            return;
+        };
+        if let Some(mid) = env.static_method_id(cls, c"updateRemoteCursor", c"(FF)V") {
+            let _ = env.call_static_void(cls, mid, &[JValue::float(x), JValue::float(y)]);
+        }
+        env.delete_local(cls);
+    }
+
+    fn hide_remote_cursor() {
+        let Some((env, act)) = EnvGuard::attach() else {
+            return;
+        };
+        let Some(cls) = env.load_app_class(act, ACTIVITY_CLASS) else {
+            return;
+        };
+        if let Some(mid) = env.static_method_id(cls, c"hideRemoteCursor", c"()V") {
+            let _ = env.call_static_void(cls, mid, &[]);
+        }
+        env.delete_local(cls);
+    }
+
     /// 调用 `RustFlowsActivity.installApk(path)` 启动系统 APK 安装器。
     /// 返回码约定：`1` 已拉起安装器；`2` 已跳转「允许安装未知应用」系统设置；`0`/其他 失败。
     pub(crate) fn install_apk(path: &str) -> Result<(), PlatformError> {
@@ -1366,6 +1472,43 @@ mod native {
         )
     }
 
+    fn inject_path(points: &[(f32, f32)], duration_ms: i32) -> bool {
+        if points.len() < 2 {
+            return false;
+        }
+        if points.len() == 2 {
+            return inject_swipe(
+                points[0].0,
+                points[0].1,
+                points[1].0,
+                points[1].1,
+                duration_ms,
+            );
+        }
+        let Some((env, act)) = EnvGuard::attach() else {
+            return false;
+        };
+        let Some(cls) = env.load_app_class(act, A11Y_CLASS) else {
+            return false;
+        };
+        let mut flat = Vec::with_capacity(points.len() * 2);
+        for &(x, y) in points {
+            flat.push(x);
+            flat.push(y);
+        }
+        let ok = if let Some(mid) = env.static_method_id(cls, c"injectPath", c"([FI)Z")
+            && let Some(arr) = env.new_float_array(&flat)
+        {
+            let r = env.call_static_bool(cls, mid, &[JValue::obj(arr), JValue::int(duration_ms)]);
+            env.delete_local(arr);
+            r
+        } else {
+            false
+        };
+        env.delete_local(cls);
+        ok
+    }
+
     fn inject_global_action(action: i32) -> bool {
         call_static_bool(
             A11Y_CLASS,
@@ -1403,6 +1546,7 @@ mod native {
 
     impl ScreenStream for AndroidScreenStream {
         fn latest(&mut self) -> Option<ScreenFrame> {
+            LAST_STREAM_POLL_MS.store(mono_ms().max(1), Ordering::Relaxed);
             let guard = LATEST_FRAME
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
@@ -1419,12 +1563,24 @@ mod native {
     pub(crate) struct AndroidGestureInjector {
         cursor: (u16, u16),
         pressed_at: Option<((u16, u16), Instant)>,
+        drag_points: Vec<(f32, f32)>,
+        wheel_pending: (i32, i32),
+        last_wheel_at: Option<Instant>,
+        cursor_overlay_shown: bool,
         left_ctrl: bool,
         right_ctrl: bool,
         left_shift: bool,
         right_shift: bool,
         caps_lock: bool,
         last_err: Option<String>,
+    }
+
+    impl Drop for AndroidGestureInjector {
+        fn drop(&mut self) {
+            if self.cursor_overlay_shown {
+                hide_remote_cursor();
+            }
+        }
     }
 
     impl AndroidGestureInjector {
@@ -1438,11 +1594,50 @@ mod native {
                 );
             }
         }
+
+        fn sync_cursor_overlay(&mut self, x: f32, y: f32) {
+            // 仅在未向远端推流画面（即桌面键鼠直控身旁手机/Quest 的 KVM 场景）时显示本机悬浮光标，
+            // 远程桌面观看端直接保留本机零延迟原生光标，杜绝任何双光标。
+            if is_video_streaming_recently() {
+                if self.cursor_overlay_shown {
+                    self.cursor_overlay_shown = false;
+                    hide_remote_cursor();
+                }
+            } else {
+                self.cursor_overlay_shown = true;
+                update_remote_cursor(x, y);
+            }
+        }
+
+        fn push_drag_sample(&mut self, x: f32, y: f32) {
+            if self.drag_points.len() >= MAX_DRAG_POINTS {
+                // 保留起点与平滑采样点，更新终点。
+                if let Some(last) = self.drag_points.last_mut() {
+                    *last = (x, y);
+                }
+                return;
+            }
+            if let Some(&(px, py)) = self.drag_points.last() {
+                let dx = x - px;
+                let dy = y - py;
+                if dx * dx + dy * dy < 144.0 {
+                    return;
+                }
+            }
+            self.drag_points.push((x, y));
+        }
     }
 
     impl InputInjector for AndroidGestureInjector {
         fn pointer_absolute(&mut self, _display: u32, x: u16, y: u16) {
             self.cursor = (x, y);
+            let (w, h) = display_size();
+            let px = normalized_to_pixel(x, w);
+            let py = normalized_to_pixel(y, h);
+            if self.pressed_at.is_some() {
+                self.push_drag_sample(px, py);
+            }
+            self.sync_cursor_overlay(px, py);
         }
 
         fn pointer_relative(&mut self, dx: i32, dy: i32) {
@@ -1451,16 +1646,28 @@ mod native {
             let step_y = (f64::from(dy) * 65535.0 / f64::from(h.max(1))) as i32;
             self.cursor.0 = (i32::from(self.cursor.0) + step_x).clamp(0, 65535) as u16;
             self.cursor.1 = (i32::from(self.cursor.1) + step_y).clamp(0, 65535) as u16;
+            let px = normalized_to_pixel(self.cursor.0, w);
+            let py = normalized_to_pixel(self.cursor.1, h);
+            if self.pressed_at.is_some() {
+                self.push_drag_sample(px, py);
+            }
+            self.sync_cursor_overlay(px, py);
         }
 
         fn button(&mut self, button: u8, pressed: bool) {
             match button {
                 1 => {
                     if pressed {
+                        let (w, h) = display_size();
+                        let x1 = normalized_to_pixel(self.cursor.0, w);
+                        let y1 = normalized_to_pixel(self.cursor.1, h);
                         self.pressed_at = Some((self.cursor, Instant::now()));
+                        self.drag_points.clear();
+                        self.drag_points.push((x1, y1));
                         return;
                     }
                     let Some((start, started_at)) = self.pressed_at.take() else {
+                        self.drag_points.clear();
                         return;
                     };
                     let (w, h) = display_size();
@@ -1468,10 +1675,27 @@ mod native {
                     let y1 = normalized_to_pixel(start.1, h);
                     let x2 = normalized_to_pixel(self.cursor.0, w);
                     let y2 = normalized_to_pixel(self.cursor.1, h);
-                    let dist_sq = (x2 - x1) * (x2 - x1) + (y2 - y1) * (y2 - y1);
-                    let ok = if dist_sq > TAP_SLOP_PX * TAP_SLOP_PX {
-                        let dur_ms = started_at.elapsed().as_millis().clamp(50, 2000) as i32;
-                        inject_swipe(x1, y1, x2, y2, dur_ms)
+                    let elapsed = started_at.elapsed();
+                    let mut pts = std::mem::take(&mut self.drag_points);
+                    let mut max_dist_sq = (x2 - x1) * (x2 - x1) + (y2 - y1) * (y2 - y1);
+                    for &(px, py) in &pts {
+                        let d2 = (px - x1) * (px - x1) + (py - y1) * (py - y1);
+                        if d2 > max_dist_sq {
+                            max_dist_sq = d2;
+                        }
+                    }
+                    let ok = if max_dist_sq > TAP_SLOP_PX * TAP_SLOP_PX {
+                        if pts.is_empty() {
+                            pts.push((x1, y1));
+                        }
+                        if pts.last().copied() != Some((x2, y2)) {
+                            pts.push((x2, y2));
+                        }
+                        let dur_ms = elapsed.as_millis().clamp(80, 2200) as i32;
+                        inject_path(&pts, dur_ms)
+                    } else if elapsed >= LONG_PRESS_THRESHOLD {
+                        let dur_ms = elapsed.as_millis().clamp(450, 2500) as i32;
+                        inject_long_press(x2, y2, dur_ms)
                     } else {
                         inject_tap(x2, y2)
                     };
@@ -1495,11 +1719,21 @@ mod native {
         }
 
         fn wheel(&mut self, dx: i32, dy: i32) {
+            self.wheel_pending.0 = self.wheel_pending.0.saturating_add(dx);
+            self.wheel_pending.1 = self.wheel_pending.1.saturating_add(dy);
+            if self
+                .last_wheel_at
+                .is_some_and(|t| t.elapsed() < WHEEL_COOLDOWN)
+            {
+                return;
+            }
+            let (adx, ady) = std::mem::take(&mut self.wheel_pending);
             let (w, h) = display_size();
             let cx = normalized_to_pixel(self.cursor.0, w);
             let cy = normalized_to_pixel(self.cursor.1, h);
-            if let Some((x1, y1, x2, y2)) = wheel_to_swipe_segment(cx, cy, dx, dy, w, h) {
-                let ok = inject_swipe(x1, y1, x2, y2, 140);
+            if let Some((x1, y1, x2, y2)) = wheel_to_swipe_segment(cx, cy, adx, ady, w, h) {
+                self.last_wheel_at = Some(Instant::now());
+                let ok = inject_swipe(x1, y1, x2, y2, 120);
                 self.record(ok);
             }
         }
@@ -1631,6 +1865,10 @@ mod tests {
         assert_eq!(hid_to_global_action(0xE3), Some(2));
         assert_eq!(hid_to_global_action(0xE7), Some(2));
         assert_eq!(hid_to_global_action(0x65), Some(3));
+        assert_eq!(hid_to_global_action(0x68), Some(4));
+        assert_eq!(hid_to_global_action(0x69), Some(5));
+        assert_eq!(hid_to_global_action(0x6A), Some(6));
+        assert_eq!(hid_to_global_action(0x46), Some(9));
         assert_eq!(hid_to_global_action(0x04), None);
     }
 
@@ -1652,10 +1890,13 @@ mod tests {
     #[test]
     fn wheel_to_swipe_segment_clamps_within_display() {
         let seg = wheel_to_swipe_segment(500.0, 400.0, 0, -40, 1080, 1920).unwrap();
-        assert_eq!(seg, (500.0, 400.0, 500.0, 280.0));
-        // 靠近边缘时不会越界
-        let top = wheel_to_swipe_segment(10.0, 10.0, 0, -200, 1080, 1920);
-        assert_eq!(top, Some((10.0, 10.0, 10.0, 4.0)));
+        assert_eq!(seg, (500.0, 400.0, 500.0, 200.0));
+        // 小幅度滚轮自动放大越过高分屏 touchSlop
+        let small = wheel_to_swipe_segment(500.0, 900.0, 0, -3, 1280, 2772).unwrap();
+        assert!(small.1 - small.3 >= 150.0);
+        // 光标贴近顶边向上滑动时自动居中起滑，不越界
+        let top = wheel_to_swipe_segment(10.0, 10.0, 0, -200, 1080, 1920).unwrap();
+        assert!(top.1 > top.3 && top.3 >= 4.0);
         assert_eq!(wheel_to_swipe_segment(500.0, 400.0, 0, 0, 1080, 1920), None);
     }
 

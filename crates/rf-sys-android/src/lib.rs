@@ -24,7 +24,7 @@ pub use jni::init_android_app;
 mod backend {
     use rf_platform_api::{
         AudioCapture, AudioPlayback, AudioVolume, BackendCapabilities, BackendInfo, DeviceProfile,
-        DisplayDesc, FormFactor, InputInjector, Permission, PermissionState, PlatformError,
+        DisplayDesc, InputInjector, Permission, PermissionState, PlatformError,
         PlatformImeEvent, PlatformInputEvent, ScreenRect, ScreenStream, SpatialPanelEvent,
         SpatialPanelProps, SystemAction, VideoDecoder, VideoEncoder,
     };
@@ -38,7 +38,8 @@ mod backend {
     /// MediaProjection 录屏、无障碍触控与快捷键注入、剪贴板图文、原生文件选择器、独立 3D 空间多屏窗口与 APK 安装器）。
     pub const IMPLEMENTED: bool = true;
 
-    /// 后端静态能力清单：运行时权限状态通过 `permission()` 查询，不再用能力开关隐藏被控入口。
+    /// 后端静态能力清单：Android 手机、平板与 Meta Quest 全面支持投屏采集、硬编硬解、键鼠/触控注入、
+    /// 隐私调暗防窥、双向音频、终端与文件管理，不因设备形态阉割功能。
     pub const INFO: BackendInfo = BackendInfo {
         name: NAME,
         implemented: IMPLEMENTED,
@@ -46,7 +47,10 @@ mod backend {
             capture: true,
             hardware_encode: true,
             hardware_decode: true,
+            inject_keyboard: true,
+            inject_pointer: true,
             inject_gestures: true,
+            privacy_screen: true,
             audio_capture: true,
             audio_playback: true,
             terminal: true,
@@ -74,16 +78,7 @@ mod backend {
         fn permission(&self, permission: Permission) -> PermissionState {
             match permission {
                 Permission::ScreenCapture => granted(host::is_capturing()),
-                Permission::Accessibility => {
-                    // 若用户通过 ADB 或无障碍设置启用了服务，即便在 Quest 头显上也如实回报 Granted。
-                    if host::is_accessibility_enabled() {
-                        PermissionState::Granted
-                    } else if device::profile().form == FormFactor::Headset {
-                        PermissionState::Unsupported
-                    } else {
-                        PermissionState::Denied
-                    }
-                }
+                Permission::Accessibility => granted(host::is_accessibility_enabled()),
                 _ => PermissionState::Unsupported,
             }
         }
@@ -215,9 +210,21 @@ mod backend {
             host::wake_display()
         }
 
+        fn sleep_display(&self) -> Result<(), PlatformError> {
+            host::lock_screen()
+        }
+
+        fn set_privacy_screen(&self, enabled: bool) -> Result<(), PlatformError> {
+            host::set_privacy_screen(enabled)
+        }
+
+        fn privacy_screen_active(&self) -> bool {
+            host::is_privacy_screen_active()
+        }
+
         fn perform_system_action(&self, action: SystemAction) -> Result<(), PlatformError> {
             match action {
-                SystemAction::LockScreen => host::lock_screen(),
+                SystemAction::LockScreen | SystemAction::Sleep => host::lock_screen(),
                 _ => Err(PlatformError::Unsupported),
             }
         }

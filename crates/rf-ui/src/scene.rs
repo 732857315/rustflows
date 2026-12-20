@@ -6,10 +6,10 @@
 //! [`WIDE_BREAKPOINT`] 时用左侧导航，否则（手机竖屏等）用底部标签栏。
 
 use rf_ui_core::{
-    Action, ActionId, ArrangeView, Badge, Block, DeviceKind, FieldId, GridLayout, Item, ListRow,
-    MetricCard, PageIcon, PageId, PageSpec, RemoteOverlay, TOGGLE_FULLSCREEN, TabItem,
-    TerminalView, Tile, Tone, ToolbarAction, ToolbarTone, VideoAdjust, VideoGridStyle,
-    VideoGridTile, VideoSurface, VideoView, View,
+    Action, ActionId, ArrangeView, Badge, Block, DRAG_WINDOW, DeviceKind, FieldId, GridLayout,
+    Item, ListRow, MetricCard, PageIcon, PageId, PageSpec, RemoteOverlay, TOGGLE_FLOAT_PIN,
+    TOGGLE_FLOAT_WINDOW, TOGGLE_FULLSCREEN, TabItem, TerminalView, Tile, Tone, ToolbarAction,
+    ToolbarTone, VideoAdjust, VideoGridStyle, VideoGridTile, VideoSurface, VideoView, View,
 };
 
 use crate::text::{Laid, Style, TextEngine};
@@ -244,8 +244,40 @@ pub(crate) struct Frame<'a> {
     /// 当前焦点输入框是否处于全选高亮状态。
     pub(crate) field_select_all: bool,
     pub(crate) fullscreen: bool,
-    /// 纯净全屏远程桌面下，鼠标移到顶部居中边缘时是否展开悬浮控制胶囊。
+    /// 无边框按远端屏幕比例贴合的浮窗模式（隐藏侧栏、程序边框与标题栏，100% 展示远端画面）。
+    pub(crate) float_window: bool,
+    /// 浮窗模式当前是否处于置顶态（用于在悬浮胶囊中高亮「置顶」按钮）。
+    pub(crate) float_always_on_top: bool,
+    /// 虚拟触控板模式下的远端光标归一化位置（仅在远端无系统光标且启用触控板模式时绘制虚拟光标点）。
+    pub(crate) trackpad_cursor: Option<(f32, f32)>,
+    /// 纯净全屏或无边框浮窗下，鼠标移到顶部居中边缘时是否展开悬浮控制胶囊。
     pub(crate) fullscreen_drawer: bool,
+}
+
+/// 判断当前页面是否适合进入纯净无边框视频舞台（单视频画面且未展开文件/设置/通知等阻塞面板）。
+pub(crate) fn view_supports_pure_stage(view: &View) -> bool {
+    let has_single_video = view.blocks.iter().any(|b| matches!(b, Block::Video(_)));
+    if !has_single_video {
+        return false;
+    }
+    let extra_toolbars = view
+        .blocks
+        .iter()
+        .filter(|b| matches!(b, Block::Toolbar { .. }))
+        .count()
+        > 1;
+    let has_blocking_panel = extra_toolbars
+        || view.blocks.iter().any(|b| {
+            matches!(
+                b,
+                Block::Card { .. }
+                    | Block::ListRows(_)
+                    | Block::Field { .. }
+                    | Block::Notice { .. }
+                    | Block::VideoGrid { .. }
+            )
+        });
+    !has_blocking_panel
 }
 
 /// 缓存解码后的透明双样条品牌图标纹理（BGRA），用于在侧栏与快捷悬浮球绘制高清晰真图标。
@@ -415,35 +447,18 @@ pub(crate) fn build(f: &Frame<'_>, text: &mut TextEngine) -> Scene {
     let (w, h) = (f.width, f.height);
     let wide = w / s >= WIDE_BREAKPOINT;
     let px = s.max(1.0).round();
-    // 观看远程桌面时自动进入沉浸式工作区：窗口模式下侧栏收窄为 58px 精简图标栏，全屏时彻底隐藏侧栏。
+    // 观看远程桌面时自动进入沉浸式工作区：窗口模式下侧栏收窄为 58px 精简图标栏，全屏或无边框浮窗时彻底隐藏侧栏。
     let immersive = f
         .view
         .blocks
         .iter()
         .any(|b| matches!(b, Block::Video(_) | Block::VideoGrid { .. }));
-    let has_single_video = f.view.blocks.iter().any(|b| matches!(b, Block::Video(_)));
-    let extra_toolbars = f
-        .view
-        .blocks
-        .iter()
-        .filter(|b| matches!(b, Block::Toolbar { .. }))
-        .count()
-        > 1;
-    let has_blocking_panel = extra_toolbars
-        || f.view.blocks.iter().any(|b| {
-            matches!(
-                b,
-                Block::Card { .. }
-                    | Block::ListRows(_)
-                    | Block::Field { .. }
-                    | Block::Notice { .. }
-                    | Block::VideoGrid { .. }
-            )
-        });
-    // 纯净专业全屏：隐藏侧栏、隐藏常驻顶栏与边框，视频 100% 满屏铺满，仅鼠标触及顶部居中时浮现半透明控制胶囊。
-    let pure_fullscreen = f.fullscreen && has_single_video && !has_blocking_panel;
-    let compact_nav = wide && immersive && !f.fullscreen;
-    let nav_w = if !wide || (immersive && f.fullscreen) {
+    let stage_mode = f.fullscreen || f.float_window;
+    // 纯净专业舞台（全屏或按远端画面比例贴合的无边框浮窗）：隐藏侧栏、隐藏常驻顶栏与边框，
+    // 视频 100% 满屏铺满，仅鼠标触及顶部边缘时浮现半透明控制胶囊。
+    let pure_fullscreen = stage_mode && view_supports_pure_stage(f.view);
+    let compact_nav = wide && immersive && !stage_mode;
+    let nav_w = if !wide || (immersive && stage_mode) {
         0.0
     } else if compact_nav {
         (58.0 * s).round()
@@ -465,7 +480,7 @@ pub(crate) fn build(f: &Frame<'_>, text: &mut TextEngine) -> Scene {
     } else {
         (52.0 * s).round() + mobile_safe_top
     };
-    let tab_h = if wide || (immersive && f.fullscreen) {
+    let tab_h = if wide || (immersive && stage_mode) {
         0.0
     } else {
         (62.0 * s).round() + mobile_safe_bottom
@@ -648,9 +663,29 @@ pub(crate) fn build(f: &Frame<'_>, text: &mut TextEngine) -> Scene {
         }
     }
 
-    // 浮层批次（全屏悬浮控制胶囊与 Toast），绘制在视频画面和页面文字之上。
+    // 浮层批次（全屏/浮窗悬浮控制胶囊、虚拟触控板光标与 Toast），绘制在视频画面和页面文字之上。
     let overlay_quad_start = b.quads.len();
     let overlay_text_start = b.texts.len();
+    // 移动端触控板控制无光标设备（如手机/头显控另一台安卓）时，在画面上绘制零延迟虚拟光标点。
+    if let Some((nx, ny)) = f.trackpad_cursor
+        && let Some(rect) = b
+            .videos
+            .iter()
+            .find(|v| v.trackpad_mode && !v.hide_local_cursor)
+            .map(|v| v.rect)
+    {
+        let cx = rect.x + nx.clamp(0.0, 1.0) * rect.w;
+        let cy = rect.y + ny.clamp(0.0, 1.0) * rect.h;
+        draw_soft_cursor(&mut b, cx, cy, s);
+    }
+    // 无边框浮窗四边极细 1px 轮廓线，防止深色手机/桌面画面融入深色 IDE 背景，零多余边框留白。
+    if f.float_window && pure_fullscreen {
+        let rim = [1.0, 1.0, 1.0, 0.16];
+        b.rect(Rect::new(0.0, 0.0, w, px), rim, 0.0);
+        b.rect(Rect::new(0.0, (h - px).max(0.0), w, px), rim, 0.0);
+        b.rect(Rect::new(0.0, 0.0, px, h), rim, 0.0);
+        b.rect(Rect::new((w - px).max(0.0), 0.0, px, h), rim, 0.0);
+    }
     if pure_fullscreen
         && f.fullscreen_drawer
         && let Some(page) = f.current
@@ -1046,6 +1081,28 @@ fn theme_icon(b: &mut Builder<'_>, mode: ThemeMode, x: f32, y: f32, size: f32, c
     }
 }
 
+/// 绘制高对比零延迟软件指针（用于 KVM 无缝切屏操控 Android/iOS 或触控板模式无光标远端）。
+fn draw_soft_cursor(b: &mut Builder<'_>, cx: f32, cy: f32, s: f32) {
+    let outer = 16.0 * s;
+    let mid = 12.0 * s;
+    let core = 6.0 * s;
+    b.rect(
+        Rect::new(cx - outer / 2.0, cy - outer / 2.0, outer, outer),
+        [0.0, 0.0, 0.0, 0.55],
+        outer / 2.0,
+    );
+    b.rect(
+        Rect::new(cx - mid / 2.0, cy - mid / 2.0, mid, mid),
+        [1.0, 1.0, 1.0, 0.96],
+        mid / 2.0,
+    );
+    b.rect(
+        Rect::new(cx - core / 2.0, cy - core / 2.0, core, core),
+        [0.14, 0.52, 0.98, 1.0],
+        core / 2.0,
+    );
+}
+
 /// 构建软件 KVM「远程无缝切屏」全屏叠加层场景：纯黑底色、100% 满屏无框渲染远端桌面，零顶部悬浮框遮挡。
 pub(crate) fn build_overlay(
     overlay: &RemoteOverlay,
@@ -1067,6 +1124,7 @@ pub(crate) fn build_overlay(
         content_bottom: height,
         clip: full,
     };
+    let mut img_rect = full;
     if overlay.width > 0 && overlay.height > 0 {
         let sx = width / overlay.width as f32;
         let sy = height / overlay.height as f32;
@@ -1075,8 +1133,9 @@ pub(crate) fn build_overlay(
         let dh = (overlay.height as f32 * fit).round().max(1.0);
         let dx = ((width - dw) / 2.0).round();
         let dy = ((height - dh) / 2.0).round();
+        img_rect = Rect::new(dx, dy, dw, dh);
         b.images.push(ImageQuad {
-            rect: Rect::new(dx, dy, dw, dh),
+            rect: img_rect,
             clip: full,
             surface: overlay.surface.clone(),
             opaque: true,
@@ -1086,6 +1145,14 @@ pub(crate) fn build_overlay(
     }
     let overlay_quad_start = b.quads.len();
     let overlay_text_start = b.texts.len();
+    if let Some((nx, ny)) = overlay.cursor_norm
+        && overlay.width > 0
+        && overlay.height > 0
+    {
+        let cx = img_rect.x + nx.clamp(0.0, 1.0) * img_rect.w;
+        let cy = img_rect.y + ny.clamp(0.0, 1.0) * img_rect.h;
+        draw_soft_cursor(&mut b, cx, cy, scale);
+    }
     Scene {
         clear: [0.0, 0.0, 0.0, 1.0],
         quads: b.quads,
@@ -1103,7 +1170,7 @@ pub(crate) fn build_overlay(
     }
 }
 
-/// 纯净全屏下鼠标滑到顶部居中边缘时临时浮现的深色磨砂胶囊控制栏（浮于视频上方，零布局抖动）。
+/// 纯净全屏 / 无边框浮窗下鼠标滑到顶部边缘时临时浮现的深色磨砂胶囊控制栏（自动适配竖屏窄手机浮窗换行，绝不裁切关键操作）。
 fn floating_fullscreen_bar(
     b: &mut Builder<'_>,
     f: &Frame<'_>,
@@ -1115,132 +1182,219 @@ fn floating_fullscreen_bar(
 ) {
     let s = b.s;
     let th = f.theme;
-    let pad_x = 12.0 * s;
+    let pad_x = 10.0 * s;
     let pad_y = 6.0 * s;
-    let btn_h = 28.0 * s;
-    let gap = 6.0 * s;
+    let btn_h = 26.0 * s;
+    let gap = 5.0 * s;
+    let row_gap = 5.0 * s;
     let dot_sz = 7.0 * s;
     let status_text = badges.first().map(|t| t.text.as_str()).unwrap_or("");
-    let status_laid = (!status_text.is_empty()).then(|| b.layout(status_text, Style::Small, None, false));
+    let status_laid =
+        (!status_text.is_empty()).then(|| b.layout(status_text, Style::Small, None, false));
     let status_w = status_laid
         .as_ref()
         .map(|l| dot_sz + 7.0 * s + l.width + 10.0 * s)
         .unwrap_or(0.0);
 
-    let mut items: Vec<(&str, &ToolbarAction, f32)> = Vec::with_capacity(actions.len());
+    struct PillItem {
+        label: String,
+        action: ActionId,
+        tone: ToolbarTone,
+        active: bool,
+        w: f32,
+    }
+
+    let mut items: Vec<PillItem> = Vec::with_capacity(actions.len() + 2);
+    if f.float_window {
+        let drag_label = if width / s >= 520.0 { "⠿ 移动" } else { "⠿" };
+        let dw = b.layout(drag_label, Style::Small, None, false).width + 14.0 * s;
+        items.push(PillItem {
+            label: drag_label.to_owned(),
+            action: DRAG_WINDOW,
+            tone: ToolbarTone::Default,
+            active: false,
+            w: dw,
+        });
+        let pin_label = "置顶";
+        let pw = b.layout(pin_label, Style::Small, None, false).width + 14.0 * s;
+        items.push(PillItem {
+            label: pin_label.to_owned(),
+            action: TOGGLE_FLOAT_PIN,
+            tone: ToolbarTone::Default,
+            active: f.float_always_on_top,
+            w: pw,
+        });
+    }
     for act in actions {
-        let label = if act.action == TOGGLE_FULLSCREEN {
+        let label = if act.action == TOGGLE_FULLSCREEN && f.fullscreen {
             "退出全屏"
+        } else if act.action == TOGGLE_FLOAT_WINDOW && f.float_window {
+            "还原"
         } else {
             act.label.as_str()
         };
-        let bw = b.layout(label, Style::Small, None, false).width + 18.0 * s;
-        items.push((label, act, bw));
+        let bw = b.layout(label, Style::Small, None, false).width + 16.0 * s;
+        items.push(PillItem {
+            label: label.to_owned(),
+            action: act.action,
+            tone: act.tone,
+            active: act.active,
+            w: bw,
+        });
     }
+
     let actions_w: f32 =
-        items.iter().map(|(_, _, bw)| *bw).sum::<f32>() + gap * items.len().saturating_sub(1) as f32;
-    let max_bar_w = (width - 24.0 * s).max(160.0 * s);
-    let show_status = status_w > 0.0 && (pad_x * 2.0 + status_w + actions_w) <= max_bar_w;
-    let content_w = if show_status {
-        status_w + actions_w
+        items.iter().map(|it| it.w).sum::<f32>() + gap * items.len().saturating_sub(1) as f32;
+    let max_bar_w = (width - 16.0 * s).max(160.0 * s);
+    let inner_max = (max_bar_w - pad_x * 2.0).max(120.0 * s);
+    let show_status = status_w > 0.0 && (status_w + actions_w) <= inner_max;
+
+    // 宽屏单行胶囊；窄手机浮窗（如 360~420px）自动折成最多 2 行居中胶囊，确保「全屏 / 还原 / 断开」永不被裁切。
+    let mut rows: Vec<Vec<usize>> = Vec::new();
+    if show_status || actions_w <= inner_max {
+        rows.push((0..items.len()).collect());
     } else {
-        actions_w
+        let mut cur: Vec<usize> = Vec::new();
+        let mut cur_w = 0.0_f32;
+        for (idx, it) in items.iter().enumerate() {
+            let need = if cur.is_empty() { it.w } else { gap + it.w };
+            if !cur.is_empty() && cur_w + need > inner_max && rows.len() < 2 {
+                rows.push(cur);
+                cur = vec![idx];
+                cur_w = it.w;
+            } else {
+                cur.push(idx);
+                cur_w += need;
+            }
+        }
+        if !cur.is_empty() {
+            rows.push(cur);
+        }
+    }
+
+    let row_widths: Vec<f32> = rows
+        .iter()
+        .enumerate()
+        .map(|(ri, r)| {
+            let mut rw: f32 = r.iter().map(|&idx| items[idx].w).sum::<f32>()
+                + gap * r.len().saturating_sub(1) as f32;
+            if ri == 0 && show_status {
+                rw += status_w;
+            }
+            rw
+        })
+        .collect();
+    let max_row_w = row_widths.iter().copied().fold(0.0_f32, f32::max);
+    let bar_w = (max_row_w + pad_x * 2.0).min(max_bar_w);
+    let bar_h = rows.len() as f32 * btn_h
+        + rows.len().saturating_sub(1) as f32 * row_gap
+        + pad_y * 2.0;
+    let radius = if rows.len() == 1 {
+        bar_h / 2.0
+    } else {
+        14.0 * s
     };
-    let bar_w = (content_w + pad_x * 2.0).min(max_bar_w);
-    let bar_h = btn_h + pad_y * 2.0;
     let bx = ((width - bar_w) / 2.0).round();
-    let by = (10.0 * s).round();
+    let by = (8.0 * s).round();
     let bar_rect = Rect::new(bx, by, bar_w, bar_h);
 
     // 投影 + 深色半透明胶囊边框
     b.rect(
         Rect::new(bx, by + 3.0 * s, bar_w, bar_h),
-        [0.0, 0.0, 0.0, 0.42],
-        bar_h / 2.0,
+        [0.0, 0.0, 0.0, 0.44],
+        radius,
     );
     outline(
         b,
         bar_rect,
-        bar_h / 2.0,
+        radius,
         px,
-        [1.0, 1.0, 1.0, 0.16],
-        [0.06, 0.08, 0.13, 0.90],
+        [1.0, 1.0, 1.0, 0.18],
+        [0.06, 0.08, 0.13, 0.92],
     );
 
-    let mut cx = bx + pad_x;
-    let cy = by + pad_y;
-    if show_status && let Some(laid) = status_laid {
-        let lh = laid.height;
-        b.rect(
-            Rect::new(cx, cy + (btn_h - dot_sz) / 2.0, dot_sz, dot_sz),
-            [0.13, 0.77, 0.37, 1.0],
-            dot_sz / 2.0,
-        );
-        b.place(
-            laid,
-            cx + dot_sz + 7.0 * s,
-            cy + (btn_h - lh) / 2.0,
-            [0.88, 0.92, 0.98, 0.92],
-        );
-        cx += status_w;
-    }
-
-    for (label, act, bw) in items {
-        if cx + bw > bx + bar_w - pad_x + 1.0 {
-            break;
+    for (ri, r) in rows.iter().enumerate() {
+        let cy = by + pad_y + ri as f32 * (btn_h + row_gap);
+        let rw = row_widths[ri].min(bar_w - pad_x * 2.0);
+        let mut cx = bx + ((bar_w - rw) / 2.0).max(pad_x);
+        if ri == 0 && show_status && let Some(laid) = status_laid.as_ref() {
+            let lh = laid.height;
+            b.rect(
+                Rect::new(cx, cy + (btn_h - dot_sz) / 2.0, dot_sz, dot_sz),
+                [0.13, 0.77, 0.37, 1.0],
+                dot_sz / 2.0,
+            );
+            b.place(
+                laid.clone(),
+                cx + dot_sz + 7.0 * s,
+                cy + (btn_h - lh) / 2.0,
+                [0.88, 0.92, 0.98, 0.92],
+            );
+            cx += status_w;
         }
-        let rect = Rect::new(cx, cy, bw, btn_h);
-        let a = Action::Invoke(page, act.action);
-        let hovered = f.hover == Some(a);
-        let pressed = f.pressed == Some(a);
-        let (bg, fg) = match act.tone {
-            ToolbarTone::Primary => (
-                if pressed {
-                    th.accent_pressed
-                } else if hovered {
-                    th.accent_hover
-                } else {
-                    th.accent
-                },
-                th.on_accent,
-            ),
-            ToolbarTone::Danger => (
-                if hovered || pressed {
-                    th.danger
-                } else {
-                    [0.90, 0.22, 0.25, 0.24]
-                },
-                if hovered || pressed {
-                    [1.0, 1.0, 1.0, 1.0]
-                } else {
-                    [1.0, 0.52, 0.54, 1.0]
-                },
-            ),
-            ToolbarTone::Default if act.active => (
-                if hovered || pressed {
-                    th.accent_hover
-                } else {
-                    th.accent
-                },
-                th.on_accent,
-            ),
-            ToolbarTone::Default => (
-                if pressed {
-                    [1.0, 1.0, 1.0, 0.20]
-                } else if hovered {
-                    [1.0, 1.0, 1.0, 0.14]
-                } else {
-                    [1.0, 1.0, 1.0, 0.08]
-                },
-                [0.95, 0.97, 1.0, 0.96],
-            ),
-        };
-        b.rect(rect, bg, btn_h / 2.0);
-        let laid = b.layout(label, Style::Small, None, false);
-        let (lw, lh) = (laid.width, laid.height);
-        b.place(laid, rect.x + (bw - lw) / 2.0, rect.y + (btn_h - lh) / 2.0, fg);
-        b.hit(rect, a);
-        cx += bw + gap;
+        for &idx in r {
+            let item = &items[idx];
+            if cx + item.w > bx + bar_w - pad_x + 2.0 {
+                break;
+            }
+            let rect = Rect::new(cx, cy, item.w, btn_h);
+            let a = Action::Invoke(page, item.action);
+            let hovered = f.hover == Some(a);
+            let pressed = f.pressed == Some(a);
+            let (bg, fg) = match item.tone {
+                ToolbarTone::Primary => (
+                    if pressed {
+                        th.accent_pressed
+                    } else if hovered {
+                        th.accent_hover
+                    } else {
+                        th.accent
+                    },
+                    th.on_accent,
+                ),
+                ToolbarTone::Danger => (
+                    if hovered || pressed {
+                        th.danger
+                    } else {
+                        [0.90, 0.22, 0.25, 0.24]
+                    },
+                    if hovered || pressed {
+                        [1.0, 1.0, 1.0, 1.0]
+                    } else {
+                        [1.0, 0.52, 0.54, 1.0]
+                    },
+                ),
+                ToolbarTone::Default if item.active => (
+                    if hovered || pressed {
+                        th.accent_hover
+                    } else {
+                        th.accent
+                    },
+                    th.on_accent,
+                ),
+                ToolbarTone::Default => (
+                    if pressed {
+                        [1.0, 1.0, 1.0, 0.20]
+                    } else if hovered {
+                        [1.0, 1.0, 1.0, 0.14]
+                    } else {
+                        [1.0, 1.0, 1.0, 0.08]
+                    },
+                    [0.95, 0.97, 1.0, 0.96],
+                ),
+            };
+            b.rect(rect, bg, btn_h / 2.0);
+            let laid = b.layout(&item.label, Style::Small, None, false);
+            let (lw, lh) = (laid.width, laid.height);
+            b.place(
+                laid,
+                rect.x + (item.w - lw) / 2.0,
+                rect.y + (btn_h - lh) / 2.0,
+                fg,
+            );
+            b.hit(rect, a);
+            cx += item.w + gap;
+        }
     }
 }
 
@@ -2752,7 +2906,12 @@ fn video(
         outline(b, stage, 8.0 * s, t, th.border, bg_color);
     }
     if view.width == 0 {
-        let laid = b.layout("正在等待画面…", Style::Muted, None, false);
+        let placeholder = if view.trackpad_mode {
+            "无线触控板已就绪 · 单指滑动移光标 · 轻点左键 · 双指滚轮/右键"
+        } else {
+            "正在等待画面…"
+        };
+        let laid = b.layout(placeholder, Style::Muted, Some((rect.w - 32.0 * s).max(120.0 * s)), true);
         let (lw, lh) = (laid.width, laid.height);
         b.place(
             laid,
@@ -2772,7 +2931,8 @@ fn video(
     }
     b.focus_area(rect, Focus::Video(page));
     let clip = b.clip.intersect(&stage);
-    let hide_local_cursor = view.width > 0 && view.height > 0 && view.interactive;
+    let hide_local_cursor =
+        view.width > 0 && view.height > 0 && view.interactive && view.hide_local_cursor;
     b.videos.push(RawVideoArea {
         rect,
         page,
@@ -3016,7 +3176,8 @@ fn video_grid(
 
         if tile.active {
             b.focus_area(img_rect, Focus::Video(page));
-            let hide_local_cursor = tile.width > 0 && tile.height > 0 && tile.interactive;
+            let hide_local_cursor =
+                tile.width > 0 && tile.height > 0 && tile.interactive && tile.hide_local_cursor;
             b.videos.push(RawVideoArea {
                 rect: img_rect,
                 page,
@@ -3425,7 +3586,68 @@ mod tests {
             field_caret: None,
             field_select_all: false,
             fullscreen: false,
+            float_window: false,
+            float_always_on_top: true,
+            trackpad_cursor: None,
             fullscreen_drawer: false,
+        }
+    }
+
+    #[test]
+    fn borderless_float_window_hides_chrome_and_wraps_narrow_hud() {
+        let mut text = TextEngine::new();
+        let pages = pages();
+        let surface = VideoSurface::new();
+        {
+            let mut g = surface.lock();
+            g.width = 1280;
+            g.height = 2772;
+            g.pixels = vec![255; 1280 * 2772 * 4];
+            g.seq = 1;
+        }
+        let view = View::new()
+            .toolbar(
+                vec![Badge::new("REDMI · USB", Tone::Positive)],
+                vec![
+                    ToolbarAction::new("返回", ActionId("nav-back")),
+                    ToolbarAction::new("主页", ActionId("nav-home")),
+                    ToolbarAction::new("多任务", ActionId("nav-recents")),
+                    ToolbarAction::new("防窥", ActionId("privacy")),
+                    ToolbarAction::new("浮窗", TOGGLE_FLOAT_WINDOW),
+                    ToolbarAction::primary("全屏", TOGGLE_FULLSCREEN),
+                    ToolbarAction::danger("断开", ActionId("disconnect")),
+                ],
+            )
+            .video_with_options(surface, true, true)
+            .with_video_hide_cursor(false);
+
+        let mut f = frame(&pages, 0, &view, 388.0, 840.0, 0.0);
+        f.float_window = true;
+        f.fullscreen_drawer = false;
+        let clean = build(&f, &mut text);
+        assert_eq!(clean.clear, [0.0, 0.0, 0.0, 1.0]);
+        assert!(clean.hits.is_empty(), "无边框浮窗未触顶时不应存在常驻按钮");
+        assert_eq!(clean.images.len(), 1);
+        assert_eq!(clean.images[0].rect, Rect::new(0.0, 0.0, 388.0, 840.0));
+        assert!(!clean.video_areas[0].hide_local_cursor, "Android 无光标画面必须保留本机光标");
+
+        f.fullscreen_drawer = true;
+        let with_hud = build(&f, &mut text);
+        for required in [
+            DRAG_WINDOW,
+            TOGGLE_FLOAT_PIN,
+            TOGGLE_FLOAT_WINDOW,
+            TOGGLE_FULLSCREEN,
+            ActionId("disconnect"),
+        ] {
+            assert!(
+                with_hud
+                    .hits
+                    .iter()
+                    .any(|h| h.action == Action::Invoke(pages[0].id, required)),
+                "窄屏手机浮窗悬浮栏缺少关键操作 {:?}",
+                required
+            );
         }
     }
 

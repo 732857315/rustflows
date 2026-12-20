@@ -14,6 +14,12 @@ pub struct ActionId(pub &'static str);
 
 /// 统一 UI 拦截的内置窗口全屏切换操作，插件可直接放入工具栏按钮。
 pub const TOGGLE_FULLSCREEN: ActionId = ActionId("__rf-toggle-fullscreen");
+/// 统一 UI 拦截的内置无边框按远端屏幕比例贴合浮窗切换操作（零侧栏/零程序边框，自动贴合远端画面比例）。
+pub const TOGGLE_FLOAT_WINDOW: ActionId = ActionId("__rf-toggle-float-window");
+/// 统一 UI 拦截的浮窗置顶状态切换操作（仅浮窗模式下生效）。
+pub const TOGGLE_FLOAT_PIN: ActionId = ActionId("__rf-toggle-float-pin");
+/// 统一 UI 拦截的浮窗拖拽把手操作（按下即触发原生无边框窗口拖拽）。
+pub const DRAG_WINDOW: ActionId = ActionId("__rf-drag-window");
 /// 统一 UI 拦截的内置系统软键盘唤起操作（手机、平板与 XR 头显终端/远程桌面按键栏直接复用）。
 pub const SHOW_SOFT_KEYBOARD: ActionId = ActionId("__rf-show-soft-keyboard");
 
@@ -328,8 +334,11 @@ pub struct VideoView {
     pub height: u32,
     /// `true` 表示按窗口等比自适应缩放；`false` 表示 1:1 原始像素比例。
     pub fit: bool,
-    /// `true` 表示当前可交互控制远端（悬停画面时隐藏本机系统光标，只显示远端光标，杜绝双光标）。
+    /// `true` 表示当前可交互控制远端。
     pub interactive: bool,
+    /// `true` 表示悬停画面时隐藏本机系统光标（远端画面已自带系统光标时开启，杜绝双光标；
+    /// 远端为 Android / iOS 等触屏设备、画面不含光标时设为 `false`，直接保留零延迟本机光标）。
+    pub hide_local_cursor: bool,
     /// `true` 表示使用虚拟触控板模式（单指滑动相对移动远端光标、轻点左键、双击按住拖动），适合手机小屏精准点按。
     pub trackpad_mode: bool,
     /// GPU 实时视觉调校、旋转、缩放与环幕属性。
@@ -352,6 +361,8 @@ pub struct RemoteOverlay {
     pub height: u32,
     /// 顶部半透明提示条文字（含远端设备名与返回本机的边缘方向提示）。
     pub banner: String,
+    /// 远端画面不含系统鼠标指针时（如 Android / Quest / iOS），由叠加层按归一化坐标零延迟绘制清晰光标。
+    pub cursor_norm: Option<(f32, f32)>,
 }
 
 /// 视频画面上的输入。坐标归一化到画面 0..=1。
@@ -883,8 +894,10 @@ pub struct VideoGridTile {
     pub height: u32,
     /// 是否为当前接收输入的活动图块。
     pub active: bool,
-    /// 当前图块是否处于可交互控制态（用于悬停时隐藏本机系统光标，杜绝双光标）。
+    /// 当前图块是否处于可交互控制态。
     pub interactive: bool,
+    /// 悬停活动图块时是否隐藏本机光标（远端为触屏/无光标画面时设为 `false`）。
+    pub hide_local_cursor: bool,
     /// 点击非活动图块时触发的选择操作。
     pub select: ActionId,
     /// 该屏幕独立的 GPU 视觉调校、旋转、缩放与环幕属性。
@@ -915,6 +928,7 @@ impl VideoGridTile {
             height,
             active,
             interactive: active,
+            hide_local_cursor: active,
             select,
             adjust: VideoAdjust::default(),
             trackpad_mode: false,
@@ -925,6 +939,16 @@ impl VideoGridTile {
     #[must_use]
     pub fn with_interactive(mut self, interactive: bool) -> Self {
         self.interactive = interactive;
+        if !interactive {
+            self.hide_local_cursor = false;
+        }
+        self
+    }
+
+    /// 显式设置悬停图块时是否隐藏本机光标（Android / iOS 等无光标画面应设为 `false`）。
+    #[must_use]
+    pub fn with_hide_local_cursor(mut self, hide: bool) -> Self {
+        self.hide_local_cursor = hide && self.interactive;
         self
     }
 
@@ -1228,10 +1252,20 @@ impl View {
             height,
             fit,
             interactive,
+            hide_local_cursor: interactive,
             trackpad_mode,
             adjust,
             backdrop_dim,
         }));
+        self
+    }
+
+    /// 为最近追加的视频画面指定是否隐藏本机光标（远端为 Android / iOS 等触屏无光标画面时应设为 `false`）。
+    #[must_use]
+    pub fn with_video_hide_cursor(mut self, hide_local_cursor: bool) -> Self {
+        if let Some(Block::Video(v)) = self.blocks.last_mut() {
+            v.hide_local_cursor = hide_local_cursor && v.interactive;
+        }
         self
     }
 

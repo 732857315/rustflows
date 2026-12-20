@@ -24,7 +24,9 @@ use winit::keyboard::{Key as WinitKey, KeyCode, ModifiersState, NamedKey, Physic
 use winit::monitor::MonitorHandle;
 #[cfg(not(target_os = "macos"))]
 use winit::window::Fullscreen;
-use winit::window::{CursorIcon, Icon, Theme as WinitTheme, Window, WindowId, WindowLevel};
+use winit::window::{
+    CursorIcon, Icon, ResizeDirection, Theme as WinitTheme, Window, WindowId, WindowLevel,
+};
 
 use crate::UiError;
 use crate::orb::OrbCommand;
@@ -482,8 +484,16 @@ pub(crate) struct App {
     overlay: Option<RemoteOverlay>,
     overlay_hidden_since: Option<Instant>,
     overlay_reordered_at: Option<Instant>,
-    /// 纯净全屏远程桌面下，鼠标移到顶部居中边缘时临时浮现的控制胶囊是否展开。
+    /// 纯净全屏或无边框浮窗下，鼠标移到顶部边缘时临时浮现的控制胶囊是否展开。
     fs_drawer_open: bool,
+    /// 无边框按远端屏幕比例贴合的浮窗模式（零侧栏、零程序边框与黑边）。
+    float_window: bool,
+    /// 浮窗模式当前是否置顶（默认开启，可在悬浮胶囊一键切换）。
+    float_always_on_top: bool,
+    /// 进入无边框浮窗前的主窗口位置与尺寸，退出浮窗时原样恢复。
+    saved_window_geometry: Option<(Option<PhysicalPosition<i32>>, PhysicalSize<u32>)>,
+    /// 浮窗模式下最近一次自适应贴合所依据的远端视频尺寸（用于旋转横竖屏时自动重算浮窗比例）。
+    last_float_video_dims: Option<(u32, u32)>,
     theme_mode: ThemeMode,
     system_dark: bool,
     toast: Option<(String, Instant)>,
@@ -575,6 +585,10 @@ impl App {
             overlay_hidden_since: None,
             overlay_reordered_at: None,
             fs_drawer_open: false,
+            float_window: false,
+            float_always_on_top: true,
+            saved_window_geometry: None,
+            last_float_video_dims: None,
             theme_mode: ThemeMode::System,
             system_dark: true,
             toast: None,
@@ -791,10 +805,10 @@ impl App {
         let changed = self
             .overlay
             .as_ref()
-            .map(|o| (o.seq, o.width, o.height, o.banner.as_str()))
+            .map(|o| (o.seq, o.width, o.height, o.banner.as_str(), o.cursor_norm))
             != next
                 .as_ref()
-                .map(|o| (o.seq, o.width, o.height, o.banner.as_str()));
+                .map(|o| (o.seq, o.width, o.height, o.banner.as_str(), o.cursor_norm));
         match next {
             Some(ov) => {
                 self.overlay_hidden_since = None;
@@ -957,6 +971,17 @@ impl App {
             self.toggle_fullscreen();
             return;
         }
+        if matches!(action, Action::Invoke(_, a) if a == rf_ui_core::TOGGLE_FLOAT_WINDOW) {
+            self.toggle_float_window();
+            return;
+        }
+        if matches!(action, Action::Invoke(_, a) if a == rf_ui_core::TOGGLE_FLOAT_PIN) {
+            self.toggle_float_pin();
+            return;
+        }
+        if matches!(action, Action::Invoke(_, a) if a == rf_ui_core::DRAG_WINDOW) {
+            return;
+        }
         if matches!(action, Action::Invoke(_, a) if a == rf_ui_core::SHOW_SOFT_KEYBOARD) {
             self.blurred = false;
             self.host.set_soft_keyboard(true);
@@ -982,8 +1007,42 @@ impl App {
             .map(|(_, f)| *f)
     }
 
+    fn float_resize_direction(&self, p: PhysicalPosition<f64>) -> Option<ResizeDirection> {
+        if !self.float_window || !cfg!(any(target_os = "macos", target_os = "windows", target_os = "linux")) {
+            return None;
+        }
+        if self.hit_at(p).is_some() {
+            return None;
+        }
+        let g = self.gfx.as_ref()?;
+        let scale = f64::from(self.scale().max(0.5));
+        let edge = (7.0 * scale).max(6.0);
+        let w = f64::from(g.config.width);
+        let h = f64::from(g.config.height);
+        if w < edge * 4.0 || h < edge * 4.0 {
+            return None;
+        }
+        let left = p.x <= edge;
+        let right = p.x >= w - edge;
+        let top = p.y <= edge && !self.fs_drawer_open;
+        let bottom = p.y >= h - edge;
+        match (left, right, top, bottom) {
+            (true, _, true, _) => Some(ResizeDirection::NorthWest),
+            (_, true, true, _) => Some(ResizeDirection::NorthEast),
+            (true, _, _, true) => Some(ResizeDirection::SouthWest),
+            (_, true, _, true) => Some(ResizeDirection::SouthEast),
+            (true, _, _, _) => Some(ResizeDirection::West),
+            (_, true, _, _) => Some(ResizeDirection::East),
+            (_, _, true, _) => Some(ResizeDirection::North),
+            (_, _, _, true) => Some(ResizeDirection::South),
+            _ => None,
+        }
+    }
+
     fn update_cursor_icon(&mut self) {
-        let hide_local = self.window_focused
+        let float_resize = self.cursor.and_then(|p| self.float_resize_direction(p));
+        let hide_local = float_resize.is_none()
+            && self.window_focused
             && self.dragging.is_none()
             && self.cursor.is_some_and(|p| {
                 self.video_at(p).is_some_and(|a| a.hide_local_cursor) && self.hit_at(p).is_none()
@@ -997,8 +1056,21 @@ impl App {
         }
         let next = if self.dragging.is_some() {
             CursorIcon::Grabbing
+        } else if let Some(dir) = float_resize {
+            match dir {
+                ResizeDirection::North => CursorIcon::NResize,
+                ResizeDirection::South => CursorIcon::SResize,
+                ResizeDirection::West => CursorIcon::WResize,
+                ResizeDirection::East => CursorIcon::EResize,
+                ResizeDirection::NorthWest => CursorIcon::NwResize,
+                ResizeDirection::NorthEast => CursorIcon::NeResize,
+                ResizeDirection::SouthWest => CursorIcon::SwResize,
+                ResizeDirection::SouthEast => CursorIcon::SeResize,
+            }
         } else if let Some(p) = self.cursor {
-            if self.drag_at(p).is_some() {
+            if self.drag_at(p).is_some()
+                || matches!(self.hit_at(p), Some(Action::Invoke(_, a)) if a == rf_ui_core::DRAG_WINDOW)
+            {
                 CursorIcon::Grab
             } else if matches!(self.focus_at(p), Some(Focus::Field(..))) {
                 CursorIcon::Text
@@ -1237,6 +1309,13 @@ impl App {
                             self.trackpad_cursor = (nx, ny);
                             self.host
                                 .video_input(page, VideoInput::PointerMove { x: nx, y: ny });
+                            if self
+                                .video_areas
+                                .iter()
+                                .any(|a| a.page == page && a.trackpad_mode && !a.hide_local_cursor)
+                            {
+                                self.request_redraw();
+                            }
                         }
                     } else if let Some(page) = active_video_page {
                         let sdx = (x * 20.0 * ws).round() as i32;
@@ -1507,6 +1586,17 @@ impl App {
             self.host.video_input(page, VideoInput::FocusLost);
         }
         self.fs_drawer_open = false;
+        // 从无边框浮窗直接切入全屏时，先恢复正常窗口属性，以便退出全屏后能 cleanly 回到原窗口。
+        if self.float_window {
+            self.float_window = false;
+            self.last_float_video_dims = None;
+            if let Some(g) = &self.gfx {
+                g.window.set_window_level(WindowLevel::Normal);
+                g.window.set_decorations(true);
+                g.window
+                    .set_min_inner_size(Some(LogicalSize::new(420.0, 560.0)));
+            }
+        }
         if let Some(gfx) = &self.gfx {
             let is_fs = window_is_fullscreen(&gfx.window);
             #[cfg(target_os = "macos")]
@@ -1528,7 +1618,183 @@ impl App {
                 };
                 gfx.window.set_fullscreen(next);
             }
+            if is_fs
+                && let Some((pos, size)) = self.saved_window_geometry.take()
+            {
+                let _ = gfx.window.request_inner_size(size);
+                if let Some(p) = pos {
+                    gfx.window.set_outer_position(p);
+                }
+            }
             self.request_redraw();
+        }
+    }
+
+    fn toggle_float_window(&mut self) {
+        if !cfg!(any(target_os = "macos", target_os = "windows", target_os = "linux")) {
+            return;
+        }
+        if self.float_window {
+            self.exit_float_window();
+            return;
+        }
+        if !scene::view_supports_pure_stage(&self.last_view) {
+            self.show_toast("请先打开单个远程画面再切换无边框浮窗");
+            return;
+        }
+        self.enter_float_window();
+    }
+
+    fn enter_float_window(&mut self) {
+        if let Some(Focus::Video(page)) = self.focus {
+            self.host.video_input(page, VideoInput::FocusLost);
+        }
+        self.fs_drawer_open = false;
+        let dims = extract_single_video_dims(&self.last_view);
+        if let Some(g) = &self.gfx {
+            if window_is_fullscreen(&g.window) {
+                #[cfg(target_os = "macos")]
+                {
+                    use winit::platform::macos::WindowExtMacOS;
+                    if g.window.fullscreen().is_some() {
+                        g.window.set_fullscreen(None);
+                    }
+                    if g.window.simple_fullscreen() {
+                        g.window.set_simple_fullscreen(false);
+                    }
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    g.window.set_fullscreen(None);
+                }
+            } else if self.saved_window_geometry.is_none() {
+                self.saved_window_geometry =
+                    Some((g.window.outer_position().ok(), g.window.inner_size()));
+            }
+            g.window
+                .set_min_inner_size(Some(LogicalSize::new(220.0, 220.0)));
+            g.window.set_decorations(false);
+            g.window.set_resizable(true);
+            g.window.set_window_level(if self.float_always_on_top {
+                WindowLevel::AlwaysOnTop
+            } else {
+                WindowLevel::Normal
+            });
+        }
+        self.float_window = true;
+        self.last_float_video_dims = dims;
+        let (vw, vh) = dims.unwrap_or((1280, 720));
+        self.fit_float_window_to_dims(vw, vh);
+        self.request_redraw();
+    }
+
+    fn exit_float_window(&mut self) {
+        if !self.float_window {
+            return;
+        }
+        if let Some(Focus::Video(page)) = self.focus {
+            self.host.video_input(page, VideoInput::FocusLost);
+        }
+        self.float_window = false;
+        self.fs_drawer_open = false;
+        self.last_float_video_dims = None;
+        if let Some(g) = &self.gfx {
+            g.window.set_window_level(WindowLevel::Normal);
+            g.window.set_decorations(true);
+            g.window
+                .set_min_inner_size(Some(LogicalSize::new(420.0, 560.0)));
+            if let Some((pos, size)) = self.saved_window_geometry.take() {
+                let _ = g.window.request_inner_size(size);
+                if let Some(p) = pos {
+                    g.window.set_outer_position(p);
+                }
+            }
+        }
+        self.request_redraw();
+    }
+
+    fn toggle_float_pin(&mut self) {
+        if !self.float_window {
+            return;
+        }
+        self.float_always_on_top = !self.float_always_on_top;
+        if let Some(g) = &self.gfx {
+            g.window.set_window_level(if self.float_always_on_top {
+                WindowLevel::AlwaysOnTop
+            } else {
+                WindowLevel::Normal
+            });
+        }
+        self.show_toast(if self.float_always_on_top {
+            "浮窗已置顶"
+        } else {
+            "已取消浮窗置顶"
+        });
+    }
+
+    /// 按远端屏幕真实宽高比计算最舒适的桌面浮窗尺寸（竖屏手机如实纤细无黑边，横屏电脑贴合比例无多余边框）。
+    fn fit_float_window_to_dims(&mut self, vw: u32, vh: u32) {
+        let Some(g) = &self.gfx else {
+            return;
+        };
+        let sf = g.window.scale_factor().max(1.0);
+        let (mon_x, mon_y, mon_w, mon_h) = g
+            .window
+            .current_monitor()
+            .map(|m| {
+                let p = m.position();
+                let s = m.size();
+                (
+                    f64::from(p.x),
+                    f64::from(p.y),
+                    f64::from(s.width) / sf,
+                    f64::from(s.height) / sf,
+                )
+            })
+            .unwrap_or((0.0, 0.0, 1440.0, 900.0));
+        let (target_w, target_h) = compute_float_logical_size(vw, vh, mon_w, mon_h);
+        let _ = g
+            .window
+            .request_inner_size(LogicalSize::new(target_w.round(), target_h.round()));
+        // 若缩放后浮窗超出当前显示器边界，柔和拉回屏幕可视区域内。
+        if let Ok(pos) = g.window.outer_position() {
+            let pw = target_w * sf;
+            let ph = target_h * sf;
+            let mon_pw = mon_w * sf;
+            let mon_ph = mon_h * sf;
+            let margin = 16.0 * sf;
+            let max_x = (mon_x + mon_pw - pw - margin).max(mon_x + margin);
+            let max_y = (mon_y + mon_ph - ph - margin).max(mon_y + margin);
+            let nx = f64::from(pos.x).clamp(mon_x + margin, max_x);
+            let ny = f64::from(pos.y).clamp(mon_y + margin, max_y);
+            if (nx - f64::from(pos.x)).abs() > 2.0 || (ny - f64::from(pos.y)).abs() > 2.0 {
+                g.window
+                    .set_outer_position(PhysicalPosition::new(nx.round() as i32, ny.round() as i32));
+            }
+        }
+    }
+
+    fn sync_float_window(&mut self, view: &View) {
+        if !self.float_window {
+            return;
+        }
+        if !scene::view_supports_pure_stage(view) {
+            self.exit_float_window();
+            return;
+        }
+        if let Some((vw, vh)) = extract_single_video_dims(view) {
+            let need_refit = match self.last_float_video_dims {
+                None => true,
+                Some((pw, ph)) => {
+                    let prev_aspect = f64::from(pw) / f64::from(ph.max(1));
+                    let next_aspect = f64::from(vw) / f64::from(vh.max(1));
+                    ((next_aspect - prev_aspect) / prev_aspect.max(0.01)).abs() > 0.05
+                }
+            };
+            if need_refit {
+                self.last_float_video_dims = Some((vw, vh));
+                self.fit_float_window_to_dims(vw, vh);
+            }
         }
     }
 
@@ -1550,15 +1816,22 @@ impl App {
                 return;
             }
         }
-        // Ctrl+Alt+F（在任何焦点下）或 F11（非文字输入框焦点下）切换无边框全屏。
+        // Ctrl+Alt+F（全屏）、Ctrl+Alt+W（无边框屏幕比例浮窗）或 F11（非文字输入框焦点下切换全屏）。
         if event.state == ElementState::Pressed && !event.repeat {
             let is_f = matches!(&event.logical_key, WinitKey::Character(s) if s.eq_ignore_ascii_case("f"))
                 || matches!(event.physical_key, PhysicalKey::Code(KeyCode::KeyF));
+            let is_w = matches!(&event.logical_key, WinitKey::Character(s) if s.eq_ignore_ascii_case("w"))
+                || matches!(event.physical_key, PhysicalKey::Code(KeyCode::KeyW));
             let ctrl_alt_f = mods.ctrl && mods.alt && !mods.meta && is_f;
+            let ctrl_alt_w = mods.ctrl && mods.alt && !mods.meta && is_w;
             let plain_f11 = !matches!(self.focus, Some(Focus::Field(_, _)))
                 && matches!(&event.logical_key, WinitKey::Named(NamedKey::F11));
             if ctrl_alt_f || plain_f11 {
                 self.toggle_fullscreen();
+                return;
+            }
+            if ctrl_alt_w {
+                self.toggle_float_window();
                 return;
             }
         }
@@ -1890,6 +2163,7 @@ impl App {
             None => View::new(),
         };
         self.ensure_focus(page, &page_view);
+        self.sync_float_window(&page_view);
         let dark = self.effective_dark();
         let Some(g) = &mut self.gfx else {
             return;
@@ -1914,6 +2188,9 @@ impl App {
             field_caret: matches!(self.focus, Some(Focus::Field(..))).then_some(self.field_caret),
             field_select_all: self.field_select_all,
             fullscreen: window_is_fullscreen(&g.window),
+            float_window: self.float_window,
+            float_always_on_top: self.float_always_on_top,
+            trackpad_cursor: Some((self.trackpad_cursor.0 as f32, self.trackpad_cursor.1 as f32)),
             fullscreen_drawer: self.fs_drawer_open,
         };
         #[allow(unused_mut)]
@@ -2290,6 +2567,9 @@ impl App {
                                         page,
                                         VideoInput::PointerMove { x: nx, y: ny },
                                     );
+                                    if !a.hide_local_cursor {
+                                        self.request_redraw();
+                                    }
                                 }
                             } else {
                                 if !vt.dragging && dist > drag_slop {
@@ -2845,10 +3125,17 @@ impl ApplicationHandler<Wake> for App {
                     return;
                 }
                 if let Some(g) = &self.gfx {
-                    if window_is_fullscreen(&g.window) {
+                    let is_fs = window_is_fullscreen(&g.window);
+                    if is_fs || self.float_window {
                         let scale = g.window.scale_factor() * f64::from(self.zoom);
                         let w = f64::from(g.config.width);
-                        let next_open = if self.fs_drawer_open {
+                        let next_open = if self.float_window {
+                            if self.fs_drawer_open {
+                                position.y <= 116.0 * scale
+                            } else {
+                                position.y <= 22.0 * scale
+                            }
+                        } else if self.fs_drawer_open {
                             position.y <= 76.0 * scale
                         } else {
                             position.y <= 6.0 * scale
@@ -2883,6 +3170,39 @@ impl ApplicationHandler<Wake> for App {
                 self.update_cursor_icon();
                 if had_visual_state {
                     self.request_redraw();
+                }
+            }
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button: MouseButton::Left,
+                ..
+            } if self.float_window
+                && (self
+                    .cursor
+                    .and_then(|p| self.hit_at(p))
+                    .is_some_and(|a| matches!(a, Action::Invoke(_, id) if id == rf_ui_core::DRAG_WINDOW))
+                    || (self.modifiers.alt_key()
+                        && !self.modifiers.control_key()
+                        && !self.modifiers.super_key())) =>
+            {
+                if let Some(g) = &self.gfx {
+                    let _ = g.window.drag_window();
+                }
+            }
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button: MouseButton::Left,
+                ..
+            } if self.float_window
+                && self
+                    .cursor
+                    .and_then(|p| self.float_resize_direction(p))
+                    .is_some() =>
+            {
+                if let Some(dir) = self.cursor.and_then(|p| self.float_resize_direction(p))
+                    && let Some(g) = &self.gfx
+                {
+                    let _ = g.window.drag_resize_window(dir);
                 }
             }
             WindowEvent::MouseInput { state, button, .. }
@@ -3116,4 +3436,59 @@ fn field_submit(view: &View, field: rf_ui_core::FieldId) -> Option<rf_ui_core::A
         Block::Field { id, submit, .. } if *id == field => *submit,
         _ => None,
     })
+}
+
+fn extract_single_video_dims(view: &View) -> Option<(u32, u32)> {
+    view.blocks.iter().find_map(|b| match b {
+        Block::Video(v) if v.width > 0 && v.height > 0 => {
+            if (v.adjust.rotation_deg / 90) % 2 == 1 {
+                Some((v.height, v.width))
+            } else {
+                Some((v.width, v.height))
+            }
+        }
+        _ => None,
+    })
+}
+
+/// 按远端屏幕真实宽高比计算无边框浮窗的理想逻辑尺寸（竖屏手机不加宽黑边，横屏 PC 不拉高黑边）。
+fn compute_float_logical_size(vw: u32, vh: u32, mon_w: f64, mon_h: f64) -> (f64, f64) {
+    let aspect = (f64::from(vw.max(1)) / f64::from(vh.max(1))).clamp(0.25, 4.0);
+    let (max_w, max_h) = if vh > vw {
+        ((mon_w * 0.72).max(260.0), (mon_h * 0.82).clamp(480.0, 860.0))
+    } else {
+        (
+            (mon_w * 0.74).clamp(520.0, 1180.0),
+            (mon_h * 0.78).clamp(320.0, 760.0),
+        )
+    };
+    let mut tw = max_w;
+    let mut th = tw / aspect;
+    if th > max_h {
+        th = max_h;
+        tw = th * aspect;
+    }
+    (tw.max(220.0), th.max(220.0))
+}
+
+#[cfg(test)]
+mod float_tests {
+    use super::compute_float_logical_size;
+
+    #[test]
+    fn float_window_matches_portrait_phone_and_landscape_pc_aspect() {
+        // REDMI Turbo 4 Pro (1280x2772) on 1680x1050 MacBook
+        let (pw, ph) = compute_float_logical_size(1280, 2772, 1680.0, 1050.0);
+        let phone_ratio = pw / ph;
+        let expected_phone = 1280.0 / 2772.0;
+        assert!((phone_ratio - expected_phone).abs() < 0.005);
+        assert!(pw < 450.0 && (700.0..=865.0).contains(&ph));
+
+        // 1920x1080 PC on 1680x1050 MacBook
+        let (lw, lh) = compute_float_logical_size(1920, 1080, 1680.0, 1050.0);
+        let pc_ratio = lw / lh;
+        let expected_pc = 16.0 / 9.0;
+        assert!((pc_ratio - expected_pc).abs() < 0.005);
+        assert!(lw <= 1185.0 && lh <= 765.0);
+    }
 }

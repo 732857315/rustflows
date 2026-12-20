@@ -38,7 +38,8 @@ pub const fn is_supported() -> bool {
     cfg!(any(
         target_os = "macos",
         target_os = "windows",
-        target_os = "linux"
+        target_os = "linux",
+        target_os = "android"
     ))
 }
 
@@ -135,7 +136,21 @@ pub fn status() -> AutostartStatus {
             location: r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run\RustFlows".to_owned(),
         }
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    #[cfg(target_os = "android")]
+    {
+        AutostartStatus {
+            supported: true,
+            enabled: rf_platform::mobile_boot_autostart(),
+            mode: LaunchMode::Silent,
+            location: "Android BootReceiver / Foreground Standby".to_owned(),
+        }
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "windows",
+        target_os = "linux",
+        target_os = "android"
+    )))]
     {
         AutostartStatus {
             supported: false,
@@ -151,6 +166,12 @@ pub fn set(enabled: bool, mode: LaunchMode) -> Result<AutostartStatus, String> {
     if !is_supported() {
         return Err("当前系统不支持开机自动启动".to_owned());
     }
+    #[cfg(target_os = "android")]
+    {
+        let _ = mode;
+        rf_platform::set_mobile_boot_autostart(enabled);
+    }
+    #[cfg(not(target_os = "android"))]
     let exe = std::env::current_exe().map_err(|e| format!("无法获取当前程序路径：{e}"))?;
     #[cfg(target_os = "macos")]
     {
@@ -205,7 +226,12 @@ pub fn set(enabled: bool, mode: LaunchMode) -> Result<AutostartStatus, String> {
                 .output();
         }
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "windows",
+        target_os = "linux",
+        target_os = "android"
+    )))]
     {
         let _ = (exe, enabled, mode);
     }

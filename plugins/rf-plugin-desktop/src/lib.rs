@@ -24,9 +24,9 @@ use rf_platform::{
 };
 use rf_plugin::{
     ActionId, AppBus, Badge, Capability, CapabilitySet, DeviceKind, FieldId, GridLayout, ListRow,
-    Manifest, Maturity, PageIcon, PageId, PageSpec, Plugin, TOGGLE_FULLSCREEN, TabItem, Tile, Tone,
-    ToolbarAction, UiRuntimeConfig, UiShortcut, VideoAdjust, VideoGridStyle, VideoGridTile,
-    VideoInput, View, Waker,
+    Manifest, Maturity, PageIcon, PageId, PageSpec, Plugin, TOGGLE_FLOAT_WINDOW,
+    TOGGLE_FULLSCREEN, TabItem, Tile, Tone, ToolbarAction, UiRuntimeConfig, UiShortcut,
+    VideoAdjust, VideoGridStyle, VideoGridTile, VideoInput, View, Waker,
 };
 use rf_session::{
     Agent, AgentOptions, AgentWorker, AllowedControllers, Connecting, GitConnector, KnownPeers,
@@ -86,6 +86,10 @@ const VOL_UP: ActionId = ActionId("desktop-vol-up");
 const SEND_RIGHT_CLICK: ActionId = ActionId("desktop-send-right-click");
 const SEND_ESC: ActionId = ActionId("desktop-send-esc");
 const SEND_SUPER: ActionId = ActionId("desktop-send-super");
+const SEND_ANDROID_BACK: ActionId = ActionId("desktop-android-back");
+const SEND_ANDROID_HOME: ActionId = ActionId("desktop-android-home");
+const SEND_ANDROID_RECENTS: ActionId = ActionId("desktop-android-recents");
+const SEND_ANDROID_NOTIF: ActionId = ActionId("desktop-android-notif");
 const SEND_COPY: ActionId = ActionId("desktop-send-copy");
 const SEND_PASTE: ActionId = ActionId("desktop-send-paste");
 const SHOW_SOFT_KBD: ActionId = ActionId("desktop-show-soft-kbd");
@@ -872,14 +876,22 @@ impl DesktopPlugin {
         let _ = std::fs::write(path, b"");
     }
 
-    /// 同一账号及共享仓库中提供远程桌面的全部设备（最多 256 台，不截断）。
+    /// 同一账号及共享仓库中提供远程桌面的全部设备（最多 256 台，不截断；已通过 USB 或局域网反连在线的设备即使缓存未刷新也立即可控）。
     fn my_devices(&self) -> Vec<DeviceRecord> {
         self.personal
             .as_ref()
             .map(|p| p.visible_peers())
             .unwrap_or_default()
             .into_iter()
-            .filter(|d| d.services.contains_key("desktop"))
+            .filter(|d| {
+                if d.services.contains_key("desktop") {
+                    return true;
+                }
+                Fingerprint::parse(&d.fingerprint).is_ok_and(|fp| {
+                    rf_session::usb_adb::local_addr_for(fp).is_some()
+                        || rf_link::dock::is_docked(fp)
+                })
+            })
             .collect()
     }
 
@@ -2815,6 +2827,7 @@ impl DesktopPlugin {
                     form,
                     FormFactor::Phone | FormFactor::Tablet | FormFactor::Headset
                 );
+                let peer_is_android = v.peer_os() == Some(rf_platform::Os::Android);
                 let mut actions = Vec::new();
                 if v.displays.len() > 1 {
                     for (i, s) in v.displays.iter().enumerate().take(DISPLAY.len()) {
@@ -2832,6 +2845,11 @@ impl DesktopPlugin {
                         actions.push(ToolbarAction::new("+副屏", ADD_EXTRA_DISPLAY));
                     }
                 }
+                if peer_is_android && can_ctrl {
+                    actions.push(ToolbarAction::new("返回", SEND_ANDROID_BACK));
+                    actions.push(ToolbarAction::new("主页", SEND_ANDROID_HOME));
+                    actions.push(ToolbarAction::new("多任务", SEND_ANDROID_RECENTS));
+                }
                 if mobile_or_xr && can_ctrl {
                     actions.push(
                         ToolbarAction::new(
@@ -2848,16 +2866,20 @@ impl DesktopPlugin {
                         .with_active(self.mobile_kbd_open),
                     );
                     actions.push(ToolbarAction::new("右键", SEND_RIGHT_CLICK));
-                    if is_headset && platform().supports_spatial_panels() {
+                    if platform().supports_spatial_panels() {
+                        let pop_label = if is_headset {
+                            if v.panel_slot.is_some() { "收回3D" } else { "弹出3D" }
+                        } else if v.panel_slot.is_some() {
+                            "收回浮窗"
+                        } else {
+                            "浮窗"
+                        };
                         actions.push(
-                            ToolbarAction::new(
-                                if v.panel_slot.is_some() { "收回3D" } else { "弹出3D" },
-                                POPOUT_PANEL,
-                            )
-                            .with_active(v.panel_slot.is_some()),
+                            ToolbarAction::new(pop_label, POPOUT_PANEL)
+                                .with_active(v.panel_slot.is_some()),
                         );
                     }
-                    if is_headset && self.can_add_viewer() && self.viewers.len() == 1 {
+                    if self.can_add_viewer() && self.viewers.len() == 1 {
                         actions.push(
                             ToolbarAction::new("+多屏", TOGGLE_ADD).with_active(self.adding_peer),
                         );
@@ -2902,6 +2924,9 @@ impl DesktopPlugin {
                     ToolbarAction::new(if self.more_open { "收起" } else { "更多" }, TOGGLE_MORE)
                         .with_active(self.more_open),
                 );
+                if !mobile_or_xr {
+                    actions.push(ToolbarAction::new("浮窗", TOGGLE_FLOAT_WINDOW));
+                }
                 actions.push(ToolbarAction::primary("全屏", TOGGLE_FULLSCREEN));
                 actions.push(ToolbarAction::danger(
                     if self.is_armed(DISCONNECT) {
@@ -2985,6 +3010,9 @@ impl DesktopPlugin {
                         }
                     }
                     if v.granted.contains(Capability::Input) {
+                        if peer_is_android {
+                            extra.push(ToolbarAction::new("下拉通知栏", SEND_ANDROID_NOTIF));
+                        }
                         extra.push(
                             ToolbarAction::new(
                                 if v.peer_sleep_on_disconnect {
@@ -3102,6 +3130,10 @@ impl DesktopPlugin {
                                 sub_parts.push("3D独立窗".to_owned());
                             }
                             let interactive = active && self.viewer_can_control(i);
+                            let hide_cursor = !matches!(
+                                peer.peer_os(),
+                                Some(rf_platform::Os::Android | rf_platform::Os::Ios)
+                            );
                             VideoGridTile::new(
                                 format!("{pname}{disp}"),
                                 sub_parts.join(" · "),
@@ -3110,6 +3142,7 @@ impl DesktopPlugin {
                                 FOCUS_VIEWER[i],
                             )
                             .with_interactive(interactive)
+                            .with_hide_local_cursor(hide_cursor)
                             .with_adjust(peer.adjust)
                             .with_trackpad_mode(mobile_or_xr && self.trackpad_mode)
                         })
@@ -3117,14 +3150,20 @@ impl DesktopPlugin {
                     view = view.video_grid_styled(tiles, self.grid_style());
                 } else {
                     let interactive = self.viewer_can_control(self.active_viewer);
-                    view = view.video_configured(
-                        v.surface.clone(),
-                        v.fit,
-                        interactive,
-                        mobile_or_xr && self.trackpad_mode,
-                        v.adjust,
-                        backdrop_dim_from_u8(self.cached_prefs.cinema_backdrop),
+                    let hide_cursor = !matches!(
+                        v.peer_os(),
+                        Some(rf_platform::Os::Android | rf_platform::Os::Ios)
                     );
+                    view = view
+                        .video_configured(
+                            v.surface.clone(),
+                            v.fit,
+                            interactive,
+                            mobile_or_xr && self.trackpad_mode,
+                            v.adjust,
+                            backdrop_dim_from_u8(self.cached_prefs.cinema_backdrop),
+                        )
+                        .with_video_hide_cursor(hide_cursor);
                 }
                 view = self.transfers(view);
             } else if v.awaiting_consent {
@@ -3383,6 +3422,26 @@ impl Plugin for DesktopPlugin {
             MOD_META => self.kbd_meta = !self.kbd_meta,
             SEND_ESC => self.send_active_key_with_sticky(0x29),
             SEND_SUPER => self.send_active_key_with_sticky(0xE3),
+            SEND_ANDROID_BACK => {
+                if let Some(v) = self.current_viewer_mut() {
+                    v.send_raw_key_tap(0x29);
+                }
+            }
+            SEND_ANDROID_HOME => {
+                if let Some(v) = self.current_viewer_mut() {
+                    v.send_raw_key_tap(0xE3);
+                }
+            }
+            SEND_ANDROID_RECENTS => {
+                if let Some(v) = self.current_viewer_mut() {
+                    v.send_raw_key_tap(0x65);
+                }
+            }
+            SEND_ANDROID_NOTIF => {
+                if let Some(v) = self.current_viewer_mut() {
+                    v.send_raw_key_tap(0x68);
+                }
+            }
             SEND_COPY => {
                 if let Some(v) = self.current_viewer_mut() {
                     v.send_peer_primary_shortcut(0x06);

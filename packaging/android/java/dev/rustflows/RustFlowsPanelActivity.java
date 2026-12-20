@@ -91,7 +91,7 @@ public class RustFlowsPanelActivity extends Activity {
     private TextView subtitleView;
     private TextView pullPill;
     private PanelImeView imeView;
-    private boolean barVisible = true;
+    private boolean barVisible = false;
     private boolean imeVisible = false;
     private int lastMouseButtons = 0;
 
@@ -247,19 +247,20 @@ public class RustFlowsPanelActivity extends Activity {
         root.addView(imeView, new FrameLayout.LayoutParams(1, 1));
 
         topBar = buildTopBar(initialTitle);
+        topBar.setVisibility(View.GONE);
         FrameLayout.LayoutParams barLp =
                 new FrameLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         barLp.gravity = Gravity.TOP;
         root.addView(topBar, barLp);
 
-        pullPill = buildButton("▾ 面板菜单", 0xAA111827, v -> setBarVisible(true));
-        pullPill.setVisibility(View.GONE);
+        pullPill = buildButton("▾", 0x66111827, v -> setBarVisible(true));
+        pullPill.setVisibility(View.VISIBLE);
         FrameLayout.LayoutParams pillLp =
                 new FrameLayout.LayoutParams(
                         ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         pillLp.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
-        pillLp.topMargin = dp(6);
+        pillLp.topMargin = dp(4);
         root.addView(pullPill, pillLp);
 
         setContentView(root);

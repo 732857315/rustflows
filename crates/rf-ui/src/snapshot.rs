@@ -162,6 +162,9 @@ pub fn snapshot_png(host: &mut dyn UiHost, opts: &SnapshotOptions) -> Result<Sna
             field_caret: None,
             field_select_all: false,
             fullscreen: false,
+            float_window: false,
+            float_always_on_top: true,
+            trackpad_cursor: None,
             fullscreen_drawer: false,
         };
         scene::build(&frame, text)

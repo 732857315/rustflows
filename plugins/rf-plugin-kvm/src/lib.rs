@@ -26,7 +26,7 @@ use rf_personal::{DeviceRecord, Personal};
 use rf_platform::{InputCapture, PlatformBackend};
 use rf_plugin::{
     ActionId, AppBus, Capability, CapabilitySet, FieldId, Manifest, Maturity, PageId, PageSpec,
-    Plugin, VideoSurface, View, Waker,
+    Plugin, VideoInput, VideoSurface, View, Waker,
 };
 
 use crate::controller::{CaptureDispatch, ControllerCore};
@@ -40,16 +40,17 @@ use rf_session::{
 const SUPPORTED: bool = cfg!(any(
     target_os = "macos",
     target_os = "windows",
-    target_os = "linux"
+    target_os = "linux",
+    target_os = "android"
 ));
 
 const MANIFEST: Manifest = Manifest {
     id: "rustflows.kvm",
     name: "软件 KVM",
     summary: if SUPPORTED {
-        "一套键鼠跨设备：越过屏幕边缘切换，经加密连接转发，被控端每次需本机同意。"
+        "一套键鼠跨设备：电脑越边切换、手机/Quest 无线触控板与完整被控，经加密连接零延迟转发。"
     } else {
-        "一套键鼠跨设备、统一屏幕拓扑与越边切换（本平台的全局捕获与注入尚未实现）。"
+        "一套键鼠跨设备、统一屏幕拓扑与无线触控板。"
     },
     maturity: if SUPPORTED {
         Maturity::Ready
@@ -217,6 +218,9 @@ pub(crate) const SNAP_TOP: ActionId = ActionId("kvm-snap-top");
 pub(crate) const SNAP_BOTTOM: ActionId = ActionId("kvm-snap-bottom");
 pub(crate) const CYCLE_SCALE: ActionId = ActionId("kvm-cycle-scale");
 pub(crate) const OPEN_KVM_PAGE: ActionId = ActionId("kvm-open-studio");
+pub(crate) const OPEN_AX_SETTINGS: ActionId = ActionId("kvm-open-ax-settings");
+pub(crate) const TOGGLE_TOUCHPAD_MODE: ActionId = ActionId("kvm-toggle-touchpad-mode");
+pub(crate) const SEND_RIGHT_CLICK: ActionId = ActionId("kvm-send-right-click");
 pub(crate) const OPEN_UPDATE_PAGE: ActionId = ActionId("kvm-open-update");
 pub(crate) const OPEN_KEYMAP_PAGE: ActionId = ActionId("kvm-open-keymap");
 pub(crate) const TOGGLE_REMOTE_SETTINGS: ActionId = ActionId("kvm-remote-settings");
@@ -279,7 +283,9 @@ struct KvmPlugin {
     /// 控制端剪贴板同步器（放在 `core` 锁之外，避免系统剪贴板阻塞全局键盘钩子）。
     clipboard: Option<rf_session::ClipboardSync>,
     /// 控制端无缝切屏画面解码器（独占于界面线程，完全在 `core` 锁之外，绝不阻塞全局键鼠钩子）。
-    video_decoder: controller::KvmVideoDecoder,
+    pub(crate) video_decoder: controller::KvmVideoDecoder,
+    /// 手机 / 平板 / Quest 无线键鼠触控板模式下，是否使用相对触控板（`true`）或直触/射线（`false`）。
+    pub(crate) touchpad_mode: bool,
     capture: Option<Box<dyn InputCapture>>,
     /// 本机收到的文件（最新的在后）。
     received: Vec<PathBuf>,
@@ -501,6 +507,10 @@ pub fn plugin_with_bus(
         connected_peer_hex: None,
         clipboard: None,
         video_decoder: controller::KvmVideoDecoder::new(),
+        touchpad_mode: !matches!(
+            rf_platform::device_profile().form,
+            rf_platform::FormFactor::Headset
+        ),
         capture: None,
         received: Vec::new(),
         ctl_message: None,
@@ -1027,12 +1037,30 @@ impl KvmPlugin {
         Self::paginate(self.filtered_devices(), self.device_page)
     }
 
-    /// 当前「键鼠共享」页展示的分页切片（仅含开放 kvm 服务的设备）。
+    pub(crate) fn device_has_desktop(d: &DeviceRecord) -> bool {
+        if d.services.contains_key("desktop") {
+            return true;
+        }
+        Fingerprint::parse(&d.fingerprint).is_ok_and(|fp| {
+            rf_session::usb_adb::local_addr_for(fp).is_some() || rf_link::dock::is_docked(fp)
+        })
+    }
+
+    pub(crate) fn device_has_kvm(d: &DeviceRecord) -> bool {
+        if d.services.contains_key("kvm") {
+            return true;
+        }
+        Fingerprint::parse(&d.fingerprint).is_ok_and(|fp| {
+            rf_session::usb_adb::local_addr_for(fp).is_some() || rf_link::dock::is_docked(fp)
+        })
+    }
+
+    /// 当前「键鼠共享」页展示的分页切片（含开放 kvm 服务或已通过 USB/反连在线的设备）。
     pub(crate) fn kvm_paged_devices(&self) -> (Vec<DeviceRecord>, usize, usize, usize) {
         let list: Vec<DeviceRecord> = self
             .all_devices()
             .into_iter()
-            .filter(|d| d.services.contains_key("kvm"))
+            .filter(Self::device_has_kvm)
             .filter(|d| Self::device_matches_search(d, &self.device_search))
             .collect();
         Self::paginate(list, self.kvm_page_idx)
@@ -1103,7 +1131,7 @@ impl KvmPlugin {
         if self.core.is_some() || self.connecting.is_some() {
             return;
         }
-        if !device.services.contains_key("kvm") {
+        if !Self::device_has_kvm(&device) {
             return;
         }
         let prefs = Prefs::load(&prefs_path(&self.data_dir));
@@ -1209,7 +1237,7 @@ impl KvmPlugin {
                 .all_devices()
                 .into_iter()
                 .find(|d| Fingerprint::parse(&d.fingerprint).ok() == Some(target_fp))
-                && dev.services.contains_key("kvm")
+                && Self::device_has_kvm(&dev)
             {
                 self.connect_device_record(dev);
                 return;
@@ -1400,6 +1428,9 @@ impl KvmPlugin {
                                     core.set_pointer_scale_pct(prefs.kvm_pointer_scale);
                                     core.set_waker(self.waker.clone());
                                     core.set_remote_screen_mode(prefs.kvm_remote_screen);
+                                    if !page::can_global_capture() {
+                                        core.set_direct_control_mode(true);
+                                    }
                                     if std::mem::take(&mut self.pending_locked_restore) {
                                         core.set_locked(true, &platform());
                                     }
@@ -1595,7 +1626,7 @@ impl KvmPlugin {
             }
             return;
         }
-        if active && self.capture.is_none() {
+        if active && self.capture.is_none() && page::can_global_capture() {
             rf_plugin::set_hang_breadcrumb(32);
             let mut dispatch = CaptureDispatch::new(core.clone(), self.waker.clone());
             let handler = Box::new(move |input| dispatch.handle(input, &platform()));
@@ -2001,22 +2032,20 @@ impl Plugin for KvmPlugin {
     }
 
     fn pages(&self) -> Vec<PageSpec> {
-        let mut out = vec![PageSpec {
-            id: PAGE,
-            title: "设备".to_owned(),
-            order: 0,
-            icon: rf_plugin::PageIcon::Devices,
-        }];
-        // 手机与头显等不支持全局键鼠捕获/注入的平台只保留「设备」工作台，不显示无法使用的键鼠共享标签。
-        if crate::page::can_control() || crate::page::can_share() {
-            out.push(PageSpec {
+        vec![
+            PageSpec {
+                id: PAGE,
+                title: "设备".to_owned(),
+                order: 0,
+                icon: rf_plugin::PageIcon::Devices,
+            },
+            PageSpec {
                 id: KVM_PAGE,
                 title: "键鼠共享".to_owned(),
                 order: 15,
                 icon: rf_plugin::PageIcon::Kvm,
-            });
-        }
-        out
+            },
+        ]
     }
 
     fn start(&mut self) -> std::io::Result<()> {
@@ -2073,6 +2102,31 @@ impl Plugin for KvmPlugin {
                 self.connect(true);
             }
             OPEN_KVM_PAGE => self.bus.select_page(KVM_PAGE),
+            OPEN_AX_SETTINGS => {
+                let _ = p.request_permission(rf_platform::Permission::Accessibility);
+            }
+            TOGGLE_TOUCHPAD_MODE => {
+                self.touchpad_mode = !self.touchpad_mode;
+                self.bus.toast(if self.touchpad_mode {
+                    "已切回相对触控板：单指滑动移光标 · 轻点左键 · 双指滚轮/右键"
+                } else {
+                    "已切到直接触控/射线：点哪按哪 · 长按或双指右键"
+                });
+            }
+            SEND_RIGHT_CLICK => {
+                if let Some(core) = &self.core
+                    && let Ok(mut c) = core.lock()
+                {
+                    c.on_touchpad_input(VideoInput::Button {
+                        button: 2,
+                        pressed: true,
+                    });
+                    c.on_touchpad_input(VideoInput::Button {
+                        button: 2,
+                        pressed: false,
+                    });
+                }
+            }
             OPEN_UPDATE_PAGE => self.bus.open_update_page(),
             OPEN_KEYMAP_PAGE => self.bus.open_settings_tab("键位"),
             CYCLE_SCALE => self.cycle_pointer_scale(),
@@ -2568,16 +2622,23 @@ impl Plugin for KvmPlugin {
             .core
             .as_ref()
             .and_then(|core| core.lock().ok().and_then(|c| c.remote_overlay_meta()))?;
-        let (peer, ip, edge_hint, privacy_active) = meta;
+        let (peer, ip, edge_hint, privacy_active, cursor_norm) = meta;
         let name = self.peer_label(peer, ip);
-        Some(
-            self.video_decoder
-                .overlay(ControllerCore::format_overlay_banner(
-                    &name,
-                    edge_hint,
-                    privacy_active,
-                )),
-        )
+        Some(self.video_decoder.overlay(
+            ControllerCore::format_overlay_banner(&name, edge_hint, privacy_active),
+            cursor_norm,
+        ))
+    }
+
+    fn video_input(&mut self, page: PageId, input: VideoInput) {
+        if page != KVM_PAGE {
+            return;
+        }
+        if let Some(core) = &self.core
+            && let Ok(mut c) = core.lock()
+        {
+            c.on_touchpad_input(input);
+        }
     }
 
     fn arrange_drag(&mut self, _page: PageId, group: u32, dx: f64, dy: f64) {
@@ -3647,6 +3708,7 @@ mod tests {
         connected_peer_hex: None,
             clipboard: None,
             video_decoder: controller::KvmVideoDecoder::new(),
+            touchpad_mode: true,
             capture: None,
             received: Vec::new(),
             ctl_message: None,
@@ -3763,9 +3825,10 @@ mod tests {
         );
         assert_eq!(verdict, CaptureVerdict::Swallow);
         assert!(core.remote_active());
-        let (_, _, edge_hint, privacy_on) = core
+        let (_, _, edge_hint, privacy_on, cursor_norm) = core
             .remote_overlay_meta()
             .expect("越边进入上方电脑时应立即弹出无缝切屏叠加层");
+        assert!(cursor_norm.is_none());
         let banner = ControllerCore::format_overlay_banner("StudioMac", edge_hint, privacy_on);
         assert!(banner.contains("移回下边缘"), "banner={banner}");
 
@@ -3793,12 +3856,11 @@ mod tests {
                     decoder.on_video_frame(&payload, &link);
                 }
             }
-            if let Some((_, _, hint, priv_on)) = core.remote_overlay_meta() {
-                let ov = decoder.overlay(ControllerCore::format_overlay_banner(
-                    "StudioMac",
-                    hint,
-                    priv_on,
-                ));
+            if let Some((_, _, hint, priv_on, cursor_norm)) = core.remote_overlay_meta() {
+                let ov = decoder.overlay(
+                    ControllerCore::format_overlay_banner("StudioMac", hint, priv_on),
+                    cursor_norm,
+                );
                 if ov.width == 64 && ov.height == 64 {
                     got_frame = true;
                     break;

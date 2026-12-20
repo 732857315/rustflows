@@ -8,8 +8,8 @@
 
 use rf_platform::{FormFactor, Os, PlatformBackend};
 use rf_plugin::{
-    ActionId, ArrangeScreen, ArrangeView, Badge, DeviceKind, FieldId, Item, ListRow, TabItem, Tile,
-    Tone, ToolbarAction, View,
+    ActionId, ArrangeScreen, ArrangeView, Badge, DeviceKind, FieldId, Item, ListRow,
+    SHOW_SOFT_KEYBOARD, TabItem, Tile, Tone, ToolbarAction, VideoAdjust, View,
 };
 use rf_session::{CapsLockMode, KeymapProfile, LocalKeyStyle};
 
@@ -18,14 +18,14 @@ use crate::{
     CONNECT_DEVICE, COPY_LOCAL_FP, COPY_LOCAL_IP, CYCLE_SCALE, DEFAULT_PORT, DENY, DEVICE_SEARCH,
     DISCONNECT, DROP_PEER, DeviceFilter, FILTER_ALL, FILTER_ONLINE, FILTER_OWN, FILTER_SHARED,
     KVM_PAGE_NEXT, KVM_PAGE_PREV, KvmPlugin, LAUNCH_DESKTOP_ADDR, LAUNCH_DESKTOP_DEVICE,
-    LAUNCH_SSH_ADDR, LAUNCH_SSH_DEVICE, OPEN_KEYMAP_PAGE, OPEN_KVM_PAGE, OPEN_UPDATE_PAGE,
-    PAGE_NEXT, PAGE_PREV, PAGE_SIZE,
-    RECONNECT_MAX_ATTEMPTS, RETRY_RECONNECT_NOW, REVERIFY, RS_CYCLE_DWELL, RS_REFRESH,
-    RS_RELAY_FIELD, RS_SAVE_RELAY, RS_TOGGLE_AUTO_ACCEPT, RS_TOGGLE_AUTOSTART,
-    RS_TOGGLE_AUTOSTART_AGENT, RS_TOGGLE_CLIPBOARD, RS_TOGGLE_FILES, RS_TOGGLE_SWAP,
-    RS_TOGGLE_PRIVACY_DEFAULT, RS_TOGGLE_SLEEP_ON_END, RS_TOGGLE_VIEW_ONLY, SNAP_BOTTOM,
-    SNAP_LEFT, SNAP_RIGHT, SNAP_TOP, SYNC_DEVICES, TOGGLE_KVM_LOCK, TOGGLE_PRIVACY_SCREEN,
-    TOGGLE_REMOTE_SCREEN, TOGGLE_REMOTE_SETTINGS, TOGGLE_SHARE_QUICK, TOGGLE_SLEEP_ON_DISCONNECT,
+    LAUNCH_SSH_ADDR, LAUNCH_SSH_DEVICE, OPEN_AX_SETTINGS, OPEN_KEYMAP_PAGE, OPEN_KVM_PAGE,
+    OPEN_UPDATE_PAGE, PAGE_NEXT, PAGE_PREV, PAGE_SIZE, RECONNECT_MAX_ATTEMPTS,
+    RETRY_RECONNECT_NOW, REVERIFY, RS_CYCLE_DWELL, RS_REFRESH, RS_RELAY_FIELD, RS_SAVE_RELAY,
+    RS_TOGGLE_AUTO_ACCEPT, RS_TOGGLE_AUTOSTART, RS_TOGGLE_AUTOSTART_AGENT, RS_TOGGLE_CLIPBOARD,
+    RS_TOGGLE_FILES, RS_TOGGLE_PRIVACY_DEFAULT, RS_TOGGLE_SLEEP_ON_END, RS_TOGGLE_SWAP,
+    RS_TOGGLE_VIEW_ONLY, SEND_RIGHT_CLICK, SNAP_BOTTOM, SNAP_LEFT, SNAP_RIGHT, SNAP_TOP,
+    SYNC_DEVICES, TOGGLE_KVM_LOCK, TOGGLE_PRIVACY_SCREEN, TOGGLE_REMOTE_SCREEN,
+    TOGGLE_REMOTE_SETTINGS, TOGGLE_SHARE_QUICK, TOGGLE_SLEEP_ON_DISCONNECT, TOGGLE_TOUCHPAD_MODE,
     TOGGLE_VIEW_MODE, platform,
 };
 
@@ -176,9 +176,14 @@ pub(crate) const FORGET_GITEE: ActionId = ActionId("kvm-forget-gitee");
 pub(crate) const FORGET_GITLAB: ActionId = ActionId("kvm-forget-gitlab");
 pub(crate) const FORGET_CUSTOM: ActionId = ActionId("kvm-forget-custom");
 
-/// 本机能否控制其他设备（需要全局捕获本机键鼠）。
-pub(crate) fn can_control() -> bool {
+/// 本机是否支持系统级全局键鼠捕获（桌面越边切换）。
+pub(crate) fn can_global_capture() -> bool {
     platform().info().capabilities.global_input_capture
+}
+
+/// 本机能否作为控制端发起键鼠共享（桌面支持越边切换，手机 / 平板 / Meta Quest 支持无线触控板与手柄控制）。
+pub(crate) fn can_control() -> bool {
+    can_global_capture() || cfg!(any(target_os = "android", target_os = "ios"))
 }
 
 /// 本机能否被其他设备控制（需要注入键鼠）。
@@ -302,36 +307,62 @@ impl KvmPlugin {
         view = self.permission_notice(view);
         let (mut view, connected) = self.outgoing(view);
         if !connected && self.core.is_none() && self.connecting.is_none() {
-            let dwell_short = match self.cached_dwell_ms {
-                0 => "0ms",
-                1..=160 => "120ms",
-                _ => "250ms",
-            };
-            let scale_label = format_scale_label(self.cached_pointer_scale);
-            let mode_badge = if self.cached_remote_screen {
-                Badge::new("无缝切屏", Tone::Accent)
+            if can_global_capture() {
+                let dwell_short = match self.cached_dwell_ms {
+                    0 => "0ms",
+                    1..=160 => "120ms",
+                    _ => "250ms",
+                };
+                let scale_label = format_scale_label(self.cached_pointer_scale);
+                let mode_badge = if self.cached_remote_screen {
+                    Badge::new("无缝切屏", Tone::Accent)
+                } else {
+                    Badge::new("本地直控", Tone::Neutral)
+                };
+                if let Some(preview) = self.local_preview_arrange() {
+                    view = view
+                        .section(if self.cached_remote_screen {
+                            "屏幕排布 · 越边自动全屏显示对方画面"
+                        } else {
+                            "屏幕排布 · 连接设备后可拖动调整相对位置"
+                        })
+                        .arrange(preview);
+                }
+                view = view.toolbar(
+                    vec![mode_badge],
+                    vec![
+                        ToolbarAction::new("无缝切屏", TOGGLE_REMOTE_SCREEN)
+                            .with_active(self.cached_remote_screen),
+                        ToolbarAction::new(format!("越边 {dwell_short}"), CYCLE_DWELL),
+                        ToolbarAction::new(format!("灵敏度 {scale_label}"), CYCLE_SCALE),
+                        ToolbarAction::new("键位设置", OPEN_KEYMAP_PAGE),
+                    ],
+                );
             } else {
-                Badge::new("本地直控", Tone::Neutral)
-            };
-            if let Some(preview) = self.local_preview_arrange() {
-                view = view
-                    .section(if self.cached_remote_screen {
-                        "屏幕排布 · 越边自动全屏显示对方画面"
-                    } else {
-                        "屏幕排布 · 连接设备后可拖动调整相对位置"
-                    })
-                    .arrange(preview);
+                let sharing = self.agent.listening().is_some();
+                view = view.toolbar(
+                    vec![
+                        Badge::new(
+                            if sharing {
+                                "本机可被控 · 无线触控板就绪"
+                            } else {
+                                "无线触控板就绪"
+                            },
+                            if sharing { Tone::Positive } else { Tone::Accent },
+                        ),
+                    ],
+                    vec![
+                        ToolbarAction::new("显示画面", TOGGLE_REMOTE_SCREEN)
+                            .with_active(self.cached_remote_screen),
+                        ToolbarAction::new(
+                            if self.touchpad_mode { "触控板" } else { "直触" },
+                            TOGGLE_TOUCHPAD_MODE,
+                        )
+                        .with_active(self.touchpad_mode),
+                        ToolbarAction::new("键位设置", OPEN_KEYMAP_PAGE),
+                    ],
+                );
             }
-            view = view.toolbar(
-                vec![mode_badge],
-                vec![
-                    ToolbarAction::new("无缝切屏", TOGGLE_REMOTE_SCREEN)
-                        .with_active(self.cached_remote_screen),
-                    ToolbarAction::new(format!("越边 {dwell_short}"), CYCLE_DWELL),
-                    ToolbarAction::new(format!("灵敏度 {scale_label}"), CYCLE_SCALE),
-                    ToolbarAction::new("键位设置", OPEN_KEYMAP_PAGE),
-                ],
-            );
 
             view = self.kvm_devices(view);
 
@@ -463,13 +494,13 @@ impl KvmPlugin {
         let total_kvm = self
             .all_devices()
             .into_iter()
-            .filter(|d| d.services.contains_key("kvm"))
+            .filter(Self::device_has_kvm)
             .count();
         let (peers, page, total_pages, filtered_total) = self.kvm_paged_devices();
         if total_kvm == 0 {
             return view.section("可共享键鼠的设备").empty(
                 "暂未发现支持键鼠共享的在线设备",
-                "在另一台电脑运行 RustFlows 并登录同一 Git 账号后自动出现在这里；也可在上方直接输入 IP 连接。",
+                "在另一台电脑、手机或 Meta Quest 运行 RustFlows 并登录同一 Git 账号后自动出现在这里；也可在下方直接输入 IP 连接。",
                 None,
             );
         }
@@ -732,13 +763,27 @@ impl KvmPlugin {
             return view;
         }
         if !self.cached_ax_granted {
-            let detail = match rf_platform::Os::current() {
-                rf_platform::Os::MacOs => {
-                    "在 系统设置 → 隐私与安全性 → 辅助功能 中允许 RustFlows（或启动它的终端），然后重新打开。"
-                }
-                _ => "当前系统尚未授予全局键鼠控制权限，请检查系统权限设置后重试。",
+            let (detail, actions) = match rf_platform::Os::current() {
+                rf_platform::Os::MacOs => (
+                    "在 系统设置 → 隐私与安全性 → 辅助功能 中允许 RustFlows（或启动它的终端），然后重新打开。",
+                    vec![],
+                ),
+                rf_platform::Os::Android => (
+                    "请在系统「无障碍 / 已下载的应用」中开启 RustFlows 以允许其他设备远程触控与键鼠输入；Android 13–15 / 小米澎湃 OS 若提示受限，先在 应用信息 → 右上角「允许受限设置」后再开启。",
+                    vec![("去开启无障碍".to_owned(), OPEN_AX_SETTINGS, true)],
+                ),
+                _ => (
+                    "当前系统尚未授予全局键鼠控制权限，请检查系统权限设置后重试。",
+                    vec![],
+                ),
             };
-            return view.notice(Tone::Warning, "需要“辅助功能”权限以启用键鼠共享", detail, None, vec![]);
+            return view.notice(
+                Tone::Warning,
+                "需要“辅助功能 / 无障碍”权限以启用被控键鼠",
+                detail,
+                None,
+                actions,
+            );
         }
         view
     }
@@ -892,6 +937,7 @@ impl KvmPlugin {
             peer_privacy_pending: Option<bool>,
             peer_sleep_on_disconnect: bool,
             peer_capture_error: Option<String>,
+            peer_os: Option<Os>,
         }
         let state = self.core.as_ref().and_then(|c| {
             c.lock().ok().map(|c| OutgoingSnap {
@@ -913,6 +959,7 @@ impl KvmPlugin {
                 peer_privacy_pending: c.peer_privacy_pending.map(|(want, _)| want),
                 peer_sleep_on_disconnect: c.peer_sleep_on_disconnect,
                 peer_capture_error: c.peer_capture_error.clone(),
+                peer_os: c.peer_os(),
             })
         });
         let mut connected = false;
@@ -934,6 +981,7 @@ impl KvmPlugin {
                 peer_privacy_pending,
                 peer_sleep_on_disconnect,
                 peer_capture_error,
+                peer_os,
                 ..
             }) => {
                 connected = true;
@@ -944,6 +992,12 @@ impl KvmPlugin {
                     .map_or(ip, |d| d.name);
                 let now = if locked {
                     "已锁定本机"
+                } else if !can_global_capture() {
+                    if remote_screen_mode && peer_supports_view {
+                        "无线键鼠 · 含画面"
+                    } else {
+                        "无线触控板"
+                    }
                 } else if remote {
                     if remote_screen_mode && peer_supports_view {
                         "无缝切屏中"
@@ -975,71 +1029,119 @@ impl KvmPlugin {
                     None if peer_privacy_active => "解除黑屏",
                     None => "黑屏防窥",
                 };
-                view = view.toolbar(
-                    badges,
-                    vec![
-                        ToolbarAction::new("无缝切屏", TOGGLE_REMOTE_SCREEN)
+                if can_global_capture() {
+                    view = view.toolbar(
+                        badges,
+                        vec![
+                            ToolbarAction::new("无缝切屏", TOGGLE_REMOTE_SCREEN)
+                                .with_active(remote_screen_mode),
+                            ToolbarAction::new(privacy_label, TOGGLE_PRIVACY_SCREEN)
+                                .with_active(peer_privacy_active || peer_privacy_pending.is_some()),
+                            ToolbarAction::new(
+                                if locked { "解锁" } else { "锁定" },
+                                TOGGLE_KVM_LOCK,
+                            )
+                            .with_active(locked),
+                            ToolbarAction::danger(
+                                if self.is_armed(DISCONNECT) {
+                                    "确认断开?"
+                                } else {
+                                    "断开"
+                                },
+                                DISCONNECT,
+                            ),
+                        ],
+                    );
+                } else {
+                    view = view.toolbar(
+                        badges,
+                        vec![
+                            ToolbarAction::new(
+                                if remote_screen_mode { "关闭画面" } else { "显示画面" },
+                                TOGGLE_REMOTE_SCREEN,
+                            )
                             .with_active(remote_screen_mode),
-                        ToolbarAction::new(privacy_label, TOGGLE_PRIVACY_SCREEN)
-                            .with_active(peer_privacy_active || peer_privacy_pending.is_some()),
-                        ToolbarAction::new(
-                            if locked { "解锁" } else { "锁定" },
-                            TOGGLE_KVM_LOCK,
-                        )
-                        .with_active(locked),
-                        ToolbarAction::danger(
-                            if self.is_armed(DISCONNECT) {
-                                "确认断开?"
-                            } else {
-                                "断开"
-                            },
-                            DISCONNECT,
-                        ),
-                    ],
-                );
+                            ToolbarAction::new(
+                                if self.touchpad_mode { "触控板" } else { "直触" },
+                                TOGGLE_TOUCHPAD_MODE,
+                            )
+                            .with_active(self.touchpad_mode),
+                            ToolbarAction::new("右键", SEND_RIGHT_CLICK),
+                            ToolbarAction::new("键盘", SHOW_SOFT_KEYBOARD),
+                            ToolbarAction::new(privacy_label, TOGGLE_PRIVACY_SCREEN)
+                                .with_active(peer_privacy_active || peer_privacy_pending.is_some()),
+                            ToolbarAction::new("断开熄屏", TOGGLE_SLEEP_ON_DISCONNECT)
+                                .with_active(peer_sleep_on_disconnect),
+                            ToolbarAction::new("设置", TOGGLE_REMOTE_SETTINGS)
+                                .with_active(self.remote_settings_open),
+                            ToolbarAction::danger(
+                                if self.is_armed(DISCONNECT) {
+                                    "确认断开?"
+                                } else {
+                                    "断开"
+                                },
+                                DISCONNECT,
+                            ),
+                        ],
+                    );
+                }
                 if remote_screen_mode && !peer_supports_view {
                     view = view.notice(
                         Tone::Warning,
-                        "对方暂不支持无缝切屏画面流",
-                        "请将对方升级到 v0.3.3 及以上并开启录屏权限；键鼠越边控制仍可正常使用。",
+                        "对方暂不支持实时画面流",
+                        "请将对方升级到最新版本并开启录屏权限；键鼠控制仍可正常使用。",
                         None,
                         vec![],
                     );
                 } else if let Some(err) = peer_capture_error
                     && remote_screen_mode
                 {
-                    view = view.notice(Tone::Warning, "无缝切屏暂未收到画面", err, None, vec![]);
+                    view = view.notice(Tone::Warning, "暂未收到远端画面", err, None, vec![]);
                 }
                 view = self.transfers(view);
-                match arrangement {
-                    Some(mut a) => {
-                        for s in &mut a.screens {
-                            if s.group == 1 {
-                                s.label = s.label.replacen("对方", &name, 1);
+                if can_global_capture() {
+                    match arrangement {
+                        Some(mut a) => {
+                            for s in &mut a.screens {
+                                if s.group == 1 {
+                                    s.label = s.label.replacen("对方", &name, 1);
+                                }
                             }
+                            view = view
+                                .section(format!(
+                                    "屏幕排布 · 拖动调整位置 · 按 {escape_hint} 返回本机 · 支持拖入发文件"
+                                ))
+                                .arrange(a);
                         }
-                        view = view
-                            .section(format!(
-                                "屏幕排布 · 拖动调整位置 · 按 {escape_hint} 返回本机 · 支持拖入发文件"
-                            ))
-                            .arrange(a);
+                        None => view = view.text("正在获取对方的屏幕…"),
                     }
-                    None => view = view.text("正在获取对方的屏幕…"),
+                    view = view.toolbar(
+                        vec![Badge::new("快速对齐", Tone::Neutral)],
+                        vec![
+                            ToolbarAction::new("左", SNAP_LEFT),
+                            ToolbarAction::new("右", SNAP_RIGHT),
+                            ToolbarAction::new("上", SNAP_TOP),
+                            ToolbarAction::new("下", SNAP_BOTTOM),
+                            ToolbarAction::new(format!("灵敏度 {scale_label}"), CYCLE_SCALE),
+                            ToolbarAction::new("断开熄屏", TOGGLE_SLEEP_ON_DISCONNECT)
+                                .with_active(peer_sleep_on_disconnect),
+                            ToolbarAction::new("远程设置", TOGGLE_REMOTE_SETTINGS)
+                                .with_active(self.remote_settings_open),
+                        ],
+                    );
+                } else {
+                    let hide_cursor = !matches!(peer_os, Some(Os::Android | Os::Ios));
+                    view = view
+                        .video_configured(
+                            self.video_decoder.surface(),
+                            true,
+                            !locked,
+                            self.touchpad_mode,
+                            VideoAdjust::default(),
+                            0.0,
+                        )
+                        .with_video_hide_cursor(hide_cursor);
                 }
-                view = view.toolbar(
-                    vec![Badge::new("快速对齐", Tone::Neutral)],
-                    vec![
-                        ToolbarAction::new("左", SNAP_LEFT),
-                        ToolbarAction::new("右", SNAP_RIGHT),
-                        ToolbarAction::new("上", SNAP_TOP),
-                        ToolbarAction::new("下", SNAP_BOTTOM),
-                        ToolbarAction::new(format!("灵敏度 {scale_label}"), CYCLE_SCALE),
-                        ToolbarAction::new("断开熄屏", TOGGLE_SLEEP_ON_DISCONNECT)
-                            .with_active(peer_sleep_on_disconnect),
-                        ToolbarAction::new("远程设置", TOGGLE_REMOTE_SETTINGS)
-                            .with_active(self.remote_settings_open),
-                    ],
-                );
                 if self.remote_settings_open {
                     view = self.remote_settings_panel(
                         view,
@@ -1448,8 +1550,8 @@ impl KvmPlugin {
                 let mut rows = Vec::with_capacity(page_items.len());
                 for (i, d) in page_items.iter().enumerate() {
                     let is_shared = self.is_shared_device(&d.fingerprint);
-                    let has_desktop = d.services.contains_key("desktop");
-                    let has_kvm = d.services.contains_key("kvm");
+                    let has_desktop = Self::device_has_desktop(d);
+                    let has_kvm = Self::device_has_kvm(d);
                     let online = self.prober.online(&d.fingerprint);
                     let addr = rf_personal::preferred_peer_addr(&d.addrs).unwrap_or_default();
                     let this = connected_to.as_deref() == Some(d.fingerprint.as_str());
@@ -1533,8 +1635,8 @@ impl KvmPlugin {
                 let mut tiles = Vec::with_capacity(page_items.len());
                 for (i, d) in page_items.iter().enumerate() {
                     let is_shared = self.is_shared_device(&d.fingerprint);
-                    let has_desktop = d.services.contains_key("desktop");
-                    let has_kvm = d.services.contains_key("kvm");
+                    let has_desktop = Self::device_has_desktop(d);
+                    let has_kvm = Self::device_has_kvm(d);
                     let online = self.prober.online(&d.fingerprint);
                     let addr = rf_personal::preferred_peer_addr(&d.addrs).unwrap_or_default();
                     let this = connected_to.as_deref() == Some(d.fingerprint.as_str());

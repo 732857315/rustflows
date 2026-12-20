@@ -953,7 +953,7 @@ impl Plugin for SystemPlugin {
                     .toast(format!("已自动更新至 {ver}，正在恢复原有页面与连接…"));
             }
             let init_marker = self.data_dir.join("system").join("autostart-init");
-            if self.autostart.supported && !init_marker.exists() {
+            if self.autostart.supported && !cfg!(target_os = "android") && !init_marker.exists() {
                 if !self.autostart.enabled
                     && let Ok(st) = autostart::set(true, LaunchMode::Silent)
                 {
@@ -964,6 +964,7 @@ impl Plugin for SystemPlugin {
                 }
                 let _ = std::fs::write(&init_marker, b"1\n");
             } else if self.autostart.supported
+                && !cfg!(target_os = "android")
                 && self.autostart.enabled
                 && self.autostart.mode == LaunchMode::Agent
                 && let Ok(st) = autostart::set(true, LaunchMode::Silent)
@@ -1011,7 +1012,7 @@ impl Plugin for SystemPlugin {
 
     fn settings_sections(&mut self) -> Vec<(String, View)> {
         let mut sections = Vec::new();
-        if self.autostart.supported {
+        if self.autostart.supported && !cfg!(target_os = "android") {
             let mut general = View::new().section("启动与权限").toggle(
                 "开机自动启动",
                 if self.autostart.enabled {
@@ -1138,7 +1139,7 @@ impl Plugin for SystemPlugin {
                 View::new()
                     .section("头显空间工作站（Meta Quest / PICO / Android XR）")
                     .toolbar(badges, actions)
-                    .text("支持最多 6 块实时屏幕与 Horizon OS 独立 3D 空间浮窗；本头显已自动开启被控监听（端口 47802），同账号电脑端可直接看到并一键发起远程连接，首次被控时会自动弹出系统投屏确认框（也可在此提前点击「授权屏幕共享」）。")
+                    .text("支持最多 6 块实时屏幕与 Horizon OS 独立 3D 空间浮窗，并与电脑/手机双向全功能互通（远程桌面 47802、键鼠共享 47801、无线触控板、隐私防窥背光降暗与断开自动锁屏）；同账号设备可直接发现并一键连接。")
             } else {
                 let screen_badge = if screen_ok {
                     Badge::new("屏幕共享：已开启", Tone::Positive)
@@ -1170,7 +1171,7 @@ impl Plugin for SystemPlugin {
                         ],
                         actions,
                     )
-                    .text("本机已自动开启被控监听（端口 47802），同账号电脑端可直接发现并一键连接查看画面、传文件与执行命令；首次被控会自动弹出系统投屏确认框，开启上方「无障碍触控」后电脑即可直接点击、滑动与输入控制手机。")
+                    .text("本机已自动开启全功能被控监听（键鼠共享 47801 + 远程桌面 47802），支持电脑越边键鼠控制、独立手机浮窗、无线触控板、隐私黑屏防窥、断开自动锁屏、文件与终端；开启上方「无障碍触控」与「屏幕共享」后即可全功能操控。")
             };
             let mut orb_actions = vec![ToolbarAction::new("退到后台保持在线", MOVE_TO_BG)];
             if !self.cached_overlay_perm {

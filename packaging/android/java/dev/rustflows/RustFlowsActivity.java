@@ -93,6 +93,7 @@ public class RustFlowsActivity extends NativeActivity {
     private static volatile int cachedHeight = 0;
     private static volatile boolean windowFocused = false;
     private static volatile boolean imeRequested = false;
+    private static volatile boolean privacyScreenActive = false;
     private static final AtomicInteger clipboardGen = new AtomicInteger(1);
 
     private ImeBridgeView imeBridge;
@@ -759,6 +760,43 @@ public class RustFlowsActivity extends NativeActivity {
             } catch (RuntimeException ignored) {
             }
         });
+    }
+
+    /**
+     * Enables or disables Android / Quest privacy dimming: lowers physical panel backlight to
+     * minimum ({@code screenBrightness = 0.0f}) via system overlay (or activity window fallback)
+     * while MediaProjection continues streaming crisp full-brightness frames.
+     */
+    public static boolean setPrivacyScreen(boolean enabled) {
+        privacyScreenActive = enabled;
+        boolean overlayApplied = RustFlowsOrbService.setPrivacyDim(enabled);
+        RustFlowsActivity act = current.get();
+        if (act != null && !act.isFinishing()) {
+            act.runOnUiThread(() -> {
+                if (act.isFinishing() || act.getWindow() == null) {
+                    return;
+                }
+                WindowManager.LayoutParams lp = act.getWindow().getAttributes();
+                lp.screenBrightness = enabled
+                        ? 0.0f
+                        : WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE;
+                act.getWindow().setAttributes(lp);
+            });
+            return true;
+        }
+        return overlayApplied;
+    }
+
+    public static boolean isPrivacyScreenActive() {
+        return privacyScreenActive || RustFlowsOrbService.isPrivacyDimActive();
+    }
+
+    public static void updateRemoteCursor(float x, float y) {
+        RustFlowsOrbService.updateRemoteCursor(x, y);
+    }
+
+    public static void hideRemoteCursor() {
+        RustFlowsOrbService.hideRemoteCursor();
     }
 
     public static boolean openFilePicker() {

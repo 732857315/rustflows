@@ -449,7 +449,7 @@ pub(crate) fn build_local_snapshot(
         kvm_edge_dwell_ms: prefs.kvm_edge_dwell_ms,
         autostart_supported: auto.supported,
         autostart_enabled: auto.enabled,
-        autostart_agent: auto.mode == LaunchMode::Agent,
+        autostart_agent: matches!(auto.mode, LaunchMode::Silent | LaunchMode::Agent),
         relay: prefs.relay,
         auto_accept: host.and_then(RemoteSettingsHost::auto_accept),
         privacy_screen_on_remote: prefs.privacy_screen_on_remote,
@@ -602,9 +602,9 @@ pub(crate) fn apply_local_patch(
         let next_enabled = patch.autostart_enabled.unwrap_or(cur.enabled);
         let next_agent = patch
             .autostart_agent
-            .unwrap_or(cur.mode == LaunchMode::Agent);
+            .unwrap_or(matches!(cur.mode, LaunchMode::Silent | LaunchMode::Agent));
         let mode = if next_agent {
-            LaunchMode::Agent
+            LaunchMode::Silent
         } else {
             LaunchMode::App
         };

@@ -12,6 +12,7 @@ import android.content.pm.ServiceInfo;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
+import android.graphics.Path;
 import android.graphics.PixelFormat;
 import android.graphics.RectF;
 import android.graphics.drawable.Drawable;
@@ -26,6 +27,8 @@ import android.view.MotionEvent;
 import android.view.View;
 import android.view.WindowManager;
 import android.view.animation.DecelerateInterpolator;
+
+import java.lang.ref.WeakReference;
 
 /**
  * Android / Meta Quest system-wide floating quick-access orb & background standby service.
@@ -42,11 +45,21 @@ public class RustFlowsOrbService extends Service {
     private static final String CHANNEL_ID = "rustflows_standby";
     private static final int NOTIFICATION_ID = 1002;
     private static final int ORB_DP = 52;
+    private static final int CURSOR_DP = 28;
     private static final long AUTO_HIDE_DELAY_MS = 2200L;
+    private static final long CURSOR_IDLE_HIDE_MS = 3500L;
+
+    private static volatile WeakReference<RustFlowsOrbService> activeService =
+            new WeakReference<>(null);
+    private static volatile boolean privacyDimRequested = false;
 
     private WindowManager windowManager;
     private WindowManager.LayoutParams params;
     private OrbView orbView;
+    private WindowManager.LayoutParams cursorParams;
+    private RemoteCursorView cursorView;
+    private WindowManager.LayoutParams privacyParams;
+    private View privacyDimView;
     private Handler handler;
     private ValueAnimator snapAnimator;
 
@@ -54,6 +67,7 @@ public class RustFlowsOrbService extends Service {
     private boolean snappedRight = true;
     private boolean tucked = false;
     private int orbPx = 120;
+    private int cursorPx = 72;
 
     private final Runnable tuckRunnable = new Runnable() {
         @Override
@@ -63,6 +77,8 @@ public class RustFlowsOrbService extends Service {
             }
         }
     };
+
+    private final Runnable hideCursorRunnable = this::removeCursorView;
 
     public static void startOrUpdate(Context ctx, boolean autoHide) {
         if (ctx == null) {
@@ -92,6 +108,46 @@ public class RustFlowsOrbService extends Service {
         }
     }
 
+    /**
+     * Updates the non-touchable system-wide remote pointer cursor (used when a PC controls this
+     * Android / Quest device via KVM so the user sees where the mouse is on the physical screen).
+     */
+    public static void updateRemoteCursor(float x, float y) {
+        RustFlowsOrbService svc = activeService.get();
+        if (svc == null || svc.handler == null) {
+            return;
+        }
+        svc.handler.post(() -> svc.applyRemoteCursor(x, y));
+    }
+
+    public static void hideRemoteCursor() {
+        RustFlowsOrbService svc = activeService.get();
+        if (svc == null || svc.handler == null) {
+            return;
+        }
+        svc.handler.post(svc::removeCursorView);
+    }
+
+    /**
+     * Enables or disables hardware-panel backlight dimming ({@code screenBrightness = 0.0f}) via a
+     * transparent 1x1 system overlay so bystanders see a darkened physical screen while
+     * {@code MediaProjection} continues streaming full-brightness frames cleanly.
+     */
+    public static boolean setPrivacyDim(boolean enabled) {
+        privacyDimRequested = enabled;
+        RustFlowsOrbService svc = activeService.get();
+        if (svc == null || svc.handler == null || !svc.canDrawOverlay()) {
+            return false;
+        }
+        svc.handler.post(() -> svc.applyPrivacyDim(enabled));
+        return true;
+    }
+
+    public static boolean isPrivacyDimActive() {
+        RustFlowsOrbService svc = activeService.get();
+        return svc != null && svc.privacyDimView != null;
+    }
+
     @Override
     public IBinder onBind(Intent intent) {
         return null;
@@ -100,10 +156,12 @@ public class RustFlowsOrbService extends Service {
     @Override
     public void onCreate() {
         super.onCreate();
+        activeService = new WeakReference<>(this);
         handler = new Handler(Looper.getMainLooper());
         windowManager = (WindowManager) getSystemService(WINDOW_SERVICE);
         float density = getResources().getDisplayMetrics().density;
         orbPx = Math.max(88, Math.round(ORB_DP * density));
+        cursorPx = Math.max(44, Math.round(CURSOR_DP * density));
     }
 
     @Override
@@ -126,6 +184,9 @@ public class RustFlowsOrbService extends Service {
 
         if (canDrawOverlay()) {
             ensureOrbView();
+            if (privacyDimRequested) {
+                applyPrivacyDim(true);
+            }
             if (!autoHide && tucked) {
                 setTucked(false, true);
             } else if (autoHide) {
@@ -133,14 +194,21 @@ public class RustFlowsOrbService extends Service {
             }
         } else {
             removeOrbView();
+            removeCursorView();
+            applyPrivacyDim(false);
         }
         return START_STICKY;
     }
 
     @Override
     public void onDestroy() {
+        if (activeService.get() == this) {
+            activeService = new WeakReference<>(null);
+        }
         cancelTimers();
         removeOrbView();
+        removeCursorView();
+        applyPrivacyDim(false);
         super.onDestroy();
     }
 
@@ -244,10 +312,120 @@ public class RustFlowsOrbService extends Service {
     private void cancelTimers() {
         if (handler != null) {
             handler.removeCallbacks(tuckRunnable);
+            handler.removeCallbacks(hideCursorRunnable);
         }
         if (snapAnimator != null) {
             snapAnimator.cancel();
             snapAnimator = null;
+        }
+    }
+
+    private int overlayWindowType() {
+        return Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+                ? WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+                : WindowManager.LayoutParams.TYPE_PHONE;
+    }
+
+    private void applyRemoteCursor(float x, float y) {
+        if (windowManager == null || !canDrawOverlay() || !Float.isFinite(x) || !Float.isFinite(y)) {
+            return;
+        }
+        int px = Math.round(x);
+        int py = Math.round(y);
+        if (cursorView == null) {
+            cursorParams = new WindowManager.LayoutParams(
+                    cursorPx,
+                    cursorPx,
+                    overlayWindowType(),
+                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                            | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+                            | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
+                            | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                    PixelFormat.TRANSLUCENT);
+            cursorParams.gravity = Gravity.TOP | Gravity.START;
+            cursorParams.x = px;
+            cursorParams.y = py;
+            cursorView = new RemoteCursorView(this);
+            try {
+                windowManager.addView(cursorView, cursorParams);
+            } catch (RuntimeException e) {
+                cursorView = null;
+                cursorParams = null;
+                return;
+            }
+        } else if (cursorParams != null) {
+            cursorParams.x = px;
+            cursorParams.y = py;
+            try {
+                windowManager.updateViewLayout(cursorView, cursorParams);
+            } catch (RuntimeException ignored) {
+            }
+        }
+        if (handler != null) {
+            handler.removeCallbacks(hideCursorRunnable);
+            handler.postDelayed(hideCursorRunnable, CURSOR_IDLE_HIDE_MS);
+        }
+    }
+
+    private void removeCursorView() {
+        if (handler != null) {
+            handler.removeCallbacks(hideCursorRunnable);
+        }
+        if (cursorView != null && windowManager != null) {
+            try {
+                windowManager.removeView(cursorView);
+            } catch (RuntimeException ignored) {
+            }
+        }
+        cursorView = null;
+        cursorParams = null;
+    }
+
+    private void applyPrivacyDim(boolean enabled) {
+        if (windowManager == null) {
+            return;
+        }
+        if (!enabled) {
+            if (privacyDimView != null) {
+                try {
+                    windowManager.removeView(privacyDimView);
+                } catch (RuntimeException ignored) {
+                }
+                privacyDimView = null;
+                privacyParams = null;
+            }
+            if (orbView != null) {
+                orbView.setVisibility(View.VISIBLE);
+            }
+            return;
+        }
+        if (!canDrawOverlay()) {
+            return;
+        }
+        if (orbView != null) {
+            orbView.setVisibility(View.INVISIBLE);
+        }
+        if (privacyDimView == null) {
+            privacyParams = new WindowManager.LayoutParams(
+                    1,
+                    1,
+                    overlayWindowType(),
+                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                            | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+                            | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                    PixelFormat.TRANSLUCENT);
+            privacyParams.gravity = Gravity.TOP | Gravity.START;
+            privacyParams.x = 0;
+            privacyParams.y = 0;
+            privacyParams.screenBrightness = 0.0f;
+            privacyDimView = new View(this);
+            privacyDimView.setBackgroundColor(Color.TRANSPARENT);
+            try {
+                windowManager.addView(privacyDimView, privacyParams);
+            } catch (RuntimeException e) {
+                privacyDimView = null;
+                privacyParams = null;
+            }
         }
     }
 
@@ -458,6 +636,45 @@ public class RustFlowsOrbService extends Service {
             float dotY = cy + r * 0.62f;
             canvas.drawCircle(dotX, dotY, dotR + Math.max(2f, w * 0.03f), dotHaloPaint);
             canvas.drawCircle(dotX, dotY, dotR, dotPaint);
+        }
+    }
+
+    private static final class RemoteCursorView extends View {
+        private final Paint fillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint strokePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Path arrow = new Path();
+
+        RemoteCursorView(Context ctx) {
+            super(ctx);
+            fillPaint.setStyle(Paint.Style.FILL);
+            fillPaint.setColor(Color.rgb(18, 22, 30));
+            strokePaint.setStyle(Paint.Style.STROKE);
+            strokePaint.setColor(Color.WHITE);
+            strokePaint.setStrokeJoin(Paint.Join.ROUND);
+            strokePaint.setStrokeCap(Paint.Cap.ROUND);
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            float w = getWidth();
+            float h = getHeight();
+            if (w <= 0f || h <= 0f) {
+                return;
+            }
+            float s = Math.min(w, h);
+            float pad = Math.max(2f, s * 0.06f);
+            arrow.reset();
+            arrow.moveTo(pad, pad);
+            arrow.lineTo(pad, s * 0.78f);
+            arrow.lineTo(s * 0.27f, s * 0.60f);
+            arrow.lineTo(s * 0.44f, s * 0.90f);
+            arrow.lineTo(s * 0.56f, s * 0.84f);
+            arrow.lineTo(s * 0.39f, s * 0.54f);
+            arrow.lineTo(s * 0.66f, s * 0.54f);
+            arrow.close();
+            strokePaint.setStrokeWidth(Math.max(2.5f, s * 0.075f));
+            canvas.drawPath(arrow, fillPaint);
+            canvas.drawPath(arrow, strokePaint);
         }
     }
 }

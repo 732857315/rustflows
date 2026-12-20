@@ -253,6 +253,10 @@ impl Viewer {
         &self.link
     }
 
+    pub(crate) fn peer_os(&self) -> Option<rf_platform::Os> {
+        self.keys_for_peer.peer
+    }
+
     fn now(&self) -> u64 {
         self.start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64
     }
@@ -923,6 +927,24 @@ impl Viewer {
         for &m in mods.iter().rev() {
             self.send_raw(InputEvent::Key {
                 usage: m,
+                pressed: false,
+            });
+        }
+    }
+
+    /// 直接发送原始 HID 单键点按（绕过跨平台快捷键映射，确保 Mac 控制 Android 时「返回 / 主页 / 多任务 / 通知栏」精准触发）。
+    pub(crate) fn send_raw_key_tap(&mut self, usage: u16) {
+        if !self.active || self.read_only || !self.granted.contains(Capability::Input) {
+            return;
+        }
+        self.flush_pending_pointer();
+        if let Ok(k) = HidUsage::new(usage) {
+            self.send_raw(InputEvent::Key {
+                usage: k,
+                pressed: true,
+            });
+            self.send_raw(InputEvent::Key {
+                usage: k,
                 pressed: false,
             });
         }

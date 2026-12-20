@@ -19,7 +19,7 @@ use rf_kvm::{
 };
 use rf_link::{ChannelKind, Fingerprint, Link, LinkEvent};
 use rf_platform::{CaptureVerdict, CapturedInput, PlatformBackend, VideoDecoder};
-use rf_plugin::{ArrangeView, RemoteOverlay, VideoSurface, Waker};
+use rf_plugin::{ArrangeView, RemoteOverlay, VideoInput, VideoSurface, Waker};
 use rf_proto::msg::{CloseReason, control_message::Body as Control};
 use rf_proto::{Capability, CapabilitySet};
 
@@ -151,13 +151,22 @@ impl KvmVideoDecoder {
         self.seq = 0;
     }
 
-    pub(crate) fn overlay(&self, banner: String) -> RemoteOverlay {
+    pub(crate) fn surface(&self) -> VideoSurface {
+        self.surface.clone()
+    }
+
+    pub(crate) fn overlay(
+        &self,
+        banner: String,
+        cursor_norm: Option<(f32, f32)>,
+    ) -> RemoteOverlay {
         RemoteOverlay {
             surface: self.surface.clone(),
             seq: self.seq,
             width: self.size.0,
             height: self.size.1,
             banner,
+            cursor_norm,
         }
     }
 
@@ -414,6 +423,12 @@ pub(crate) struct ControllerCore {
     pub(crate) remote_settings_feedback: Option<(bool, String)>,
     /// 模式二「远程无缝切屏」：鼠标越边时自动在本机全屏弹出对方实时桌面，穿回边缘瞬间隐藏。
     pub(crate) remote_screen_mode: bool,
+    /// 无线触控板/空间遥控模式（用于无系统全局键鼠钩子的 Android 手机与 Meta Quest）。
+    direct_control_mode: bool,
+    /// 触控板模式下已按下的物理键集合（用于失焦或断开时释放）。
+    touchpad_keys: std::collections::BTreeSet<u16>,
+    /// 触控板模式下已按下的鼠标按钮位掩码。
+    touchpad_buttons: u8,
     /// 远端画面推流控制元数据（实际解码器在 `KvmVideoDecoder` 中，完全位于 `core.lock()` 之外）。
     has_h264_decoder: bool,
     video_display: Option<u32>,
@@ -437,6 +452,9 @@ pub(crate) struct ControllerCore {
     pending_capture_toast: Option<String>,
     waker: Option<Waker>,
 }
+
+/// 远程无缝切屏叠加层元数据：`(对端指纹, 对端 IP, 边缘返回提示, 隐私防窥中, 触屏远端零延迟光标归一化坐标)`。
+pub(crate) type RemoteOverlayMeta = (Fingerprint, String, &'static str, bool, Option<(f32, f32)>);
 
 impl ControllerCore {
     #[cfg(test)]
@@ -510,6 +528,9 @@ impl ControllerCore {
             remote_settings_relay: String::new(),
             remote_settings_feedback: None,
             remote_screen_mode: false,
+            direct_control_mode: false,
+            touchpad_keys: std::collections::BTreeSet::new(),
+            touchpad_buttons: 0,
             has_h264_decoder,
             video_display: None,
             video_paused: true,
@@ -536,9 +557,21 @@ impl ControllerCore {
         self.start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64
     }
 
-    /// 当前是否在控制对方。
+    /// 当前是否在控制对方（桌面端为光标越边进入远端，移动端/XR 无线触控板模式下未锁定时持续激活）。
     pub(crate) fn remote_active(&self) -> bool {
         !self.engine.target().is_local()
+            || (self.direct_control_mode && self.active && !self.engine.is_locked())
+    }
+
+    /// 启用或关闭无线触控板直控模式（手机 / Meta Quest 无需桌面级全局钩子即可完整控制任意远端）。
+    pub(crate) fn set_direct_control_mode(&mut self, on: bool) {
+        self.direct_control_mode = on;
+        self.sync_remote_flag();
+        self.sync_video_stream();
+    }
+
+    pub(crate) fn peer_os(&self) -> Option<rf_platform::Os> {
+        self.keys_for_peer.peer
     }
 
     fn sync_remote_flag(&self) {
@@ -578,6 +611,8 @@ impl ControllerCore {
             self.return_local(platform);
         }
         self.engine.set_locked(locked);
+        self.sync_remote_flag();
+        self.sync_video_stream();
     }
 
     /// 配置越边防误触延时（毫秒）。
@@ -642,8 +677,15 @@ impl ControllerCore {
         }
         let want_active = self.remote_screen_mode && self.remote_active();
         if want_active {
-            if let Some(active_disp) = self.engine.active_display()
-                && let Some(remote_id) = self.remote_display(active_disp)
+            let active_remote_id = self
+                .engine
+                .active_display()
+                .and_then(|d| self.remote_display(d))
+                .or_else(|| {
+                    self.direct_control_mode
+                        .then(|| self.primary_remote_display_id())
+                });
+            if let Some(remote_id) = active_remote_id
                 && self.video_display != Some(remote_id)
             {
                 self.video_display = Some(remote_id);
@@ -706,21 +748,36 @@ impl ControllerCore {
         }
     }
 
-    /// 远程无缝切屏全屏叠加层元数据（仅在启用模式二且当前控制远端且对方支持画面时返回 `Some`）。
-    /// 返回 `(对端指纹, 对端 IP 字符串, 边缘返回提示, 隐私防窥中)`，供界面线程在释放 `core.lock()` 后再拼接名称与画面。
-    pub(crate) fn remote_overlay_meta(&self) -> Option<(Fingerprint, String, &'static str, bool)> {
-        if !self.active
+    /// 远程无缝切屏全屏叠加层元数据（仅桌面端启用模式二且当前控制远端且对方支持画面时返回 `Some`）。
+    /// 返回 `(对端指纹, 对端 IP 字符串, 边缘返回提示, 隐私防窥中, 触屏远端零延迟光标归一化坐标)`。
+    pub(crate) fn remote_overlay_meta(&self) -> Option<RemoteOverlayMeta> {
+        if self.direct_control_mode
+            || !self.active
             || !self.remote_screen_mode
             || !self.remote_active()
             || !self.granted.contains(Capability::View)
         {
             return None;
         }
+        let cursor_norm = if matches!(
+            self.keys_for_peer.peer,
+            Some(rf_platform::Os::Android | rf_platform::Os::Ios)
+        ) {
+            self.current_remote_absolute().and_then(|ev| match ev {
+                InputEvent::PointerAbsolute { x, y, .. } => {
+                    Some((f32::from(x) / 65535.0, f32::from(y) / 65535.0))
+                }
+                _ => None,
+            })
+        } else {
+            None
+        };
         Some((
             self.link.peer_fingerprint(),
             self.link.remote_addr().ip().to_string(),
             self.return_edge_hint(),
             self.peer_privacy_active,
+            cursor_norm,
         ))
     }
 
@@ -829,6 +886,10 @@ impl ControllerCore {
                             .send(ChannelKind::Data, encode_quality(QualityMode::Smart));
                         self.video_paused = true;
                         let _ = self.link.send(ChannelKind::Data, encode_pause(true));
+                        if self.direct_control_mode {
+                            self.sync_remote_flag();
+                            self.sync_video_stream();
+                        }
                     }
                 }
                 ControllerOutput::InputReset { .. } => {
@@ -1277,6 +1338,207 @@ impl ControllerCore {
         }
     }
 
+    fn primary_remote_display_id(&self) -> u32 {
+        self.video_display
+            .or_else(|| {
+                self.arrangement
+                    .as_ref()
+                    .and_then(|a| a.remote.iter().find(|s| s.primary).or_else(|| a.remote.first()))
+                    .map(|s| s.id)
+            })
+            .unwrap_or(0)
+    }
+
+    /// 手机 / 平板 / Meta Quest 无线键鼠触控板输入：无需桌面全局钩子，直接将触控板、手柄射线与软键盘事件转发到远端。
+    pub(crate) fn on_touchpad_input(&mut self, input: VideoInput) {
+        if !self.active || self.engine.is_locked() || !self.granted.contains(Capability::Input) {
+            return;
+        }
+        let now = self.now();
+        match input {
+            VideoInput::PointerMove { x, y } => {
+                let display = DisplayId(self.primary_remote_display_id());
+                let nx = (x.clamp(0.0, 1.0) * f64::from(u16::MAX)).round() as u16;
+                let ny = (y.clamp(0.0, 1.0) * f64::from(u16::MAX)).round() as u16;
+                if self.last_sent_pointer == Some((display.0, nx, ny)) {
+                    return;
+                }
+                let ev = InputEvent::PointerAbsolute {
+                    display,
+                    x: nx,
+                    y: ny,
+                };
+                if self
+                    .last_pointer_sent_at
+                    .is_some_and(|t| t.elapsed() < POINTER_COALESCE_INTERVAL)
+                {
+                    self.pending_pointer = Some(ev);
+                    return;
+                }
+                self.pending_pointer = None;
+                self.last_sent_pointer = Some((display.0, nx, ny));
+                self.last_pointer_sent_at = Some(Instant::now());
+                if self.session.send_input(now, ev).is_ok() {
+                    self.forwarded += 1;
+                }
+            }
+            VideoInput::Button { button, pressed } => {
+                self.flush_pending_pointer(now);
+                let Ok(btn) = MouseButton::from_wire(u32::from(button)) else {
+                    return;
+                };
+                let bit = 1u8 << button.saturating_sub(1).min(7);
+                if pressed {
+                    self.touchpad_buttons |= bit;
+                } else {
+                    self.touchpad_buttons &= !bit;
+                }
+                if self
+                    .session
+                    .send_input(
+                        now,
+                        InputEvent::Button {
+                            button: btn,
+                            pressed,
+                        },
+                    )
+                    .is_ok()
+                {
+                    self.forwarded += 1;
+                }
+            }
+            VideoInput::Wheel { dx, dy } => {
+                self.flush_pending_pointer(now);
+                let ev = self.keys_for_peer.map(InputEvent::Wheel { dx, dy });
+                if self.session.send_input(now, ev).is_ok() {
+                    self.forwarded += 1;
+                }
+            }
+            VideoInput::Key { usage, pressed } => {
+                self.flush_pending_pointer(now);
+                let Ok(raw_u) = HidUsage::new(usage) else {
+                    return;
+                };
+                let ev = self
+                    .keys_for_peer
+                    .map(InputEvent::Key { usage: raw_u, pressed });
+                let mapped = match ev {
+                    InputEvent::Key { usage, .. } => usage.get(),
+                    _ => usage,
+                };
+                if pressed {
+                    self.touchpad_keys.insert(mapped);
+                } else {
+                    self.touchpad_keys.remove(&mapped);
+                }
+                if self.session.send_input(now, ev).is_ok() {
+                    self.forwarded += 1;
+                }
+            }
+            VideoInput::Text(text) => {
+                self.flush_pending_pointer(now);
+                self.send_touchpad_text(&text);
+            }
+            VideoInput::FocusLost => {
+                self.flush_pending_pointer(now);
+                let keys: Vec<u16> = std::mem::take(&mut self.touchpad_keys).into_iter().collect();
+                for u in keys {
+                    if let Ok(hid) = HidUsage::new(u) {
+                        let _ = self.session.send_input(
+                            now,
+                            InputEvent::Key {
+                                usage: hid,
+                                pressed: false,
+                            },
+                        );
+                    }
+                }
+                let btns = std::mem::replace(&mut self.touchpad_buttons, 0);
+                for b in 1..=5u8 {
+                    if btns & (1u8 << (b - 1)) != 0
+                        && let Ok(btn) = MouseButton::from_wire(u32::from(b))
+                    {
+                        let _ = self.session.send_input(
+                            now,
+                            InputEvent::Button {
+                                button: btn,
+                                pressed: false,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+        self.pump();
+    }
+
+    fn send_touchpad_text(&mut self, text: &str) {
+        let now = self.now();
+        if text.is_empty() {
+            return;
+        }
+        let all_ascii = text.chars().all(|c| touchpad_ascii_to_hid(c).is_some());
+        if all_ascii {
+            for ch in text.chars() {
+                if let Some((usage, shift)) = touchpad_ascii_to_hid(ch)
+                    && let Ok(k) = HidUsage::new(usage)
+                {
+                    if shift {
+                        let _ = self.session.send_input(
+                            now,
+                            InputEvent::Key {
+                                usage: HidUsage::LEFT_SHIFT,
+                                pressed: true,
+                            },
+                        );
+                    }
+                    let _ = self
+                        .session
+                        .send_input(now, InputEvent::Key { usage: k, pressed: true });
+                    let _ = self
+                        .session
+                        .send_input(now, InputEvent::Key { usage: k, pressed: false });
+                    if shift {
+                        let _ = self.session.send_input(
+                            now,
+                            InputEvent::Key {
+                                usage: HidUsage::LEFT_SHIFT,
+                                pressed: false,
+                            },
+                        );
+                    }
+                    self.forwarded += 1;
+                }
+            }
+            return;
+        }
+        if self.granted.contains(Capability::ClipboardIn)
+            && let Some(payload) = rf_session::encode_clipboard_text(text)
+        {
+            let _ = self.link.send(ChannelKind::Data, payload);
+            let mod_u = if self.keys_for_peer.peer == Some(rf_platform::Os::MacOs) {
+                0xE3u16
+            } else {
+                0xE0u16
+            };
+            if let (Ok(m), Ok(v)) = (HidUsage::new(mod_u), HidUsage::new(0x19)) {
+                let _ = self
+                    .session
+                    .send_input(now, InputEvent::Key { usage: m, pressed: true });
+                let _ = self
+                    .session
+                    .send_input(now, InputEvent::Key { usage: v, pressed: true });
+                let _ = self
+                    .session
+                    .send_input(now, InputEvent::Key { usage: v, pressed: false });
+                let _ = self
+                    .session
+                    .send_input(now, InputEvent::Key { usage: m, pressed: false });
+                self.forwarded += 1;
+            }
+        }
+    }
+
     /// 把拓扑中的对方屏幕编号换回对方系统的显示器编号。
     fn remote_display(&self, id: DisplayId) -> Option<u32> {
         let index = usize::try_from(id.0.checked_sub(REMOTE_BASE)?).ok()?;
@@ -1479,5 +1741,52 @@ pub(crate) fn sync_clipboard(
         for msg in c.poll_frames(platform) {
             let _ = link.send(ChannelKind::Data, msg);
         }
+    }
+}
+
+/// US-QWERTY ASCII 字符到 `(HID usage, 是否需要 Shift)` 的映射（供移动/XR 无线触控板键盘输入）。
+fn touchpad_ascii_to_hid(ch: char) -> Option<(u16, bool)> {
+    match ch {
+        'a'..='z' => Some((0x04 + (ch as u16 - b'a' as u16), false)),
+        'A'..='Z' => Some((0x04 + (ch as u16 - b'A' as u16), true)),
+        '1'..='9' => Some((0x1E + (ch as u16 - b'1' as u16), false)),
+        '0' => Some((0x27, false)),
+        '\n' | '\r' => Some((0x28, false)),
+        '\x08' => Some((0x2A, false)),
+        '\t' => Some((0x2B, false)),
+        ' ' => Some((0x2C, false)),
+        '-' => Some((0x2D, false)),
+        '_' => Some((0x2D, true)),
+        '=' => Some((0x2E, false)),
+        '+' => Some((0x2E, true)),
+        '[' => Some((0x2F, false)),
+        '{' => Some((0x2F, true)),
+        ']' => Some((0x30, false)),
+        '}' => Some((0x30, true)),
+        '\\' => Some((0x31, false)),
+        '|' => Some((0x31, true)),
+        ';' => Some((0x33, false)),
+        ':' => Some((0x33, true)),
+        '\'' => Some((0x34, false)),
+        '"' => Some((0x34, true)),
+        '`' => Some((0x35, false)),
+        '~' => Some((0x35, true)),
+        ',' => Some((0x36, false)),
+        '<' => Some((0x36, true)),
+        '.' => Some((0x37, false)),
+        '>' => Some((0x37, true)),
+        '/' => Some((0x38, false)),
+        '?' => Some((0x38, true)),
+        '!' => Some((0x1E, true)),
+        '@' => Some((0x1F, true)),
+        '#' => Some((0x20, true)),
+        '$' => Some((0x21, true)),
+        '%' => Some((0x22, true)),
+        '^' => Some((0x23, true)),
+        '&' => Some((0x24, true)),
+        '*' => Some((0x25, true)),
+        '(' => Some((0x26, true)),
+        ')' => Some((0x27, true)),
+        _ => None,
     }
 }

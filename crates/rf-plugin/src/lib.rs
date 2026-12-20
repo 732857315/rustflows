@@ -22,12 +22,12 @@ use std::time::{Duration, Instant};
 pub use rf_platform::Os;
 pub use rf_proto::{Capability, CapabilitySet};
 pub use rf_ui_core::{
-    ActionId, ArrangeScreen, ArrangeView, Badge, Block, DeviceKind, FieldId, GridLayout, Item, Key,
-    KeyInput, ListRow, MetricCard, Modifiers, OrbStatus, PageIcon, PageId, PageSpec,
-    PlatformExtraEvent, RemoteOverlay, SHOW_SOFT_KEYBOARD, TOGGLE_FULLSCREEN, TabItem, TermRun,
-    TerminalView, Tile, Tone, ToolbarAction, ToolbarTone, UiHost, UiRuntimeConfig, UiShortcut,
-    VideoAdjust, VideoGridStyle, VideoGridTile, VideoInput, VideoSurface, View, Waker,
-    set_hang_breadcrumb,
+    ActionId, ArrangeScreen, ArrangeView, Badge, Block, DRAG_WINDOW, DeviceKind, FieldId,
+    GridLayout, Item, Key, KeyInput, ListRow, MetricCard, Modifiers, OrbStatus, PageIcon, PageId,
+    PageSpec, PlatformExtraEvent, RemoteOverlay, SHOW_SOFT_KEYBOARD, TOGGLE_FLOAT_PIN,
+    TOGGLE_FLOAT_WINDOW, TOGGLE_FULLSCREEN, TabItem, TermRun, TerminalView, Tile, Tone,
+    ToolbarAction, ToolbarTone, UiHost, UiRuntimeConfig, UiShortcut, VideoAdjust, VideoGridStyle,
+    VideoGridTile, VideoInput, VideoSurface, View, Waker, set_hang_breadcrumb,
 };
 
 type DesktopLaunch = (Option<String>, Option<String>);
