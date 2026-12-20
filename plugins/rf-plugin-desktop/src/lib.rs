@@ -6,6 +6,7 @@
 //! - 同一 GitHub/Gitee 账号的设备之间直接连接；其他设备只需输入 IP，首次核对验证码，被控端
 //!   每次需要本机同意（连接、同意与信任由 rf-session 与 rf-personal 提供）。
 
+mod lan_dock;
 mod stream;
 mod viewer;
 
@@ -392,6 +393,7 @@ struct DesktopPlugin {
     waker: Option<Waker>,
     personal: Option<Personal>,
     agent: AgentWorker,
+    lan_dock: Option<lan_dock::LanDockWorker>,
     share_off: bool,
     auto_share: bool,
     known: KnownPeers,
@@ -708,6 +710,7 @@ impl DesktopPlugin {
             waker: None,
             personal,
             agent: AgentWorker::new(agent),
+            lan_dock: None,
             share_off,
             // 全平台（桌面电脑、Android 手机/平板、Meta Quest 头显）在未手动关闭共享时均自动监听 47802 并广播 desktop 服务，
             // 这样电脑端可直接看到并一键连接手机与 Quest；Android/Quest 端在被控时会按系统规则自动弹出投屏授权框。
@@ -800,8 +803,15 @@ impl DesktopPlugin {
             if let Some(p) = &self.personal
                 && publish_port
             {
-                let rx = p.register_issue_listener("desktop", id.clone(), agent_waker);
+                let rx = p.register_issue_listener("desktop", id.clone(), agent_waker.clone());
                 self.agent.with(|agent| agent.set_external_incoming(Some(rx)));
+                if cfg!(target_os = "android") {
+                    let (worker, dock_rx) =
+                        lan_dock::LanDockWorker::start(p.clone(), id.clone(), agent_waker);
+                    self.lan_dock = Some(worker);
+                    self.agent
+                        .with(|agent| agent.add_external_incoming(dock_rx));
+                }
                 p.set_service("desktop", Some(addr.port()));
             }
             self.agent.notify();
@@ -841,6 +851,7 @@ impl DesktopPlugin {
     }
 
     fn stop_sharing(&mut self) {
+        self.lan_dock = None;
         self.agent.stop();
         platform().stop_screen_capture();
         if let Some(p) = &self.personal {
@@ -2057,12 +2068,17 @@ impl DesktopPlugin {
                             .as_ref()
                             .and_then(|v| v.device_replicas.get(&d.fingerprint).copied())
                             .unwrap_or(0);
-                        let is_usb = Fingerprint::parse(&d.fingerprint)
-                            .ok()
+                        let parsed_fp = Fingerprint::parse(&d.fingerprint).ok();
+                        let is_usb = parsed_fp
                             .and_then(rf_session::usb_adb::local_addr_for)
                             .is_some();
+                        let dock_ip = parsed_fp
+                            .and_then(rf_link::dock::peer_addr)
+                            .map(|a| a.ip().to_string());
                         let mut detail = if is_usb {
                             format!("{} · USB 直连", d.os)
+                        } else if let Some(ip) = dock_ip.as_deref() {
+                            format!("{} · Wi-Fi 直连 · {ip}", d.os)
                         } else if let Some(ip) = rf_personal::preferred_peer_addr(&d.addrs) {
                             format!("{} · {ip}", d.os)
                         } else {
@@ -2077,6 +2093,8 @@ impl DesktopPlugin {
                         let online = self.bus.device_online(&d.fingerprint);
                         let badge = if is_usb {
                             Some(Badge::new("USB 在线", Tone::Positive))
+                        } else if dock_ip.is_some() && online == Some(true) {
+                            Some(Badge::new("Wi-Fi 在线", Tone::Positive))
                         } else if online == Some(true) {
                             Some(Badge::new("在线", Tone::Positive))
                         } else if online == Some(false) {
@@ -2116,7 +2134,19 @@ impl DesktopPlugin {
                             .as_ref()
                             .and_then(|v| v.device_replicas.get(&d.fingerprint).copied())
                             .unwrap_or(0);
-                        let mut detail = if let Some(ip) = rf_personal::preferred_peer_addr(&d.addrs) {
+                        let parsed_fp = Fingerprint::parse(&d.fingerprint).ok();
+                        let is_usb = parsed_fp
+                            .and_then(rf_session::usb_adb::local_addr_for)
+                            .is_some();
+                        let dock_ip = parsed_fp
+                            .and_then(rf_link::dock::peer_addr)
+                            .map(|a| a.ip().to_string());
+                        let online = self.bus.device_online(&d.fingerprint);
+                        let mut detail = if is_usb {
+                            format!("{} · USB 直连", d.os)
+                        } else if let Some(ip) = dock_ip.as_deref() {
+                            format!("{} · {ip}", d.os)
+                        } else if let Some(ip) = rf_personal::preferred_peer_addr(&d.addrs) {
                             format!("{} · {ip}", d.os)
                         } else {
                             format!("{} · P2P / Git 跨网", d.os)
@@ -2128,8 +2158,12 @@ impl DesktopPlugin {
                             kind: DeviceKind::guess(&d.os),
                             title: d.name.clone(),
                             detail,
-                            online: self.bus.device_online(&d.fingerprint),
-                            badge: if is_shared {
+                            online: if is_usb { Some(true) } else { online },
+                            badge: if is_usb {
+                                Some(Badge::new("USB 直连", Tone::Positive))
+                            } else if dock_ip.is_some() && online == Some(true) {
+                                Some(Badge::new("Wi-Fi 直连", Tone::Positive))
+                            } else if is_shared {
                                 Some(Badge::new("共享设备", Tone::Warning))
                             } else {
                                 None
@@ -4735,6 +4769,7 @@ impl Plugin for DesktopPlugin {
             platform().set_keep_screen_on(false);
         }
         self.disconnect_all();
+        self.lan_dock = None;
         self.agent.stop();
     }
 }

@@ -10,6 +10,7 @@
 //! 后续：QUIC 传输、Relay 与打洞、系统钥匙串存放私钥、SAS 配对。
 
 pub mod crypto;
+pub mod dock;
 mod identity;
 pub mod keychain;
 mod link;

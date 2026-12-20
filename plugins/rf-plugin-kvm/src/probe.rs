@@ -148,6 +148,15 @@ impl Prober {
         }
     }
 
+    /// 立即唤醒后台探测线程执行新一轮在线刷新（例如新设备通过局域网反向驻留接入时）。
+    pub(crate) fn trigger_now(&self) {
+        {
+            let mut s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            s.targets_rev = s.targets_rev.wrapping_add(1);
+        }
+        self.wake.notify_one();
+    }
+
     /// 若探测结果自 `last_version` 以来发生变化，则返回最新快照并更新版本号。
     pub(crate) fn snapshot_if_changed(
         &self,
@@ -197,9 +206,12 @@ fn run(state: &Arc<Mutex<State>>, wake: &Arc<Condvar>, stop: &AtomicBool) {
                         let expected = *expected;
                         let addrs = addrs.clone();
                         scope.spawn(move || {
-                            let up = addrs.iter().take(4).any(|a| {
-                                !stop.load(Ordering::SeqCst) && probe_peer(*a, expected, TIMEOUT)
-                            });
+                            let up = (!stop.load(Ordering::SeqCst)
+                                && rf_link::dock::has_live_dock(expected))
+                                || addrs.iter().take(4).any(|a| {
+                                    !stop.load(Ordering::SeqCst)
+                                        && probe_peer(*a, expected, TIMEOUT)
+                                });
                             (fp_str, up)
                         })
                     })

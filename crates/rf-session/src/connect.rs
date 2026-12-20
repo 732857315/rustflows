@@ -637,24 +637,53 @@ pub fn connect_smart_with_policy(
                 Workload::Desktop,
             );
             demote_cooled_down(&mut plan.direct_targets);
-            if let Some(fp) = expected
-                && let Some(usb) = crate::usb_adb::local_addr_for(fp)
-            {
-                let usb_s = usb.to_string();
-                if !plan.direct_targets.iter().any(|t| t == &usb_s) {
-                    plan.direct_targets.insert(0, usb_s);
-                }
-            }
+            let allow_lan = match policy.mode() {
+                rf_route::PathMode::DirectOnly => true,
+                rf_route::PathMode::RelayOnly => false,
+                rf_route::PathMode::AllowedKinds(kinds) => kinds.contains(RoutePathKind::Lan),
+            };
+            let usb_target = if allow_lan {
+                expected
+                    .and_then(crate::usb_adb::local_addr_for)
+                    .map(|usb| usb.to_string())
+            } else {
+                None
+            };
             let relay = if plan.allow_relay { relay } else { None };
             let git_connector = if plan.allow_git { git_connector } else { None };
             let has_fallback = (relay.is_some() || git_connector.is_some()) && expected.is_some();
-            let mut result = try_direct_targets(
-                &plan.direct_targets,
-                has_fallback,
-                &identity,
-                expected,
-                &waker,
-            );
+
+            // 连接优先级：
+            // 1. USB ADB 本地直连（插线时 <2ms，完全不受 VPN / 路由器影响）；
+            // 2. Wi-Fi 局域网反向驻留通道（RFLR，拔掉 USB 且手机/头显开着全局 Clash TUN VPN 仍 ~15ms 满速直连）；
+            // 3. 局域网/公网直连 TCP + UDP 反向敲门（RFRK）；
+            // 4. Git Issue 信令（含 rcand 反向 TCP / STUN UDP P2P / 中继 / Git 密文通道）。
+            let mut result = Err(LinkError::Closed);
+            if let Some(ref usb_s) = usb_target {
+                result = rf_link::connect_with_timeout(
+                    usb_s,
+                    DIRECT_FAST_TIMEOUT,
+                    &identity,
+                    expected,
+                    waker.clone(),
+                );
+            }
+            if result.is_err()
+                && allow_lan
+                && let Some(fp) = expected
+                && rf_link::dock::is_docked(fp)
+            {
+                result = rf_link::dock::take_docked_link(fp, &identity, waker.clone());
+            }
+            if result.is_err() {
+                result = try_direct_targets(
+                    &plan.direct_targets,
+                    has_fallback,
+                    &identity,
+                    expected,
+                    &waker,
+                );
+            }
             if result.is_err()
                 && let Some(target_fp) = expected
             {
@@ -1009,5 +1038,48 @@ mod tests {
                 target: AuthStrength::Mutual,
             })
         );
+    }
+
+    #[test]
+    fn connect_smart_uses_lan_reverse_dock_when_direct_unreachable() {
+        let desktop_id = Arc::new(Identity::generate().unwrap());
+        let quest_id = Arc::new(Identity::generate().unwrap());
+        let quest_fp = quest_id.fingerprint();
+        let listener = rf_link::Listener::bind("127.0.0.1:0".parse().unwrap(), &desktop_id).unwrap();
+        let listen_addr = listener.local_addr().unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = stop.clone();
+        let quest_bg = quest_id.clone();
+        let dock_thread = thread::spawn(move || {
+            rf_link::dock::dock_connect_and_wait(listen_addr, &quest_bg, None, &stop_bg)
+        });
+
+        for _ in 0..100 {
+            if rf_link::dock::is_docked(quest_fp) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(rf_link::dock::is_docked(quest_fp));
+
+        // 目标直连地址不可达（127.0.0.1:1），且没有中继/Git：应通过局域网反向驻留通道直接完成 mTLS 直连。
+        let connecting = connect_smart(
+            vec!["127.0.0.1:1".to_owned()],
+            None,
+            None,
+            desktop_id.clone(),
+            Some(quest_fp),
+            None,
+            String::new(),
+        )
+        .unwrap();
+        let desktop_link = connecting.rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+        let quest_link = dock_thread.join().unwrap().unwrap();
+        assert_eq!(desktop_link.peer_fingerprint(), quest_fp);
+        assert_eq!(quest_link.peer_fingerprint(), desktop_id.fingerprint());
+        assert_eq!(desktop_link.path_kind(), PathKind::Direct);
+        stop.store(true, Ordering::Release);
+        drop(listener);
     }
 }

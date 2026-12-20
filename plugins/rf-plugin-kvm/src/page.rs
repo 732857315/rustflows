@@ -525,12 +525,17 @@ impl KvmPlugin {
                     let is_shared = self.is_shared_device(&d.fingerprint);
                     let online = self.prober.online(&d.fingerprint);
                     let addr = rf_personal::preferred_peer_addr(&d.addrs).unwrap_or_default();
-                    let is_usb = rf_link::Fingerprint::parse(&d.fingerprint)
-                        .ok()
+                    let parsed_fp = rf_link::Fingerprint::parse(&d.fingerprint).ok();
+                    let is_usb = parsed_fp
                         .and_then(rf_session::usb_adb::local_addr_for)
                         .is_some();
+                    let dock_ip = parsed_fp
+                        .and_then(rf_link::dock::peer_addr)
+                        .map(|a| a.ip().to_string());
                     let mut detail = if is_usb {
                         format!("{} · USB 直连", d.os)
+                    } else if let Some(ip) = dock_ip.as_deref() {
+                        format!("{} · Wi-Fi 直连 · {ip}", d.os)
                     } else if addr.is_empty() {
                         format!("{} · {}", d.os, short_fp_display(&d.fingerprint))
                     } else {
@@ -1264,10 +1269,7 @@ impl KvmPlugin {
             .map(rf_personal::fingerprint_hex);
         let online_count = all_peers
             .iter()
-            .filter(|d| {
-                connected_to.as_deref() == Some(d.fingerprint.as_str())
-                    || self.prober.online(&d.fingerprint) == Some(true)
-            })
+            .filter(|d| self.is_device_online_now(&d.fingerprint, connected_to.as_deref()))
             .count();
         let own_count = all_peers
             .iter()
@@ -1455,12 +1457,17 @@ impl KvmPlugin {
                         .as_ref()
                         .and_then(|a| a.device_replicas.get(&d.fingerprint).copied())
                         .unwrap_or(0);
-                    let is_usb = rf_link::Fingerprint::parse(&d.fingerprint)
-                        .ok()
+                    let parsed_fp = rf_link::Fingerprint::parse(&d.fingerprint).ok();
+                    let is_usb = parsed_fp
                         .and_then(rf_session::usb_adb::local_addr_for)
                         .is_some();
+                    let dock_ip = parsed_fp
+                        .and_then(rf_link::dock::peer_addr)
+                        .map(|a| a.ip().to_string());
                     let mut detail = if is_usb {
                         format!("{} · USB 直连", d.os)
+                    } else if let Some(ip) = dock_ip.as_deref() {
+                        format!("{} · Wi-Fi 直连 · {ip}", d.os)
                     } else if addr.is_empty() {
                         format!("{} · {}", d.os, short_fp_display(&d.fingerprint))
                     } else {
@@ -1572,14 +1579,19 @@ impl KvmPlugin {
                     } else {
                         (None, Vec::new())
                     };
-                    let is_usb = rf_link::Fingerprint::parse(&d.fingerprint)
-                        .ok()
+                    let parsed_fp = rf_link::Fingerprint::parse(&d.fingerprint).ok();
+                    let is_usb = parsed_fp
                         .and_then(rf_session::usb_adb::local_addr_for)
                         .is_some();
+                    let dock_ip = parsed_fp
+                        .and_then(rf_link::dock::peer_addr)
+                        .map(|a| a.ip().to_string());
                     let badge = if this {
                         Some(Badge::new("KVM 中", Tone::Positive))
                     } else if is_usb {
                         Some(Badge::new("USB 直连", Tone::Positive))
+                    } else if dock_ip.is_some() && online == Some(true) {
+                        Some(Badge::new("Wi-Fi 直连", Tone::Positive))
                     } else if is_shared {
                         Some(Badge::new("共享", Tone::Warning))
                     } else {
@@ -1587,6 +1599,8 @@ impl KvmPlugin {
                     };
                     let mut detail = if is_usb {
                         format!("{} · USB 直连", d.os)
+                    } else if let Some(ip) = dock_ip.as_deref() {
+                        format!("{} · {ip}", d.os)
                     } else if addr.is_empty() {
                         format!("{} · {}", d.os, short_fp_display(&d.fingerprint))
                     } else {

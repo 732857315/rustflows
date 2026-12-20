@@ -294,6 +294,8 @@ struct KvmPlugin {
     prober: probe::Prober,
     /// 已同步到 `AppBus` 的探测结果版本号（避免无变化时克隆 Map）。
     probe_version: u64,
+    /// 已观测到的 `rf_link::dock` 局域网反向驻留表修订号（变更时立即触发在线探测）。
+    dock_revision: u64,
     /// 上次更新探测目标的时间（毫秒）。
     probe_updated: Option<u64>,
     /// 上次同步中继偏好与缓存 KVM 界面的时间（毫秒），避免每次网络唤醒都读磁盘。
@@ -443,6 +445,7 @@ pub fn plugin_with_bus(
         auto_share: !share_off,
         prober: probe::Prober::default(),
         probe_version: 0,
+        dock_revision: 0,
         probe_updated: None,
         relay_synced_ms: None,
         env_synced_ms: None,
@@ -978,6 +981,16 @@ impl KvmPlugin {
         !q_hex.is_empty() && d.fingerprint.to_ascii_lowercase().starts_with(&q_hex)
     }
 
+    pub(crate) fn is_device_online_now(&self, fp_str: &str, connected_to: Option<&str>) -> bool {
+        if connected_to == Some(fp_str) || self.prober.online(fp_str) == Some(true) {
+            return true;
+        }
+        Fingerprint::parse(fp_str)
+            .ok()
+            .and_then(rf_session::usb_adb::local_addr_for)
+            .is_some()
+    }
+
     /// 经标签筛选与搜索词过滤后的全量设备列表。
     pub(crate) fn filtered_devices(&self) -> Vec<DeviceRecord> {
         let connected_to = self.connected_peer_hex.as_deref();
@@ -985,8 +998,7 @@ impl KvmPlugin {
             .into_iter()
             .filter(|d| {
                 let is_shared = self.is_shared_device(&d.fingerprint);
-                let is_online = connected_to == Some(d.fingerprint.as_str())
-                    || self.prober.online(&d.fingerprint) == Some(true);
+                let is_online = self.is_device_online_now(&d.fingerprint, connected_to);
                 match self.device_filter {
                     DeviceFilter::All => true,
                     DeviceFilter::Online => is_online,
@@ -1030,14 +1042,18 @@ impl KvmPlugin {
         self.compact_list.unwrap_or(filtered_len >= 9)
     }
 
-    /// 更新在线探测的目标：覆盖全量设备（不截断），优先探测 USB 直连通道与 KVM / 桌面 / 终端监听端口。
+    /// 更新在线探测的目标：覆盖全量设备（不截断），优先探测 USB 直连、局域网反向驻留（RFLR）与 KVM / 桌面 / 终端监听端口。
     fn update_probe(&mut self, now_ms: u64) {
-        if self
-            .probe_updated
-            .is_some_and(|t| now_ms.saturating_sub(t) < 3000)
+        let dock_rev = rf_link::dock::revision();
+        let dock_changed = dock_rev != self.dock_revision;
+        if !dock_changed
+            && self
+                .probe_updated
+                .is_some_and(|t| now_ms.saturating_sub(t) < 3000)
         {
             return;
         }
+        self.dock_revision = dock_rev;
         self.probe_updated = Some(now_ms);
         if self.waker.is_some() {
             rf_session::usb_adb::ensure_started();
@@ -1071,10 +1087,14 @@ impl KvmPlugin {
                         addrs.push(std::net::SocketAddr::new(ip, port));
                     }
                 }
-                (!addrs.is_empty()).then_some((d.fingerprint, fp, addrs))
+                let docked = rf_link::dock::is_docked(fp);
+                (!addrs.is_empty() || docked).then_some((d.fingerprint, fp, addrs))
             })
             .collect();
         self.prober.set_targets(targets);
+        if dock_changed {
+            self.prober.trigger_now();
+        }
     }
 
     /// 连接账号或共享仓库中的某台设备：
@@ -2530,6 +2550,7 @@ impl Plugin for KvmPlugin {
             p.set_waker(waker.clone());
         }
         self.prober.set_waker(waker.clone());
+        rf_link::dock::register_change_waker(waker.clone());
         if let Some(core) = &self.core
             && let Ok(mut c) = core.lock()
         {
@@ -3571,6 +3592,7 @@ mod tests {
             auto_share: false,
             prober: probe::Prober::default(),
             probe_version: 0,
+            dock_revision: 0,
             probe_updated: None,
             relay_synced_ms: None,
             env_synced_ms: None,

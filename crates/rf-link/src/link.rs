@@ -38,6 +38,7 @@ const REVERSE_PRELUDE_LEN: usize = 12;
 const REVERSE_KNOCK_STAGGER: Duration = Duration::from_millis(120);
 const REVERSE_KNOCK_RETRY: Duration = Duration::from_millis(320);
 const MAX_CONCURRENT_REVERSE_DIALS: usize = 8;
+const MAX_CONCURRENT_CLASSIFIERS: usize = 16;
 const MAX_KNOCKS_PER_IP_WINDOW: usize = 8;
 const KNOCK_RATE_WINDOW: Duration = Duration::from_secs(2);
 const MAX_HIGH_FRAMES: usize = 4096;
@@ -685,7 +686,7 @@ pub(crate) fn client_on_stream(
     client_on_stream_with_timeout(tcp, identity, expected, path, waker, None)
 }
 
-fn client_on_stream_with_timeout(
+pub(crate) fn client_on_stream_with_timeout(
     tcp: TcpStream,
     identity: &Identity,
     expected: Option<Fingerprint>,
@@ -783,18 +784,48 @@ impl Listener {
 
         let tcp_tx = tx.clone();
         let tcp_stop = stop.clone();
+        let active_classifiers = Arc::new(AtomicUsize::new(0));
         let _ = thread::Builder::new()
             .name(format!("rf-tcp-acc-{}", local_addr.port()))
             .spawn(move || {
                 while !tcp_stop.load(Ordering::Acquire) {
                     match tcp.accept() {
-                        Ok((stream, _)) => {
+                        Ok((stream, peer)) => {
                             if tcp_stop.load(Ordering::Acquire) {
                                 break;
                             }
-                            if tcp_tx.send(Ok(stream)).is_err() {
-                                break;
+                            if !is_reverse_knock_allowed_ip(peer.ip()) {
+                                if tcp_tx.send(Ok(stream)).is_err() {
+                                    break;
+                                }
+                                continue;
                             }
+                            let prev = active_classifiers.fetch_add(1, Ordering::AcqRel);
+                            if prev >= MAX_CONCURRENT_CLASSIFIERS {
+                                active_classifiers.fetch_sub(1, Ordering::AcqRel);
+                                if tcp_tx.send(Ok(stream)).is_err() {
+                                    break;
+                                }
+                                continue;
+                            }
+                            let guard = ActiveDialGuard(active_classifiers.clone());
+                            let cls_tx = tcp_tx.clone();
+                            let cls_stop = tcp_stop.clone();
+                            let _ = thread::Builder::new()
+                                .name("rf-tcp-cls".to_owned())
+                                .spawn(move || {
+                                    let _guard = guard;
+                                    if cls_stop.load(Ordering::Acquire) {
+                                        return;
+                                    }
+                                    if crate::dock::try_intercept_dock(&stream, peer) {
+                                        crate::dock::accept_dock_stream(stream, peer);
+                                        return;
+                                    }
+                                    if !cls_stop.load(Ordering::Acquire) {
+                                        let _ = cls_tx.send(Ok(stream));
+                                    }
+                                });
                         }
                         Err(e) => {
                             if tcp_stop.load(Ordering::Acquire) {

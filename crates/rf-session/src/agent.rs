@@ -349,7 +349,7 @@ pub struct Agent {
     listeners: Vec<ListenerHandle>,
     incoming_tx: Option<Sender<Link>>,
     incoming: Option<Receiver<Link>>,
-    external_incoming: Option<Receiver<Link>>,
+    external_incomings: Vec<Receiver<Link>>,
     relay: Option<RelayStandby>,
     relay_spec: Option<(String, Option<String>, RelayService)>,
     /// 主连接（优先用于界面展示与输入控制）。
@@ -391,7 +391,7 @@ impl Agent {
             listeners: Vec::new(),
             incoming_tx: None,
             incoming: None,
-            external_incoming: None,
+            external_incomings: Vec::new(),
             relay: None,
             relay_spec: None,
             conn: None,
@@ -506,14 +506,22 @@ impl Agent {
         }
     }
 
-    /// 挂载额外的跨网接入连接源（例如 `rf-personal` 的 Git Issue 打洞 / 密文通道监听）。
+    /// 设置额外的跨网/局域网接入连接源（替换已有列表；传 `None` 清空）。
     pub fn set_external_incoming(&mut self, rx: Option<Receiver<Link>>) {
-        self.external_incoming = rx;
+        self.external_incomings.clear();
+        if let Some(rx) = rx {
+            self.external_incomings.push(rx);
+        }
+    }
+
+    /// 追加一条外部接入连接源（例如 Git Issue 监听与局域网反向驻留 `RFLR` 并行接收）。
+    pub fn add_external_incoming(&mut self, rx: Receiver<Link>) {
+        self.external_incomings.push(rx);
     }
 
     /// 是否已挂载外部接入连接源。
     pub fn has_external_incoming(&self) -> bool {
-        self.external_incoming.is_some()
+        !self.external_incomings.is_empty()
     }
 
     /// 开始监听（自动尝试 IPv4 + IPv6 双栈监听，以便公网 IPv6 直连）。
@@ -691,7 +699,7 @@ impl Agent {
         self.disconnect_aux_all();
         self.relay = None;
         self.relay_spec = None;
-        self.external_incoming = None;
+        self.external_incomings.clear();
         self.listeners.clear();
         self.incoming_tx = None;
         self.incoming = None;
@@ -1030,7 +1038,7 @@ impl Agent {
                 arrived.push(link);
             }
         }
-        if let Some(rx) = &self.external_incoming {
+        for rx in &self.external_incomings {
             while let Ok(link) = rx.try_recv() {
                 arrived.push(link);
             }
