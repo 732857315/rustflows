@@ -91,13 +91,14 @@ const EDIT_ACT_RIGHT: i32 = 11;
 const EDIT_ACT_TAB: i32 = 12;
 
 /// 将 Android `ImageReader` 输出的 `RGBA_8888`（可能带行对齐填充 `row_stride`）
-/// 转为紧凑 `BGRA8` 帧，并将 Alpha 通道强制设为 `0xFF`。
-pub fn rgba_to_bgra(
+/// 零分配写入已有缓冲区并转为紧凑 `BGRA8`（32 位字级通道交换，ARM64 NEON 自动向量化，Alpha 强制 `0xFF`）。
+pub fn rgba_to_bgra_into(
+    out: &mut Vec<u8>,
     src: &[u8],
     width: usize,
     height: usize,
     row_stride: usize,
-) -> Option<ScreenFrame> {
+) -> Option<usize> {
     if width == 0 || height == 0 || width > MAX_FRAME_DIM || height > MAX_FRAME_DIM {
         return None;
     }
@@ -110,17 +111,29 @@ pub fn rgba_to_bgra(
         return None;
     }
     let total = row_bytes.checked_mul(height)?;
-    let mut out = vec![0u8; total];
+    out.resize(total, 0);
     for y in 0..height {
         let s_row = &src[y * row_stride..y * row_stride + row_bytes];
         let d_row = &mut out[y * row_bytes..(y + 1) * row_bytes];
         for (sp, dp) in s_row.chunks_exact(4).zip(d_row.chunks_exact_mut(4)) {
-            dp[0] = sp[2];
-            dp[1] = sp[1];
-            dp[2] = sp[0];
-            dp[3] = 0xFF;
+            let v = u32::from_le_bytes([sp[0], sp[1], sp[2], sp[3]]);
+            let swapped = (v & 0x0000_FF00) | ((v & 0x0000_00FF) << 16) | ((v >> 16) & 0xFF) | 0xFF00_0000;
+            dp.copy_from_slice(&swapped.to_le_bytes());
         }
     }
+    Some(row_bytes)
+}
+
+/// 将 Android `ImageReader` 输出的 `RGBA_8888`（可能带行对齐填充 `row_stride`）
+/// 转为紧凑 `BGRA8` 帧，并将 Alpha 通道强制设为 `0xFF`。
+pub fn rgba_to_bgra(
+    src: &[u8],
+    width: usize,
+    height: usize,
+    row_stride: usize,
+) -> Option<ScreenFrame> {
+    let mut out = Vec::new();
+    let row_bytes = rgba_to_bgra_into(&mut out, src, width, height, row_stride)?;
     Some(ScreenFrame {
         width: width as u32,
         height: height as u32,
@@ -197,7 +210,7 @@ pub(crate) fn hid_to_ascii(usage: u16, shift: bool, caps: bool) -> Option<char> 
 }
 
 /// 将桌面鼠标滚轮增量转换为 Android 触摸滑动起止点，并确保滑动幅度越过高分屏 `touchSlop` 且严格钳制在屏幕边界内。
-#[cfg(any(target_os = "android", test))]
+#[cfg(test)]
 pub(crate) fn wheel_to_swipe_segment(
     cx: f32,
     cy: f32,
@@ -246,6 +259,104 @@ pub(crate) fn wheel_to_swipe_segment(
     Some((x1, y1, x2, y2))
 }
 
+/// 跨平台可测的滚轮冷却与尾量合批状态机（与 `RustFlowsAccessibilityService.injectWheelTick` 规则完全一致）：
+/// - 冷却期内累积同方向增量并给出 `flush_after_ms` 定时器延时，确保停止滚动后尾量必然准时送达；
+/// - 方向反转或静默超过 `stale_ms` 时立即丢弃旧尾量，绝不串向污染下一次滚动。
+#[cfg(test)]
+#[derive(Debug, Default)]
+pub(crate) struct WheelCoalescer {
+    last_dispatch_ms: Option<u64>,
+    last_input_ms: Option<u64>,
+    pending: (i32, i32),
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WheelDecision {
+    Dispatch(i32, i32),
+    ScheduleFlush(u64),
+    None,
+}
+
+#[cfg(test)]
+impl WheelCoalescer {
+    pub(crate) const COOLDOWN_MS: u64 = 95;
+    pub(crate) const STALE_MS: u64 = 320;
+
+    pub(crate) fn push(&mut self, now_ms: u64, dx: i32, dy: i32) -> WheelDecision {
+        if dx == 0 && dy == 0 {
+            return WheelDecision::None;
+        }
+        if self
+            .last_input_ms
+            .is_some_and(|t| now_ms.saturating_sub(t) >= Self::STALE_MS)
+        {
+            self.pending = (0, 0);
+        }
+        if (dx != 0 && self.pending.0 != 0 && dx.signum() != self.pending.0.signum())
+            || (dy != 0 && self.pending.1 != 0 && dy.signum() != self.pending.1.signum())
+        {
+            self.pending = (0, 0);
+        }
+        self.last_input_ms = Some(now_ms);
+        self.pending.0 = self.pending.0.saturating_add(dx);
+        self.pending.1 = self.pending.1.saturating_add(dy);
+        let ready = self
+            .last_dispatch_ms
+            .is_none_or(|t| now_ms.saturating_sub(t) >= Self::COOLDOWN_MS);
+        if ready {
+            let (sdx, sdy) = std::mem::take(&mut self.pending);
+            self.last_dispatch_ms = Some(now_ms);
+            WheelDecision::Dispatch(sdx, sdy)
+        } else {
+            let elapsed = now_ms.saturating_sub(self.last_dispatch_ms.unwrap_or(0));
+            WheelDecision::ScheduleFlush(Self::COOLDOWN_MS.saturating_sub(elapsed).max(1))
+        }
+    }
+
+    pub(crate) fn flush_due(&mut self, now_ms: u64) -> WheelDecision {
+        if self.pending == (0, 0) {
+            return WheelDecision::None;
+        }
+        if self
+            .last_input_ms
+            .is_some_and(|t| now_ms.saturating_sub(t) >= Self::STALE_MS)
+        {
+            self.pending = (0, 0);
+            return WheelDecision::None;
+        }
+        let ready = self
+            .last_dispatch_ms
+            .is_none_or(|t| now_ms.saturating_sub(t) >= Self::COOLDOWN_MS);
+        if ready {
+            let (sdx, sdy) = std::mem::take(&mut self.pending);
+            self.last_dispatch_ms = Some(now_ms);
+            WheelDecision::Dispatch(sdx, sdy)
+        } else {
+            let elapsed = now_ms.saturating_sub(self.last_dispatch_ms.unwrap_or(0));
+            WheelDecision::ScheduleFlush(Self::COOLDOWN_MS.saturating_sub(elapsed).max(1))
+        }
+    }
+}
+
+/// 等距重采样长路径（保留起点、终点与全部拐点/回拖形状，绝不因点数上限截断后半段 S 形轨迹）。
+#[cfg(test)]
+pub(crate) fn compact_drag_points(pts: &mut Vec<(f32, f32)>, max_points: usize) {
+    if max_points < 4 || pts.len() <= max_points {
+        return;
+    }
+    let last_idx = pts.len() - 1;
+    let mut out = Vec::with_capacity(max_points);
+    out.push(pts[0]);
+    let interior = max_points - 2;
+    for i in 1..=interior {
+        let src_idx = (i * last_idx) / (interior + 1);
+        out.push(pts[src_idx]);
+    }
+    out.push(pts[last_idx]);
+    *pts = out;
+}
+
 /// 将 `RustFlowsActivity` 软键盘回调的数字键码解码为 [`PlatformImeKey`]。
 #[cfg(any(target_os = "android", test))]
 pub(crate) fn decode_ime_key(code: i32) -> Option<PlatformImeKey> {
@@ -288,6 +399,9 @@ pub(crate) fn decode_panel_prop(code: i32) -> Option<SpatialPanelPropKind> {
         7 => Some(SpatialPanelPropKind::ToggleKeyboard),
         8 => Some(SpatialPanelPropKind::CycleColorTemp),
         9 => Some(SpatialPanelPropKind::Reset),
+        10 => Some(SpatialPanelPropKind::TogglePrivacy),
+        11 => Some(SpatialPanelPropKind::CycleCurvature),
+        12 => Some(SpatialPanelPropKind::Saturation),
         _ => None,
     }
 }
@@ -301,8 +415,10 @@ pub use native::{
     Java_dev_rustflows_RustFlowsActivity_nativeOnScroll,
     Java_dev_rustflows_RustFlowsActivity_nativeOnShortcut,
     Java_dev_rustflows_RustFlowsActivity_nativeOnThumbstick,
+    Java_dev_rustflows_RustFlowsCaptureService_nativeIsStreamingActive,
     Java_dev_rustflows_RustFlowsCaptureService_nativeOnAudioPcm,
     Java_dev_rustflows_RustFlowsCaptureService_nativeOnScreenFrame,
+    Java_dev_rustflows_RustFlowsCaptureService_nativeOnScreenFrameDirect,
     Java_dev_rustflows_RustFlowsPanelActivity_nativeOnPanelButton,
     Java_dev_rustflows_RustFlowsPanelActivity_nativeOnPanelClosed,
     Java_dev_rustflows_RustFlowsPanelActivity_nativeOnPanelFocused,
@@ -346,8 +462,7 @@ mod native {
         GLOBAL_ACTION_LOCK_SCREEN, HID_BACKSPACE, HID_CAPS_LOCK, HID_DELETE, HID_END, HID_ENTER,
         HID_HOME, HID_KP_ENTER, HID_LEFT, HID_LEFT_CTRL, HID_LEFT_SHIFT, HID_RIGHT,
         HID_RIGHT_CTRL, HID_RIGHT_SHIFT, HID_TAB, MAX_FRAME_DIM, decode_ime_key, decode_panel_prop,
-        decode_shortcut, hid_to_ascii, hid_to_global_action, normalized_to_pixel, rgba_to_bgra,
-        wheel_to_swipe_segment,
+        decode_shortcut, hid_to_ascii, hid_to_global_action, normalized_to_pixel, rgba_to_bgra_into,
     };
     use crate::jni::{EnvGuard, JValue};
 
@@ -355,10 +470,7 @@ mod native {
     const CAPTURE_CLASS: &str = "dev.rustflows.RustFlowsCaptureService";
     const A11Y_CLASS: &str = "dev.rustflows.RustFlowsAccessibilityService";
     const PANEL_CLASS: &str = "dev.rustflows.RustFlowsPanelActivity";
-    const TAP_SLOP_PX: f32 = 12.0;
-    const LONG_PRESS_THRESHOLD: Duration = Duration::from_millis(420);
-    const WHEEL_COOLDOWN: Duration = Duration::from_millis(145);
-    const MAX_DRAG_POINTS: usize = 16;
+    const CURSOR_UPDATE_INTERVAL: Duration = Duration::from_millis(16);
     const MAX_IME_QUEUE: usize = 256;
     const MAX_EXTRA_QUEUE: usize = 256;
     const MAX_PANEL_EVENT_QUEUE: usize = 512;
@@ -366,8 +478,11 @@ mod native {
     type ImeWaker = Arc<dyn Fn() + Send + Sync>;
 
     static LATEST_FRAME: Mutex<Option<(u64, ScreenFrame)>> = Mutex::new(None);
+    static SPARE_FRAME_BUF: Mutex<Vec<u8>> = Mutex::new(Vec::new());
     static FRAME_SEQ: AtomicU64 = AtomicU64::new(0);
     static LAST_FRAME_DIM: AtomicU64 = AtomicU64::new(0);
+    static CACHED_DISPLAY_DIM: AtomicU64 = AtomicU64::new(0);
+    static DISPLAY_DIM_REFRESH_MS: AtomicU64 = AtomicU64::new(0);
     static LAST_STREAM_POLL_MS: AtomicU64 = AtomicU64::new(0);
     static MONO_EPOCH: OnceLock<Instant> = OnceLock::new();
 
@@ -381,7 +496,48 @@ mod native {
 
     fn is_video_streaming_recently() -> bool {
         let last = LAST_STREAM_POLL_MS.load(Ordering::Relaxed);
-        last > 0 && mono_ms().saturating_sub(last) < 600
+        last > 0 && mono_ms().saturating_sub(last) < 1500
+    }
+
+    fn store_rgba_frame(bytes: &[u8], width: usize, height: usize, row_stride: usize) {
+        let mut buf = {
+            let mut spare = SPARE_FRAME_BUF
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            std::mem::take(&mut *spare)
+        };
+        let Some(stride) = rgba_to_bgra_into(&mut buf, bytes, width, height, row_stride) else {
+            let mut spare = SPARE_FRAME_BUF
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if spare.is_empty() {
+                *spare = buf;
+            }
+            return;
+        };
+        let frame = ScreenFrame {
+            width: width as u32,
+            height: height as u32,
+            stride,
+            data: buf,
+        };
+        let packed = (u64::from(frame.width) << 32) | u64::from(frame.height);
+        LAST_FRAME_DIM.store(packed, Ordering::Relaxed);
+        let seq = FRAME_SEQ.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        let prev = {
+            let mut slot = LATEST_FRAME
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            slot.replace((seq, frame))
+        };
+        if let Some((_, old)) = prev {
+            let mut spare = SPARE_FRAME_BUF
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if spare.capacity() < old.data.capacity() {
+                *spare = old.data;
+            }
+        }
     }
     static IME_QUEUE: Mutex<VecDeque<PlatformImeEvent>> = Mutex::new(VecDeque::new());
     static EXTRA_INPUT_QUEUE: Mutex<VecDeque<PlatformInputEvent>> = Mutex::new(VecDeque::new());
@@ -516,7 +672,50 @@ mod native {
         }
     }
 
-    /// 由 `RustFlowsCaptureService` 的 `OnImageAvailableListener` 在采集线程直接调用。
+    /// 由 `RustFlowsCaptureService` 的 `OnImageAvailableListener` 零拷贝直传 Direct `ByteBuffer`。
+    ///
+    /// # Safety
+    /// `env` 必须是当前线程有效的 `JNIEnv *`，`buf` 必须是有效的直接 `ByteBuffer` 局部引用或空指针。
+    #[unsafe(no_mangle)]
+    #[allow(non_snake_case)]
+    pub unsafe extern "system" fn Java_dev_rustflows_RustFlowsCaptureService_nativeOnScreenFrameDirect(
+        env: *mut c_void,
+        _cls: *mut c_void,
+        buf: *mut c_void,
+        width: i32,
+        height: i32,
+        row_stride: i32,
+    ) {
+        let max = MAX_FRAME_DIM as i32;
+        if !(1..=max).contains(&width) || !(1..=max).contains(&height) || row_stride < width * 4 {
+            return;
+        }
+        // SAFETY: ART 在调用本 JNI 导出函数时传入当前线程有效的 JNIEnv 指针。
+        let Some(guard) = (unsafe { EnvGuard::from_raw(env) }) else {
+            return;
+        };
+        // SAFETY: buf 为 Java 传入的 Direct ByteBuffer，在本次回调返回前由 Image.close 保持有效。
+        let _ = unsafe {
+            guard.with_direct_buffer(buf, |bytes| {
+                store_rgba_frame(bytes, width as usize, height as usize, row_stride as usize);
+            })
+        };
+    }
+
+    /// 供 `RustFlowsCaptureService` 查询近期是否有远端观看者拉流，便于无人观看时自动降至 3 FPS 省电。
+    ///
+    /// # Safety
+    /// 标准 JNI 签名，无指针解引用。
+    #[unsafe(no_mangle)]
+    #[allow(non_snake_case)]
+    pub unsafe extern "system" fn Java_dev_rustflows_RustFlowsCaptureService_nativeIsStreamingActive(
+        _env: *mut c_void,
+        _cls: *mut c_void,
+    ) -> u8 {
+        u8::from(is_video_streaming_recently())
+    }
+
+    /// 由 `RustFlowsCaptureService` 的 `OnImageAvailableListener` 在非直接缓冲场景下回退调用。
     ///
     /// # Safety
     /// `env` 必须是当前线程有效的 `JNIEnv *`，`data` 必须是有效的 `jbyteArray` 引用或空指针。
@@ -538,20 +737,11 @@ mod native {
         let Some(guard) = (unsafe { EnvGuard::from_raw(env) }) else {
             return;
         };
-        let mut converted = None;
         // SAFETY: data 为 JNI 传入的 byte[]（jbyteArray）局部引用或 null。
         unsafe {
             guard.with_byte_array(data, |bytes| {
-                converted = rgba_to_bgra(bytes, width as usize, height as usize, row_stride as usize);
+                store_rgba_frame(bytes, width as usize, height as usize, row_stride as usize);
             });
-        }
-        if let Some(frame) = converted {
-            let packed = (u64::from(frame.width) << 32) | u64::from(frame.height);
-            LAST_FRAME_DIM.store(packed, Ordering::Relaxed);
-            let seq = FRAME_SEQ.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
-            *LATEST_FRAME
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner) = Some((seq, frame));
         }
     }
 
@@ -868,8 +1058,12 @@ mod native {
 
     /// 阻止链接器裁掉所有 JNI 导出符号。
     pub(crate) fn ensure_jni_linked() {
-        let syms: [usize; 17] = [
+        let syms: [usize; 19] = [
             Java_dev_rustflows_RustFlowsCaptureService_nativeOnScreenFrame as *const () as usize,
+            Java_dev_rustflows_RustFlowsCaptureService_nativeOnScreenFrameDirect as *const ()
+                as usize,
+            Java_dev_rustflows_RustFlowsCaptureService_nativeIsStreamingActive as *const ()
+                as usize,
             Java_dev_rustflows_RustFlowsCaptureService_nativeOnAudioPcm as *const () as usize,
             Java_dev_rustflows_RustFlowsActivity_nativeOnImeCommit as *const () as usize,
             Java_dev_rustflows_RustFlowsActivity_nativeOnImeKey as *const () as usize,
@@ -1265,7 +1459,32 @@ mod native {
         let Some(cls) = env.load_app_class(act, PANEL_CLASS) else {
             return;
         };
-        if let Some(mid) = env.static_method_id(cls, c"pushPanelFrame", c"(III[B)V")
+        // 优先走 Direct ByteBuffer 零 GC 推帧（Quest 3 多达 6 块 3D 独立窗并发 60/90 FPS 无堆抖动）。
+        let pushed_direct = if let Some(mid) =
+            env.static_method_id(cls, c"pushPanelFrameDirect", c"(IIILjava/nio/ByteBuffer;)V")
+        {
+            // SAFETY: bgra 切片在同步 call_static_void 返回前始终有效，Java 端在返回前已完成像素拷贝。
+            if let Some(buf) = unsafe { env.new_direct_byte_buffer(bgra) } {
+                let _ = env.call_static_void(
+                    cls,
+                    mid,
+                    &[
+                        JValue::int(slot as i32),
+                        JValue::int(width as i32),
+                        JValue::int(height as i32),
+                        JValue::obj(buf),
+                    ],
+                );
+                env.delete_local(buf);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if !pushed_direct
+            && let Some(mid) = env.static_method_id(cls, c"pushPanelFrame", c"(III[B)V")
             && let Some(arr) = env.new_byte_array(bgra)
         {
             let _ = env.call_static_void(
@@ -1427,25 +1646,27 @@ mod native {
     }
 
     pub(crate) fn display_size() -> (u32, u32) {
-        if let Some(size) = query_class_display_size(CAPTURE_CLASS) {
-            return size;
+        let now = mono_ms();
+        let cached = CACHED_DISPLAY_DIM.load(Ordering::Relaxed);
+        let refreshed = DISPLAY_DIM_REFRESH_MS.load(Ordering::Relaxed);
+        if cached != 0 && now.saturating_sub(refreshed) < 1000 {
+            let w = (cached >> 32) as u32;
+            let h = (cached & 0xFFFF_FFFF) as u32;
+            if w > 0 && h > 0 {
+                return (w, h);
+            }
         }
-        if let Some(size) = query_class_display_size(ACTIVITY_CLASS) {
-            return size;
+        let queried = query_class_display_size(CAPTURE_CLASS)
+            .or_else(|| query_class_display_size(ACTIVITY_CLASS));
+        if let Some((w, h)) = queried {
+            CACHED_DISPLAY_DIM.store((u64::from(w) << 32) | u64::from(h), Ordering::Relaxed);
+            DISPLAY_DIM_REFRESH_MS.store(now, Ordering::Relaxed);
+            return (w, h);
         }
         let packed = LAST_FRAME_DIM.load(Ordering::Relaxed);
         let w = (packed >> 32) as u32;
         let h = (packed & 0xFFFF_FFFF) as u32;
         if w > 0 && h > 0 { (w, h) } else { (1280, 720) }
-    }
-
-    fn inject_tap(x: f32, y: f32) -> bool {
-        call_static_bool(
-            A11Y_CLASS,
-            c"injectTap",
-            c"(FF)Z",
-            &[JValue::float(x), JValue::float(y)],
-        )
     }
 
     fn inject_long_press(x: f32, y: f32, duration_ms: i32) -> bool {
@@ -1457,56 +1678,60 @@ mod native {
         )
     }
 
-    fn inject_swipe(x1: f32, y1: f32, x2: f32, y2: f32, duration_ms: i32) -> bool {
+    fn pointer_down_live(x: f32, y: f32) -> bool {
         call_static_bool(
             A11Y_CLASS,
-            c"injectSwipe",
-            c"(FFFFI)Z",
-            &[
-                JValue::float(x1),
-                JValue::float(y1),
-                JValue::float(x2),
-                JValue::float(y2),
-                JValue::int(duration_ms),
-            ],
+            c"onPointerDown",
+            c"(FF)Z",
+            &[JValue::float(x), JValue::float(y)],
         )
     }
 
-    fn inject_path(points: &[(f32, f32)], duration_ms: i32) -> bool {
-        if points.len() < 2 {
-            return false;
-        }
-        if points.len() == 2 {
-            return inject_swipe(
-                points[0].0,
-                points[0].1,
-                points[1].0,
-                points[1].1,
-                duration_ms,
-            );
-        }
+    fn pointer_move_live(x: f32, y: f32) -> bool {
+        call_static_bool(
+            A11Y_CLASS,
+            c"onPointerMove",
+            c"(FF)Z",
+            &[JValue::float(x), JValue::float(y)],
+        )
+    }
+
+    fn pointer_up_live(x: f32, y: f32) -> bool {
+        call_static_bool(
+            A11Y_CLASS,
+            c"onPointerUp",
+            c"(FF)Z",
+            &[JValue::float(x), JValue::float(y)],
+        )
+    }
+
+    fn pointer_cancel_live() {
         let Some((env, act)) = EnvGuard::attach() else {
-            return false;
+            return;
         };
         let Some(cls) = env.load_app_class(act, A11Y_CLASS) else {
-            return false;
+            return;
         };
-        let mut flat = Vec::with_capacity(points.len() * 2);
-        for &(x, y) in points {
-            flat.push(x);
-            flat.push(y);
+        if let Some(mid) = env.static_method_id(cls, c"cancelPointer", c"()V") {
+            let _ = env.call_static_void(cls, mid, &[]);
         }
-        let ok = if let Some(mid) = env.static_method_id(cls, c"injectPath", c"([FI)Z")
-            && let Some(arr) = env.new_float_array(&flat)
-        {
-            let r = env.call_static_bool(cls, mid, &[JValue::obj(arr), JValue::int(duration_ms)]);
-            env.delete_local(arr);
-            r
-        } else {
-            false
-        };
         env.delete_local(cls);
-        ok
+    }
+
+    fn inject_wheel_tick(cx: f32, cy: f32, dx: i32, dy: i32, width: u32, height: u32) -> bool {
+        call_static_bool(
+            A11Y_CLASS,
+            c"injectWheelTick",
+            c"(FFIIII)Z",
+            &[
+                JValue::float(cx),
+                JValue::float(cy),
+                JValue::int(dx),
+                JValue::int(dy),
+                JValue::int(width as i32),
+                JValue::int(height as i32),
+            ],
+        )
     }
 
     fn inject_global_action(action: i32) -> bool {
@@ -1547,26 +1772,27 @@ mod native {
     impl ScreenStream for AndroidScreenStream {
         fn latest(&mut self) -> Option<ScreenFrame> {
             LAST_STREAM_POLL_MS.store(mono_ms().max(1), Ordering::Relaxed);
-            let guard = LATEST_FRAME
+            let mut guard = LATEST_FRAME
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            let (seq, frame) = guard.as_ref()?;
+            let (seq, _) = guard.as_ref()?;
             if *seq == self.last_seq {
                 return None;
             }
-            self.last_seq = *seq;
-            Some(frame.clone())
+            let (seq, frame) = guard.take()?;
+            self.last_seq = seq;
+            Some(frame)
         }
     }
 
     #[derive(Debug, Default)]
     pub(crate) struct AndroidGestureInjector {
         cursor: (u16, u16),
-        pressed_at: Option<((u16, u16), Instant)>,
-        drag_points: Vec<(f32, f32)>,
-        wheel_pending: (i32, i32),
-        last_wheel_at: Option<Instant>,
+        left_pressed: bool,
+        last_move_sent_pos: (f32, f32),
         cursor_overlay_shown: bool,
+        last_cursor_sent_at: Option<Instant>,
+        last_cursor_sent_pos: (f32, f32),
         left_ctrl: bool,
         right_ctrl: bool,
         left_shift: bool,
@@ -1577,6 +1803,10 @@ mod native {
 
     impl Drop for AndroidGestureInjector {
         fn drop(&mut self) {
+            if self.left_pressed {
+                self.left_pressed = false;
+                pointer_cancel_live();
+            }
             if self.cursor_overlay_shown {
                 hide_remote_cursor();
             }
@@ -1597,34 +1827,42 @@ mod native {
 
         fn sync_cursor_overlay(&mut self, x: f32, y: f32) {
             // 仅在未向远端推流画面（即桌面键鼠直控身旁手机/Quest 的 KVM 场景）时显示本机悬浮光标，
-            // 远程桌面观看端直接保留本机零延迟原生光标，杜绝任何双光标。
+            // 远程桌面观看端直接保留本机零延迟原生光标，杜绝双光标且远程桌面移动鼠标零 JNI 开销。
             if is_video_streaming_recently() {
                 if self.cursor_overlay_shown {
                     self.cursor_overlay_shown = false;
                     hide_remote_cursor();
                 }
-            } else {
-                self.cursor_overlay_shown = true;
-                update_remote_cursor(x, y);
-            }
-        }
-
-        fn push_drag_sample(&mut self, x: f32, y: f32) {
-            if self.drag_points.len() >= MAX_DRAG_POINTS {
-                // 保留起点与平滑采样点，更新终点。
-                if let Some(last) = self.drag_points.last_mut() {
-                    *last = (x, y);
-                }
                 return;
             }
-            if let Some(&(px, py)) = self.drag_points.last() {
-                let dx = x - px;
-                let dy = y - py;
-                if dx * dx + dy * dy < 144.0 {
-                    return;
-                }
+            let dx = x - self.last_cursor_sent_pos.0;
+            let dy = y - self.last_cursor_sent_pos.1;
+            if self.cursor_overlay_shown
+                && (dx * dx + dy * dy < 4.0
+                    || self
+                        .last_cursor_sent_at
+                        .is_some_and(|t| t.elapsed() < CURSOR_UPDATE_INTERVAL))
+            {
+                return;
             }
-            self.drag_points.push((x, y));
+            self.cursor_overlay_shown = true;
+            self.last_cursor_sent_at = Some(Instant::now());
+            self.last_cursor_sent_pos = (x, y);
+            update_remote_cursor(x, y);
+        }
+
+        fn forward_live_move(&mut self, px: f32, py: f32) {
+            if !self.left_pressed {
+                return;
+            }
+            let dx = px - self.last_move_sent_pos.0;
+            let dy = py - self.last_move_sent_pos.1;
+            if dx * dx + dy * dy < 4.0 {
+                return;
+            }
+            self.last_move_sent_pos = (px, py);
+            let ok = pointer_move_live(px, py);
+            self.record(ok);
         }
     }
 
@@ -1634,9 +1872,7 @@ mod native {
             let (w, h) = display_size();
             let px = normalized_to_pixel(x, w);
             let py = normalized_to_pixel(y, h);
-            if self.pressed_at.is_some() {
-                self.push_drag_sample(px, py);
-            }
+            self.forward_live_move(px, py);
             self.sync_cursor_overlay(px, py);
         }
 
@@ -1648,65 +1884,33 @@ mod native {
             self.cursor.1 = (i32::from(self.cursor.1) + step_y).clamp(0, 65535) as u16;
             let px = normalized_to_pixel(self.cursor.0, w);
             let py = normalized_to_pixel(self.cursor.1, h);
-            if self.pressed_at.is_some() {
-                self.push_drag_sample(px, py);
-            }
+            self.forward_live_move(px, py);
             self.sync_cursor_overlay(px, py);
         }
 
         fn button(&mut self, button: u8, pressed: bool) {
             match button {
                 1 => {
-                    if pressed {
-                        let (w, h) = display_size();
-                        let x1 = normalized_to_pixel(self.cursor.0, w);
-                        let y1 = normalized_to_pixel(self.cursor.1, h);
-                        self.pressed_at = Some((self.cursor, Instant::now()));
-                        self.drag_points.clear();
-                        self.drag_points.push((x1, y1));
-                        return;
-                    }
-                    let Some((start, started_at)) = self.pressed_at.take() else {
-                        self.drag_points.clear();
-                        return;
-                    };
                     let (w, h) = display_size();
-                    let x1 = normalized_to_pixel(start.0, w);
-                    let y1 = normalized_to_pixel(start.1, h);
-                    let x2 = normalized_to_pixel(self.cursor.0, w);
-                    let y2 = normalized_to_pixel(self.cursor.1, h);
-                    let elapsed = started_at.elapsed();
-                    let mut pts = std::mem::take(&mut self.drag_points);
-                    let mut max_dist_sq = (x2 - x1) * (x2 - x1) + (y2 - y1) * (y2 - y1);
-                    for &(px, py) in &pts {
-                        let d2 = (px - x1) * (px - x1) + (py - y1) * (py - y1);
-                        if d2 > max_dist_sq {
-                            max_dist_sq = d2;
-                        }
+                    let px = normalized_to_pixel(self.cursor.0, w);
+                    let py = normalized_to_pixel(self.cursor.1, h);
+                    if pressed {
+                        self.left_pressed = true;
+                        self.last_move_sent_pos = (px, py);
+                        let ok = pointer_down_live(px, py);
+                        self.record(ok);
+                    } else if self.left_pressed {
+                        self.left_pressed = false;
+                        let ok = pointer_up_live(px, py);
+                        self.record(ok);
                     }
-                    let ok = if max_dist_sq > TAP_SLOP_PX * TAP_SLOP_PX {
-                        if pts.is_empty() {
-                            pts.push((x1, y1));
-                        }
-                        if pts.last().copied() != Some((x2, y2)) {
-                            pts.push((x2, y2));
-                        }
-                        let dur_ms = elapsed.as_millis().clamp(80, 2200) as i32;
-                        inject_path(&pts, dur_ms)
-                    } else if elapsed >= LONG_PRESS_THRESHOLD {
-                        let dur_ms = elapsed.as_millis().clamp(450, 2500) as i32;
-                        inject_long_press(x2, y2, dur_ms)
-                    } else {
-                        inject_tap(x2, y2)
-                    };
-                    self.record(ok);
                 }
                 2 if !pressed => {
                     // 右键抬起映射为长按（弹出 Android / Quest 上下文菜单）。
                     let (w, h) = display_size();
                     let x = normalized_to_pixel(self.cursor.0, w);
                     let y = normalized_to_pixel(self.cursor.1, h);
-                    let ok = inject_long_press(x, y, 550);
+                    let ok = inject_long_press(x, y, 520);
                     self.record(ok);
                 }
                 4 if !pressed => {
@@ -1719,23 +1923,14 @@ mod native {
         }
 
         fn wheel(&mut self, dx: i32, dy: i32) {
-            self.wheel_pending.0 = self.wheel_pending.0.saturating_add(dx);
-            self.wheel_pending.1 = self.wheel_pending.1.saturating_add(dy);
-            if self
-                .last_wheel_at
-                .is_some_and(|t| t.elapsed() < WHEEL_COOLDOWN)
-            {
+            if dx == 0 && dy == 0 {
                 return;
             }
-            let (adx, ady) = std::mem::take(&mut self.wheel_pending);
             let (w, h) = display_size();
             let cx = normalized_to_pixel(self.cursor.0, w);
             let cy = normalized_to_pixel(self.cursor.1, h);
-            if let Some((x1, y1, x2, y2)) = wheel_to_swipe_segment(cx, cy, adx, ady, w, h) {
-                self.last_wheel_at = Some(Instant::now());
-                let ok = inject_swipe(x1, y1, x2, y2, 120);
-                self.record(ok);
-            }
+            let ok = inject_wheel_tick(cx, cy, dx, dy, w, h);
+            self.record(ok);
         }
 
         fn key(&mut self, usage: u16, pressed: bool) {
@@ -1898,6 +2093,53 @@ mod tests {
         let top = wheel_to_swipe_segment(10.0, 10.0, 0, -200, 1080, 1920).unwrap();
         assert!(top.1 > top.3 && top.3 >= 4.0);
         assert_eq!(wheel_to_swipe_segment(500.0, 400.0, 0, 0, 1080, 1920), None);
+    }
+
+    #[test]
+    fn wheel_coalescer_flushes_tail_and_isolates_direction_reversal() {
+        let mut wc = WheelCoalescer::default();
+        // t=0 立即派发
+        assert_eq!(wc.push(0, 0, -40), WheelDecision::Dispatch(0, -40));
+        // t=50 冷却期内累积并预约 45ms 后自动冲刷尾量（不再滞留丢失）
+        assert_eq!(wc.push(50, 0, -35), WheelDecision::ScheduleFlush(45));
+        assert_eq!(wc.flush_due(70), WheelDecision::ScheduleFlush(25));
+        assert_eq!(wc.flush_due(95), WheelDecision::Dispatch(0, -35));
+        assert_eq!(wc.flush_due(200), WheelDecision::None);
+
+        // 冷却期内反向滚动绝不被前一次残余方向污染
+        assert_eq!(wc.push(300, 0, -40), WheelDecision::Dispatch(0, -40));
+        assert_eq!(wc.push(340, 0, -30), WheelDecision::ScheduleFlush(55));
+        assert_eq!(wc.push(360, 0, 25), WheelDecision::ScheduleFlush(35));
+        assert_eq!(wc.flush_due(395), WheelDecision::Dispatch(0, 25));
+
+        // 静默超期丢弃陈旧尾量，绝不串到下次手势
+        assert_eq!(wc.push(500, 0, -40), WheelDecision::Dispatch(0, -40));
+        assert_eq!(wc.push(540, 0, -20), WheelDecision::ScheduleFlush(55));
+        assert_eq!(wc.flush_due(900), WheelDecision::None);
+    }
+
+    #[test]
+    fn compact_drag_points_preserves_s_curve_and_backtrack_midpoint() {
+        let mut pts = Vec::new();
+        for i in 0..=40 {
+            let t = i as f32 / 40.0;
+            // S 形 + 回拖轨迹：先向右上方拐到 x=900，再回拖到 x=200，最后拉回 x=800
+            let x = if t < 0.35 {
+                200.0 + (t / 0.35) * 700.0
+            } else if t < 0.7 {
+                900.0 - ((t - 0.35) / 0.35) * 700.0
+            } else {
+                200.0 + ((t - 0.7) / 0.3) * 600.0
+            };
+            pts.push((x, 100.0 + t * 1000.0));
+        }
+        compact_drag_points(&mut pts, 16);
+        assert_eq!(pts.len(), 16);
+        assert!((pts[0].0 - 200.0).abs() < 1.0);
+        assert!((pts[15].0 - 800.0).abs() < 1.0);
+        // 必须同时保留前半段右拐峰值(>800)与后半段回拖谷值(<300)，绝不被截断成直线
+        assert!(pts.iter().any(|p| p.0 > 800.0));
+        assert!(pts.iter().any(|p| p.0 < 300.0 && p.1 > 600.0));
     }
 
     #[test]

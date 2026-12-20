@@ -50,6 +50,9 @@ struct JniEnv {
 
 const IDX_FIND_CLASS: usize = 6;
 const IDX_EXCEPTION_CHECK: usize = 228;
+const IDX_NEW_DIRECT_BYTE_BUFFER: usize = 229;
+const IDX_GET_DIRECT_BUFFER_ADDRESS: usize = 230;
+const IDX_GET_DIRECT_BUFFER_CAPACITY: usize = 231;
 const IDX_EXCEPTION_CLEAR: usize = 17;
 const IDX_DELETE_LOCAL_REF: usize = 23;
 const IDX_NEW_OBJECT_A: usize = 30;
@@ -69,13 +72,11 @@ const IDX_RELEASE_STRING_UTF_CHARS: usize = 170;
 const IDX_GET_ARRAY_LENGTH: usize = 171;
 const IDX_GET_OBJECT_ARRAY_ELEMENT: usize = 173;
 const IDX_NEW_BYTE_ARRAY: usize = 176;
-const IDX_NEW_FLOAT_ARRAY: usize = 181;
 const IDX_GET_BYTE_ARRAY_ELEMENTS: usize = 184;
 const IDX_GET_SHORT_ARRAY_ELEMENTS: usize = 186;
 const IDX_RELEASE_BYTE_ARRAY_ELEMENTS: usize = 192;
 const IDX_RELEASE_SHORT_ARRAY_ELEMENTS: usize = 194;
 const IDX_SET_BYTE_ARRAY_REGION: usize = 208;
-const IDX_SET_FLOAT_ARRAY_REGION: usize = 213;
 
 #[repr(C)]
 #[derive(Copy, Clone)]
@@ -534,28 +535,53 @@ impl EnvGuard {
         Some(arr)
     }
 
-    pub(crate) fn new_float_array(&self, floats: &[f32]) -> Option<JObject> {
-        let len = i32::try_from(floats.len()).ok()?;
-        // SAFETY: NewFloatArray 槽位签名固定。
-        let alloc: unsafe extern "C" fn(*mut JniEnv, JInt) -> JObject =
-            unsafe { self.fn_ptr(IDX_NEW_FLOAT_ARRAY) };
-        // SAFETY: self.env 有效且 len >= 0。
-        let arr = unsafe { alloc(self.env, len) };
-        if self.clear_exception() || arr.is_null() {
+    /// 包装已有内存切片为 Direct `ByteBuffer`（零拷贝传给 Java 同步消费；调用方须确保 `bytes` 在 Java 调用返回前存活且不被修改）。
+    pub(crate) unsafe fn new_direct_byte_buffer(&self, bytes: &[u8]) -> Option<JObject> {
+        if bytes.is_empty() {
             return None;
         }
-        if !floats.is_empty() {
-            // SAFETY: SetFloatArrayRegion 槽位签名固定。
-            let set_region: unsafe extern "C" fn(*mut JniEnv, JObject, JInt, JInt, *const f32) =
-                unsafe { self.fn_ptr(IDX_SET_FLOAT_ARRAY_REGION) };
-            // SAFETY: arr 长度为 len，floats.as_ptr() 包含 len 个连续 f32。
-            unsafe { set_region(self.env, arr, 0, len, floats.as_ptr()) };
-            if self.clear_exception() {
-                self.delete_local(arr);
-                return None;
-            }
+        let len = i64::try_from(bytes.len()).ok()?;
+        // SAFETY: NewDirectByteBuffer 槽位签名固定（JNI 1.4+ 槽位 229）。
+        let f: unsafe extern "C" fn(*mut JniEnv, *mut c_void, i64) -> JObject =
+            unsafe { self.fn_ptr(IDX_NEW_DIRECT_BYTE_BUFFER) };
+        let addr = bytes.as_ptr() as *mut c_void;
+        // SAFETY: 调用方保证 bytes 在同步 JNI 调用期间有效且 Java 端仅作只读复制。
+        let buf = unsafe { f(self.env, addr, len) };
+        if self.clear_exception() || buf.is_null() {
+            None
+        } else {
+            Some(buf)
         }
-        Some(arr)
+    }
+
+    /// 零拷贝读取 Java Direct `ByteBuffer` 的底层原生地址，返回是否成功命中直接缓冲。
+    pub(crate) unsafe fn with_direct_buffer<F: FnOnce(&[u8])>(&self, buf: JObject, f: F) -> bool {
+        if buf.is_null() {
+            return false;
+        }
+        // SAFETY: GetDirectBufferAddress 槽位签名固定（JNI 1.4+ 槽位 230）。
+        let get_addr: unsafe extern "C" fn(*mut JniEnv, JObject) -> *mut c_void =
+            unsafe { self.fn_ptr(IDX_GET_DIRECT_BUFFER_ADDRESS) };
+        // SAFETY: GetDirectBufferCapacity 槽位签名固定（JNI 1.4+ 槽位 231）。
+        let get_cap: unsafe extern "C" fn(*mut JniEnv, JObject) -> i64 =
+            unsafe { self.fn_ptr(IDX_GET_DIRECT_BUFFER_CAPACITY) };
+        // SAFETY: buf 为 Java 传入的 ByteBuffer 局部引用。
+        let ptr = unsafe { get_addr(self.env, buf) };
+        if self.clear_exception() || ptr.is_null() {
+            return false;
+        }
+        // SAFETY: buf 为有效直接 ByteBuffer。
+        let cap = unsafe { get_cap(self.env, buf) };
+        if self.clear_exception() || cap <= 0 {
+            return false;
+        }
+        let Ok(len) = usize::try_from(cap) else {
+            return false;
+        };
+        // SAFETY: ptr 非空且包含 cap 个有效字节，在本次 JNI 回调返回前由 Java Image.close 保持有效。
+        let slice = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), len) };
+        f(slice);
+        true
     }
 
     pub(crate) unsafe fn read_string_array(&self, array: JObject) -> Vec<String> {

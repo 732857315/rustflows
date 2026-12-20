@@ -48,12 +48,20 @@ public class RustFlowsCaptureService extends Service {
     private static final String TAG = "RustFlowsCapture";
     private static final String CHANNEL_ID = "rustflows_capture";
     private static final int NOTIFICATION_ID = 1001;
+    // 保持 1920px 长边上限不降低文字锐度；性能收益全部来自 DirectByteBuffer 零拷贝 + 零分配 NV12 管线与帧率节流。
     private static final int MAX_CAPTURE_DIM = 1920;
     private static final int MAX_FRAME_DIM = 4096;
+    private static final long ACTIVE_FRAME_INTERVAL_NS = 15_000_000L; // ~60 FPS 上限，避免 120Hz 空转浪费 CPU
+    private static final long IDLE_FRAME_INTERVAL_NS = 330_000_000L;  // 无人观看时 3 FPS 省电保活
     private static final int AUDIO_SAMPLE_RATE = 48_000;
     private static final int AUDIO_CHUNK_SHORTS = 960 * 2; // 20ms stereo @ 48kHz
 
     private static native void nativeOnScreenFrame(byte[] rgba, int width, int height, int rowStride);
+
+    private static native void nativeOnScreenFrameDirect(
+            ByteBuffer rgba, int width, int height, int rowStride);
+
+    private static native boolean nativeIsStreamingActive();
 
     private static native void nativeOnAudioPcm(short[] pcm);
 
@@ -70,6 +78,7 @@ public class RustFlowsCaptureService extends Service {
     private AudioRecord audioRecord;
     private Thread audioThread;
     private byte[] frameBuffer;
+    private long lastFramePushNs = 0L;
 
     private final MediaProjection.Callback projectionCallback = new MediaProjection.Callback() {
         @Override
@@ -251,6 +260,17 @@ public class RustFlowsCaptureService extends Service {
             if (image == null) {
                 return;
             }
+            long nowNs = System.nanoTime();
+            boolean streaming = false;
+            try {
+                streaming = nativeIsStreamingActive();
+            } catch (UnsatisfiedLinkError ignored) {
+                streaming = true;
+            }
+            long minInterval = streaming ? ACTIVE_FRAME_INTERVAL_NS : IDLE_FRAME_INTERVAL_NS;
+            if (lastFramePushNs != 0L && (nowNs - lastFramePushNs) < minInterval) {
+                return;
+            }
             Image.Plane[] planes = image.getPlanes();
             if (planes == null || planes.length == 0) {
                 return;
@@ -269,11 +289,16 @@ public class RustFlowsCaptureService extends Service {
             if (width <= 0 || height <= 0 || rowStride < rowBytes || remaining < required) {
                 return;
             }
-            if (frameBuffer == null || frameBuffer.length < remaining) {
-                frameBuffer = new byte[remaining];
+            lastFramePushNs = nowNs;
+            if (buffer.isDirect() && buffer.position() == 0) {
+                nativeOnScreenFrameDirect(buffer, width, height, rowStride);
+            } else {
+                if (frameBuffer == null || frameBuffer.length < remaining) {
+                    frameBuffer = new byte[remaining];
+                }
+                buffer.get(frameBuffer, 0, remaining);
+                nativeOnScreenFrame(frameBuffer, width, height, rowStride);
             }
-            buffer.get(frameBuffer, 0, remaining);
-            nativeOnScreenFrame(frameBuffer, width, height, rowStride);
         } catch (IllegalStateException | UnsatisfiedLinkError ignored) {
             // Reader may be closing concurrently or native library may not be bound yet.
         } finally {

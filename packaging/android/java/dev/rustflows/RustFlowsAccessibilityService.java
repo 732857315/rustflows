@@ -20,7 +20,7 @@ import java.lang.ref.WeakReference;
  */
 public class RustFlowsAccessibilityService extends AccessibilityService {
     private static final String TAG = "RustFlowsA11y";
-    private static final long TAP_DURATION_MS = 48L;
+    private static final long TAP_DURATION_MS = LiveInputEngine.TAP_DURATION_MS;
     private static final Handler MAIN_HANDLER = new Handler(Looper.getMainLooper());
     private static final GestureResultCallback LOG_CALLBACK = new GestureResultCallback() {
         @Override
@@ -28,6 +28,197 @@ public class RustFlowsAccessibilityService extends AccessibilityService {
             Log.w(TAG, "dispatchGesture cancelled by system");
         }
     };
+
+    private static final LiveInputEngine.LivePointerController POINTER_CTRL =
+            new LiveInputEngine.LivePointerController();
+    private static final LiveInputEngine.WheelScrollController WHEEL_CTRL =
+            new LiveInputEngine.WheelScrollController();
+    private static final Object STROKE_OBJ_LOCK = new Object();
+    private static long activeStrokeObjGen = 0L;
+    private static GestureDescription.StrokeDescription activeStrokeObj = null;
+    private static Runnable scheduledHoldRunnable = null;
+    private static Runnable scheduledWheelRunnable = null;
+
+    private static final LiveInputEngine.PointerSink POINTER_SINK =
+            new LiveInputEngine.PointerSink() {
+                @Override
+                public boolean dispatchTap(float x, float y, long durationMs) {
+                    return injectHold(x, y, durationMs);
+                }
+
+                @Override
+                public boolean startLiveStroke(long gen, float[] coords, long durationMs) {
+                    RustFlowsAccessibilityService svc = instance.get();
+                    if (svc == null || coords == null || coords.length < 2) {
+                        return false;
+                    }
+                    Path path = buildPath(coords);
+                    try {
+                        GestureDescription.StrokeDescription stroke =
+                                new GestureDescription.StrokeDescription(path, 0L, durationMs, true);
+                        GestureDescription gesture =
+                                new GestureDescription.Builder().addStroke(stroke).build();
+                        synchronized (STROKE_OBJ_LOCK) {
+                            activeStrokeObjGen = gen;
+                            activeStrokeObj = stroke;
+                        }
+                        boolean ok = svc.dispatchGesture(
+                                gesture, makeLiveStrokeCallback(gen), MAIN_HANDLER);
+                        if (!ok) {
+                            synchronized (STROKE_OBJ_LOCK) {
+                                if (activeStrokeObjGen == gen) {
+                                    activeStrokeObj = null;
+                                }
+                            }
+                        }
+                        return ok;
+                    } catch (IllegalArgumentException | IllegalStateException e) {
+                        synchronized (STROKE_OBJ_LOCK) {
+                            if (activeStrokeObjGen == gen) {
+                                activeStrokeObj = null;
+                            }
+                        }
+                        Log.w(TAG, "startLiveStroke failed: " + e.getMessage());
+                        return false;
+                    }
+                }
+
+                @Override
+                public boolean continueLiveStroke(
+                        long gen, float[] coords, long durationMs, boolean willContinue) {
+                    RustFlowsAccessibilityService svc = instance.get();
+                    if (svc == null || coords == null || coords.length < 2) {
+                        return false;
+                    }
+                    GestureDescription.StrokeDescription prev;
+                    synchronized (STROKE_OBJ_LOCK) {
+                        if (activeStrokeObjGen != gen || activeStrokeObj == null) {
+                            return false;
+                        }
+                        prev = activeStrokeObj;
+                        if (!willContinue) {
+                            activeStrokeObj = null;
+                        }
+                    }
+                    Path path = buildPath(coords);
+                    try {
+                        GestureDescription.StrokeDescription next =
+                                prev.continueStroke(path, 0L, durationMs, willContinue);
+                        GestureDescription gesture =
+                                new GestureDescription.Builder().addStroke(next).build();
+                        if (willContinue) {
+                            synchronized (STROKE_OBJ_LOCK) {
+                                if (activeStrokeObjGen == gen) {
+                                    activeStrokeObj = next;
+                                }
+                            }
+                        }
+                        GestureResultCallback cb =
+                                willContinue ? makeLiveStrokeCallback(gen) : LOG_CALLBACK;
+                        boolean ok = svc.dispatchGesture(gesture, cb, MAIN_HANDLER);
+                        if (!ok && willContinue) {
+                            synchronized (STROKE_OBJ_LOCK) {
+                                if (activeStrokeObjGen == gen) {
+                                    activeStrokeObj = null;
+                                }
+                            }
+                        }
+                        return ok;
+                    } catch (IllegalArgumentException | IllegalStateException e) {
+                        synchronized (STROKE_OBJ_LOCK) {
+                            if (activeStrokeObjGen == gen) {
+                                activeStrokeObj = null;
+                            }
+                        }
+                        Log.w(TAG, "continueLiveStroke failed: " + e.getMessage());
+                        return false;
+                    }
+                }
+
+                @Override
+                public void scheduleHoldTimer(long gen, long delayMs) {
+                    Runnable r = () -> POINTER_CTRL.onHoldTimerFired(gen, POINTER_SINK);
+                    synchronized (STROKE_OBJ_LOCK) {
+                        if (scheduledHoldRunnable != null) {
+                            MAIN_HANDLER.removeCallbacks(scheduledHoldRunnable);
+                        }
+                        scheduledHoldRunnable = r;
+                    }
+                    MAIN_HANDLER.postDelayed(r, delayMs);
+                }
+
+                @Override
+                public void cancelHoldTimer() {
+                    synchronized (STROKE_OBJ_LOCK) {
+                        if (scheduledHoldRunnable != null) {
+                            MAIN_HANDLER.removeCallbacks(scheduledHoldRunnable);
+                            scheduledHoldRunnable = null;
+                        }
+                    }
+                }
+            };
+
+    private static final LiveInputEngine.WheelSink WHEEL_SINK =
+            new LiveInputEngine.WheelSink() {
+                @Override
+                public boolean dispatchSwipe(
+                        float x1, float y1, float x2, float y2, int durationMs) {
+                    return injectSwipe(x1, y1, x2, y2, durationMs);
+                }
+
+                @Override
+                public void scheduleFlush(long flushGen, long delayMs) {
+                    Runnable r = () -> WHEEL_CTRL.onFlushTimerFired(
+                            android.os.SystemClock.uptimeMillis(), flushGen, WHEEL_SINK);
+                    synchronized (STROKE_OBJ_LOCK) {
+                        if (scheduledWheelRunnable != null) {
+                            MAIN_HANDLER.removeCallbacks(scheduledWheelRunnable);
+                        }
+                        scheduledWheelRunnable = r;
+                    }
+                    MAIN_HANDLER.postDelayed(r, delayMs);
+                }
+
+                @Override
+                public void cancelFlush() {
+                    synchronized (STROKE_OBJ_LOCK) {
+                        if (scheduledWheelRunnable != null) {
+                            MAIN_HANDLER.removeCallbacks(scheduledWheelRunnable);
+                            scheduledWheelRunnable = null;
+                        }
+                    }
+                }
+            };
+
+    private static Path buildPath(float[] coords) {
+        Path path = new Path();
+        path.moveTo(coords[0], coords[1]);
+        for (int i = 2; i < coords.length; i += 2) {
+            path.lineTo(coords[i], coords[i + 1]);
+        }
+        return path;
+    }
+
+    private static GestureResultCallback makeLiveStrokeCallback(final long gen) {
+        return new GestureResultCallback() {
+            @Override
+            public void onCompleted(GestureDescription gestureDescription) {
+                POINTER_CTRL.onStrokeCompleted(gen, POINTER_SINK);
+            }
+
+            @Override
+            public void onCancelled(GestureDescription gestureDescription) {
+                synchronized (STROKE_OBJ_LOCK) {
+                    if (activeStrokeObjGen == gen) {
+                        activeStrokeObj = null;
+                    }
+                }
+                POINTER_CTRL.onStrokeCancelled(gen);
+                Log.w(TAG, "live stroke gen=" + gen + " cancelled by system");
+            }
+        };
+    }
+
     private static volatile WeakReference<RustFlowsAccessibilityService> instance =
             new WeakReference<>(null);
 
@@ -143,6 +334,57 @@ public class RustFlowsAccessibilityService extends AccessibilityService {
             Log.w(TAG, "injectPath failed: " + e.getMessage());
             return false;
         }
+    }
+
+    /**
+     * Live pointer press delegated to {@link LiveInputEngine.LivePointerController}.
+     */
+    public static boolean onPointerDown(float x, float y) {
+        if (instance.get() == null) {
+            return false;
+        }
+        return POINTER_CTRL.onPointerDown(x, y, POINTER_SINK);
+    }
+
+    /**
+     * Live pointer move while button is held delegated to {@link LiveInputEngine.LivePointerController}.
+     */
+    public static boolean onPointerMove(float x, float y) {
+        if (instance.get() == null) {
+            return false;
+        }
+        return POINTER_CTRL.onPointerMove(x, y, POINTER_SINK);
+    }
+
+    /**
+     * Live pointer release delegated to {@link LiveInputEngine.LivePointerController}.
+     */
+    public static boolean onPointerUp(float x, float y) {
+        if (instance.get() == null) {
+            cancelPointer();
+            return false;
+        }
+        return POINTER_CTRL.onPointerUp(x, y, POINTER_SINK);
+    }
+
+    public static void cancelPointer() {
+        POINTER_CTRL.cancel(POINTER_SINK);
+        synchronized (STROKE_OBJ_LOCK) {
+            activeStrokeObj = null;
+        }
+    }
+
+    /**
+     * Coalesces high-rate wheel/trackpad scroll ticks with automatic tail flushing and direction-reversal
+     * isolation via {@link LiveInputEngine.WheelScrollController}.
+     */
+    public static boolean injectWheelTick(
+            float cx, float cy, int dx, int dy, int width, int height) {
+        if (instance.get() == null) {
+            return false;
+        }
+        return WHEEL_CTRL.onWheelTick(
+                android.os.SystemClock.uptimeMillis(), cx, cy, dx, dy, width, height, WHEEL_SINK);
     }
 
     public static boolean injectGlobalAction(int action) {

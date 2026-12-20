@@ -1807,6 +1807,51 @@ impl Agent {
                                     .link
                                     .send(ChannelKind::Data, encode_system_ctl(&resp));
                             }
+                        } else if is_remote_settings_message(&payload) {
+                            if conn.active
+                                && let Some(msg) = decode_remote_settings(&payload)
+                            {
+                                let host_ref = self.remote_settings_host.as_deref();
+                                match msg {
+                                    RemoteSettingsMsg::GetReq => {
+                                        let snap = build_local_snapshot(
+                                            self.prefs_path.as_deref(),
+                                            conn.same_account,
+                                            host_ref,
+                                        );
+                                        let _ = conn.link.send(
+                                            ChannelKind::Data,
+                                            encode_remote_settings_state(&snap),
+                                        );
+                                    }
+                                    RemoteSettingsMsg::UpdateReq(patch) => {
+                                        let peer_label = conn
+                                            .trusted
+                                            .clone()
+                                            .unwrap_or_else(|| conn.remote());
+                                        let (ok, reply, audit, snap) = apply_local_patch(
+                                            self.prefs_path.as_deref(),
+                                            conn.same_account,
+                                            &peer_label,
+                                            host_ref,
+                                            &patch,
+                                        );
+                                        if let Some(note) = audit {
+                                            self.message = Some(note);
+                                        }
+                                        let _ = conn.link.send(
+                                            ChannelKind::Data,
+                                            encode_remote_settings_update_resp(
+                                                ok,
+                                                &reply,
+                                                Some(&snap),
+                                            ),
+                                        );
+                                    }
+                                    RemoteSettingsMsg::StateResp(_)
+                                    | RemoteSettingsMsg::UpdateResp { .. } => {}
+                                }
+                            }
                         } else if let Some(req) = decode_privacy_set_request(&payload) {
                             if can_control_privacy(conn) {
                                 let supported = platform.info().capabilities.privacy_screen;
@@ -3056,6 +3101,34 @@ mod tests {
         assert!(p.privacy_screen_active());
         assert!(ctl1_saw_on, "主会话应收到跨连接隐私开启状态同步");
         assert!(ctl2_saw_on, "辅助会话应收到开启回执");
+
+        // 并发辅助会话发送远程设置读取请求（模拟另一 GUI 在线时执行 `ctl settings get`）：必须即时响应！
+        let _ = link2.send(
+            ChannelKind::Data,
+            crate::remote_settings::encode_remote_settings_get(),
+        );
+        let mut aux_got_settings = false;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && !aux_got_settings {
+            agent.tick(&p);
+            while let Some(ev) = link2.try_recv() {
+                if let LinkEvent::Frame {
+                    kind: ChannelKind::Data,
+                    payload,
+                } = ev
+                    && crate::remote_settings::is_remote_settings_message(&payload)
+                    && let Some(crate::remote_settings::RemoteSettingsMsg::StateResp(_)) =
+                        crate::remote_settings::decode_remote_settings(&payload)
+                {
+                    aux_got_settings = true;
+                }
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            aux_got_settings,
+            "主会话在线时，并发辅助连接必须正常响应 RemoteSettingsMsg::GetReq"
+        );
 
         // 断开短连接辅助会话（模拟 ctl.close()）：持久开启的隐私黑屏绝不能被误关！
         link2.close();

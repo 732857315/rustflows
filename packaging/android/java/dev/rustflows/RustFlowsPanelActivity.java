@@ -25,15 +25,19 @@ import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.WindowInsets;
+import android.view.WindowInsetsController;
 import android.view.WindowManager;
 import android.view.inputmethod.BaseInputConnection;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputConnection;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.FrameLayout;
+import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -64,6 +68,9 @@ public class RustFlowsPanelActivity extends Activity {
     private static final int PROP_TOGGLE_KEYBOARD = 7;
     private static final int PROP_CYCLE_COLOR_TEMP = 8;
     private static final int PROP_RESET = 9;
+    private static final int PROP_TOGGLE_PRIVACY = 10;
+    private static final int PROP_CYCLE_CURVATURE = 11;
+    private static final int PROP_SATURATION = 12;
 
     private static final ConcurrentHashMap<Integer, RustFlowsPanelActivity> OPEN_PANELS =
             new ConcurrentHashMap<>();
@@ -90,6 +97,10 @@ public class RustFlowsPanelActivity extends Activity {
     private TextView titleView;
     private TextView subtitleView;
     private TextView pullPill;
+    private TextView btnFill;
+    private TextView btnTrackpad;
+    private TextView btnCurvature;
+    private TextView btnPrivacy;
     private PanelImeView imeView;
     private boolean barVisible = false;
     private boolean imeVisible = false;
@@ -206,6 +217,7 @@ public class RustFlowsPanelActivity extends Activity {
             if (subtitle != null && act.subtitleView != null) {
                 act.subtitleView.setText(subtitle);
             }
+            act.refreshButtonStates(subtitle != null && subtitle.contains("防窥中"));
             if (act.canvasView != null) {
                 act.canvasView.rebuildColorFilter();
                 act.canvasView.invalidate();
@@ -219,6 +231,14 @@ public class RustFlowsPanelActivity extends Activity {
             return;
         }
         act.canvasView.updateFrame(width, height, bgra);
+    }
+
+    public static void pushPanelFrameDirect(int slot, int width, int height, ByteBuffer bgra) {
+        RustFlowsPanelActivity act = OPEN_PANELS.get(slot);
+        if (act == null || act.isFinishing() || act.canvasView == null) {
+            return;
+        }
+        act.canvasView.updateFrameDirect(width, height, bgra);
     }
 
     @Override
@@ -289,20 +309,40 @@ public class RustFlowsPanelActivity extends Activity {
                 new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
         bar.addView(info, infoLp);
 
-        bar.addView(buildButton("亮-", 0xFF1E293B, v -> emitProp(PROP_BRIGHTNESS, -10)));
-        bar.addView(buildButton("亮+", 0xFF1E293B, v -> emitProp(PROP_BRIGHTNESS, 10)));
-        bar.addView(buildButton("护眼", 0xFF1E293B, v -> emitProp(PROP_CYCLE_COLOR_TEMP, 1)));
-        bar.addView(buildButton("缩放", 0xFF1E293B, v -> emitProp(PROP_ZOOM, 1)));
-        bar.addView(buildButton("旋转", 0xFF1E293B, v -> emitProp(PROP_ROTATE, 1)));
-        bar.addView(buildButton("填满", 0xFF1E293B, v -> emitProp(PROP_TOGGLE_FIT_FILL, 1)));
-        bar.addView(buildButton("触控", 0xFF1E293B, v -> emitProp(PROP_TOGGLE_TRACKPAD, 1)));
-        bar.addView(buildButton("右键", 0xFF1E293B, v -> {
+        HorizontalScrollView scroll = new HorizontalScrollView(this);
+        scroll.setHorizontalScrollBarEnabled(false);
+        LinearLayout actions = new LinearLayout(this);
+        actions.setOrientation(LinearLayout.HORIZONTAL);
+        actions.setGravity(Gravity.CENTER_VERTICAL);
+        actions.addView(buildButton("亮-", 0xFF1E293B, v -> emitProp(PROP_BRIGHTNESS, -1)));
+        actions.addView(buildButton("亮+", 0xFF1E293B, v -> emitProp(PROP_BRIGHTNESS, 1)));
+        actions.addView(buildButton("对-", 0xFF1E293B, v -> emitProp(PROP_CONTRAST, -1)));
+        actions.addView(buildButton("对+", 0xFF1E293B, v -> emitProp(PROP_CONTRAST, 1)));
+        actions.addView(buildButton("饱和", 0xFF1E293B, v -> emitProp(PROP_SATURATION, 0)));
+        actions.addView(buildButton("护眼", 0xFF1E293B, v -> emitProp(PROP_CYCLE_COLOR_TEMP, 1)));
+        btnCurvature = buildButton("环幕", 0xFF1E293B, v -> emitProp(PROP_CYCLE_CURVATURE, 1));
+        actions.addView(btnCurvature);
+        actions.addView(buildButton("缩放", 0xFF1E293B, v -> emitProp(PROP_ZOOM, 0)));
+        actions.addView(buildButton("旋转", 0xFF1E293B, v -> emitProp(PROP_ROTATE, 1)));
+        btnFill = buildButton("填满", 0xFF1E293B, v -> emitProp(PROP_TOGGLE_FIT_FILL, 1));
+        actions.addView(btnFill);
+        btnPrivacy = buildButton("防窥", 0xFF1E293B, v -> emitProp(PROP_TOGGLE_PRIVACY, 1));
+        actions.addView(btnPrivacy);
+        btnTrackpad = buildButton("触控", 0xFF1E293B, v -> emitProp(PROP_TOGGLE_TRACKPAD, 1));
+        actions.addView(btnTrackpad);
+        actions.addView(buildButton("右键", 0xFF1E293B, v -> {
             emitButton(2, true);
             emitButton(2, false);
         }));
-        bar.addView(buildButton("键盘", 0xFF2563EB, v -> toggleSoftKeyboard()));
-        bar.addView(buildButton("收起栏", 0xFF1E293B, v -> setBarVisible(false)));
-        bar.addView(buildButton("收回", 0xFF991B1B, v -> finish()));
+        actions.addView(buildButton("键盘", 0xFF2563EB, v -> toggleSoftKeyboard()));
+        actions.addView(buildButton("重置", 0xFF1E293B, v -> emitProp(PROP_RESET, 0)));
+        actions.addView(buildButton("收起栏", 0xFF1E293B, v -> setBarVisible(false)));
+        actions.addView(buildButton("收回", 0xFF991B1B, v -> finish()));
+        scroll.addView(actions);
+        bar.addView(
+                scroll,
+                new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         return bar;
     }
 
@@ -335,18 +375,85 @@ public class RustFlowsPanelActivity extends Activity {
         }
     }
 
-    private void toggleSoftKeyboard() {
-        imeVisible = !imeVisible;
-        InputMethodManager imm = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
-        if (imm == null || imeView == null) {
+    private void setButtonActive(TextView btn, boolean active) {
+        if (btn == null) {
             return;
         }
-        if (imeVisible) {
-            imeView.requestFocus();
-            imm.showSoftInput(imeView, InputMethodManager.SHOW_IMPLICIT);
-        } else {
-            imm.hideSoftInputFromWindow(imeView.getWindowToken(), 0);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(active ? 0xFF2563EB : 0xFF1E293B);
+        bg.setCornerRadius(dp(8));
+        btn.setBackground(bg);
+    }
+
+    private void refreshButtonStates(boolean privacyActive) {
+        setButtonActive(btnFill, propFill);
+        setButtonActive(btnTrackpad, propTrackpad);
+        setButtonActive(btnCurvature, propCurvature > 0);
+        setButtonActive(btnPrivacy, privacyActive);
+    }
+
+    private void setSoftKeyboard(boolean visible) {
+        imeVisible = visible;
+        InputMethodManager imm = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
+        if (imeView == null) {
+            return;
         }
+        if (visible) {
+            imeView.setVisibility(View.VISIBLE);
+            imeView.requestFocus();
+            boolean shown = false;
+            if (imm != null) {
+                imm.restartInput(imeView);
+                shown = imm.showSoftInput(imeView, InputMethodManager.SHOW_IMPLICIT);
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                WindowInsetsController wic = getWindow().getInsetsController();
+                if (wic != null) {
+                    wic.show(WindowInsets.Type.ime());
+                }
+            }
+            if (!shown) {
+                final InputMethodManager immRetry = imm;
+                imeView.postDelayed(() -> {
+                    if (!imeVisible || isFinishing() || isDestroyed() || imeView == null) {
+                        return;
+                    }
+                    imeView.requestFocus();
+                    if (immRetry != null) {
+                        immRetry.restartInput(imeView);
+                        immRetry.showSoftInput(imeView, InputMethodManager.SHOW_IMPLICIT);
+                    }
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                        WindowInsetsController wic = getWindow().getInsetsController();
+                        if (wic != null) {
+                            wic.show(WindowInsets.Type.ime());
+                        }
+                    }
+                }, 90);
+            }
+        } else {
+            if (imm != null && imeView.getWindowToken() != null) {
+                imm.hideSoftInputFromWindow(imeView.getWindowToken(), 0);
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                WindowInsetsController wic = getWindow().getInsetsController();
+                if (wic != null) {
+                    wic.hide(WindowInsets.Type.ime());
+                }
+            }
+            imeView.clearFocus();
+        }
+    }
+
+    private void toggleSoftKeyboard() {
+        boolean currentlyShown = imeVisible;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            WindowInsets insets = getWindow().getDecorView().getRootWindowInsets();
+            if (insets != null) {
+                currentlyShown = insets.isVisible(WindowInsets.Type.ime());
+            }
+        }
+        setSoftKeyboard(!currentlyShown);
     }
 
     private int dp(int v) {
@@ -376,14 +483,59 @@ public class RustFlowsPanelActivity extends Activity {
         super.onDestroy();
     }
 
+    private void dispatchMouseButtons(MotionEvent event) {
+        if (canvasView != null) {
+            float[] uv = canvasView.mapToRemoteNormalized(event.getX(), event.getY());
+            canvasView.touchController.setTrackpadPos(uv[0], uv[1]);
+            emitPointer(uv[0], uv[1]);
+        }
+        int buttons = event.getButtonState();
+        int changed = buttons ^ lastMouseButtons;
+        lastMouseButtons = buttons;
+        if ((changed & MotionEvent.BUTTON_PRIMARY) != 0) {
+            emitButton(1, (buttons & MotionEvent.BUTTON_PRIMARY) != 0);
+        }
+        if ((changed & MotionEvent.BUTTON_SECONDARY) != 0) {
+            emitButton(2, (buttons & MotionEvent.BUTTON_SECONDARY) != 0);
+        }
+        if ((changed & MotionEvent.BUTTON_TERTIARY) != 0) {
+            emitButton(3, (buttons & MotionEvent.BUTTON_TERTIARY) != 0);
+        }
+        if ((changed & MotionEvent.BUTTON_BACK) != 0) {
+            emitButton(4, (buttons & MotionEvent.BUTTON_BACK) != 0);
+        }
+        if ((changed & MotionEvent.BUTTON_FORWARD) != 0) {
+            emitButton(5, (buttons & MotionEvent.BUTTON_FORWARD) != 0);
+        }
+    }
+
     @Override
     public boolean onGenericMotionEvent(MotionEvent event) {
-        if (event != null && event.getActionMasked() == MotionEvent.ACTION_SCROLL) {
-            int dy = Math.round(event.getAxisValue(MotionEvent.AXIS_VSCROLL) * 64f);
-            int dx = Math.round(-event.getAxisValue(MotionEvent.AXIS_HSCROLL) * 64f);
-            if (dx != 0 || dy != 0) {
-                emitWheel(dx, dy);
+        if (event != null) {
+            int action = event.getActionMasked();
+            if (action == MotionEvent.ACTION_SCROLL) {
+                int dy = Math.round(event.getAxisValue(MotionEvent.AXIS_VSCROLL) * 64f);
+                int dx = Math.round(-event.getAxisValue(MotionEvent.AXIS_HSCROLL) * 64f);
+                if (dx != 0 || dy != 0) {
+                    emitWheel(dx, dy);
+                    return true;
+                }
+            } else if ((event.getSource() & InputDevice.SOURCE_MOUSE) == InputDevice.SOURCE_MOUSE
+                    && (action == MotionEvent.ACTION_BUTTON_PRESS
+                            || action == MotionEvent.ACTION_BUTTON_RELEASE)) {
+                dispatchMouseButtons(event);
                 return true;
+            } else if ((event.getSource() & InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK
+                    && action == MotionEvent.ACTION_MOVE) {
+                // Quest Touch 右摇杆直接驱动独立 3D 面板页面滚动。
+                float rx = event.getAxisValue(MotionEvent.AXIS_Z);
+                float ry = event.getAxisValue(MotionEvent.AXIS_RZ);
+                int dx = Math.abs(rx) >= 0.18f ? Math.round(-rx * 36f) : 0;
+                int dy = Math.abs(ry) >= 0.18f ? Math.round(-ry * 36f) : 0;
+                if (dx != 0 || dy != 0) {
+                    emitWheel(dx, dy);
+                    return true;
+                }
             }
         }
         return super.onGenericMotionEvent(event);
@@ -391,21 +543,44 @@ public class RustFlowsPanelActivity extends Activity {
 
     @Override
     public boolean dispatchKeyEvent(KeyEvent event) {
-        if (event != null && !propReadOnly) {
+        if (event != null) {
             int code = event.getKeyCode();
-            if (code == KeyEvent.KEYCODE_BACK
-                    || code == KeyEvent.KEYCODE_VOLUME_UP
-                    || code == KeyEvent.KEYCODE_VOLUME_DOWN) {
+            if (code == KeyEvent.KEYCODE_BACK) {
+                if (event.getAction() == KeyEvent.ACTION_UP) {
+                    if (imeVisible) {
+                        setSoftKeyboard(false);
+                        return true;
+                    }
+                    if (barVisible) {
+                        setBarVisible(false);
+                        return true;
+                    }
+                } else if (imeVisible || barVisible) {
+                    return true;
+                }
                 return super.dispatchKeyEvent(event);
             }
-            int hid = androidKeyToHid(code);
-            if (hid > 0) {
-                if (event.getAction() == KeyEvent.ACTION_DOWN) {
-                    emitKey(hid, true);
-                    return true;
-                } else if (event.getAction() == KeyEvent.ACTION_UP) {
-                    emitKey(hid, false);
-                    return true;
+            if (code == KeyEvent.KEYCODE_VOLUME_UP || code == KeyEvent.KEYCODE_VOLUME_DOWN) {
+                return super.dispatchKeyEvent(event);
+            }
+            if (!propReadOnly) {
+                if (event.getAction() == KeyEvent.ACTION_MULTIPLE) {
+                    @SuppressWarnings("deprecation")
+                    String chars = event.getCharacters();
+                    if (chars != null && !chars.isEmpty()) {
+                        emitText(chars);
+                        return true;
+                    }
+                }
+                int hid = androidKeyToHid(code);
+                if (hid > 0) {
+                    if (event.getAction() == KeyEvent.ACTION_DOWN) {
+                        emitKey(hid, true);
+                        return true;
+                    } else if (event.getAction() == KeyEvent.ACTION_UP) {
+                        emitKey(hid, false);
+                        return true;
+                    }
                 }
             }
         }
@@ -518,8 +693,80 @@ public class RustFlowsPanelActivity extends Activity {
                 return 0x37;
             case KeyEvent.KEYCODE_SLASH:
                 return 0x38;
+            case KeyEvent.KEYCODE_CAPS_LOCK:
+                return 0x39;
+            case KeyEvent.KEYCODE_F1:
+                return 0x3A;
+            case KeyEvent.KEYCODE_F2:
+                return 0x3B;
+            case KeyEvent.KEYCODE_F3:
+                return 0x3C;
+            case KeyEvent.KEYCODE_F4:
+                return 0x3D;
+            case KeyEvent.KEYCODE_F5:
+                return 0x3E;
+            case KeyEvent.KEYCODE_F6:
+                return 0x3F;
+            case KeyEvent.KEYCODE_F7:
+                return 0x40;
+            case KeyEvent.KEYCODE_F8:
+                return 0x41;
+            case KeyEvent.KEYCODE_F9:
+                return 0x42;
+            case KeyEvent.KEYCODE_F10:
+                return 0x43;
+            case KeyEvent.KEYCODE_F11:
+                return 0x44;
+            case KeyEvent.KEYCODE_F12:
+                return 0x45;
+            case KeyEvent.KEYCODE_INSERT:
+                return 0x49;
+            case KeyEvent.KEYCODE_MOVE_HOME:
+                return 0x4A;
+            case KeyEvent.KEYCODE_PAGE_UP:
+                return 0x4B;
             case KeyEvent.KEYCODE_FORWARD_DEL:
                 return 0x4C;
+            case KeyEvent.KEYCODE_MOVE_END:
+                return 0x4D;
+            case KeyEvent.KEYCODE_PAGE_DOWN:
+                return 0x4E;
+            case KeyEvent.KEYCODE_SYSRQ:
+                return 0x46;
+            case KeyEvent.KEYCODE_SCROLL_LOCK:
+                return 0x47;
+            case KeyEvent.KEYCODE_NUM_LOCK:
+                return 0x53;
+            case KeyEvent.KEYCODE_NUMPAD_DIVIDE:
+                return 0x54;
+            case KeyEvent.KEYCODE_NUMPAD_MULTIPLY:
+                return 0x55;
+            case KeyEvent.KEYCODE_NUMPAD_SUBTRACT:
+                return 0x56;
+            case KeyEvent.KEYCODE_NUMPAD_ADD:
+                return 0x57;
+            case KeyEvent.KEYCODE_NUMPAD_1:
+                return 0x59;
+            case KeyEvent.KEYCODE_NUMPAD_2:
+                return 0x5A;
+            case KeyEvent.KEYCODE_NUMPAD_3:
+                return 0x5B;
+            case KeyEvent.KEYCODE_NUMPAD_4:
+                return 0x5C;
+            case KeyEvent.KEYCODE_NUMPAD_5:
+                return 0x5D;
+            case KeyEvent.KEYCODE_NUMPAD_6:
+                return 0x5E;
+            case KeyEvent.KEYCODE_NUMPAD_7:
+                return 0x5F;
+            case KeyEvent.KEYCODE_NUMPAD_8:
+                return 0x60;
+            case KeyEvent.KEYCODE_NUMPAD_9:
+                return 0x61;
+            case KeyEvent.KEYCODE_NUMPAD_0:
+                return 0x62;
+            case KeyEvent.KEYCODE_NUMPAD_DOT:
+                return 0x63;
             case KeyEvent.KEYCODE_DPAD_RIGHT:
                 return 0x4F;
             case KeyEvent.KEYCODE_DPAD_LEFT:
@@ -553,20 +800,35 @@ public class RustFlowsPanelActivity extends Activity {
         private final Object frameLock = new Object();
         private Bitmap bitmap;
         private int[] argbScratch;
+        private byte[] rowScratch;
         private final Paint paint = new Paint(Paint.FILTER_BITMAP_FLAG | Paint.ANTI_ALIAS_FLAG);
         private final Paint vignettePaint = new Paint();
         private final Matrix drawMatrix = new Matrix();
         private final RectF dstRect = new RectF();
 
-        private float downX;
-        private float downY;
-        private float lastX;
-        private float lastY;
-        private long downAt;
-        private boolean dragging;
-        private boolean twoFinger;
-        private float trackpadX = 0.5f;
-        private float trackpadY = 0.5f;
+        private final PanelTouchController touchController = new PanelTouchController();
+        private final PanelTouchController.Callbacks touchCallbacks =
+                new PanelTouchController.Callbacks() {
+                    @Override
+                    public float[] mapToRemoteNormalized(float x, float y) {
+                        return PanelCanvasView.this.mapToRemoteNormalized(x, y);
+                    }
+
+                    @Override
+                    public void emitPointer(float nx, float ny) {
+                        RustFlowsPanelActivity.this.emitPointer(nx, ny);
+                    }
+
+                    @Override
+                    public void emitButton(int button, boolean pressed) {
+                        RustFlowsPanelActivity.this.emitButton(button, pressed);
+                    }
+
+                    @Override
+                    public void emitWheel(int dx, int dy) {
+                        RustFlowsPanelActivity.this.emitWheel(dx, dy);
+                    }
+                };
 
         PanelCanvasView(Context ctx) {
             super(ctx);
@@ -593,6 +855,44 @@ public class RustFlowsPanelActivity extends Activity {
             });
             cm.postConcat(grade);
             paint.setColorFilter(new ColorMatrixColorFilter(cm));
+        }
+
+        void updateFrameDirect(int w, int h, ByteBuffer bgra) {
+            if (w <= 0 || h <= 0 || bgra == null) {
+                return;
+            }
+            int pixels = w * h;
+            int needBytes = pixels * 4;
+            if (bgra.capacity() < needBytes) {
+                return;
+            }
+            int rowBytes = w * 4;
+            synchronized (frameLock) {
+                if (argbScratch == null || argbScratch.length < pixels) {
+                    argbScratch = new int[pixels];
+                }
+                if (rowScratch == null || rowScratch.length < rowBytes) {
+                    rowScratch = new byte[rowBytes];
+                }
+                bgra.rewind();
+                for (int y = 0, dst = 0; y < h; y++) {
+                    bgra.get(rowScratch, 0, rowBytes);
+                    for (int p = 0; p < rowBytes; p += 4, dst++) {
+                        int b = rowScratch[p] & 0xFF;
+                        int g = rowScratch[p + 1] & 0xFF;
+                        int r = rowScratch[p + 2] & 0xFF;
+                        argbScratch[dst] = 0xFF000000 | (r << 16) | (g << 8) | b;
+                    }
+                }
+                if (bitmap == null || bitmap.getWidth() != w || bitmap.getHeight() != h) {
+                    if (bitmap != null) {
+                        bitmap.recycle();
+                    }
+                    bitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+                }
+                bitmap.setPixels(argbScratch, 0, w, 0, 0, w, h);
+            }
+            postInvalidateOnAnimation();
         }
 
         void updateFrame(int w, int h, byte[] bgra) {
@@ -699,12 +999,15 @@ public class RustFlowsPanelActivity extends Activity {
 
         @Override
         public boolean onHoverEvent(MotionEvent event) {
-            if (event != null && !propTrackpad) {
-                float[] uv = mapToRemoteNormalized(event.getX(), event.getY());
-                trackpadX = uv[0];
-                trackpadY = uv[1];
-                emitPointer(uv[0], uv[1]);
-                return true;
+            if (event != null) {
+                boolean isMouse =
+                        (event.getSource() & InputDevice.SOURCE_MOUSE) == InputDevice.SOURCE_MOUSE;
+                if (isMouse || !propTrackpad) {
+                    float[] uv = mapToRemoteNormalized(event.getX(), event.getY());
+                    touchController.setTrackpadPos(uv[0], uv[1]);
+                    emitPointer(uv[0], uv[1]);
+                    return true;
+                }
             }
             return super.onHoverEvent(event);
         }
@@ -715,115 +1018,25 @@ public class RustFlowsPanelActivity extends Activity {
                 return false;
             }
             if ((event.getSource() & InputDevice.SOURCE_MOUSE) == InputDevice.SOURCE_MOUSE) {
-                float[] uv = mapToRemoteNormalized(event.getX(), event.getY());
-                emitPointer(uv[0], uv[1]);
-                int buttons = event.getButtonState();
-                int changed = buttons ^ lastMouseButtons;
-                lastMouseButtons = buttons;
-                if ((changed & MotionEvent.BUTTON_PRIMARY) != 0) {
-                    emitButton(1, (buttons & MotionEvent.BUTTON_PRIMARY) != 0);
-                }
-                if ((changed & MotionEvent.BUTTON_SECONDARY) != 0) {
-                    emitButton(2, (buttons & MotionEvent.BUTTON_SECONDARY) != 0);
-                }
-                if ((changed & MotionEvent.BUTTON_TERTIARY) != 0) {
-                    emitButton(3, (buttons & MotionEvent.BUTTON_TERTIARY) != 0);
-                }
+                dispatchMouseButtons(event);
                 return true;
             }
 
             int action = event.getActionMasked();
-            float slop = dp(16);
-            switch (action) {
-                case MotionEvent.ACTION_DOWN:
-                    downX = lastX = event.getX();
-                    downY = lastY = event.getY();
-                    downAt = SystemClock.uptimeMillis();
-                    dragging = false;
-                    twoFinger = false;
-                    if (!propTrackpad) {
-                        float[] uv = mapToRemoteNormalized(downX, downY);
-                        trackpadX = uv[0];
-                        trackpadY = uv[1];
-                        emitPointer(uv[0], uv[1]);
-                    }
-                    return true;
-                case MotionEvent.ACTION_POINTER_DOWN:
-                    if (dragging) {
-                        emitButton(1, false);
-                        dragging = false;
-                    }
-                    twoFinger = true;
-                    lastX = event.getX(0);
-                    lastY = event.getY(0);
-                    return true;
-                case MotionEvent.ACTION_MOVE: {
-                    float cx = event.getX(0);
-                    float cy = event.getY(0);
-                    float dx = cx - lastX;
-                    float dy = cy - lastY;
-                    lastX = cx;
-                    lastY = cy;
-                    if (twoFinger) {
-                        if (Math.abs(dx) >= 1f || Math.abs(dy) >= 1f) {
-                            emitWheel(Math.round(dx), Math.round(dy));
-                        }
-                        return true;
-                    }
-                    float dist = Math.max(Math.abs(cx - downX), Math.abs(cy - downY));
-                    if (propTrackpad) {
-                        if (dist > slop) {
-                            dragging = true;
-                        }
-                        if (dragging) {
-                            trackpadX = Math.max(0f, Math.min(1f, trackpadX + dx / Math.max(1f, getWidth()) * 1.35f));
-                            trackpadY = Math.max(0f, Math.min(1f, trackpadY + dy / Math.max(1f, getHeight()) * 1.35f));
-                            emitPointer(trackpadX, trackpadY);
-                        }
-                    } else {
-                        if (!dragging && dist > slop) {
-                            dragging = true;
-                            emitButton(1, true);
-                        }
-                        if (dragging) {
-                            float[] uv = mapToRemoteNormalized(cx, cy);
-                            trackpadX = uv[0];
-                            trackpadY = uv[1];
-                            emitPointer(uv[0], uv[1]);
-                        }
-                    }
-                    return true;
-                }
-                case MotionEvent.ACTION_UP:
-                case MotionEvent.ACTION_CANCEL:
-                    if (twoFinger) {
-                        if (action == MotionEvent.ACTION_UP
-                                && SystemClock.uptimeMillis() - downAt <= 320L) {
-                            emitButton(2, true);
-                            emitButton(2, false);
-                        }
-                        twoFinger = false;
-                        return true;
-                    }
-                    if (!propTrackpad && dragging) {
-                        emitButton(1, false);
-                    } else if (action == MotionEvent.ACTION_UP && !dragging) {
-                        long held = SystemClock.uptimeMillis() - downAt;
-                        int btn = held >= 450L ? 2 : 1;
-                        if (propTrackpad) {
-                            emitPointer(trackpadX, trackpadY);
-                        } else {
-                            float[] uv = mapToRemoteNormalized(event.getX(), event.getY());
-                            emitPointer(uv[0], uv[1]);
-                        }
-                        emitButton(btn, true);
-                        emitButton(btn, false);
-                    }
-                    dragging = false;
-                    return true;
-                default:
-                    return true;
-            }
+            float x0 = event.getPointerCount() > 0 ? event.getX(0) : event.getX();
+            float y0 = event.getPointerCount() > 0 ? event.getY(0) : event.getY();
+            return touchController.onTouch(
+                    action,
+                    event.getPointerCount(),
+                    x0,
+                    y0,
+                    SystemClock.uptimeMillis(),
+                    getWidth(),
+                    getHeight(),
+                    dp(16),
+                    dp(6),
+                    propTrackpad,
+                    touchCallbacks);
         }
     }
 
@@ -848,8 +1061,31 @@ public class RustFlowsPanelActivity extends Activity {
                     | EditorInfo.IME_FLAG_NO_FULLSCREEN
                     | EditorInfo.IME_ACTION_DONE;
             return new BaseInputConnection(this, false) {
+                private String composing = "";
+
+                private void flushComposing() {
+                    if (!composing.isEmpty()) {
+                        String pending = composing;
+                        composing = "";
+                        emitText(pending);
+                    }
+                }
+
+                @Override
+                public boolean setComposingText(CharSequence text, int newCursorPosition) {
+                    composing = text != null ? text.toString() : "";
+                    return true;
+                }
+
+                @Override
+                public boolean finishComposingText() {
+                    flushComposing();
+                    return true;
+                }
+
                 @Override
                 public boolean commitText(CharSequence text, int newCursorPosition) {
+                    composing = "";
                     if (text != null && text.length() > 0) {
                         emitText(text.toString());
                     }
@@ -858,18 +1094,77 @@ public class RustFlowsPanelActivity extends Activity {
 
                 @Override
                 public boolean deleteSurroundingText(int beforeLength, int afterLength) {
+                    composing = "";
                     for (int i = 0; i < Math.min(beforeLength, 16); i++) {
                         emitKey(0x2A, true);
                         emitKey(0x2A, false);
+                    }
+                    for (int i = 0; i < Math.min(afterLength, 16); i++) {
+                        emitKey(0x4C, true);
+                        emitKey(0x4C, false);
                     }
                     return true;
                 }
 
                 @Override
+                public boolean deleteSurroundingTextInCodePoints(int beforeLength, int afterLength) {
+                    return deleteSurroundingText(beforeLength, afterLength);
+                }
+
+                @Override
                 public boolean performEditorAction(int editorAction) {
+                    flushComposing();
                     emitKey(0x28, true);
                     emitKey(0x28, false);
                     return true;
+                }
+
+                @Override
+                public boolean sendKeyEvent(KeyEvent event) {
+                    if (event == null) {
+                        return false;
+                    }
+                    int code = event.getKeyCode();
+                    if (code == KeyEvent.KEYCODE_BACK
+                            || code == KeyEvent.KEYCODE_VOLUME_UP
+                            || code == KeyEvent.KEYCODE_VOLUME_DOWN) {
+                        return super.sendKeyEvent(event);
+                    }
+                    if (event.getAction() == KeyEvent.ACTION_MULTIPLE) {
+                        @SuppressWarnings("deprecation")
+                        String chars = event.getCharacters();
+                        if (chars != null && !chars.isEmpty()) {
+                            composing = "";
+                            emitText(chars);
+                            return true;
+                        }
+                    }
+                    if (event.getAction() != KeyEvent.ACTION_DOWN) {
+                        return true;
+                    }
+                    if (code == KeyEvent.KEYCODE_DEL) {
+                        if (!composing.isEmpty()) {
+                            composing = composing.substring(0, composing.length() - 1);
+                        } else {
+                            emitKey(0x2A, true);
+                            emitKey(0x2A, false);
+                        }
+                        return true;
+                    }
+                    int hid = androidKeyToHid(code);
+                    if (hid > 0 && !event.isShiftPressed() && !event.isAltPressed() && !event.isCtrlPressed()) {
+                        flushComposing();
+                        emitKey(hid, true);
+                        emitKey(hid, false);
+                        return true;
+                    }
+                    int uni = event.getUnicodeChar();
+                    if (uni > 0 && !Character.isISOControl(uni)) {
+                        flushComposing();
+                        emitText(new String(Character.toChars(uni)));
+                        return true;
+                    }
+                    return false;
                 }
             };
         }

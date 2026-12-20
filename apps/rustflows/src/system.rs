@@ -1116,30 +1116,36 @@ impl Plugin for SystemPlugin {
                 rf_platform::device_profile().form == rf_platform::FormFactor::Headset;
             let (screen_ok, a11y_ok) = self.cached_perms;
             let general = if is_headset {
-                let mut actions = vec![if screen_ok {
-                    ToolbarAction::new("停止投屏共享", ANDROID_STOP_SCREEN)
+                let screen_badge = if screen_ok {
+                    Badge::new("屏幕共享：已开启", Tone::Positive)
                 } else {
-                    ToolbarAction::new("授权屏幕共享（投屏到电脑）", ANDROID_REQ_SCREEN)
+                    Badge::new("屏幕共享：未授权", Tone::Warning)
+                };
+                let a11y_badge = if a11y_ok {
+                    Badge::new("无障碍远程控制：已开启", Tone::Positive)
+                } else {
+                    Badge::new("无障碍远程控制：未开启", Tone::Warning)
+                };
+                let mut actions = vec![if screen_ok {
+                    ToolbarAction::new("停止屏幕共享", ANDROID_STOP_SCREEN)
+                } else {
+                    ToolbarAction::new("授权屏幕共享", ANDROID_REQ_SCREEN).with_active(true)
                 }];
-                let mut badges = vec![
+                if !a11y_ok {
+                    actions.push(ToolbarAction::new("开启无障碍控制", ANDROID_REQ_A11Y));
+                }
+                let badges = vec![
                     Badge::new("多屏工作区 & 3D 独立窗", Tone::Positive),
                     Badge::new("60/90 FPS H.264 硬编硬解", Tone::Positive),
-                    Badge::new("GPU 色彩/护眼/缩放", Tone::Positive),
+                    Badge::new("GPU 色彩/护眼/环幕/缩放", Tone::Positive),
                     Badge::new("手柄 & 外接键鼠", Tone::Positive),
-                    Badge::new("原生文件上传", Tone::Positive),
+                    screen_badge,
+                    a11y_badge,
                 ];
-                if screen_ok {
-                    badges.push(Badge::new("投屏共享：已开启", Tone::Accent));
-                }
-                if a11y_ok {
-                    badges.push(Badge::new("ADB 远程触控：已开启", Tone::Positive));
-                } else {
-                    actions.push(ToolbarAction::new("检查无障碍", ANDROID_REQ_A11Y));
-                }
                 View::new()
                     .section("头显空间工作站（Meta Quest / PICO / Android XR）")
                     .toolbar(badges, actions)
-                    .text("支持最多 6 块实时屏幕与 Horizon OS 独立 3D 空间浮窗，并与电脑/手机双向全功能互通（远程桌面 47802、键鼠共享 47801、无线触控板、隐私防窥背光降暗与断开自动锁屏）；同账号设备可直接发现并一键连接。")
+                    .text("支持最多 6 块实时屏幕与 Horizon OS 独立 3D 空间面板，并与电脑/手机双向全功能互通（远程桌面 47802、键鼠共享 47801、无线触控板、隐私防窥背光降暗与断开自动锁屏）；若某版 Horizon OS 隐藏了无障碍设置页，也可在电脑通过 adb 启用无障碍服务。")
             } else {
                 let screen_badge = if screen_ok {
                     Badge::new("屏幕共享：已开启", Tone::Positive)

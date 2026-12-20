@@ -1287,6 +1287,9 @@ impl DesktopPlugin {
         if let Some(rtt) = v.rtt_ms {
             sub.push_str(&format!(" · {rtt}ms"));
         }
+        if v.peer_privacy_active {
+            sub.push_str(" · 防窥中");
+        }
         let props = v.spatial_panel_props(self.trackpad_mode);
         let existing = v.panel_slot;
         if let Some(slot) = existing {
@@ -2884,7 +2887,9 @@ impl DesktopPlugin {
                             ToolbarAction::new("+多屏", TOGGLE_ADD).with_active(self.adding_peer),
                         );
                     }
-                } else {
+                }
+                // 桌面端与头显端（Quest 3 宽画幅）主栏均直接展示画质、防窥、声音与文件，无需进二级菜单。
+                if !mobile_or_xr || is_headset {
                     actions.push(ToolbarAction::new(
                         format!("画质:{}", v.quality.label()),
                         CYCLE_QUALITY,
@@ -4546,6 +4551,37 @@ impl Plugin for DesktopPlugin {
                                 }
                                 SpatialPanelPropKind::Reset => {
                                     v.adjust = VideoAdjust::default();
+                                }
+                                SpatialPanelPropKind::TogglePrivacy => {
+                                    if v.granted.contains(Capability::Input) {
+                                        let next = match v.peer_privacy_pending {
+                                            Some((want, _)) => !want,
+                                            None => !v.peer_privacy_active,
+                                        };
+                                        v.set_peer_privacy(next);
+                                    } else {
+                                        self.bus.toast("当前为只读观看会话，无法切换远端隐私黑屏");
+                                    }
+                                }
+                                SpatialPanelPropKind::CycleCurvature => {
+                                    v.adjust.curvature = if v.adjust.curvature < 0.15 {
+                                        0.35
+                                    } else if v.adjust.curvature < 0.55 {
+                                        0.7
+                                    } else {
+                                        0.0
+                                    };
+                                }
+                                SpatialPanelPropKind::Saturation => {
+                                    v.adjust.saturation = if delta != 0 {
+                                        (v.adjust.saturation + step * 0.1).clamp(0.5, 1.5)
+                                    } else if v.adjust.saturation < 0.9 {
+                                        1.0
+                                    } else if v.adjust.saturation < 1.15 {
+                                        1.25
+                                    } else {
+                                        0.8
+                                    };
                                 }
                             }
                             let _ = self.open_or_sync_panel(idx, false);

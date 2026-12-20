@@ -193,6 +193,22 @@ public class RustFlowsActivity extends NativeActivity {
                     }
                     return true;
                 }
+            } else if ((event.getSource() & InputDevice.SOURCE_MOUSE) == InputDevice.SOURCE_MOUSE
+                    && (action == MotionEvent.ACTION_BUTTON_PRESS
+                            || action == MotionEvent.ACTION_BUTTON_RELEASE)) {
+                int buttons = event.getButtonState();
+                int changed = buttons ^ lastMouseButtons;
+                if (changed != 0) {
+                    lastMouseButtons = buttons;
+                    emitMouseButtonDelta(changed, buttons, MotionEvent.BUTTON_SECONDARY, 2);
+                    emitMouseButtonDelta(changed, buttons, MotionEvent.BUTTON_TERTIARY, 3);
+                    emitMouseButtonDelta(changed, buttons, MotionEvent.BUTTON_BACK, 4);
+                    emitMouseButtonDelta(changed, buttons, MotionEvent.BUTTON_FORWARD, 5);
+                    if ((changed & (MotionEvent.BUTTON_SECONDARY | MotionEvent.BUTTON_TERTIARY)) != 0
+                            && (buttons & MotionEvent.BUTTON_PRIMARY) == 0) {
+                        return true;
+                    }
+                }
             } else if ((event.getSource() & InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK
                     && action == MotionEvent.ACTION_MOVE) {
                 float lx = deadzoneAxis(event.getAxisValue(MotionEvent.AXIS_X));

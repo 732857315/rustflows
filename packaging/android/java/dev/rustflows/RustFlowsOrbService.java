@@ -68,6 +68,14 @@ public class RustFlowsOrbService extends Service {
     private boolean tucked = false;
     private int orbPx = 120;
     private int cursorPx = 72;
+    private volatile float pendingCursorX = 0f;
+    private volatile float pendingCursorY = 0f;
+    private final java.util.concurrent.atomic.AtomicBoolean cursorUpdateQueued =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
+    private final Runnable applyCursorRunnable = () -> {
+        cursorUpdateQueued.set(false);
+        applyRemoteCursor(pendingCursorX, pendingCursorY);
+    };
 
     private final Runnable tuckRunnable = new Runnable() {
         @Override
@@ -117,7 +125,11 @@ public class RustFlowsOrbService extends Service {
         if (svc == null || svc.handler == null) {
             return;
         }
-        svc.handler.post(() -> svc.applyRemoteCursor(x, y));
+        svc.pendingCursorX = x;
+        svc.pendingCursorY = y;
+        if (svc.cursorUpdateQueued.compareAndSet(false, true)) {
+            svc.handler.post(svc.applyCursorRunnable);
+        }
     }
 
     public static void hideRemoteCursor() {
@@ -125,6 +137,7 @@ public class RustFlowsOrbService extends Service {
         if (svc == null || svc.handler == null) {
             return;
         }
+        svc.cursorUpdateQueued.set(false);
         svc.handler.post(svc::removeCursorView);
     }
 
@@ -145,7 +158,7 @@ public class RustFlowsOrbService extends Service {
 
     public static boolean isPrivacyDimActive() {
         RustFlowsOrbService svc = activeService.get();
-        return svc != null && svc.privacyDimView != null;
+        return privacyDimRequested && svc != null && svc.canDrawOverlay();
     }
 
     @Override

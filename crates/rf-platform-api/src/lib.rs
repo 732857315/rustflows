@@ -598,6 +598,9 @@ pub enum SpatialPanelPropKind {
     ToggleKeyboard,
     CycleColorTemp,
     Reset,
+    TogglePrivacy,
+    CycleCurvature,
+    Saturation,
 }
 
 /// 独立 3D 空间面板回传给 Rust 控制层的交互事件。

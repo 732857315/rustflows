@@ -1047,7 +1047,7 @@ impl KvmPlugin {
     }
 
     pub(crate) fn device_has_kvm(d: &DeviceRecord) -> bool {
-        if d.services.contains_key("kvm") {
+        if d.services.contains_key("kvm") || d.services.contains_key("desktop") {
             return true;
         }
         Fingerprint::parse(&d.fingerprint).is_ok_and(|fp| {
@@ -1140,7 +1140,12 @@ impl KvmPlugin {
         else {
             return;
         };
-        let port = device.services.get("kvm").copied().unwrap_or(DEFAULT_PORT);
+        let port = device
+            .services
+            .get("kvm")
+            .or_else(|| device.services.get("desktop"))
+            .copied()
+            .unwrap_or(DEFAULT_PORT);
         let targets: Vec<String> = rf_personal::sort_peer_addrs(&device.addrs)
             .into_iter()
             .filter_map(|a| format_host_port(&a, port))
