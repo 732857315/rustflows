@@ -4,10 +4,10 @@
 //! 控制与输入走高优先级队列，视频等大流量走低优先级队列；低优先级队列很短，
 //! 发送方应在编码前查看 [`Link::bulk_backlog`]，积压时跳过这一帧（README §5.5）。
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Write};
-use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
@@ -31,6 +31,15 @@ const HEADER: usize = 5;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const GIT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(60);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const REVERSE_KNOCK_MAGIC: &[u8; 4] = b"RFRK";
+const REVERSE_KNOCK_VERSION: u8 = 1;
+const REVERSE_KNOCK_LEN: usize = 23;
+const REVERSE_PRELUDE_LEN: usize = 12;
+const REVERSE_KNOCK_STAGGER: Duration = Duration::from_millis(120);
+const REVERSE_KNOCK_RETRY: Duration = Duration::from_millis(320);
+const MAX_CONCURRENT_REVERSE_DIALS: usize = 8;
+const MAX_KNOCKS_PER_IP_WINDOW: usize = 8;
+const KNOCK_RATE_WINDOW: Duration = Duration::from_secs(2);
 const MAX_HIGH_FRAMES: usize = 4096;
 const MAX_BULK_FRAMES: usize = 16;
 /// 单次 TLS 记录写合批目标上限（不引入等待延迟，仅把队列中已就绪的连续小帧合入单次 TLS 加密与单次系统调用）。
@@ -266,6 +275,225 @@ pub fn random_id() -> [u8; 8] {
     out
 }
 
+/// 仅允许局域网私有网段、链路本地、IPv6 ULA 与本机回环触发反向 TCP 敲门，杜绝向公网任意 IP 发起外联（防 SSRF）。
+pub(crate) fn is_reverse_knock_allowed_ip(ip: IpAddr) -> bool {
+    let ip = match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
+        v4 => v4,
+    };
+    match ip {
+        IpAddr::V4(v4) => {
+            v4.is_private() || v4.is_loopback() || v4.is_link_local() || is_cgnat_v4(v4)
+        }
+        IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || ((v6.segments()[0] & 0xFE00) == 0xFC00)
+                || ((v6.segments()[0] & 0xFFC0) == 0xFE80)
+        }
+    }
+}
+
+fn is_cgnat_v4(v4: Ipv4Addr) -> bool {
+    let o = v4.octets();
+    o[0] == 100 && (64..=127).contains(&o[1])
+}
+
+fn encode_reverse_knock(expected: Option<Fingerprint>, cb_port: u16, nonce: [u8; 8]) -> [u8; REVERSE_KNOCK_LEN] {
+    let mut pkt = [0u8; REVERSE_KNOCK_LEN];
+    pkt[0..4].copy_from_slice(REVERSE_KNOCK_MAGIC);
+    pkt[4] = REVERSE_KNOCK_VERSION;
+    if let Some(fp) = expected {
+        pkt[5..13].copy_from_slice(&fp.as_bytes()[..8]);
+    }
+    pkt[13..15].copy_from_slice(&cb_port.to_be_bytes());
+    pkt[15..23].copy_from_slice(&nonce);
+    pkt
+}
+
+fn decode_reverse_knock(pkt: &[u8]) -> Option<([u8; 8], u16, [u8; 8])> {
+    if pkt.len() != REVERSE_KNOCK_LEN
+        || &pkt[0..4] != REVERSE_KNOCK_MAGIC
+        || pkt[4] != REVERSE_KNOCK_VERSION
+    {
+        return None;
+    }
+    let mut fp_prefix = [0u8; 8];
+    fp_prefix.copy_from_slice(&pkt[5..13]);
+    let cb_port = u16::from_be_bytes([pkt[13], pkt[14]]);
+    if cb_port < 1024 {
+        return None;
+    }
+    let mut nonce = [0u8; 8];
+    nonce.copy_from_slice(&pkt[15..23]);
+    Some((fp_prefix, cb_port, nonce))
+}
+
+/// 在直连 TCP 超时/受阻（例如 Android / Meta Quest 开启 Clash / Mihomo TUN VPN 导致入站 TCP SYN-ACK
+/// 被非对称路由吞掉）时，通过单向局域网 UDP 敲门让对端主动发起出站 TCP 反向回连，
+/// 仍完整运行标准端到端 TLS 1.3 mTLS 双向认证与公钥指纹固定。
+fn connect_via_reverse_knock(
+    addr: SocketAddr,
+    expected: Option<Fingerprint>,
+    timeout: Duration,
+    cancel: &AtomicBool,
+) -> io::Result<TcpStream> {
+    if !is_reverse_knock_allowed_ip(addr.ip()) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "reverse knock restricted to local networks",
+        ));
+    }
+    let bind_addr: SocketAddr = match addr {
+        SocketAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+        SocketAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
+    };
+    let cb_listener = TcpListener::bind(bind_addr)?;
+    let cb_port = cb_listener.local_addr()?.port();
+    cb_listener.set_nonblocking(true)?;
+    let udp = UdpSocket::bind(bind_addr)?;
+    let nonce = random_id();
+    let pkt = encode_reverse_knock(expected, cb_port, nonce);
+    let _ = udp.send_to(&pkt, addr);
+    let mut last_send = Instant::now();
+    let deadline = Instant::now() + timeout;
+
+    while Instant::now() < deadline && !cancel.load(Ordering::Acquire) {
+        match cb_listener.accept() {
+            Ok((mut stream, peer)) => {
+                if !is_reverse_knock_allowed_ip(peer.ip()) {
+                    continue;
+                }
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_nodelay(true);
+                let rem = deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(Duration::from_millis(500))
+                    .max(Duration::from_millis(50));
+                let _ = stream.set_read_timeout(Some(rem));
+                let mut prelude = [0u8; REVERSE_PRELUDE_LEN];
+                if stream.read_exact(&mut prelude).is_ok()
+                    && &prelude[0..4] == REVERSE_KNOCK_MAGIC
+                    && prelude[4..12] == nonce
+                {
+                    let _ = stream.set_read_timeout(None);
+                    return Ok(stream);
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                if last_send.elapsed() >= REVERSE_KNOCK_RETRY {
+                    let _ = udp.send_to(&pkt, addr);
+                    last_send = Instant::now();
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::TimedOut,
+        "reverse knock timed out",
+    ))
+}
+
+/// 并发竞速直连 TCP 与局域网 UDP 反向敲门：
+/// - 正常局域网直连 TCP 在 1–30ms 内胜出，绝不发送任何额外 UDP 包；
+/// - 若目标设备运行 Mihomo / Clash 等 TUN VPN 拦截入站 SYN-ACK，120ms 后自动触发单向 UDP 敲门，
+///   对端经 VPN 局域网 DIRECT 规则主动 TCP 回连，~140ms 完成满速直连。
+fn connect_tcp_or_reverse(
+    addr: SocketAddr,
+    expected: Option<Fingerprint>,
+    timeout: Duration,
+) -> io::Result<TcpStream> {
+    if !is_reverse_knock_allowed_ip(addr.ip()) || timeout < Duration::from_millis(240) {
+        return TcpStream::connect_timeout(&addr, timeout);
+    }
+    let done = Arc::new(AtomicBool::new(false));
+    let (tx, rx) = mpsc::channel::<io::Result<TcpStream>>();
+    let deadline = Instant::now() + timeout;
+
+    let tx_direct = tx.clone();
+    let done_direct = done.clone();
+    let _ = thread::Builder::new()
+        .name("rf-tcp-direct".to_owned())
+        .spawn(move || {
+            let res = TcpStream::connect_timeout(&addr, timeout);
+            let fast_fail = matches!(
+                &res,
+                Err(e) if matches!(
+                    e.kind(),
+                    io::ErrorKind::ConnectionRefused
+                        | io::ErrorKind::HostUnreachable
+                        | io::ErrorKind::NetworkUnreachable
+                        | io::ErrorKind::AddrNotAvailable
+                )
+            );
+            if res.is_ok() || fast_fail {
+                done_direct.store(true, Ordering::Release);
+            }
+            let _ = tx_direct.send(res);
+        });
+
+    let tx_rev = tx;
+    let done_rev = done.clone();
+    let _ = thread::Builder::new()
+        .name("rf-tcp-rknock".to_owned())
+        .spawn(move || {
+            let stagger_until = Instant::now() + REVERSE_KNOCK_STAGGER;
+            while Instant::now() < stagger_until {
+                if done_rev.load(Ordering::Acquire) {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            if done_rev.load(Ordering::Acquire) {
+                return;
+            }
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                return;
+            };
+            let res = connect_via_reverse_knock(addr, expected, rem, &done_rev);
+            if res.is_ok() {
+                done_rev.store(true, Ordering::Release);
+            }
+            let _ = tx_rev.send(res);
+        });
+
+    let mut last_err = io::Error::new(io::ErrorKind::TimedOut, "connection timed out");
+    loop {
+        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+            done.store(true, Ordering::Release);
+            return Err(last_err);
+        };
+        match rx.recv_timeout(rem) {
+            Ok(Ok(stream)) => {
+                done.store(true, Ordering::Release);
+                return Ok(stream);
+            }
+            Ok(Err(e)) => {
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::ConnectionRefused
+                        | io::ErrorKind::HostUnreachable
+                        | io::ErrorKind::NetworkUnreachable
+                        | io::ErrorKind::AddrNotAvailable
+                ) {
+                    done.store(true, Ordering::Release);
+                    return Err(e);
+                }
+                last_err = e;
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                done.store(true, Ordering::Release);
+                return Err(last_err);
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                done.store(true, Ordering::Release);
+                return Err(last_err);
+            }
+        }
+    }
+}
+
 /// 轻量级密码学在线探测：通过 1-RTT TLS 1.3 握手验证目标端口确实由持有 `expected` 私钥的
 /// RustFlows 设备监听，且**不出示客户端证书**、**不进入验证码交换与会话层**。
 ///
@@ -278,10 +506,10 @@ pub fn random_id() -> [u8; 8] {
 pub fn probe_peer(addr: SocketAddr, expected: Fingerprint, timeout: Duration) -> bool {
     let start = Instant::now();
     let deadline = start + timeout;
-    let connect_timeout = (timeout / 2)
-        .max(Duration::from_millis(150))
+    let connect_timeout = (timeout * 2 / 3)
+        .max(Duration::from_millis(180))
         .min(timeout);
-    let Ok(mut tcp) = TcpStream::connect_timeout(&addr, connect_timeout) else {
+    let Ok(mut tcp) = connect_tcp_or_reverse(addr, Some(expected), connect_timeout) else {
         return false;
     };
     let _ = tcp.set_nodelay(true);
@@ -342,7 +570,7 @@ pub fn connect_with_timeout(
     let mut last = None;
     let mut tcp = None;
     for a in addr.to_socket_addrs()? {
-        match TcpStream::connect_timeout(&a, timeout) {
+        match connect_tcp_or_reverse(a, expected, timeout) {
             Ok(s) => {
                 tcp = Some(s);
                 break;
@@ -503,17 +731,27 @@ pub(crate) fn server_on_stream(
     accept_on_stream(Box::new(tcp), config, path, waker)
 }
 
-/// 被控端监听器。
+/// 被控端监听器（同时支持标准入站 TCP 与局域网 UDP 反向敲门回连，穿透手机/头显 TUN VPN）。
 pub struct Listener {
-    tcp: TcpListener,
+    local_addr: SocketAddr,
     config: Arc<ServerConfig>,
+    incoming: Mutex<Receiver<io::Result<TcpStream>>>,
+    stop: Arc<AtomicBool>,
 }
 
 impl std::fmt::Debug for Listener {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Listener")
-            .field("addr", &self.tcp.local_addr().ok())
+            .field("addr", &self.local_addr)
             .finish_non_exhaustive()
+    }
+}
+
+struct ActiveDialGuard(Arc<AtomicUsize>);
+
+impl Drop for ActiveDialGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -521,21 +759,164 @@ impl Listener {
     /// 在 `addr` 上监听。
     pub fn bind(addr: SocketAddr, identity: &Identity) -> Result<Self, LinkError> {
         let config = server_config(identity)?;
+        let tcp = TcpListener::bind(addr)?;
+        let local_addr = tcp.local_addr()?;
+        let udp = UdpSocket::bind(local_addr).ok();
+        let (tx, rx) = mpsc::channel::<io::Result<TcpStream>>();
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let tcp_tx = tx.clone();
+        let tcp_stop = stop.clone();
+        let _ = thread::Builder::new()
+            .name(format!("rf-tcp-acc-{}", local_addr.port()))
+            .spawn(move || {
+                while !tcp_stop.load(Ordering::Acquire) {
+                    match tcp.accept() {
+                        Ok((stream, _)) => {
+                            if tcp_stop.load(Ordering::Acquire) {
+                                break;
+                            }
+                            if tcp_tx.send(Ok(stream)).is_err() {
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            if tcp_stop.load(Ordering::Acquire) {
+                                break;
+                            }
+                            if tcp_tx.send(Err(e)).is_err() {
+                                break;
+                            }
+                            thread::sleep(Duration::from_millis(50));
+                        }
+                    }
+                }
+            });
+
+        if let Some(udp) = udp {
+            let _ = udp.set_read_timeout(Some(Duration::from_millis(250)));
+            let mut my_prefix = [0u8; 8];
+            my_prefix.copy_from_slice(&identity.fingerprint().as_bytes()[..8]);
+            let udp_stop = stop.clone();
+            let active_dials = Arc::new(AtomicUsize::new(0));
+            let _ = thread::Builder::new()
+                .name(format!("rf-udp-rknock-{}", local_addr.port()))
+                .spawn(move || {
+                    let mut buf = [0u8; 64];
+                    let mut rate_map: HashMap<IpAddr, (Instant, usize)> = HashMap::new();
+                    while !udp_stop.load(Ordering::Acquire) {
+                        let Ok((n, src)) = udp.recv_from(&mut buf) else {
+                            continue;
+                        };
+                        if udp_stop.load(Ordering::Acquire) {
+                            break;
+                        }
+                        if !is_reverse_knock_allowed_ip(src.ip()) {
+                            continue;
+                        }
+                        let Some((target_prefix, cb_port, nonce)) = decode_reverse_knock(&buf[..n])
+                        else {
+                            continue;
+                        };
+                        if target_prefix != my_prefix && target_prefix != [0u8; 8] {
+                            continue;
+                        }
+                        let now = Instant::now();
+                        if rate_map.len() > 64 {
+                            rate_map.retain(|_, (t, _)| now.duration_since(*t) < KNOCK_RATE_WINDOW);
+                        }
+                        let entry = rate_map.entry(src.ip()).or_insert((now, 0));
+                        if now.duration_since(entry.0) >= KNOCK_RATE_WINDOW {
+                            *entry = (now, 0);
+                        }
+                        if entry.1 >= MAX_KNOCKS_PER_IP_WINDOW {
+                            continue;
+                        }
+                        entry.1 += 1;
+
+                        let prev = active_dials.fetch_add(1, Ordering::AcqRel);
+                        if prev >= MAX_CONCURRENT_REVERSE_DIALS {
+                            active_dials.fetch_sub(1, Ordering::AcqRel);
+                            continue;
+                        }
+                        let dial_guard = ActiveDialGuard(active_dials.clone());
+                        let dial_tx = tx.clone();
+                        let dial_stop = udp_stop.clone();
+                        let target = SocketAddr::new(src.ip(), cb_port);
+                        let _ = thread::Builder::new()
+                            .name("rf-rknock-dial".to_owned())
+                            .spawn(move || {
+                                let _guard = dial_guard;
+                                if dial_stop.load(Ordering::Acquire) {
+                                    return;
+                                }
+                                let Ok(mut stream) =
+                                    TcpStream::connect_timeout(&target, Duration::from_secs(2))
+                                else {
+                                    return;
+                                };
+                                let _ = stream.set_nodelay(true);
+                                let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+                                let mut prelude = [0u8; REVERSE_PRELUDE_LEN];
+                                prelude[0..4].copy_from_slice(REVERSE_KNOCK_MAGIC);
+                                prelude[4..12].copy_from_slice(&nonce);
+                                if stream.write_all(&prelude).is_err() {
+                                    return;
+                                }
+                                let _ = stream.set_write_timeout(None);
+                                if !dial_stop.load(Ordering::Acquire) {
+                                    let _ = dial_tx.send(Ok(stream));
+                                }
+                            });
+                    }
+                });
+        }
+
         Ok(Self {
-            tcp: TcpListener::bind(addr)?,
+            local_addr,
             config,
+            incoming: Mutex::new(rx),
+            stop,
         })
     }
 
     /// 实际监听地址。
     pub fn local_addr(&self) -> Result<SocketAddr, LinkError> {
-        Ok(self.tcp.local_addr()?)
+        Ok(self.local_addr)
     }
 
     /// 接受一个连接并完成握手。对方指纹见 [`Link::peer_fingerprint`]，是否信任由调用方决定。
     pub fn accept(&self, waker: Option<Waker>) -> Result<Link, LinkError> {
-        let (tcp, _) = self.tcp.accept()?;
+        let tcp = {
+            let rx = self
+                .incoming
+                .lock()
+                .map_err(|_| LinkError::Closed)?;
+            rx.recv().map_err(|_| LinkError::Closed)??
+        };
         server_on_stream(tcp, self.config.clone(), PathKind::Direct, waker)
+    }
+}
+
+impl Drop for Listener {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        let poke = match self.local_addr {
+            SocketAddr::V4(v4) if v4.ip().is_unspecified() => {
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), v4.port())
+            }
+            SocketAddr::V6(v6) if v6.ip().is_unspecified() => {
+                SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), v6.port())
+            }
+            other => other,
+        };
+        let _ = TcpStream::connect_timeout(&poke, Duration::from_millis(50));
+        if let Ok(u) = UdpSocket::bind(match poke {
+            SocketAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            SocketAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 0),
+        }) {
+            let _ = u.send_to(&[0u8], poke);
+        }
     }
 }
 
@@ -1134,6 +1515,78 @@ mod probe_tests {
             closed,
             server_id.fingerprint(),
             Duration::from_millis(300)
+        ));
+    }
+
+    #[test]
+    fn reverse_knock_connects_and_restricts_public_ips() {
+        assert!(is_reverse_knock_allowed_ip(IpAddr::V4(Ipv4Addr::new(
+            192, 168, 31, 205
+        ))));
+        assert!(is_reverse_knock_allowed_ip(IpAddr::V4(Ipv4Addr::new(
+            10, 0, 0, 5
+        ))));
+        assert!(is_reverse_knock_allowed_ip(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+        assert!(!is_reverse_knock_allowed_ip(IpAddr::V4(Ipv4Addr::new(
+            8, 8, 8, 8
+        ))));
+        assert!(!is_reverse_knock_allowed_ip(IpAddr::V4(Ipv4Addr::new(
+            1, 1, 1, 1
+        ))));
+
+        let server_id = Identity::generate().expect("server identity");
+        let client_id = Identity::generate().expect("client identity");
+        let wrong_id = Identity::generate().expect("wrong identity");
+        let listener =
+            Listener::bind(SocketAddr::from(([127, 0, 0, 1], 0)), &server_id).expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+
+        // 模拟入站 TCP 被 VPN 吞掉：直接走 UDP 反向敲门，错误指纹前缀应超时被忽略。
+        let cancel = AtomicBool::new(false);
+        assert!(
+            connect_via_reverse_knock(
+                addr,
+                Some(wrong_id.fingerprint()),
+                Duration::from_millis(220),
+                &cancel
+            )
+            .is_err()
+        );
+
+        let server_fp = server_id.fingerprint();
+        let client_fp = client_id.fingerprint();
+        let accept_thread = thread::spawn(move || listener.accept(None).expect("reverse accept"));
+
+        let rev_tcp =
+            connect_via_reverse_knock(addr, Some(server_fp), Duration::from_secs(2), &cancel)
+                .expect("reverse knock tcp");
+        let client = client_on_stream_with_timeout(
+            rev_tcp,
+            &client_id,
+            Some(server_fp),
+            PathKind::Direct,
+            None,
+            Some(Duration::from_secs(3)),
+        )
+        .expect("reverse mTLS client");
+        let server = accept_thread.join().expect("server thread");
+
+        assert_eq!(client.peer_fingerprint(), server_fp);
+        assert_eq!(server.peer_fingerprint(), client_fp);
+        assert_eq!(client.verification_code(), server.verification_code());
+
+        client
+            .send(ChannelKind::Control, b"rknock-ok".to_vec())
+            .expect("send");
+        let ev = server
+            .recv_timeout(Duration::from_secs(3))
+            .expect("recv");
+        assert!(matches!(
+            ev,
+            LinkEvent::Frame {
+                kind: ChannelKind::Control,
+                payload
+            } if payload == b"rknock-ok"
         ));
     }
 }

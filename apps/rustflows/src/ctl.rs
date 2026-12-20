@@ -45,7 +45,7 @@ use crate::daemon::{DaemonClient, dispatch_tool};
 use crate::data_dir;
 
 const DEFAULT_DESKTOP_PORT: u16 = 47802;
-const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
+const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(25);
 const DEFAULT_OP_TIMEOUT: Duration = Duration::from_secs(15);
 
 const CTL_USAGE: &str = "\
