@@ -1467,18 +1467,20 @@ pub(crate) fn configure_orb_window(title: &str, order_front: bool) {
     if hwnd.is_null() {
         return;
     }
-    // SAFETY: hwnd 属于本进程悬浮球窗口；添加 WS_EX_TOOLWINDOW | WS_EX_TOPMOST 并移除 WS_EX_APPWINDOW。
+    // SAFETY: hwnd 属于本进程悬浮球窗口，读取扩展窗口样式安全。
+    let ex = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) };
+    let desired =
+        (ex | (WS_EX_TOOLWINDOW as i32) | (WS_EX_TOPMOST as i32)) & !(WS_EX_APPWINDOW as i32);
+    if desired != ex {
+        // SAFETY: hwnd 属于本进程悬浮球窗口，仅调整工具窗与置顶扩展样式位。
+        unsafe { SetWindowLongW(hwnd, GWL_EXSTYLE, desired) };
+    }
+    let mut flags = SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED;
+    if order_front {
+        flags |= SWP_SHOWWINDOW;
+    }
+    // SAFETY: hwnd 属于本进程悬浮球窗口，提升到 HWND_TOPMOST 且不抢焦点。
     unsafe {
-        let ex = GetWindowLongW(hwnd, GWL_EXSTYLE);
-        let desired = (ex | (WS_EX_TOOLWINDOW as i32) | (WS_EX_TOPMOST as i32))
-            & !(WS_EX_APPWINDOW as i32);
-        if desired != ex {
-            SetWindowLongW(hwnd, GWL_EXSTYLE, desired);
-        }
-        let mut flags = SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED;
-        if order_front {
-            flags |= SWP_SHOWWINDOW;
-        }
         SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags);
     }
 }

@@ -181,6 +181,7 @@ impl DesktopOrb {
         monitor: Option<MonitorHandle>,
         cfg: UiRuntimeConfig,
     ) -> Result<Self, UiError> {
+        #[allow(unused_mut)]
         let mut attrs = Window::default_attributes()
             .with_title(ORB_TITLE)
             .with_decorations(false)
