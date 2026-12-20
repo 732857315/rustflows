@@ -1030,7 +1030,7 @@ impl KvmPlugin {
         self.compact_list.unwrap_or(filtered_len >= 9)
     }
 
-    /// 更新在线探测的目标：覆盖全量设备（不截断），优先探测 KVM / 桌面 / 终端监听端口。
+    /// 更新在线探测的目标：覆盖全量设备（不截断），优先探测 USB 直连通道与 KVM / 桌面 / 终端监听端口。
     fn update_probe(&mut self, now_ms: u64) {
         if self
             .probe_updated
@@ -1039,6 +1039,9 @@ impl KvmPlugin {
             return;
         }
         self.probe_updated = Some(now_ms);
+        if self.waker.is_some() {
+            rf_session::usb_adb::ensure_started();
+        }
         let local_ips: Vec<std::net::IpAddr> = self
             .cached_lan_addrs
             .iter()
@@ -1049,18 +1052,25 @@ impl KvmPlugin {
             .into_iter()
             .filter_map(|d| {
                 let fp = Fingerprint::parse(&d.fingerprint).ok()?;
-                let port = d
+                let mut addrs: Vec<std::net::SocketAddr> = Vec::new();
+                if let Some(usb) = rf_session::usb_adb::local_addr_for(fp) {
+                    addrs.push(usb);
+                }
+                if let Some(port) = d
                     .services
                     .get("kvm")
                     .or_else(|| d.services.get("desktop"))
                     .or_else(|| d.services.get("terminal"))
-                    .copied()?;
-                let addrs: Vec<std::net::SocketAddr> = rf_personal::sort_peer_addrs(&d.addrs)
-                    .into_iter()
-                    .filter_map(|a| a.parse::<std::net::IpAddr>().ok())
-                    .filter(|ip| probe::is_probeable_ip(*ip, &local_ips))
-                    .map(|ip| std::net::SocketAddr::new(ip, port))
-                    .collect();
+                    .copied()
+                {
+                    for ip in rf_personal::sort_peer_addrs(&d.addrs)
+                        .into_iter()
+                        .filter_map(|a| a.parse::<std::net::IpAddr>().ok())
+                        .filter(|ip| probe::is_probeable_ip(*ip, &local_ips))
+                    {
+                        addrs.push(std::net::SocketAddr::new(ip, port));
+                    }
+                }
                 (!addrs.is_empty()).then_some((d.fingerprint, fp, addrs))
             })
             .collect();

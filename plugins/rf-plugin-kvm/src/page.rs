@@ -525,7 +525,13 @@ impl KvmPlugin {
                     let is_shared = self.is_shared_device(&d.fingerprint);
                     let online = self.prober.online(&d.fingerprint);
                     let addr = rf_personal::preferred_peer_addr(&d.addrs).unwrap_or_default();
-                    let mut detail = if addr.is_empty() {
+                    let is_usb = rf_link::Fingerprint::parse(&d.fingerprint)
+                        .ok()
+                        .and_then(rf_session::usb_adb::local_addr_for)
+                        .is_some();
+                    let mut detail = if is_usb {
+                        format!("{} · USB 直连", d.os)
+                    } else if addr.is_empty() {
                         format!("{} · {}", d.os, short_fp_display(&d.fingerprint))
                     } else {
                         format!("{} · {addr}", d.os)
@@ -1449,7 +1455,13 @@ impl KvmPlugin {
                         .as_ref()
                         .and_then(|a| a.device_replicas.get(&d.fingerprint).copied())
                         .unwrap_or(0);
-                    let mut detail = if addr.is_empty() {
+                    let is_usb = rf_link::Fingerprint::parse(&d.fingerprint)
+                        .ok()
+                        .and_then(rf_session::usb_adb::local_addr_for)
+                        .is_some();
+                    let mut detail = if is_usb {
+                        format!("{} · USB 直连", d.os)
+                    } else if addr.is_empty() {
                         format!("{} · {}", d.os, short_fp_display(&d.fingerprint))
                     } else {
                         format!("{} · {addr}", d.os)
@@ -1462,6 +1474,8 @@ impl KvmPlugin {
                     }
                     let badge = if this {
                         Some(Badge::new("KVM 中", Tone::Positive))
+                    } else if is_usb {
+                        Some(Badge::new("USB 在线", Tone::Positive))
                     } else if online == Some(true) {
                         Some(Badge::new("在线", Tone::Positive))
                     } else if online == Some(false) {
@@ -1558,14 +1572,22 @@ impl KvmPlugin {
                     } else {
                         (None, Vec::new())
                     };
+                    let is_usb = rf_link::Fingerprint::parse(&d.fingerprint)
+                        .ok()
+                        .and_then(rf_session::usb_adb::local_addr_for)
+                        .is_some();
                     let badge = if this {
                         Some(Badge::new("KVM 中", Tone::Positive))
+                    } else if is_usb {
+                        Some(Badge::new("USB 直连", Tone::Positive))
                     } else if is_shared {
                         Some(Badge::new("共享", Tone::Warning))
                     } else {
                         None
                     };
-                    let mut detail = if addr.is_empty() {
+                    let mut detail = if is_usb {
+                        format!("{} · USB 直连", d.os)
+                    } else if addr.is_empty() {
                         format!("{} · {}", d.os, short_fp_display(&d.fingerprint))
                     } else {
                         format!("{} · {addr}", d.os)
@@ -1577,7 +1599,7 @@ impl KvmPlugin {
                         kind: DeviceKind::guess(&d.os),
                         title: d.name.clone(),
                         detail,
-                        online: if this { Some(true) } else { online },
+                        online: if this || is_usb { Some(true) } else { online },
                         badge,
                         chips: Vec::new(),
                         action,

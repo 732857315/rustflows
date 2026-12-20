@@ -9,7 +9,7 @@
 
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::io::{self, Read, Write};
-use std::net::{SocketAddr, UdpSocket};
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
@@ -27,6 +27,8 @@ use rf_link::{
 use crate::{fingerprint_hex, lan_ipv4_addresses};
 
 const TITLE_PREFIX: &str = "rf-i1";
+const REVERSE_TCP_MAGIC: &[u8; 4] = b"RFRV";
+const REVERSE_TCP_PRELUDE_LEN: usize = 12;
 /// 单条评论承载的最大原始密文字节（42 KiB → Base64 约 56 KB，安全低于 GitHub 65,536 字符上限）。
 const MAX_CHUNK_BYTES: usize = 42 * 1024;
 /// 接收单条评论的最大原始密文字节上限。
@@ -192,12 +194,39 @@ pub(crate) fn parse_offer_title(title: &str) -> Option<OfferTitle> {
     })
 }
 
-fn format_signal_body(tag: &str, ts: u64, candidates: &[SocketAddr]) -> String {
-    let cands: Vec<String> = candidates.iter().map(SocketAddr::to_string).collect();
-    format!("RFI1 {tag} ts={ts} cand={}", cands.join(","))
+fn is_lan_reverse_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            v4.is_private() || v4.is_loopback() || (o[0] == 100 && (64..=127).contains(&o[1]))
+        }
+        IpAddr::V6(v6) => v6.is_loopback() || ((v6.segments()[0] & 0xFE00) == 0xFC00),
+    }
 }
 
-fn parse_signal_body(body: &str, expected_tag: &str) -> Option<(u64, Vec<SocketAddr>)> {
+fn format_signal_body(
+    tag: &str,
+    ts: u64,
+    candidates: &[SocketAddr],
+    rev_tcp_cands: &[SocketAddr],
+) -> String {
+    let cands: Vec<String> = candidates.iter().map(SocketAddr::to_string).collect();
+    if rev_tcp_cands.is_empty() {
+        format!("RFI1 {tag} ts={ts} cand={}", cands.join(","))
+    } else {
+        let rcands: Vec<String> = rev_tcp_cands.iter().map(SocketAddr::to_string).collect();
+        format!(
+            "RFI1 {tag} ts={ts} cand={} rcand={}",
+            cands.join(","),
+            rcands.join(",")
+        )
+    }
+}
+
+fn parse_signal_body(
+    body: &str,
+    expected_tag: &str,
+) -> Option<(u64, Vec<SocketAddr>, Vec<SocketAddr>)> {
     for line in body.lines() {
         let mut it = line.split_whitespace();
         if it.next() != Some("RFI1") || it.next() != Some(expected_tag) {
@@ -205,6 +234,7 @@ fn parse_signal_body(body: &str, expected_tag: &str) -> Option<(u64, Vec<SocketA
         }
         let mut ts = 0u64;
         let mut cands = Vec::new();
+        let mut rcands = Vec::new();
         for tok in it {
             if let Some(v) = tok.strip_prefix("ts=") {
                 ts = v.parse().unwrap_or(0);
@@ -217,9 +247,79 @@ fn parse_signal_body(body: &str, expected_tag: &str) -> Option<(u64, Vec<SocketA
                         cands.push(addr);
                     }
                 }
+            } else if let Some(v) = tok.strip_prefix("rcand=") {
+                for raw in v.split(',').filter(|s| !s.is_empty()) {
+                    if let Ok(addr) = raw.parse::<SocketAddr>()
+                        && !rcands.contains(&addr)
+                        && rcands.len() < 6
+                    {
+                        rcands.push(addr);
+                    }
+                }
             }
         }
-        return Some((ts, cands));
+        return Some((ts, cands, rcands));
+    }
+    None
+}
+
+fn gather_reverse_tcp_candidates(listener: &TcpListener) -> Vec<SocketAddr> {
+    let Ok(local) = listener.local_addr() else {
+        return Vec::new();
+    };
+    if local.port() == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for ip in lan_ipv4_addresses() {
+        let addr = SocketAddr::new(IpAddr::V4(ip), local.port());
+        if !out.contains(&addr) && out.len() < 4 {
+            out.push(addr);
+        }
+    }
+    out
+}
+
+fn try_accept_reverse_tcp(listener: &TcpListener, expected_sid: [u8; 8]) -> Option<TcpStream> {
+    loop {
+        match listener.accept() {
+            Ok((mut stream, peer)) => {
+                if !is_lan_reverse_ip(peer.ip()) {
+                    continue;
+                }
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_nodelay(true);
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(600)));
+                let mut prelude = [0u8; REVERSE_TCP_PRELUDE_LEN];
+                if stream.read_exact(&mut prelude).is_ok()
+                    && &prelude[0..4] == REVERSE_TCP_MAGIC
+                    && prelude[4..12] == expected_sid
+                {
+                    let _ = stream.set_read_timeout(None);
+                    return Some(stream);
+                }
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
+fn try_dial_reverse_tcp(rcands: &[SocketAddr], sid: [u8; 8]) -> Option<TcpStream> {
+    let mut prelude = [0u8; REVERSE_TCP_PRELUDE_LEN];
+    prelude[0..4].copy_from_slice(REVERSE_TCP_MAGIC);
+    prelude[4..12].copy_from_slice(&sid);
+    for &addr in rcands {
+        if !is_lan_reverse_ip(addr.ip()) {
+            continue;
+        }
+        if let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(1200)) {
+            let _ = stream.set_nodelay(true);
+            let _ = stream.set_write_timeout(Some(Duration::from_millis(600)));
+            if stream.write_all(&prelude).is_ok() {
+                let _ = stream.set_write_timeout(None);
+                return Some(stream);
+            }
+        }
     }
     None
 }
@@ -857,20 +957,53 @@ where
         .as_ref()
         .map(|s| gather_udp_candidates(s, timing))
         .unwrap_or_default();
+    let rev_listener = if timing.allow_p2p {
+        TcpListener::bind("0.0.0.0:0").ok().and_then(|l| {
+            l.set_nonblocking(true).ok()?;
+            Some(l)
+        })
+    } else {
+        None
+    };
+    let my_rcands = rev_listener
+        .as_ref()
+        .map(gather_reverse_tcp_candidates)
+        .unwrap_or_default();
 
     let title = format_offer_title(service, target_fp, identity.fingerprint(), sid);
-    let body = format_signal_body("OFFER", unix_now(), &my_cands);
+    let body = format_signal_body("OFFER", unix_now(), &my_cands, &my_rcands);
     let issue = api
         .create_issue(&endpoint.owner, &endpoint.repo, &title, &body)
         .map_err(|e| LinkError::Relay(format!("创建 Git 信令 Issue 失败：{e}")))?;
 
-    // 等待被控端回应 RFI1 ANSWER。
+    // 等待被控端经局域网反向 TCP 直连（穿透 Android / Quest TUN VPN）或回应 RFI1 ANSWER。
     let deadline = Instant::now() + timing.signal_timeout;
     let mut seen_count = 0usize;
     let mut seen_ids = HashSet::new();
     let mut peer_cands: Option<Vec<SocketAddr>> = None;
     let mut early_comments: Vec<RepoComment> = Vec::new();
     while Instant::now() < deadline {
+        if let Some(ref listener) = rev_listener
+            && let Some(tcp) = try_accept_reverse_tcp(listener, sid)
+        {
+            match connect_on_stream(
+                Box::new(tcp),
+                identity,
+                Some(target_fp),
+                PathKind::Direct,
+                waker.clone(),
+            ) {
+                Ok(link) => {
+                    let _ = api.close_issue(&endpoint.owner, &endpoint.repo, &issue.number);
+                    return Ok(link);
+                }
+                Err(LinkError::FingerprintMismatch) => {
+                    let _ = api.close_issue(&endpoint.owner, &endpoint.repo, &issue.number);
+                    return Err(LinkError::FingerprintMismatch);
+                }
+                Err(_) => {}
+            }
+        }
         match fetch_all_new_comments(
             &*api,
             &endpoint.owner,
@@ -881,7 +1014,7 @@ where
         ) {
             Ok(comments) => {
                 for c in comments {
-                    if let Some((_, cands)) = parse_signal_body(&c.body, "ANSWER") {
+                    if let Some((_, cands, _)) = parse_signal_body(&c.body, "ANSWER") {
                         peer_cands = Some(cands);
                     } else {
                         early_comments.push(c);
@@ -897,7 +1030,32 @@ where
             }
             Err(_) => {}
         }
-        thread::sleep(timing.signal_poll);
+        let step_until = (Instant::now() + timing.signal_poll).min(deadline);
+        while Instant::now() < step_until {
+            if let Some(ref listener) = rev_listener
+                && let Some(tcp) = try_accept_reverse_tcp(listener, sid)
+            {
+                match connect_on_stream(
+                    Box::new(tcp),
+                    identity,
+                    Some(target_fp),
+                    PathKind::Direct,
+                    waker.clone(),
+                ) {
+                    Ok(link) => {
+                        let _ = api.close_issue(&endpoint.owner, &endpoint.repo, &issue.number);
+                        return Ok(link);
+                    }
+                    Err(LinkError::FingerprintMismatch) => {
+                        let _ = api.close_issue(&endpoint.owner, &endpoint.repo, &issue.number);
+                        return Err(LinkError::FingerprintMismatch);
+                    }
+                    Err(_) => {}
+                }
+            }
+            let rem = step_until.saturating_duration_since(Instant::now());
+            thread::sleep(rem.min(Duration::from_millis(50)));
+        }
     }
 
     let Some(peer_cands) = peer_cands else {
@@ -998,7 +1156,7 @@ pub(crate) fn accept_incoming_issue(
     timing: TunnelTiming,
 ) -> Option<Link> {
     let api = (endpoint.make)();
-    let (offer_ts, offer_cands) = parse_signal_body(&issue.body, "OFFER")?;
+    let (offer_ts, offer_cands, offer_rcands) = parse_signal_body(&issue.body, "OFFER")?;
     let now = unix_now();
     if offer_ts > 0 && now.saturating_sub(offer_ts) > STALE_ISSUE_SECS {
         // 清理过期残留 Issue，保持仓库整洁。
@@ -1007,6 +1165,18 @@ pub(crate) fn accept_incoming_issue(
     }
 
     let cfg = server_config(&identity).ok()?;
+
+    // 0. 局域网反向 TCP 直连优先：当被控端（Android / Quest）开启 Clash / Mihomo TUN VPN 导致
+    //    入站 TCP/UDP 被内核 eBPF 丢弃时，由被控端经局域网 DIRECT 规则主动出站 TCP 回连控制端，
+    //    无需等待慢速 Git 通道即可获得满速直连。
+    if timing.allow_p2p
+        && !offer_rcands.is_empty()
+        && let Some(tcp) = try_dial_reverse_tcp(&offer_rcands, offer.session_id)
+        && let Ok(link) = accept_on_stream(Box::new(tcp), cfg.clone(), PathKind::Direct, waker.clone())
+    {
+        return Some(link);
+    }
+
     let udp_sock = if timing.allow_p2p && !offer_cands.is_empty() {
         UdpSocket::bind("0.0.0.0:0").ok()
     } else {
@@ -1017,7 +1187,7 @@ pub(crate) fn accept_incoming_issue(
         .map(|s| gather_udp_candidates(s, &timing))
         .unwrap_or_default();
 
-    let answer = format_signal_body("ANSWER", unix_now(), &my_cands);
+    let answer = format_signal_body("ANSWER", unix_now(), &my_cands, &[]);
     api.create_issue_comment(&endpoint.owner, &endpoint.repo, &issue.number, &answer)
         .ok()?;
 

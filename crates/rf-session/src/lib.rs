@@ -24,6 +24,7 @@ mod ssh_tunnel;
 mod system_ctl;
 mod trust;
 mod tunnel;
+pub mod usb_adb;
 pub mod video;
 pub mod wire;
 

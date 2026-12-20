@@ -2057,7 +2057,13 @@ impl DesktopPlugin {
                             .as_ref()
                             .and_then(|v| v.device_replicas.get(&d.fingerprint).copied())
                             .unwrap_or(0);
-                        let mut detail = if let Some(ip) = rf_personal::preferred_peer_addr(&d.addrs) {
+                        let is_usb = Fingerprint::parse(&d.fingerprint)
+                            .ok()
+                            .and_then(rf_session::usb_adb::local_addr_for)
+                            .is_some();
+                        let mut detail = if is_usb {
+                            format!("{} · USB 直连", d.os)
+                        } else if let Some(ip) = rf_personal::preferred_peer_addr(&d.addrs) {
                             format!("{} · {ip}", d.os)
                         } else {
                             format!("{} · P2P / Git 跨网", d.os)
@@ -2069,7 +2075,9 @@ impl DesktopPlugin {
                             detail.push_str(" · 共享");
                         }
                         let online = self.bus.device_online(&d.fingerprint);
-                        let badge = if online == Some(true) {
+                        let badge = if is_usb {
+                            Some(Badge::new("USB 在线", Tone::Positive))
+                        } else if online == Some(true) {
                             Some(Badge::new("在线", Tone::Positive))
                         } else if online == Some(false) {
                             Some(Badge::new("离线", Tone::Neutral))

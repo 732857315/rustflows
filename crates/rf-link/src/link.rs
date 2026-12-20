@@ -504,13 +504,29 @@ fn connect_tcp_or_reverse(
 /// - 被控端 `Listener::accept` 因 `client_auth_mandatory = true` 会在握手阶段直接丢弃连接，
 ///   不会唤醒界面、不会弹出同意框，也不会创建任何会话。
 pub fn probe_peer(addr: SocketAddr, expected: Fingerprint, timeout: Duration) -> bool {
+    probe_peer_inner(addr, Some(expected), timeout).is_some_and(|fp| fp == expected)
+}
+
+/// 轻量级 1-RTT TLS 1.3 指纹探测：验证对端持有其证书对应私钥并返回其真实 SPKI SHA-256 指纹
+/// （不出示客户端证书、不建立会话，用于 USB ADB 端口转发自动识别本机已插线 Android / Quest 设备）。
+pub fn probe_peer_fingerprint(addr: SocketAddr, timeout: Duration) -> Option<Fingerprint> {
+    probe_peer_inner(addr, None, timeout)
+}
+
+fn probe_peer_inner(
+    addr: SocketAddr,
+    expected: Option<Fingerprint>,
+    timeout: Duration,
+) -> Option<Fingerprint> {
     let start = Instant::now();
     let deadline = start + timeout;
     let connect_timeout = (timeout * 2 / 3)
         .max(Duration::from_millis(180))
         .min(timeout);
-    let Ok(mut tcp) = connect_tcp_or_reverse(addr, Some(expected), connect_timeout) else {
-        return false;
+    let mut tcp = if addr.ip().is_loopback() {
+        TcpStream::connect_timeout(&addr, connect_timeout).ok()?
+    } else {
+        connect_tcp_or_reverse(addr, expected, connect_timeout).ok()?
     };
     let _ = tcp.set_nodelay(true);
     let provider = provider();
@@ -519,12 +535,12 @@ pub fn probe_peer(addr: SocketAddr, expected: Fingerprint, timeout: Duration) ->
         .with_protocol_versions(&[&rustls::version::TLS13])
     else {
         let _ = tcp.shutdown(Shutdown::Both);
-        return false;
+        return None;
     };
     let mut config = builder
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(ServerVerifier {
-            expected: Some(expected),
+            expected,
             algorithms,
         }))
         .with_no_client_auth();
@@ -532,31 +548,31 @@ pub fn probe_peer(addr: SocketAddr, expected: Fingerprint, timeout: Duration) ->
     config.enable_early_data = false;
     let Ok(name) = ServerName::try_from(DEVICE_NAME) else {
         let _ = tcp.shutdown(Shutdown::Both);
-        return false;
+        return None;
     };
     let Ok(mut client) = ClientConnection::new(Arc::new(config), name.to_owned()) else {
         let _ = tcp.shutdown(Shutdown::Both);
-        return false;
+        return None;
     };
     while client.is_handshaking() {
         let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
             let _ = tcp.shutdown(Shutdown::Both);
-            return false;
+            return None;
         };
         if rem.is_zero() {
             let _ = tcp.shutdown(Shutdown::Both);
-            return false;
+            return None;
         }
         let _ = tcp.set_read_timeout(Some(rem));
         let _ = tcp.set_write_timeout(Some(rem));
         if client.complete_io(&mut tcp).is_err() {
             let _ = tcp.shutdown(Shutdown::Both);
-            return false;
+            return None;
         }
     }
-    let matched = peer_fingerprint(client.peer_certificates()).is_ok_and(|fp| fp == expected);
+    let fp = peer_fingerprint(client.peer_certificates()).ok();
     let _ = tcp.shutdown(Shutdown::Both);
-    matched
+    fp
 }
 
 /// 连接到被控端（可指定 TCP 建连超时）。

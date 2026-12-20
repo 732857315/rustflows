@@ -216,6 +216,11 @@ fn probe_device(dev: &DeviceRecord, local_v4: &[std::net::Ipv4Addr]) -> bool {
     let Ok(fp) = Fingerprint::parse(&dev.fingerprint) else {
         return false;
     };
+    if let Some(usb) = rf_session::usb_adb::local_addr_for(fp)
+        && rf_link::probe_peer(usb, fp, Duration::from_millis(650))
+    {
+        return true;
+    }
     let port = dev
         .services
         .get("desktop")
@@ -298,6 +303,7 @@ fn cmd_devices(args: &[String]) -> Result<(), String> {
         return Ok(());
     }
     let statuses: Vec<Option<bool>> = if probe {
+        rf_session::usb_adb::sync_once();
         let local_v4 = Arc::new(rf_personal::lan_ipv4_addresses());
         let handles: Vec<_> = view
             .devices
@@ -339,16 +345,22 @@ fn cmd_devices(args: &[String]) -> Result<(), String> {
             .get("desktop")
             .copied()
             .unwrap_or(DEFAULT_DESKTOP_PORT);
+        let is_usb = Fingerprint::parse(&dev.fingerprint)
+            .ok()
+            .and_then(rf_session::usb_adb::local_addr_for)
+            .is_some();
         let addr = rf_personal::preferred_peer_addr(&dev.addrs)
             .unwrap_or_else(|| "仅跨网".to_owned());
+        let suffix = if is_usb { " (USB 直连)" } else { "" };
         println!(
-            "{:<18} {:<10} {:<10} {:<14} {}:{}",
+            "{:<18} {:<10} {:<10} {:<14} {}:{}{}",
             dev.name,
             state,
             dev.os,
             short_fp(&dev.fingerprint),
             addr,
-            port
+            port,
+            suffix
         );
     }
     Ok(())
@@ -367,6 +379,7 @@ fn resolve_peer(dir: &Path, personal: &Personal, spec: &str) -> Result<PeerTarge
     if q.is_empty() {
         return Err("请指定目标设备".to_owned());
     }
+    rf_session::usb_adb::sync_once();
     let prefs = Prefs::load(&prefs_path(dir));
     let view = personal.view();
     let lower = q.to_ascii_lowercase();

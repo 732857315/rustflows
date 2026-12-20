@@ -260,8 +260,11 @@ fn git_issue_p2p_punch_and_closes_issue() {
         .recv_timeout(Duration::from_secs(5))
         .expect("被控端应收到 P2P 连接");
 
-    // 若运行环境没有非回环 IPv4 网卡（极端沙箱），则自动无缝兜底到 Git 通道；常规环境直接打洞为 P2p。
-    assert!(matches!(ctl.path_kind(), PathKind::P2p | PathKind::Git));
+    // 若运行环境有局域网 IPv4 网卡则优先走反向 TCP 直连或 UDP P2P 打洞；极端沙箱无缝兜底到 Git 通道。
+    assert!(matches!(
+        ctl.path_kind(),
+        PathKind::Direct | PathKind::P2p | PathKind::Git
+    ));
     assert_eq!(ctl.path_kind(), agent.path_kind());
     assert_eq!(ctl.peer_fingerprint(), id_b.fingerprint());
     assert_eq!(agent.peer_fingerprint(), id_a.fingerprint());
@@ -271,11 +274,11 @@ fn git_issue_p2p_punch_and_closes_issue() {
     let ev = agent.recv_timeout(Duration::from_secs(5)).unwrap();
     assert!(matches!(ev, LinkEvent::Frame { kind: ChannelKind::Control, payload } if payload == b"hello-p2p"));
 
-    if ctl.path_kind() == PathKind::P2p {
+    if matches!(ctl.path_kind(), PathKind::Direct | PathKind::P2p) {
         assert_eq!(
             hub.open_issue_count("alice", REPO),
             0,
-            "P2P 打洞成功后临时信令 Issue 应自动关闭"
+            "直连/P2P 建连成功后临时信令 Issue 应自动关闭"
         );
     }
 

@@ -637,6 +637,14 @@ pub fn connect_smart_with_policy(
                 Workload::Desktop,
             );
             demote_cooled_down(&mut plan.direct_targets);
+            if let Some(fp) = expected
+                && let Some(usb) = crate::usb_adb::local_addr_for(fp)
+            {
+                let usb_s = usb.to_string();
+                if !plan.direct_targets.iter().any(|t| t == &usb_s) {
+                    plan.direct_targets.insert(0, usb_s);
+                }
+            }
             let relay = if plan.allow_relay { relay } else { None };
             let git_connector = if plan.allow_git { git_connector } else { None };
             let has_fallback = (relay.is_some() || git_connector.is_some()) && expected.is_some();
