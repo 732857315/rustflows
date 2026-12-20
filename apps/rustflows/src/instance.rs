@@ -100,7 +100,8 @@ impl Drop for InstanceGuard {
                 let _ = handle.join();
             }
         }
-        if self._lock.is_some() {
+        if let Some(lock) = self._lock.take() {
+            let _ = lock.unlock();
             let _ = std::fs::remove_file(&self.wake_path);
         }
     }
