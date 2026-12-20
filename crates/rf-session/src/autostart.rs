@@ -12,9 +12,11 @@ use std::path::PathBuf;
 /// 开机自启模式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LaunchMode {
-    /// 启动完整应用（含图形界面与共享服务）。
+    /// 启动完整应用并显示主窗口。
     App,
-    /// 静默仅启动后台被控端（`rustflows agent`，不打开窗口）。
+    /// 后台静默启动完整应用（`rustflows --silent`，不弹主窗口、常驻悬浮球与全部桌面/键鼠共享服务）。
+    Silent,
+    /// 仅启动无界面独立后台被控端（`rustflows agent`，适合无桌面服务器）。
     Agent,
 }
 
@@ -56,7 +58,9 @@ pub fn status() -> AutostartStatus {
         let (enabled, mode) = match &path {
             Some(p) if p.exists() => {
                 let text = std::fs::read_to_string(p).unwrap_or_default();
-                let mode = if text.contains("<string>agent</string>") {
+                let mode = if text.contains("<string>--silent</string>") {
+                    LaunchMode::Silent
+                } else if text.contains("<string>agent</string>") {
                     LaunchMode::Agent
                 } else {
                     LaunchMode::App
@@ -80,7 +84,9 @@ pub fn status() -> AutostartStatus {
         let (enabled, mode) = match &path {
             Some(p) if p.exists() => {
                 let text = std::fs::read_to_string(p).unwrap_or_default();
-                let mode = if text.contains(" agent") {
+                let mode = if text.contains(" --silent") {
+                    LaunchMode::Silent
+                } else if text.contains(" agent") {
                     LaunchMode::Agent
                 } else {
                     LaunchMode::App
@@ -111,7 +117,9 @@ pub fn status() -> AutostartStatus {
         let (enabled, mode) = match out {
             Ok(o) if o.status.success() => {
                 let s = String::from_utf8_lossy(&o.stdout);
-                let mode = if s.contains(" agent") {
+                let mode = if s.contains(" --silent") {
+                    LaunchMode::Silent
+                } else if s.contains(" agent") {
                     LaunchMode::Agent
                 } else {
                     LaunchMode::App
@@ -178,6 +186,7 @@ pub fn set(enabled: bool, mode: LaunchMode) -> Result<AutostartStatus, String> {
         if enabled {
             let cmd = match mode {
                 LaunchMode::App => format!("\"{}\"", exe.display()),
+                LaunchMode::Silent => format!("\"{}\" --silent", exe.display()),
                 LaunchMode::Agent => format!("\"{}\" agent", exe.display()),
             };
             let out = win_reg_cmd()
@@ -337,14 +346,17 @@ pub fn render_macos_plist(exe: &Path, mode: LaunchMode) -> String {
     let exe_esc = xml_escape(&exe.to_string_lossy());
     let args = match mode {
         LaunchMode::App => format!("    <string>{exe_esc}</string>\n"),
+        LaunchMode::Silent => {
+            format!("    <string>{exe_esc}</string>\n    <string>--silent</string>\n")
+        }
         LaunchMode::Agent => format!("    <string>{exe_esc}</string>\n    <string>agent</string>\n"),
     };
     let process_type = match mode {
-        LaunchMode::App => "Interactive",
+        LaunchMode::App | LaunchMode::Silent => "Interactive",
         LaunchMode::Agent => "Background",
     };
     let keep_alive = match mode {
-        LaunchMode::App => "  <key>KeepAlive</key>\n  <false/>\n",
+        LaunchMode::App | LaunchMode::Silent => "  <key>KeepAlive</key>\n  <false/>\n",
         LaunchMode::Agent => {
             "  <key>KeepAlive</key>\n  <dict>\n    <key>SuccessfulExit</key>\n    <false/>\n  </dict>\n"
         }
@@ -375,6 +387,7 @@ pub fn render_linux_desktop(exe: &Path, mode: LaunchMode) -> String {
     let raw = exe.to_string_lossy().replace('"', "\\\"");
     let exec = match mode {
         LaunchMode::App => format!("\"{raw}\""),
+        LaunchMode::Silent => format!("\"{raw}\" --silent"),
         LaunchMode::Agent => format!("\"{raw}\" agent"),
     };
     format!(
@@ -400,6 +413,10 @@ mod tests {
         assert!(app.contains("<string>Interactive</string>"));
         assert!(!app.contains("<string>agent</string>"));
 
+        let silent = render_macos_plist(exe, LaunchMode::Silent);
+        assert!(silent.contains("<string>--silent</string>"));
+        assert!(silent.contains("<string>Interactive</string>"));
+
         let agent = render_macos_plist(exe, LaunchMode::Agent);
         assert!(agent.contains("<string>agent</string>"));
         assert!(agent.contains("<string>Background</string>"));
@@ -411,6 +428,8 @@ mod tests {
         let exe = Path::new("/usr/local/bin/rustflows");
         let app = render_linux_desktop(exe, LaunchMode::App);
         assert!(app.contains("Exec=\"/usr/local/bin/rustflows\"\n"));
+        let silent = render_linux_desktop(exe, LaunchMode::Silent);
+        assert!(silent.contains("Exec=\"/usr/local/bin/rustflows\" --silent\n"));
         let agent = render_linux_desktop(exe, LaunchMode::Agent);
         assert!(agent.contains("Exec=\"/usr/local/bin/rustflows\" agent\n"));
     }

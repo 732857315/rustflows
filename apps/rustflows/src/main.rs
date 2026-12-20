@@ -43,6 +43,7 @@ const USAGE: &str = "\
 全局多实例选项：
   --profile <名称>     独立隔离配置、身份、实例锁与守护端点（支持同机并发启动任意多个实例）
   --data-dir <目录>    显式指定数据目录
+  --silent             后台静默启动（不弹出主窗口，常驻快捷小悬浮球与远程共享服务）
 
 不带命令时启动本构建包含的第一个角色（controller → agent → server）。";
 
@@ -89,6 +90,10 @@ fn main() -> ExitCode {
                 rustflows::set_data_dir_override(std::path::PathBuf::from(dir));
                 idx += 2;
             }
+            "--silent" | "--background" => {
+                rustflows::set_start_silent(true);
+                idx += 1;
+            }
             _ => break,
         }
     }
@@ -114,8 +119,11 @@ fn main() -> ExitCode {
             };
         }
         Some("controller") => {
-            if let Some(extra) = rest.first() {
-                return usage_error(None, &format!("多余的参数：{extra}"));
+            for arg in rest {
+                match arg.as_str() {
+                    "--silent" | "--background" => rustflows::set_start_silent(true),
+                    other => return usage_error(None, &format!("多余的参数：{other}")),
+                }
             }
             return start(Role::Controller);
         }

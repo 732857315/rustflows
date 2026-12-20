@@ -292,4 +292,34 @@ mod backend {
             host::drain_spatial_panel_events()
         }
     }
+
+    /// 控制 Android / Meta Quest 系统级跨应用悬浮球与前台保活服务。
+    pub fn set_system_floating_orb(enabled: bool, auto_hide: bool) {
+        host::set_system_floating_orb(enabled, auto_hide);
+    }
+
+    /// 检查 Android / Meta Quest 是否已授予“显示在其他应用上层”权限。
+    pub fn has_system_overlay_permission() -> bool {
+        host::has_system_overlay_permission()
+    }
+
+    /// 打开 Android / Meta Quest 系统悬浮窗权限设置页。
+    pub fn request_system_overlay_permission() -> bool {
+        host::request_system_overlay_permission()
+    }
+
+    /// 设置 Android / Meta Quest 开机静默后台自启开关（持久化至 SharedPreferences）。
+    pub fn set_mobile_boot_autostart(enabled: bool) {
+        host::set_mobile_boot_autostart(enabled);
+    }
+
+    /// 读取 Android / Meta Quest 开机静默后台自启开关状态。
+    pub fn mobile_boot_autostart() -> bool {
+        host::mobile_boot_autostart()
+    }
+
+    /// 将当前 Android / Meta Quest 应用静默退至后台（保持被控共享、RFLR 驻留与悬浮球在线）。
+    pub fn move_app_to_background() {
+        host::move_app_to_background();
+    }
 }

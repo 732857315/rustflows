@@ -232,6 +232,105 @@ pub(crate) fn configure_overlay_window(title: &str, order_front: bool) {
     unsafe { objc_autoreleasePoolPop(pool) };
 }
 
+/// 将指定标题的 macOS 悬浮球窗口配置为完全透明无阴影、全 Space 悬浮且失活不隐藏。
+pub(crate) fn configure_orb_window(title: &str, order_front: bool) {
+    if title.is_empty() {
+        return;
+    }
+    // CanJoinAllSpaces (1<<0) | Stationary (1<<4) | IgnoresCycle (1<<6) | FullScreenAuxiliary (1<<8)
+    const BEHAVIOR: usize = (1 << 0) | (1 << 4) | (1 << 6) | (1 << 8);
+    // NSStatusWindowLevel = 25：稳居普通窗口与 Dock 之上，同时低于隐私黑屏幕布（1000）。
+    const LEVEL_STATUS: isize = 25;
+
+    // SAFETY: 与函数末尾 objc_autoreleasePoolPop 成对调用。
+    let pool = unsafe { objc_autoreleasePoolPush() };
+    // SAFETY: 静态 NUL 结尾类名。
+    let ns_app_cls = unsafe { objc_getClass(c"NSApplication".as_ptr()) };
+    // SAFETY: 静态 NUL 结尾类名。
+    let ns_color_cls = unsafe { objc_getClass(c"NSColor".as_ptr()) };
+    if ns_app_cls.is_null() {
+        // SAFETY: 释放自动释放池。
+        unsafe { objc_autoreleasePoolPop(pool) };
+        return;
+    }
+
+    let send_id: MsgId = msg();
+    let send_usize: MsgUsize = msg();
+    let send_id_usize: MsgIdUsize = msg();
+    let send_cstr: MsgCStr = msg();
+    let send_void: MsgVoid = msg();
+    let send_void_id: MsgVoidId = msg();
+    let send_void_bool: MsgVoidBool = msg();
+    let send_void_isize: MsgVoidIsize = msg();
+    let send_void_usize: MsgVoidUsize = msg();
+
+    // SAFETY: 获取共享 NSApplication 实例。
+    let app = unsafe { send_id(ns_app_cls, sel(c"sharedApplication")) };
+    let windows = if app.is_null() {
+        std::ptr::null_mut()
+    } else {
+        // SAFETY: app 为共享 NSApplication 实例。
+        unsafe { send_id(app, sel(c"windows")) }
+    };
+    if !windows.is_null() {
+        // SAFETY: windows 为合法 NSArray。
+        let count = unsafe { send_usize(windows, sel(c"count")) };
+        let mut target: Id = std::ptr::null_mut();
+        for i in 0..count {
+            // SAFETY: 0 <= i < count。
+            let win = unsafe { send_id_usize(windows, sel(c"objectAtIndex:"), i) };
+            if win.is_null() {
+                continue;
+            }
+            // SAFETY: -[NSWindow title] 返回 NSString 或 nil。
+            let ns_title = unsafe { send_id(win, sel(c"title")) };
+            if ns_title.is_null() {
+                continue;
+            }
+            // SAFETY: -[NSString UTF8String] 返回自动释放池托管的 UTF-8 指针。
+            let raw = unsafe { send_cstr(ns_title, sel(c"UTF8String")) };
+            if !raw.is_null() {
+                // SAFETY: raw 非空且以 NUL 结尾。
+                if let Ok(s) = unsafe { CStr::from_ptr(raw) }.to_str()
+                    && s == title
+                {
+                    target = win;
+                    break;
+                }
+            }
+        }
+        if !target.is_null() {
+            // SAFETY: 透明圆形悬浮球不需要不透明底色，避免出现方框伪影。
+            unsafe { send_void_bool(target, sel(c"setOpaque:"), 0) };
+            // SAFETY: 关闭系统窗口方形阴影。
+            unsafe { send_void_bool(target, sel(c"setHasShadow:"), 0) };
+            if !ns_color_cls.is_null() {
+                // SAFETY: +[NSColor clearColor] 返回全局单例透明色。
+                let clear = unsafe { send_id(ns_color_cls, sel(c"clearColor")) };
+                if !clear.is_null() {
+                    // SAFETY: 为透明 NSWindow 设置 clearColor 背景。
+                    unsafe { send_void_id(target, sel(c"setBackgroundColor:"), clear) };
+                }
+            }
+            // SAFETY: 主应用退到后台或隐藏时仍保持悬浮球常驻可见。
+            unsafe { send_void_bool(target, sel(c"setHidesOnDeactivate:"), 0) };
+            // SAFETY: 禁止系统 Hide 隐藏悬浮球窗口。
+            unsafe { send_void_bool(target, sel(c"setCanHide:"), 0) };
+            // SAFETY: 设置全 Space 与全屏辅助层可见性。
+            unsafe { send_void_usize(target, sel(c"setCollectionBehavior:"), BEHAVIOR) };
+            // SAFETY: 提升窗口层级到 NSStatusWindowLevel（25）。
+            unsafe { send_void_isize(target, sel(c"setLevel:"), LEVEL_STATUS) };
+            if order_front {
+                // SAFETY: 置前但不抢焦点不切换当前全屏 Space。
+                unsafe { send_void(target, sel(c"orderFrontRegardless")) };
+            }
+        }
+    }
+
+    // SAFETY: 释放自动释放池。
+    unsafe { objc_autoreleasePoolPop(pool) };
+}
+
 fn msg<F: Copy>() -> F {
     let f = objc_msgSend as unsafe extern "C" fn();
     // SAFETY: F 与被调用的 Objective-C 方法签名一致，且大小与函数指针相同。

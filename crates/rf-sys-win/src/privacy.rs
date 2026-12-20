@@ -75,12 +75,13 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     PostMessageW, PostQuitMessage, PostThreadMessageW, RegisterClassW, SC_MONITORPOWER,
     SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
     SM_YVIRTUALSCREEN, SW_HIDE, SW_SHOWNOACTIVATE, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOREDRAW, SWP_NOSIZE, SWP_SHOWWINDOW, SetLayeredWindowAttributes, SetTimer,
-    SetWindowDisplayAffinity, SetWindowPos, SetWindowsHookExW, ShowWindowAsync, TranslateMessage,
-    UnhookWindowsHookEx, UnregisterClassW, WDA_EXCLUDEFROMCAPTURE, WH_KEYBOARD_LL, WH_MOUSE_LL,
-    WINDOWPOS, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_CLOSE, WM_DISPLAYCHANGE,
-    WM_DPICHANGED, WM_ERASEBKGND, WM_PAINT, WM_QUIT, WM_SYSCOMMAND, WM_TIMER, WM_WINDOWPOSCHANGING,
-    WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+    SWP_NOREDRAW, SWP_NOSIZE, SWP_SHOWWINDOW, SWP_FRAMECHANGED, SetLayeredWindowAttributes,
+    SetTimer, SetWindowDisplayAffinity, SetWindowLongW, SetWindowPos, SetWindowsHookExW,
+    ShowWindowAsync, TranslateMessage, UnhookWindowsHookEx, UnregisterClassW,
+    WDA_EXCLUDEFROMCAPTURE, WH_KEYBOARD_LL, WH_MOUSE_LL, WINDOWPOS, WINEVENT_OUTOFCONTEXT,
+    WINEVENT_SKIPOWNPROCESS, WM_CLOSE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND, WM_PAINT,
+    WM_QUIT, WM_SYSCOMMAND, WM_TIMER, WM_WINDOWPOSCHANGING, WNDCLASSW, WS_EX_APPWINDOW,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
     WS_POPUP,
 };
 
@@ -1452,6 +1453,33 @@ pub(crate) fn configure_overlay_window(title: &str, order_front: bool) {
             0,
             SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOREDRAW,
         );
+    }
+}
+
+/// 将 Windows 快捷悬浮球窗口设为不出现在任务栏与 Alt+Tab 的置顶工具浮窗（不抢焦点）。
+pub(crate) fn configure_orb_window(title: &str, order_front: bool) {
+    if title.is_empty() {
+        return;
+    }
+    let wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: wide 为以 NUL 结尾的 UTF-16 窗口标题。
+    let hwnd = unsafe { FindWindowW(std::ptr::null(), wide.as_ptr()) };
+    if hwnd.is_null() {
+        return;
+    }
+    // SAFETY: hwnd 属于本进程悬浮球窗口；添加 WS_EX_TOOLWINDOW | WS_EX_TOPMOST 并移除 WS_EX_APPWINDOW。
+    unsafe {
+        let ex = GetWindowLongW(hwnd, GWL_EXSTYLE);
+        let desired = (ex | (WS_EX_TOOLWINDOW as i32) | (WS_EX_TOPMOST as i32))
+            & !(WS_EX_APPWINDOW as i32);
+        if desired != ex {
+            SetWindowLongW(hwnd, GWL_EXSTYLE, desired);
+        }
+        let mut flags = SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED;
+        if order_front {
+            flags |= SWP_SHOWWINDOW;
+        }
+        SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags);
     }
 }
 

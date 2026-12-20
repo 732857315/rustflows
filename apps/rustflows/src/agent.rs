@@ -298,9 +298,11 @@ pub fn run_agent(opts: AgentCliOptions) -> Result<(), RunError> {
     let loopback_only = !all_listening.is_empty()
         && all_listening.iter().all(|a| a.ip().is_loopback())
         && relay.is_none();
-    if loopback_only {
-        // 仅监听回环地址且未启用跨网中继的本地测试/隧道代理，绝不发布到 Git 账号设备目录，
-        // 避免在本机或其他设备上产生重复的“当前电脑”幽灵卡片。
+    let dir = data_dir();
+    let ui_active = ui_primary_running(&dir);
+    if loopback_only || ui_active {
+        // 仅监听回环地址，或同机桌面 GUI 主实例已在运行（拥有 47801/47802 端口）时，
+        // 不得向 Git 设备目录回写单端口覆盖 GUI 的 desktop/kvm 服务记录。
         personal.set_publish_self(false);
     }
 
@@ -312,7 +314,12 @@ pub fn run_agent(opts: AgentCliOptions) -> Result<(), RunError> {
         let issue_rx = personal.register_issue_listener(service.as_str(), identity.clone(), None);
         agent.set_external_incoming(Some(issue_rx));
         personal.set_service(service.as_str(), Some(listening.port()));
-        personal.sync();
+        if opts.enable_view && grantable.contains(Capability::View) {
+            personal.set_service("desktop", Some(listening.port()));
+        }
+        if !ui_active {
+            personal.sync();
+        }
     }
 
     eprintln!("RustFlows 独立被控端已启动");
@@ -348,6 +355,10 @@ pub fn run_agent(opts: AgentCliOptions) -> Result<(), RunError> {
     let mut pending_update: Option<(std::path::PathBuf, String)> = None;
     loop {
         if last_sync.elapsed() >= Duration::from_secs(300) {
+            if !loopback_only {
+                let ui_now = ui_primary_running(&dir);
+                personal.set_publish_self(!ui_now);
+            }
             personal.sync();
             last_sync = Instant::now();
         }
@@ -483,6 +494,18 @@ pub fn run_agent(opts: AgentCliOptions) -> Result<(), RunError> {
         }
 
         std::thread::sleep(Duration::from_millis(15));
+    }
+}
+
+fn ui_primary_running(dir: &std::path::Path) -> bool {
+    #[cfg(all(feature = "controller", not(any(target_os = "android", target_os = "ios"))))]
+    {
+        crate::instance::is_ui_running(dir)
+    }
+    #[cfg(not(all(feature = "controller", not(any(target_os = "android", target_os = "ios")))))]
+    {
+        let _ = dir;
+        false
     }
 }
 

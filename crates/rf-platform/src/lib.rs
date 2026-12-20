@@ -224,6 +224,72 @@ pub fn configure_overlay_window(title: &str, order_front: bool) {
     let _ = (title, order_front);
 }
 
+/// 将快捷小悬浮球窗口配置为透明无阴影、不占任务栏且跨全屏悬浮（macOS / Windows 原生强化）。
+pub fn configure_orb_window(title: &str, order_front: bool) {
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    backend::configure_orb_window(title, order_front);
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let _ = (title, order_front);
+}
+
+/// 控制 Android / Meta Quest 系统级跨应用悬浮球与后台常驻服务（桌面与 iOS 端由统一 UI 渲染，此处为空操作）。
+pub fn set_system_floating_orb(enabled: bool, auto_hide: bool) {
+    #[cfg(target_os = "android")]
+    backend::set_system_floating_orb(enabled, auto_hide);
+    #[cfg(not(target_os = "android"))]
+    let _ = (enabled, auto_hide);
+}
+
+/// 检查当前平台是否已具备系统级跨应用悬浮窗权限（桌面端与 iOS 无需额外权限，Android/Quest 查 `canDrawOverlays`）。
+pub fn has_system_overlay_permission() -> bool {
+    #[cfg(target_os = "android")]
+    {
+        backend::has_system_overlay_permission()
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        true
+    }
+}
+
+/// 在 Android / Meta Quest 上打开系统“显示在其他应用上层”授权页面。
+pub fn request_system_overlay_permission() -> bool {
+    #[cfg(target_os = "android")]
+    {
+        backend::request_system_overlay_permission()
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        false
+    }
+}
+
+/// 设置 Android / Meta Quest 开机静默后台自启（供 `BootReceiver` 读取）。
+pub fn set_mobile_boot_autostart(enabled: bool) {
+    #[cfg(target_os = "android")]
+    backend::set_mobile_boot_autostart(enabled);
+    #[cfg(not(target_os = "android"))]
+    let _ = enabled;
+}
+
+/// 读取 Android / Meta Quest 开机静默后台自启是否开启。
+pub fn mobile_boot_autostart() -> bool {
+    #[cfg(target_os = "android")]
+    {
+        backend::mobile_boot_autostart()
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        false
+    }
+}
+
+/// 将当前移动/头显应用静默退到后台运行（保持监听、反向驻留与系统悬浮球在线）。
+pub fn move_app_to_background() {
+    #[cfg(target_os = "android")]
+    backend::move_app_to_background();
+}
+
 /// 在桌面 GUI 主线程上构造平台级卡顿采样器（目前 Windows 支持无锁采集 `Rip` 与栈模块，其他平台返回 `None`）。
 pub fn make_main_thread_stall_sampler()
 -> Option<std::sync::Arc<dyn Fn() -> Option<String> + Send + Sync>> {

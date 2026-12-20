@@ -42,6 +42,11 @@ pub fn configure_overlay_window(title: &str, order_front: bool) {
     icon::configure_overlay_window(title, order_front);
 }
 
+/// 将指定标题的快捷小悬浮球窗口配置为透明无阴影、全 Space 悬浮且后台常驻（必须在主线程调用）。
+pub fn configure_orb_window(title: &str, order_front: bool) {
+    icon::configure_orb_window(title, order_front);
+}
+
 /// 平台层是否已完整实现（系统音频环回采集需 CoreAudio Process Tap / ScreenCaptureKit 音频，且手势注入尚未接入，因此为 false）。
 pub const IMPLEMENTED: bool = false;
 

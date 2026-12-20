@@ -611,6 +611,12 @@ fn runtime_config_from_prefs(prefs: &Prefs) -> UiRuntimeConfig {
         wheel_scale: f32::from(prefs.xr_wheel_pct) / 100.0,
         long_press_ms: u64::from(prefs.xr_long_press_ms),
         thumbstick_mode: prefs.xr_thumbstick_mode,
+        floating_orb: prefs.floating_orb,
+        orb_auto_hide: prefs.orb_auto_hide,
+        orb_edge: prefs.orb_edge,
+        orb_y_pct: prefs.orb_y_pct,
+        close_to_background: prefs.close_to_background,
+        start_silent: false,
     }
 }
 

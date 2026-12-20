@@ -12,8 +12,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use rf_ui_core::{
-    Action, AppState, Block, Key, KeyInput, Modifiers, PageId, PlatformExtraEvent, RemoteOverlay,
-    UiHost, UiRuntimeConfig, UiShortcut, VideoInput, View,
+    Action, AppState, Block, Key, KeyInput, Modifiers, OrbStatus, PageId, PlatformExtraEvent,
+    RemoteOverlay, UiHost, UiRuntimeConfig, UiShortcut, VideoInput, View,
 };
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
@@ -27,6 +27,11 @@ use winit::window::Fullscreen;
 use winit::window::{CursorIcon, Icon, Theme as WinitTheme, Window, WindowId, WindowLevel};
 
 use crate::UiError;
+use crate::orb::OrbCommand;
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+use crate::orb::{DesktopOrb, ORB_TITLE};
+#[cfg(any(target_os = "android", target_os = "ios"))]
+use crate::orb::InAppOrb;
 use crate::render::{RenderTarget, Renderer};
 use crate::scene::{self, DragArea, Focus, Frame, Hit, Rect, VideoArea};
 use crate::text::TextEngine;
@@ -79,6 +84,8 @@ pub(crate) struct Wake;
 struct Gfx {
     window: Arc<Window>,
     instance: wgpu::Instance,
+    #[allow(dead_code)]
+    adapter: wgpu::Adapter,
     surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
     device: wgpu::Device,
@@ -243,7 +250,7 @@ fn load_window_icon() -> Option<Icon> {
 }
 
 impl Gfx {
-    fn new(event_loop: &ActiveEventLoop) -> Result<Self, UiError> {
+    fn new(event_loop: &ActiveEventLoop, start_hidden: bool) -> Result<Self, UiError> {
         let icon = load_window_icon();
         #[allow(unused_mut)]
         let mut attributes = Window::default_attributes()
@@ -255,8 +262,15 @@ impl Gfx {
         {
             // 先以隐藏态创建窗口，待 wgpu 交换链、字体图集与首帧画面提交后再显示，
             // 避免 Windows 启动时先闪出空白 GDI 白屏与底部未初始化的黑色交换链区域。
+            let _ = start_hidden;
             attributes = attributes.with_visible(false);
         }
+        #[cfg(target_os = "linux")]
+        if start_hidden {
+            attributes = attributes.with_visible(false);
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+        let _ = start_hidden;
         #[cfg(target_os = "windows")]
         {
             use winit::platform::windows::WindowAttributesExtWindows;
@@ -381,6 +395,7 @@ impl Gfx {
         Ok(Self {
             window,
             instance,
+            adapter,
             surface,
             config,
             device,
@@ -519,8 +534,18 @@ pub(crate) struct App {
     base_zoom: f32,
     /// 当前生效的界面放大倍数（支持运行时动态调节）。
     pub(crate) zoom: f32,
-    /// 插件下发的运行时可调 UI/XR 属性（缩放、防抖、灵敏度、滚轮倍率、长按与摇杆模式）。
+    /// 插件下发的运行时可调 UI/XR 属性（缩放、防抖、灵敏度、滚轮倍率、长按、悬浮球与后台策略）。
     runtime_cfg: UiRuntimeConfig,
+    /// 主窗口当前是否处于前台可见态（支持后台静默开启与关闭隐藏到后台）。
+    main_visible: bool,
+    /// 最近一次同步的悬浮球运行状态摘要。
+    orb_status: OrbStatus,
+    /// 桌面端独立透明置顶悬浮球窗口（macOS / Windows / Linux）。
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+    desktop_orb: Option<DesktopOrb>,
+    /// 移动与 XR 端应用内贴边悬浮球（Android / Meta Quest / iOS）。
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    mobile_orb: InAppOrb,
     wake_pending: Arc<AtomicBool>,
     next_tick: Instant,
     last_view_sync: Option<Instant>,
@@ -536,6 +561,7 @@ impl App {
         watchdog: WatchdogHandle,
     ) -> Self {
         let state = AppState::new(host.as_ref());
+        let init_cfg = host.runtime_config();
         let now = Instant::now();
         Self {
             product: host.product(),
@@ -584,7 +610,13 @@ impl App {
             clock_start: now,
             base_zoom: 1.0,
             zoom: 1.0,
-            runtime_cfg: UiRuntimeConfig::default(),
+            runtime_cfg: init_cfg,
+            main_visible: !init_cfg.start_silent,
+            orb_status: OrbStatus::default(),
+            #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+            desktop_orb: None,
+            #[cfg(any(target_os = "android", target_os = "ios"))]
+            mobile_orb: InAppOrb::new(init_cfg),
             wake_pending,
             next_tick: now + TICK_INTERVAL,
             last_view_sync: None,
@@ -601,6 +633,107 @@ impl App {
             .ui_zoom
             .unwrap_or(self.base_zoom)
             .clamp(0.5, 3.0);
+    }
+
+    fn show_main_window(&mut self) {
+        self.main_visible = true;
+        if let Some(g) = &mut self.gfx {
+            g.minimized = false;
+            g.occluded = false;
+            g.needs_configure = true;
+            g.window.set_minimized(false);
+            g.window.set_visible(true);
+            g.window.focus_window();
+            g.window.request_redraw();
+        }
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+        if let Some(orb) = &self.desktop_orb {
+            orb.request_redraw();
+        }
+    }
+
+    fn hide_main_window(&mut self) {
+        self.main_visible = false;
+        if let Some(g) = &mut self.gfx {
+            g.occluded = true;
+            g.window.set_visible(false);
+        }
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+        if let Some(orb) = &self.desktop_orb {
+            orb.request_redraw();
+        }
+    }
+
+    fn apply_orb_command(&mut self, cmd: OrbCommand, event_loop: &ActiveEventLoop) {
+        match cmd {
+            OrbCommand::ToggleMainWindow => {
+                if self.main_visible {
+                    self.hide_main_window();
+                } else {
+                    self.show_main_window();
+                }
+            }
+            OrbCommand::OpenPage(page) => {
+                self.dispatch(Action::Select(page));
+                self.show_main_window();
+            }
+            OrbCommand::RequestExit => {
+                self.host.request_exit();
+                event_loop.exit();
+            }
+            OrbCommand::MoveToBackground => {
+                self.host.move_to_background();
+            }
+            OrbCommand::PersistPos(edge, y_pct) => {
+                self.host.persist_orb_pos(edge, y_pct);
+            }
+        }
+    }
+
+    fn sync_orb(&mut self, event_loop: &ActiveEventLoop) {
+        let next_status = self.host.orb_status();
+        let status_changed = next_status != self.orb_status;
+        self.orb_status = next_status;
+
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+        {
+            let want_visible = self.runtime_cfg.floating_orb && !next_status.privacy_active;
+            let monitor = self.gfx.as_ref().and_then(|g| g.window.current_monitor());
+            if want_visible && self.desktop_orb.is_none()
+                && let Some(g) = &self.gfx
+                && let Ok(orb) = DesktopOrb::new(
+                    event_loop,
+                    &g.instance,
+                    &g.adapter,
+                    &g.device,
+                    &g.queue,
+                    g.config.format,
+                    monitor.clone(),
+                    self.runtime_cfg,
+                )
+            {
+                self.desktop_orb = Some(orb);
+                self.host.configure_orb_window(ORB_TITLE, false);
+            }
+            if let Some(orb) = &mut self.desktop_orb {
+                orb.apply_config(self.runtime_cfg, monitor.as_ref());
+                let toggled = orb.set_visible(want_visible, monitor.as_ref());
+                if toggled && want_visible {
+                    self.host.configure_orb_window(ORB_TITLE, true);
+                } else if status_changed && want_visible {
+                    orb.request_redraw();
+                }
+            }
+        }
+
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        {
+            let _ = event_loop;
+            self.mobile_orb.apply_config(self.runtime_cfg);
+            if status_changed {
+                self.request_redraw();
+            }
+        }
     }
 
     fn request_redraw(&mut self) {
@@ -1302,21 +1435,13 @@ impl App {
             self.toast = None;
             self.request_redraw();
         }
-        if self.host.take_focus_request()
-            && let Some(g) = &mut self.gfx
-        {
-            g.minimized = false;
-            g.occluded = false;
-            g.needs_configure = true;
-            g.window.set_minimized(false);
-            g.window.set_visible(true);
-            g.window.focus_window();
-            g.window.request_redraw();
+        if self.host.take_focus_request() {
+            self.show_main_window();
         }
         if let Some(wanted) = self.host.attention() {
             self.dispatch(Action::Select(wanted));
+            self.show_main_window();
             if let Some(g) = &self.gfx {
-                g.window.focus_window();
                 g.window
                     .request_user_attention(Some(winit::window::UserAttentionType::Critical));
             }
@@ -1791,7 +1916,21 @@ impl App {
             fullscreen: window_is_fullscreen(&g.window),
             fullscreen_drawer: self.fs_drawer_open,
         };
-        let scene = scene::build(&frame, &mut self.text);
+        #[allow(unused_mut)]
+        let mut scene = scene::build(&frame, &mut self.text);
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        {
+            let theme = Theme::pick(dark);
+            self.mobile_orb.draw_into_scene(
+                &mut scene,
+                &mut self.text,
+                theme,
+                self.orb_status,
+                frame.width,
+                frame.height,
+                frame.scale,
+            );
+        }
         self.scroll = scene.scroll;
         self.max_scroll = scene.max_scroll;
         if scene.terminal_size != self.terminal_size_sent {
@@ -1937,7 +2076,30 @@ impl App {
         }
     }
 
-    fn touch(&mut self, t: Touch) {
+    fn touch(&mut self, event_loop: &ActiveEventLoop, t: Touch) {
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        {
+            let (px, py) = (t.location.x as f32, t.location.y as f32);
+            let (win_w, win_h) = self
+                .gfx
+                .as_ref()
+                .map(|g| (g.config.width as f32, g.config.height as f32))
+                .unwrap_or((1280.0, 720.0));
+            let (cmd, consumed) = match t.phase {
+                TouchPhase::Started => self.mobile_orb.on_pointer_down(px, py),
+                TouchPhase::Moved => (None, self.mobile_orb.on_pointer_move(px, py, win_w, win_h)),
+                TouchPhase::Ended | TouchPhase::Cancelled => self.mobile_orb.on_pointer_up(),
+            };
+            if let Some(c) = cmd {
+                self.apply_orb_command(c, event_loop);
+            }
+            if consumed {
+                self.request_redraw();
+                return;
+            }
+        }
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        let _ = event_loop;
         let scale = self.scale().max(0.1);
         let headset = self.base_zoom > 1.05 || self.zoom > 1.05;
         let base_video_slop = self.runtime_cfg.video_drag_slop.unwrap_or(if headset {
@@ -2326,39 +2488,57 @@ impl ApplicationHandler<Wake> for App {
         self.watchdog.beat(LastEvent::Resumed);
         let _guard = self.watchdog.enter(Phase::Resumed);
         if self.gfx.is_some() {
+            if !self.main_visible {
+                self.show_main_window();
+            }
             return;
         }
-        match Gfx::new(event_loop) {
+        self.runtime_cfg = self.host.runtime_config();
+        let start_silent = self.runtime_cfg.start_silent
+            && cfg!(any(target_os = "macos", target_os = "windows", target_os = "linux"));
+        match Gfx::new(event_loop, start_silent) {
             Ok(g) => {
                 self.watchdog.set_gpu_info(g.gpu_info.clone());
                 // 默认跟随操作系统浅色/深色主题，侧栏左下角支持「跟随系统 / 深色 / 浅色」三态切换。
                 self.system_dark = matches!(g.window.theme(), Some(WinitTheme::Dark));
                 self.gfx = Some(g);
-                #[cfg(any(target_os = "windows", target_os = "macos"))]
-                {
-                    // 先同步系统标题栏主题并预渲染首帧（预热字体与管线，并在 Windows 上直接提交首帧到交换链），
-                    // 再把窗口置为可见，消除启动瞬间的白屏与底部黑条。
+                if start_silent {
+                    self.main_visible = false;
+                    #[cfg(any(target_os = "windows", target_os = "macos"))]
                     self.sync_window_theme();
-                    self.redraw(event_loop, true);
-                    #[cfg(target_os = "windows")]
-                    if let Some(g) = &self.gfx {
-                        // 有界等待 GPU 完成首帧光栅化（最多 250ms），绝不在驱动异常时永久锁死启动。
-                        let _ = g.device.poll(wgpu::PollType::Wait {
-                            submission_index: None,
-                            timeout: Some(Duration::from_millis(250)),
-                        });
-                    }
                     if let Some(g) = &mut self.gfx {
-                        g.occluded = false;
-                        g.window.set_visible(true);
-                        g.window.focus_window();
+                        g.occluded = true;
+                        g.window.set_visible(false);
+                    }
+                } else {
+                    self.main_visible = true;
+                    #[cfg(any(target_os = "windows", target_os = "macos"))]
+                    {
+                        // 先同步系统标题栏主题并预渲染首帧（预热字体与管线，并在 Windows 上直接提交首帧到交换链），
+                        // 再把窗口置为可见，消除启动瞬间的白屏与底部黑条。
+                        self.sync_window_theme();
+                        self.redraw(event_loop, true);
+                        #[cfg(target_os = "windows")]
+                        if let Some(g) = &self.gfx {
+                            // 有界等待 GPU 完成首帧光栅化（最多 250ms），绝不在驱动异常时永久锁死启动。
+                            let _ = g.device.poll(wgpu::PollType::Wait {
+                                submission_index: None,
+                                timeout: Some(Duration::from_millis(250)),
+                            });
+                        }
+                        if let Some(g) = &mut self.gfx {
+                            g.occluded = false;
+                            g.window.set_visible(true);
+                            g.window.focus_window();
+                            g.window.request_redraw();
+                        }
+                    }
+                    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+                    if let Some(g) = &self.gfx {
                         g.window.request_redraw();
                     }
                 }
-                #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-                if let Some(g) = &self.gfx {
-                    g.window.request_redraw();
-                }
+                self.sync_orb(event_loop);
             }
             Err(e) => {
                 self.error = Some(e);
@@ -2373,6 +2553,7 @@ impl ApplicationHandler<Wake> for App {
         self.wake_pending.store(false, Ordering::Release);
         self.tick_host(false);
         self.sync_overlay(event_loop);
+        self.sync_orb(event_loop);
         if self.host.should_exit() {
             event_loop.exit();
             return;
@@ -2396,6 +2577,7 @@ impl ApplicationHandler<Wake> for App {
         if now >= self.next_tick || view_due {
             self.tick_host(true);
             self.sync_overlay(event_loop);
+            self.sync_orb(event_loop);
             if self.host.should_exit() {
                 event_loop.exit();
                 return;
@@ -2403,6 +2585,17 @@ impl ApplicationHandler<Wake> for App {
             if now >= self.next_tick {
                 self.next_tick = now + TICK_INTERVAL;
             }
+        }
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+        {
+            let monitor = self.gfx.as_ref().and_then(|g| g.window.current_monitor());
+            if let Some(orb) = &mut self.desktop_orb {
+                orb.tick_timers(now, monitor.as_ref());
+            }
+        }
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        if self.mobile_orb.tick_timers(now) {
+            self.request_redraw();
         }
         if self.retry_at.is_some_and(|retry| now >= retry) {
             self.retry_at = None;
@@ -2414,6 +2607,14 @@ impl ApplicationHandler<Wake> for App {
             .retry_at
             .map(|retry| retry.min(self.next_tick))
             .unwrap_or(self.next_tick);
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+        if let Some(t) = self.desktop_orb.as_ref().and_then(DesktopOrb::next_wake) {
+            wake = wake.min(t);
+        }
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        if let Some(t) = self.mobile_orb.next_wake() {
+            wake = wake.min(t);
+        }
         if self.view_dirty {
             let next_view = self
                 .last_view_sync
@@ -2434,6 +2635,10 @@ impl ApplicationHandler<Wake> for App {
         self.host.set_soft_keyboard(false);
         self.overlay_gfx = None;
         self.overlay = None;
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+        {
+            self.desktop_orb = None;
+        }
         self.gfx = None;
     }
 
@@ -2504,6 +2709,34 @@ impl ApplicationHandler<Wake> for App {
             }
             return;
         }
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+        if self.desktop_orb.as_ref().is_some_and(|o| o.window_id() == id) {
+            let monitor = self.gfx.as_ref().and_then(|g| g.window.current_monitor());
+            let (cmds, needs_redraw) = if let Some(orb) = &mut self.desktop_orb {
+                orb.handle_event(event, monitor.as_ref())
+            } else {
+                (Vec::new(), false)
+            };
+            for cmd in cmds {
+                self.apply_orb_command(cmd, event_loop);
+            }
+            if needs_redraw {
+                let theme = Theme::pick(self.effective_dark());
+                if let (Some(orb), Some(g)) = (&mut self.desktop_orb, &self.gfx)
+                    && orb.is_visible()
+                {
+                    orb.render(
+                        &g.device,
+                        &g.queue,
+                        &mut self.text,
+                        theme,
+                        self.orb_status,
+                        self.main_visible,
+                    );
+                }
+            }
+            return;
+        }
         // 收到任意直接交互事件（点击/移动/按键/滚轮/拖放）时，窗口必然未被完全遮挡。
         if matches!(
             event,
@@ -2522,7 +2755,17 @@ impl ApplicationHandler<Wake> for App {
             }
         }
         match event {
-            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::CloseRequested => {
+                if cfg!(any(target_os = "macos", target_os = "windows", target_os = "linux"))
+                    && self.runtime_cfg.close_to_background
+                    && self.runtime_cfg.floating_orb
+                {
+                    self.hide_main_window();
+                    self.sync_orb(event_loop);
+                } else {
+                    event_loop.exit();
+                }
+            }
             WindowEvent::Resized(size) => {
                 let (changed, drawable) = match &mut self.gfx {
                     Some(g) => (g.note_resize(size), g.is_drawable()),
@@ -2579,6 +2822,23 @@ impl ApplicationHandler<Wake> for App {
             WindowEvent::RedrawRequested => self.redraw(event_loop, false),
             WindowEvent::CursorMoved { position, .. } => {
                 self.cursor = Some(position);
+                #[cfg(any(target_os = "android", target_os = "ios"))]
+                {
+                    let (win_w, win_h) = self
+                        .gfx
+                        .as_ref()
+                        .map(|g| (g.config.width as f32, g.config.height as f32))
+                        .unwrap_or((1280.0, 720.0));
+                    if self.mobile_orb.on_pointer_move(
+                        position.x as f32,
+                        position.y as f32,
+                        win_w,
+                        win_h,
+                    ) {
+                        self.request_redraw();
+                        return;
+                    }
+                }
                 if self.dragging.is_some() {
                     self.drag_move(position);
                     self.update_cursor_icon();
@@ -2633,6 +2893,22 @@ impl ApplicationHandler<Wake> for App {
                 button: MouseButton::Left,
                 ..
             } => {
+                #[cfg(any(target_os = "android", target_os = "ios"))]
+                if let Some(p) = self.cursor {
+                    let (cmd, consumed) = match state {
+                        ElementState::Pressed => {
+                            self.mobile_orb.on_pointer_down(p.x as f32, p.y as f32)
+                        }
+                        ElementState::Released => self.mobile_orb.on_pointer_up(),
+                    };
+                    if let Some(c) = cmd {
+                        self.apply_orb_command(c, event_loop);
+                    }
+                    if consumed {
+                        self.request_redraw();
+                        return;
+                    }
+                }
                 let at = self.cursor.and_then(|p| self.hit_at(p));
                 match state {
                     ElementState::Pressed => {
@@ -2703,7 +2979,7 @@ impl ApplicationHandler<Wake> for App {
                 };
                 self.scroll_by(dy);
             }
-            WindowEvent::Touch(t) => self.touch(t),
+            WindowEvent::Touch(t) => self.touch(event_loop, t),
             WindowEvent::DroppedFile(path) => {
                 if let Some(page) = self.state.current().map(|p| p.id) {
                     self.host.files_dropped(page, vec![path]);

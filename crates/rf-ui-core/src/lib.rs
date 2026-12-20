@@ -247,6 +247,18 @@ pub struct UiRuntimeConfig {
     pub long_press_ms: u64,
     /// VR 手柄摇杆功能：`0` 滚动页面、`1` 移动远端光标、`2` 缩放/平移画面。
     pub thumbstick_mode: u8,
+    /// 是否显示快捷小悬浮球（桌面端为独立透明置顶悬浮球，移动/XR 端为贴边悬浮球）。
+    pub floating_orb: bool,
+    /// 悬浮球空闲时是否自动贴边半隐藏（鼠标/触控靠近即滑出）。
+    pub orb_auto_hide: bool,
+    /// 悬浮球停靠侧边：`0` 左侧、`1` 右侧（默认右侧）。
+    pub orb_edge: u8,
+    /// 悬浮球纵向停靠位置百分比（`5..=95`，默认 `62`）。
+    pub orb_y_pct: u8,
+    /// 点击主窗口关闭按钮时隐藏到后台/悬浮球继续共享，而非彻底退出。
+    pub close_to_background: bool,
+    /// 本次启动是否要求后台静默开启（不弹出主窗口，仅常驻后台与悬浮球）。
+    pub start_silent: bool,
 }
 
 impl Default for UiRuntimeConfig {
@@ -258,8 +270,25 @@ impl Default for UiRuntimeConfig {
             wheel_scale: 1.0,
             long_press_ms: 450,
             thumbstick_mode: 0,
+            floating_orb: true,
+            orb_auto_hide: true,
+            orb_edge: 1,
+            orb_y_pct: 62,
+            close_to_background: true,
+            start_silent: false,
         }
     }
+}
+
+/// 悬浮球实时状态摘要（供统一 UI 绘制状态指示点与快捷菜单标题）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct OrbStatus {
+    /// 当前已知在线的本人/共享设备数。
+    pub online_peers: u16,
+    /// 当前是否处于远程控制、远程桌面观看或被控活跃态。
+    pub remote_active: bool,
+    /// 本机是否开启了隐私防窥黑屏（开启时悬浮球自动隐身防止漏出）。
+    pub privacy_active: bool,
 }
 
 /// 移动/头显外设触发的界面快捷操作。
@@ -1379,6 +1408,18 @@ pub trait UiHost {
     }
     /// 在平台层强化远程无缝切屏叠加窗的层级与跨全屏 Space 属性（必须在 UI 主线程调用）。
     fn configure_overlay_window(&mut self, _title: &str, _order_front: bool) {}
+    /// 在平台层强化小悬浮球窗口的透明无阴影与全 Space / 非任务栏置顶属性（必须在 UI 主线程调用）。
+    fn configure_orb_window(&mut self, _title: &str, _order_front: bool) {}
+    /// 返回悬浮球当前运行状态（在线设备数、远程会话活跃态、隐私黑屏避让）。
+    fn orb_status(&self) -> OrbStatus {
+        OrbStatus::default()
+    }
+    /// 用户通过悬浮球快捷菜单请求彻底退出程序（绕过“关闭退后台”拦截）。
+    fn request_exit(&mut self) {}
+    /// 持久化用户拖动悬浮球后的停靠侧边（`0` 左 / `1` 右）与纵向百分比（`5..=95`）。
+    fn persist_orb_pos(&mut self, _edge: u8, _y_pct: u8) {}
+    /// 请求将当前应用静默退到后台（Android / Quest 调用 `moveTaskToBack`）。
+    fn move_to_background(&mut self) {}
     /// 请求系统显示或隐藏虚拟软键盘（手机、平板与 Meta Quest / PICO 等头显）。
     fn set_soft_keyboard(&mut self, _visible: bool) {}
     /// 取出平台原生输入法桥接队列中的文字与按键输入（Android / Meta Quest / iOS）。

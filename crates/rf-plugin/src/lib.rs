@@ -23,10 +23,11 @@ pub use rf_platform::Os;
 pub use rf_proto::{Capability, CapabilitySet};
 pub use rf_ui_core::{
     ActionId, ArrangeScreen, ArrangeView, Badge, Block, DeviceKind, FieldId, GridLayout, Item, Key,
-    KeyInput, ListRow, MetricCard, Modifiers, PageIcon, PageId, PageSpec, PlatformExtraEvent,
-    RemoteOverlay, SHOW_SOFT_KEYBOARD, TOGGLE_FULLSCREEN, TabItem, TermRun, TerminalView, Tile,
-    Tone, ToolbarAction, ToolbarTone, UiHost, UiRuntimeConfig, UiShortcut, VideoAdjust,
-    VideoGridStyle, VideoGridTile, VideoInput, VideoSurface, View, Waker, set_hang_breadcrumb,
+    KeyInput, ListRow, MetricCard, Modifiers, OrbStatus, PageIcon, PageId, PageSpec,
+    PlatformExtraEvent, RemoteOverlay, SHOW_SOFT_KEYBOARD, TOGGLE_FULLSCREEN, TabItem, TermRun,
+    TerminalView, Tile, Tone, ToolbarAction, ToolbarTone, UiHost, UiRuntimeConfig, UiShortcut,
+    VideoAdjust, VideoGridStyle, VideoGridTile, VideoInput, VideoSurface, View, Waker,
+    set_hang_breadcrumb,
 };
 
 type DesktopLaunch = (Option<String>, Option<String>);
@@ -71,6 +72,9 @@ pub struct AppBus {
     last_remote_busy_ms: Arc<AtomicU64>,
     runtime_config: Arc<Mutex<UiRuntimeConfig>>,
     desktop_start_sharing: Arc<AtomicBool>,
+    start_silent: Arc<AtomicBool>,
+    exit_requested: Arc<AtomicBool>,
+    pending_orb_pos: Arc<Mutex<Option<(u8, u8)>>>,
 }
 
 impl std::fmt::Debug for AppBus {
@@ -307,8 +311,9 @@ impl AppBus {
             .take()
     }
 
-    /// 更新实时 UI / XR 运行时操控与缩放参数（即时生效，无需重启）。
-    pub fn set_runtime_config(&self, cfg: UiRuntimeConfig) {
+    /// 更新实时 UI / XR 运行时操控与缩放参数（即时生效，无需重启；保留本次启动的静默标记）。
+    pub fn set_runtime_config(&self, mut cfg: UiRuntimeConfig) {
+        cfg.start_silent = self.start_silent.load(Ordering::Acquire);
         *self
             .runtime_config
             .lock()
@@ -317,10 +322,69 @@ impl AppBus {
 
     /// 读取当前 UI / XR 运行时操控与缩放参数。
     pub fn runtime_config(&self) -> UiRuntimeConfig {
-        *self
+        let mut cfg = *self
             .runtime_config
             .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        cfg.start_silent = self.start_silent.load(Ordering::Acquire);
+        cfg
+    }
+
+    /// 标记本次启动为“后台静默开启”（例如通过 `--silent` 或开机静默启动传入）。
+    pub fn set_start_silent(&self, silent: bool) {
+        self.start_silent.store(silent, Ordering::Release);
+    }
+
+    /// 请求彻底退出应用程序（绕过“关闭窗口退到后台”拦截，供悬浮球菜单与设置页使用）。
+    pub fn request_exit(&self) {
+        self.exit_requested.store(true, Ordering::SeqCst);
+        let w = self.waker.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        if let Some(waker) = w {
+            waker();
+        }
+    }
+
+    /// 是否已收到用户主动彻底退出请求。
+    pub fn is_exit_requested(&self) -> bool {
+        self.exit_requested.load(Ordering::Acquire)
+    }
+
+    /// 记录用户拖动悬浮球后的最新停靠边与纵向百分比，供系统插件落盘。
+    pub fn note_orb_pos(&self, edge: u8, y_pct: u8) {
+        let edge = edge.min(1);
+        let y_pct = y_pct.clamp(5, 95);
+        {
+            let mut cfg = self
+                .runtime_config
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            cfg.orb_edge = edge;
+            cfg.orb_y_pct = y_pct;
+        }
+        *self
+            .pending_orb_pos
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some((edge, y_pct));
+    }
+
+    /// 取出并清除待落盘的悬浮球停靠位置 `(edge, y_pct)`。
+    pub fn take_orb_pos(&self) -> Option<(u8, u8)> {
+        self.pending_orb_pos
+            .lock()
             .unwrap_or_else(PoisonError::into_inner)
+            .take()
+    }
+
+    /// 统计当前已知局域网/直连在线设备数量。
+    pub fn online_device_count(&self) -> u16 {
+        let n = self
+            .device_online
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+            .filter(|&&up| up)
+            .count();
+        n.min(usize::from(u16::MAX)) as u16
     }
 
     /// 复制文本到系统剪贴板并自动弹出浮动提示。
@@ -1131,7 +1195,7 @@ impl UiHost for Host {
     }
 
     fn should_exit(&self) -> bool {
-        self.bus.is_update_restarting()
+        self.bus.is_update_restarting() || self.bus.is_exit_requested()
     }
 
     fn remote_overlay(&mut self) -> Option<RemoteOverlay> {
@@ -1140,6 +1204,31 @@ impl UiHost for Host {
 
     fn configure_overlay_window(&mut self, title: &str, order_front: bool) {
         rf_platform::configure_overlay_window(title, order_front);
+    }
+
+    fn configure_orb_window(&mut self, title: &str, order_front: bool) {
+        rf_platform::configure_orb_window(title, order_front);
+    }
+
+    fn orb_status(&self) -> OrbStatus {
+        use rf_platform::PlatformBackend;
+        OrbStatus {
+            online_peers: self.bus.online_device_count(),
+            remote_active: self.bus.is_remote_busy(Duration::ZERO),
+            privacy_active: rf_platform::platform_backend().privacy_screen_active(),
+        }
+    }
+
+    fn request_exit(&mut self) {
+        self.bus.request_exit();
+    }
+
+    fn persist_orb_pos(&mut self, edge: u8, y_pct: u8) {
+        self.bus.note_orb_pos(edge, y_pct);
+    }
+
+    fn move_to_background(&mut self) {
+        rf_platform::move_app_to_background();
     }
 
     fn set_soft_keyboard(&mut self, visible: bool) {

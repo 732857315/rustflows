@@ -49,6 +49,12 @@ pub fn configure_overlay_window(title: &str, order_front: bool) {
     privacy::configure_overlay_window(title, order_front);
 }
 
+/// 将 Windows 快捷悬浮球设为无任务栏置顶工具浮窗（不抢焦点）。
+#[cfg(target_os = "windows")]
+pub fn configure_orb_window(title: &str, order_front: bool) {
+    privacy::configure_orb_window(title, order_front);
+}
+
 /// 在当前 GUI 主线程上构造无锁卡顿采样器，供 UI 看门狗在主线程停滞时记录精确指令与栈模块。
 #[cfg(target_os = "windows")]
 pub fn make_main_thread_stall_sampler()

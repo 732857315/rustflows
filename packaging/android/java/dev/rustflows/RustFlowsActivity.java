@@ -683,6 +683,84 @@ public class RustFlowsActivity extends NativeActivity {
         }
     }
 
+    public static void setSystemOrb(boolean enabled, boolean autoHide) {
+        RustFlowsActivity act = current.get();
+        if (act == null) {
+            return;
+        }
+        act.getSharedPreferences(RustFlowsBootReceiver.PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean(RustFlowsBootReceiver.KEY_ORB_AUTO_HIDE, autoHide)
+                .apply();
+        if (enabled) {
+            RustFlowsOrbService.startOrUpdate(act.getApplicationContext(), autoHide);
+        } else {
+            RustFlowsOrbService.stopOrb(act.getApplicationContext());
+        }
+    }
+
+    public static boolean hasOverlayPermission() {
+        RustFlowsActivity act = current.get();
+        if (act == null) {
+            return false;
+        }
+        return Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(act);
+    }
+
+    public static boolean requestOverlayPermission() {
+        RustFlowsActivity act = current.get();
+        if (act == null || act.isFinishing()) {
+            return false;
+        }
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(act)) {
+            return true;
+        }
+        act.runOnUiThread(() -> {
+            try {
+                Intent intent = new Intent(
+                        Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                        Uri.parse("package:" + act.getPackageName()));
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                act.startActivity(intent);
+            } catch (RuntimeException ignored) {
+            }
+        });
+        return true;
+    }
+
+    public static void setBootAutostart(boolean enabled) {
+        RustFlowsActivity act = current.get();
+        if (act == null) {
+            return;
+        }
+        act.getSharedPreferences(RustFlowsBootReceiver.PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean(RustFlowsBootReceiver.KEY_BOOT_AUTOSTART, enabled)
+                .apply();
+    }
+
+    public static boolean isBootAutostartEnabled() {
+        RustFlowsActivity act = current.get();
+        if (act == null) {
+            return false;
+        }
+        return act.getSharedPreferences(RustFlowsBootReceiver.PREFS_NAME, Context.MODE_PRIVATE)
+                .getBoolean(RustFlowsBootReceiver.KEY_BOOT_AUTOSTART, false);
+    }
+
+    public static void moveAppToBackground() {
+        RustFlowsActivity act = current.get();
+        if (act == null || act.isFinishing()) {
+            return;
+        }
+        act.runOnUiThread(() -> {
+            try {
+                act.moveTaskToBack(true);
+            } catch (RuntimeException ignored) {
+            }
+        });
+    }
+
     public static boolean openFilePicker() {
         RustFlowsActivity act = current.get();
         if (act == null || act.isFinishing()) {

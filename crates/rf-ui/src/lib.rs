@@ -10,6 +10,7 @@
 
 mod app;
 mod hid;
+mod orb;
 mod render;
 mod scene;
 mod snapshot;

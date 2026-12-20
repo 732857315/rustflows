@@ -33,6 +33,13 @@ const MANIFEST: Manifest = Manifest {
 
 const TOGGLE_AUTOSTART: ActionId = ActionId("sys-autostart");
 const TOGGLE_AUTOSTART_AGENT: ActionId = ActionId("sys-autostart-agent");
+const TOGGLE_FLOATING_ORB: ActionId = ActionId("sys-floating-orb");
+const TOGGLE_ORB_AUTO_HIDE: ActionId = ActionId("sys-orb-auto-hide");
+const TOGGLE_CLOSE_TO_BG: ActionId = ActionId("sys-close-to-bg");
+const TOGGLE_ANDROID_BOOT: ActionId = ActionId("sys-android-boot");
+const REQUEST_ANDROID_OVERLAY: ActionId = ActionId("sys-android-overlay");
+const MOVE_TO_BG: ActionId = ActionId("sys-move-bg");
+const QUIT_APP: ActionId = ActionId("sys-quit-app");
 const RELAUNCH_ADMIN: ActionId = ActionId("sys-relaunch-admin");
 const INSTALL_SERVICE: ActionId = ActionId("sys-service-install");
 const UNINSTALL_SERVICE: ActionId = ActionId("sys-service-uninstall");
@@ -126,6 +133,12 @@ struct SystemPlugin {
     /// Windows 系统服务状态缓存，避免每次 `settings_sections()` 都同步发起 SCM RPC（OpenSCManagerW）。
     cached_win_service: rf_platform::ServiceStatus,
     win_service_checked_ms: Option<u64>,
+    /// 悬浮球与后台运行偏好缓存（与 `prefs.txt` 及 `AppBus::runtime_config` 双向同步）。
+    ui_prefs: rf_session::Prefs,
+    /// Android / Meta Quest 系统全局悬浮窗权限与开机后台驻留状态缓存。
+    cached_overlay_perm: bool,
+    cached_mobile_boot: bool,
+    android_orb_synced: bool,
     check_rx: Option<mpsc::Receiver<Result<CheckOutcome, String>>>,
     download_rx: Option<mpsc::Receiver<DownloadOutcome>>,
     stage_rx: Option<mpsc::Receiver<StageOutcome>>,
@@ -146,6 +159,8 @@ fn read_system_perms() -> (bool, bool) {
 
 pub(crate) fn plugin(data_dir: PathBuf, bus: AppBus) -> Box<dyn Plugin> {
     let prefs = UpdatePrefs::load(&data_dir);
+    let ui_prefs = rf_session::Prefs::load(&rf_session::prefs_path(&data_dir));
+    apply_orb_prefs_to_bus(&bus, &ui_prefs);
     Box::new(SystemPlugin {
         data_dir,
         bus,
@@ -165,10 +180,24 @@ pub(crate) fn plugin(data_dir: PathBuf, bus: AppBus) -> Box<dyn Plugin> {
         perms_checked_ms: None,
         cached_win_service: rf_platform::service_status(),
         win_service_checked_ms: None,
+        ui_prefs,
+        cached_overlay_perm: true,
+        cached_mobile_boot: false,
+        android_orb_synced: false,
         check_rx: None,
         download_rx: None,
         stage_rx: None,
     })
+}
+
+fn apply_orb_prefs_to_bus(bus: &AppBus, prefs: &rf_session::Prefs) {
+    let mut cfg = bus.runtime_config();
+    cfg.floating_orb = prefs.floating_orb;
+    cfg.orb_auto_hide = prefs.orb_auto_hide;
+    cfg.orb_edge = prefs.orb_edge;
+    cfg.orb_y_pct = prefs.orb_y_pct;
+    cfg.close_to_background = prefs.close_to_background;
+    bus.set_runtime_config(cfg);
 }
 
 impl SystemPlugin {
@@ -857,6 +886,22 @@ impl Plugin for SystemPlugin {
     }
 
     fn tick(&mut self, now_ms: u64) {
+        if let Some((edge, y_pct)) = self.bus.take_orb_pos() {
+            let path = rf_session::prefs_path(&self.data_dir);
+            let mut p = rf_session::Prefs::load(&path);
+            p.orb_edge = edge.min(1);
+            p.orb_y_pct = y_pct.clamp(5, 95);
+            let _ = p.save(&path);
+            self.ui_prefs = p;
+        }
+        if cfg!(target_os = "android") && self.waker.is_some() && !self.android_orb_synced {
+            self.android_orb_synced = true;
+            self.cached_overlay_perm = rf_platform::has_system_overlay_permission();
+            self.cached_mobile_boot = rf_platform::mobile_boot_autostart();
+            if self.ui_prefs.floating_orb && self.cached_overlay_perm {
+                rf_platform::set_system_floating_orb(true, self.ui_prefs.orb_auto_hide);
+            }
+        }
         if cfg!(any(target_os = "macos", target_os = "android"))
             && self
                 .perms_checked_ms
@@ -864,6 +909,10 @@ impl Plugin for SystemPlugin {
         {
             self.perms_checked_ms = Some(now_ms);
             self.cached_perms = read_system_perms();
+            if cfg!(target_os = "android") {
+                self.cached_overlay_perm = rf_platform::has_system_overlay_permission();
+                self.cached_mobile_boot = rf_platform::mobile_boot_autostart();
+            }
         }
         if cfg!(target_os = "windows")
             && self
@@ -906,7 +955,7 @@ impl Plugin for SystemPlugin {
             let init_marker = self.data_dir.join("system").join("autostart-init");
             if self.autostart.supported && !init_marker.exists() {
                 if !self.autostart.enabled
-                    && let Ok(st) = autostart::set(true, LaunchMode::App)
+                    && let Ok(st) = autostart::set(true, LaunchMode::Silent)
                 {
                     self.autostart = st;
                 }
@@ -914,6 +963,14 @@ impl Plugin for SystemPlugin {
                     let _ = std::fs::create_dir_all(parent);
                 }
                 let _ = std::fs::write(&init_marker, b"1\n");
+            } else if self.autostart.supported
+                && self.autostart.enabled
+                && self.autostart.mode == LaunchMode::Agent
+                && let Ok(st) = autostart::set(true, LaunchMode::Silent)
+            {
+                // 将旧版桌面自启的独立 `agent`（47803 单端口）无感升级为完整应用后台静默模式（`--silent`），
+                // 避免与桌面 GUI 争抢 GitHub 设备目录中的 47801/47802 端口记录。
+                self.autostart = st;
             } else if let Some(st) = autostart::refresh_path_if_enabled() {
                 self.autostart = st;
             }
@@ -966,13 +1023,53 @@ impl Plugin for SystemPlugin {
                 TOGGLE_AUTOSTART,
             );
             if self.autostart.enabled {
+                let is_silent = matches!(self.autostart.mode, LaunchMode::Silent | LaunchMode::Agent);
                 general = general.toggle(
-                    "静默启动后台被控端",
-                    "开机不弹出主窗口，适合无人值守设备",
-                    self.autostart.mode == LaunchMode::Agent,
+                    "后台静默开启（开机不弹主窗口）",
+                    "登录系统后自动在后台静默启动全部远程桌面与键鼠服务，仅展示贴边小悬浮球",
+                    is_silent,
                     TOGGLE_AUTOSTART_AGENT,
                 );
             }
+            general = general
+                .section("快捷悬浮球与后台运行")
+                .toggle(
+                    "显示桌面快捷小悬浮球",
+                    "全局置顶透明小悬浮球，左键一键显隐主窗口，右键打开快捷菜单，跨屏自由拖动",
+                    self.ui_prefs.floating_orb,
+                    TOGGLE_FLOATING_ORB,
+                )
+                .toggle(
+                    "悬浮球自动贴边隐藏",
+                    "拖动吸附左右屏幕边缘后，空闲 1.4 秒自动缩成纤细指示条，鼠标靠近瞬间滑出",
+                    self.ui_prefs.orb_auto_hide,
+                    TOGGLE_ORB_AUTO_HIDE,
+                )
+                .toggle(
+                    "关闭主窗口时退到后台静默运行",
+                    "点击窗口关闭按钮仅隐藏到悬浮球，不中断远程共享与连接；可在悬浮球右键或下方彻底退出",
+                    self.ui_prefs.close_to_background,
+                    TOGGLE_CLOSE_TO_BG,
+                )
+                .toolbar(
+                    vec![Badge::new(
+                        if self.ui_prefs.floating_orb {
+                            if self.ui_prefs.orb_auto_hide {
+                                "悬浮球：已开启 · 贴边隐藏"
+                            } else {
+                                "悬浮球：已开启 · 常显"
+                            }
+                        } else {
+                            "悬浮球：已关闭"
+                        },
+                        if self.ui_prefs.floating_orb {
+                            Tone::Positive
+                        } else {
+                            Tone::Neutral
+                        },
+                    )],
+                    vec![ToolbarAction::new("完全退出 RustFlows", QUIT_APP)],
+                );
             if let Some(e) = &self.autostart_error {
                 general = general.notice(Tone::Negative, "开机启动设置失败", e.clone(), None, vec![]);
             }
@@ -1075,6 +1172,70 @@ impl Plugin for SystemPlugin {
                     )
                     .text("本机已自动开启被控监听（端口 47802），同账号电脑端可直接发现并一键连接查看画面、传文件与执行命令；首次被控会自动弹出系统投屏确认框，开启上方「无障碍触控」后电脑即可直接点击、滑动与输入控制手机。")
             };
+            let mut orb_actions = vec![ToolbarAction::new("退到后台保持在线", MOVE_TO_BG)];
+            if !self.cached_overlay_perm {
+                orb_actions.insert(
+                    0,
+                    ToolbarAction::new("授权系统全局悬浮球", REQUEST_ANDROID_OVERLAY)
+                        .with_active(true),
+                );
+            }
+            let general = general
+                .section("快捷悬浮球与后台常驻")
+                .toggle(
+                    "显示快捷小悬浮球",
+                    if self.cached_overlay_perm {
+                        "已开启应用内 + 系统跨应用全局悬浮球，切回桌面或其他应用也能一键唤回"
+                    } else {
+                        "应用内贴边悬浮球已就绪；授予系统悬浮窗权限后可在其他应用上方全局显示"
+                    },
+                    self.ui_prefs.floating_orb,
+                    TOGGLE_FLOATING_ORB,
+                )
+                .toggle(
+                    "悬浮球自动贴边隐藏",
+                    "拖动吸附左右屏幕边缘，空闲自动半隐藏成细长指示条，轻点即滑出",
+                    self.ui_prefs.orb_auto_hide,
+                    TOGGLE_ORB_AUTO_HIDE,
+                )
+                .toggle(
+                    "开机后台静默驻留",
+                    "设备开机或更新后自动在后台启动常驻服务与悬浮球，保持在线随时可连",
+                    self.cached_mobile_boot,
+                    TOGGLE_ANDROID_BOOT,
+                )
+                .toolbar(
+                    vec![Badge::new(
+                        if self.cached_overlay_perm {
+                            "全局悬浮窗：已授权"
+                        } else {
+                            "全局悬浮窗：未授权"
+                        },
+                        if self.cached_overlay_perm {
+                            Tone::Positive
+                        } else {
+                            Tone::Warning
+                        },
+                    )],
+                    orb_actions,
+                );
+            sections.push(("常规".to_owned(), general));
+        } else if cfg!(target_os = "ios") {
+            let general = View::new()
+                .section("快捷悬浮球与显示（iOS）")
+                .toggle(
+                    "显示应用内快捷小悬浮球",
+                    "沿屏幕左右边缘自由拖动，单手一键切换设备中心、远程桌面、终端与设置",
+                    self.ui_prefs.floating_orb,
+                    TOGGLE_FLOATING_ORB,
+                )
+                .toggle(
+                    "悬浮球自动贴边隐藏",
+                    "空闲 2.2 秒自动半隐藏贴边，观看远程桌面时零遮挡，轻点即展开",
+                    self.ui_prefs.orb_auto_hide,
+                    TOGGLE_ORB_AUTO_HIDE,
+                )
+                .text("说明：iOS 系统沙盒限制跨应用悬浮窗与开机后台自启，RustFlows 已在应用内完整提供贴边悬浮球与快捷操作菜单。");
             sections.push(("常规".to_owned(), general));
         }
         sections.push(("关于".to_owned(), self.about_update_view()));
@@ -1101,25 +1262,98 @@ impl Plugin for SystemPlugin {
                 }
             }
             TOGGLE_AUTOSTART_AGENT => {
-                let next_mode = if self.autostart.mode == LaunchMode::Agent {
+                let next_mode = if matches!(self.autostart.mode, LaunchMode::Silent | LaunchMode::Agent) {
                     LaunchMode::App
                 } else {
-                    LaunchMode::Agent
+                    LaunchMode::Silent
                 };
                 match autostart::set(true, next_mode) {
                     Ok(st) => {
                         self.autostart = st;
                         self.autostart_error = None;
-                        self.bus.toast(if next_mode == LaunchMode::Agent {
-                            "已切换为开机静默后台被控模式"
+                        self.bus.toast(if next_mode == LaunchMode::Silent {
+                            "已开启后台静默自启（开机不弹主窗口，常驻悬浮球与共享）"
                         } else {
-                            "已切换为开机启动完整应用"
+                            "已切换为开机正常弹出主窗口"
                         });
                     }
                     Err(e) => {
                         self.autostart_error = Some(e);
                     }
                 }
+            }
+            TOGGLE_FLOATING_ORB => {
+                let path = rf_session::prefs_path(&self.data_dir);
+                let mut p = rf_session::Prefs::load(&path);
+                p.floating_orb = !p.floating_orb;
+                if p.save(&path).is_ok() {
+                    self.ui_prefs = p;
+                    apply_orb_prefs_to_bus(&self.bus, &self.ui_prefs);
+                    rf_platform::set_system_floating_orb(
+                        self.ui_prefs.floating_orb,
+                        self.ui_prefs.orb_auto_hide,
+                    );
+                    self.bus.toast(if self.ui_prefs.floating_orb {
+                        "已开启快捷小悬浮球"
+                    } else {
+                        "已隐藏快捷小悬浮球"
+                    });
+                }
+            }
+            TOGGLE_ORB_AUTO_HIDE => {
+                let path = rf_session::prefs_path(&self.data_dir);
+                let mut p = rf_session::Prefs::load(&path);
+                p.orb_auto_hide = !p.orb_auto_hide;
+                if p.save(&path).is_ok() {
+                    self.ui_prefs = p;
+                    apply_orb_prefs_to_bus(&self.bus, &self.ui_prefs);
+                    if self.ui_prefs.floating_orb {
+                        rf_platform::set_system_floating_orb(true, self.ui_prefs.orb_auto_hide);
+                    }
+                    self.bus.toast(if self.ui_prefs.orb_auto_hide {
+                        "已开启悬浮球空闲自动贴边隐藏"
+                    } else {
+                        "已关闭贴边隐藏，悬浮球将保持常显"
+                    });
+                }
+            }
+            TOGGLE_CLOSE_TO_BG => {
+                let path = rf_session::prefs_path(&self.data_dir);
+                let mut p = rf_session::Prefs::load(&path);
+                p.close_to_background = !p.close_to_background;
+                if p.save(&path).is_ok() {
+                    self.ui_prefs = p;
+                    apply_orb_prefs_to_bus(&self.bus, &self.ui_prefs);
+                    self.bus.toast(if self.ui_prefs.close_to_background {
+                        "关闭主窗口时将自动隐藏到后台与悬浮球"
+                    } else {
+                        "关闭主窗口时将直接退出程序"
+                    });
+                }
+            }
+            TOGGLE_ANDROID_BOOT => {
+                let next = !self.cached_mobile_boot;
+                rf_platform::set_mobile_boot_autostart(next);
+                self.cached_mobile_boot = next;
+                self.bus.toast(if next {
+                    "已开启开机后台静默驻留"
+                } else {
+                    "已关闭开机后台静默驻留"
+                });
+            }
+            REQUEST_ANDROID_OVERLAY => {
+                self.perms_checked_ms = None;
+                let _ = rf_platform::request_system_overlay_permission();
+                self.bus.toast("请在系统设置中允许 RustFlows「显示在其他应用上层」，返回后自动启用全局悬浮球");
+            }
+            MOVE_TO_BG => {
+                if self.ui_prefs.floating_orb {
+                    rf_platform::set_system_floating_orb(true, self.ui_prefs.orb_auto_hide);
+                }
+                rf_platform::move_app_to_background();
+            }
+            QUIT_APP => {
+                self.bus.request_exit();
             }
             RELAUNCH_ADMIN => match rf_platform::relaunch_as_admin() {
                 Ok(()) => std::process::exit(0),

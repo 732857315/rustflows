@@ -275,11 +275,13 @@ pub(crate) use native::{
     AndroidGestureInjector, AndroidScreenStream, capture_last_error, clipboard_gen, clipboard_png,
     close_all_spatial_panels, close_spatial_panel, display_size, drain_ime_events,
     drain_picked_files, drain_platform_input_events, drain_spatial_panel_events, ensure_jni_linked,
-    install_apk, is_accessibility_enabled, is_audio_capturing, is_capturing, is_spatial_panel_open,
-    is_window_focused, lock_screen, open_accessibility_settings, open_file_picker, open_local_file,
-    open_spatial_panel, push_spatial_panel_frame, request_screen_capture, set_clipboard_png,
-    set_ime_waker, set_keep_screen_on, set_soft_keyboard, set_system_volume, stop_screen_capture,
-    system_volume, update_spatial_panel_meta, wake_display,
+    has_system_overlay_permission, install_apk, is_accessibility_enabled, is_audio_capturing,
+    is_capturing, is_spatial_panel_open, is_window_focused, lock_screen, mobile_boot_autostart,
+    move_app_to_background, open_accessibility_settings, open_file_picker, open_local_file,
+    open_spatial_panel, push_spatial_panel_frame, request_screen_capture,
+    request_system_overlay_permission, set_clipboard_png, set_ime_waker, set_keep_screen_on,
+    set_mobile_boot_autostart, set_soft_keyboard, set_system_floating_orb, set_system_volume,
+    stop_screen_capture, system_volume, update_spatial_panel_meta, wake_display,
 };
 
 #[cfg(target_os = "android")]
@@ -1243,6 +1245,64 @@ mod native {
 
     pub(crate) fn open_accessibility_settings() -> bool {
         call_static_bool(ACTIVITY_CLASS, c"openAccessibilitySettings", c"()Z", &[])
+    }
+
+    pub(crate) fn set_system_floating_orb(enabled: bool, auto_hide: bool) {
+        let Some((env, act)) = EnvGuard::attach() else {
+            return;
+        };
+        let Some(cls) = env.load_app_class(act, ACTIVITY_CLASS) else {
+            return;
+        };
+        if let Some(mid) = env.static_method_id(cls, c"setSystemOrb", c"(ZZ)V") {
+            let _ = env.call_static_void(
+                cls,
+                mid,
+                &[
+                    JValue::bool(enabled),
+                    JValue::bool(auto_hide),
+                ],
+            );
+        }
+        env.delete_local(cls);
+    }
+
+    pub(crate) fn has_system_overlay_permission() -> bool {
+        call_static_bool(ACTIVITY_CLASS, c"hasOverlayPermission", c"()Z", &[])
+    }
+
+    pub(crate) fn request_system_overlay_permission() -> bool {
+        call_static_bool(ACTIVITY_CLASS, c"requestOverlayPermission", c"()Z", &[])
+    }
+
+    pub(crate) fn set_mobile_boot_autostart(enabled: bool) {
+        let Some((env, act)) = EnvGuard::attach() else {
+            return;
+        };
+        let Some(cls) = env.load_app_class(act, ACTIVITY_CLASS) else {
+            return;
+        };
+        if let Some(mid) = env.static_method_id(cls, c"setBootAutostart", c"(Z)V") {
+            let _ = env.call_static_void(cls, mid, &[JValue::bool(enabled)]);
+        }
+        env.delete_local(cls);
+    }
+
+    pub(crate) fn mobile_boot_autostart() -> bool {
+        call_static_bool(ACTIVITY_CLASS, c"isBootAutostartEnabled", c"()Z", &[])
+    }
+
+    pub(crate) fn move_app_to_background() {
+        let Some((env, act)) = EnvGuard::attach() else {
+            return;
+        };
+        let Some(cls) = env.load_app_class(act, ACTIVITY_CLASS) else {
+            return;
+        };
+        if let Some(mid) = env.static_method_id(cls, c"moveAppToBackground", c"()V") {
+            let _ = env.call_static_void(cls, mid, &[]);
+        }
+        env.delete_local(cls);
     }
 
     /// 调用 `RustFlowsActivity.installApk(path)` 启动系统 APK 安装器。

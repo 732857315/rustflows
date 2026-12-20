@@ -78,6 +78,16 @@ pub struct Prefs {
     pub keep_screen_on: bool,
     /// 画面顶栏/悬浮条展示实时帧率与延迟统计。
     pub show_hud_stats: bool,
+    /// 显示快捷小悬浮球（全平台支持：桌面独立透明悬浮球 / 移动与头显贴边悬浮球）。
+    pub floating_orb: bool,
+    /// 悬浮球空闲时自动贴边半隐藏，靠近即滑出。
+    pub orb_auto_hide: bool,
+    /// 悬浮球停靠边缘（`0` 左侧、`1` 右侧）。
+    pub orb_edge: u8,
+    /// 悬浮球纵向停靠位置百分比（`5..=95`）。
+    pub orb_y_pct: u8,
+    /// 关闭主窗口时自动隐藏到后台与悬浮球（保持被控共享与键鼠在线）。
+    pub close_to_background: bool,
 }
 
 impl Default for Prefs {
@@ -118,6 +128,11 @@ impl Default for Prefs {
             xr_thumbstick_mode: 0,
             keep_screen_on: true,
             show_hud_stats: true,
+            floating_orb: true,
+            orb_auto_hide: true,
+            orb_edge: 1,
+            orb_y_pct: 62,
+            close_to_background: true,
         }
     }
 }
@@ -274,6 +289,19 @@ impl Prefs {
                 }
                 "keep_screen_on" => p.keep_screen_on = val == "1",
                 "show_hud_stats" => p.show_hud_stats = val == "1",
+                "floating_orb" => p.floating_orb = val == "1",
+                "orb_auto_hide" => p.orb_auto_hide = val == "1",
+                "orb_edge" => {
+                    if let Ok(v) = val.parse::<u8>() {
+                        p.orb_edge = v.min(1);
+                    }
+                }
+                "orb_y_pct" => {
+                    if let Ok(v) = val.parse::<u8>() {
+                        p.orb_y_pct = v.clamp(5, 95);
+                    }
+                }
+                "close_to_background" => p.close_to_background = val == "1",
                 _ => {}
             }
         }
@@ -323,7 +351,8 @@ impl Prefs {
                 "video_color_temp={}\nvideo_sharpness={}\nvideo_curvature={}\n",
                 "stream_max_width={}\nstream_fps={}\nstream_bitrate_mbps={}\n",
                 "xr_deadzone={}\nxr_sensitivity_pct={}\nxr_wheel_pct={}\n",
-                "xr_long_press_ms={}\nxr_thumbstick_mode={}\nkeep_screen_on={}\nshow_hud_stats={}\n"
+                "xr_long_press_ms={}\nxr_thumbstick_mode={}\nkeep_screen_on={}\nshow_hud_stats={}\n",
+                "floating_orb={}\norb_auto_hide={}\norb_edge={}\norb_y_pct={}\nclose_to_background={}\n"
             ),
             b(self.clipboard),
             b(self.receive_files),
@@ -365,6 +394,11 @@ impl Prefs {
             self.xr_thumbstick_mode.min(2),
             b(self.keep_screen_on),
             b(self.show_hud_stats),
+            b(self.floating_orb),
+            b(self.orb_auto_hide),
+            self.orb_edge.min(1),
+            self.orb_y_pct.clamp(5, 95),
+            b(self.close_to_background),
         );
         let mut opts = std::fs::OpenOptions::new();
         opts.write(true).create(true).truncate(true);
@@ -430,6 +464,11 @@ mod tests {
             xr_thumbstick_mode: 1,
             keep_screen_on: false,
             show_hud_stats: false,
+            floating_orb: false,
+            orb_auto_hide: false,
+            orb_edge: 0,
+            orb_y_pct: 35,
+            close_to_background: false,
         };
         p.save(&path).unwrap();
         let loaded = Prefs::load(&path);

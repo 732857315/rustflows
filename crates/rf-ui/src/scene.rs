@@ -248,8 +248,8 @@ pub(crate) struct Frame<'a> {
     pub(crate) fullscreen_drawer: bool,
 }
 
-/// 缓存解码后的透明双样条品牌图标纹理（BGRA），用于在侧栏绘制高清晰真图标。
-fn brand_icon_surface() -> Option<VideoSurface> {
+/// 缓存解码后的透明双样条品牌图标纹理（BGRA），用于在侧栏与快捷悬浮球绘制高清晰真图标。
+pub(crate) fn brand_icon_surface() -> Option<VideoSurface> {
     static ICON: std::sync::OnceLock<Option<VideoSurface>> = std::sync::OnceLock::new();
     ICON.get_or_init(|| {
         const ICON_PNG: &[u8] = include_bytes!("../../../assets/icon.png");

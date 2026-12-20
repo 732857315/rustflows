@@ -23,6 +23,7 @@ pub(crate) fn launch() -> Result<(), RunError> {
     }
     let host = host()?;
     let bus = host.bus();
+    bus.set_start_silent(crate::is_start_silent());
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     if let Some(g) = guard.as_mut() {
         g.attach_wake(bus.clone());

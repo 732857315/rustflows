@@ -201,11 +201,13 @@ fn lan_v4_priority(ip: Ipv4Addr) -> u8 {
     }
 }
 
-/// 从账号设备目录中筛出最适合反向驻留的同局域网桌面主机列表（每台最多 1 个最优地址，最多 8 台）。
+/// 从账号设备目录中筛出最适合反向驻留的同局域网桌面主机列表（每台优先同 `/24`，无同网段时回退至最优私有局域网 IPv4 以穿透 UU 盒等二级子路由，最多 8 个目标）。
 pub(crate) fn select_dock_targets(
     peers: &[DeviceRecord],
     local_addrs: &[String],
 ) -> Vec<SocketAddr> {
+    const DEFAULT_DESKTOP_PORT: u16 = 47802;
+
     let local_v4s: Vec<Ipv4Addr> = local_addrs
         .iter()
         .filter_map(|a| a.parse::<IpAddr>().ok())
@@ -215,17 +217,14 @@ pub(crate) fn select_dock_targets(
         })
         .collect();
 
-    let mut ranked: Vec<(u64, SocketAddr)> = Vec::new();
+    let mut ranked: Vec<(u8, u64, SocketAddr)> = Vec::new();
     for d in peers {
         if is_mobile_or_xr_os(&d.os) {
             continue;
         }
-        let Some(port) = d
-            .services
-            .get("desktop")
-            .or_else(|| d.services.get("kvm"))
-            .copied()
-        else {
+        let desktop_port = d.services.get("desktop").copied();
+        let kvm_port = d.services.get("kvm").copied();
+        let Some(primary_port) = desktop_port.or(kvm_port) else {
             continue;
         };
 
@@ -240,25 +239,44 @@ pub(crate) fn select_dock_targets(
             .collect();
         peer_v4s.sort_by_key(|ip| lan_v4_priority(*ip));
 
-        let chosen = if !local_v4s.is_empty() {
-            peer_v4s.iter().copied().find(|pv4| {
-                let net = &pv4.octets()[..3];
-                local_v4s.iter().any(|lv4| &lv4.octets()[..3] == net)
-            })
+        // 1. 优先同 /24 局域网 IPv4（例如 Quest 与 Mac 同在 192.168.31.x）；
+        // 2. 若本机处在二级子路由（如 UU 加速盒 192.168.163.x）或仅有 usb0（10.86.13.37），
+        //    回退选择对方最高优先级的 192.168.x / 10.x 私有局域网地址，出站经子路由 NAT 同样 2ms 直达上级局域网。
+        let (same_subnet, chosen) = if let Some(ip) = peer_v4s.iter().copied().find(|pv4| {
+            let net = &pv4.octets()[..3];
+            local_v4s.iter().any(|lv4| &lv4.octets()[..3] == net)
+        }) {
+            (true, Some(ip))
         } else {
-            peer_v4s.first().copied()
+            (
+                false,
+                peer_v4s
+                    .iter()
+                    .copied()
+                    .find(|ip| matches!(ip.octets()[0], 192 | 10))
+                    .or_else(|| peer_v4s.first().copied()),
+            )
         };
 
         if let Some(ip) = chosen {
-            ranked.push((d.updated, SocketAddr::new(IpAddr::V4(ip), port)));
+            let tier = u8::from(!same_subnet);
+            ranked.push((tier, d.updated, SocketAddr::new(IpAddr::V4(ip), primary_port)));
+            // 若对方因旧版后台 agent 仅广播了非 47802 端口（如 47803），额外探测标准桌面 GUI 端口 47802。
+            if desktop_port.is_none() && primary_port != DEFAULT_DESKTOP_PORT {
+                ranked.push((
+                    tier,
+                    d.updated.saturating_sub(1),
+                    SocketAddr::new(IpAddr::V4(ip), DEFAULT_DESKTOP_PORT),
+                ));
+            }
         }
     }
 
-    // 优先驻留最近活跃的桌面主机，避免旧离线主机挤占配额。
-    ranked.sort_by_key(|entry| std::cmp::Reverse(entry.0));
+    // 先排同网段，再按最近活跃时间降序，避免跨子网旧离线主机挤占配额。
+    ranked.sort_by_key(|entry| (entry.0, std::cmp::Reverse(entry.1)));
     let mut seen = HashSet::new();
     let mut out = Vec::new();
-    for (_, addr) in ranked {
+    for (_, _, addr) in ranked {
         if seen.insert(addr) {
             out.push(addr);
             if out.len() >= MAX_DOCK_TARGETS {
@@ -328,6 +346,27 @@ mod tests {
                 "192.168.31.145:47802".parse().unwrap(),
                 "192.168.31.60:47802".parse().unwrap(),
                 "192.168.31.126:47801".parse().unwrap(),
+                "192.168.31.126:47802".parse().unwrap(),
+                "10.0.0.5:47802".parse().unwrap(),
+            ]
+        );
+
+        // 二级子路由场景（例如 Quest 3 连在 UU 加速盒 192.168.163.160，而 Mac 在上级 192.168.31.158）：
+        // 仍应回退选中 Mac 的私有局域网 IP 发起出站驻留。
+        let subrouter_local = vec!["192.168.163.160".to_owned(), "10.86.13.37".to_owned()];
+        let sub_peers = vec![peer(
+            "Mac",
+            "macOS",
+            &["192.168.31.158"],
+            &[("kvm", 47803)],
+            500,
+        )];
+        let sub_targets = select_dock_targets(&sub_peers, &subrouter_local);
+        assert_eq!(
+            sub_targets,
+            vec![
+                "192.168.31.158:47803".parse().unwrap(),
+                "192.168.31.158:47802".parse().unwrap(),
             ]
         );
     }

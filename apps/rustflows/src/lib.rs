@@ -93,6 +93,17 @@ pub const RESERVED_COMMANDS: &[&str] = &[
 
 static DATA_DIR_OVERRIDE: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 static PROFILE_OVERRIDE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+static START_SILENT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// 标记本次 GUI 启动以“后台静默开启”运行（不弹主窗口，仅常驻悬浮球与共享服务）。
+pub fn set_start_silent(silent: bool) {
+    START_SILENT.store(silent, std::sync::atomic::Ordering::Release);
+}
+
+/// 本次启动是否要求后台静默开启。
+pub fn is_start_silent() -> bool {
+    START_SILENT.load(std::sync::atomic::Ordering::Acquire)
+}
 
 /// 通过全局 `--data-dir` 显式覆盖程序数据目录（支持同机多实例完全隔离运行）。
 pub fn set_data_dir_override(dir: std::path::PathBuf) {
