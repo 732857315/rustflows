@@ -137,7 +137,11 @@ public class RustFlowsAccessibilityService extends AccessibilityService {
 
                 @Override
                 public void scheduleHoldTimer(long gen, long delayMs) {
-                    Runnable r = () -> POINTER_CTRL.onHoldTimerFired(gen, POINTER_SINK);
+                    Runnable r = () -> {
+                        synchronized (RustFlowsAccessibilityService.class) {
+                            POINTER_CTRL.onHoldTimerFired(gen, POINTER_SINK);
+                        }
+                    };
                     synchronized (STROKE_OBJ_LOCK) {
                         if (scheduledHoldRunnable != null) {
                             MAIN_HANDLER.removeCallbacks(scheduledHoldRunnable);
@@ -168,8 +172,12 @@ public class RustFlowsAccessibilityService extends AccessibilityService {
 
                 @Override
                 public void scheduleFlush(long flushGen, long delayMs) {
-                    Runnable r = () -> WHEEL_CTRL.onFlushTimerFired(
-                            android.os.SystemClock.uptimeMillis(), flushGen, WHEEL_SINK);
+                    Runnable r = () -> {
+                        synchronized (RustFlowsAccessibilityService.class) {
+                            WHEEL_CTRL.onFlushTimerFired(
+                                    android.os.SystemClock.uptimeMillis(), flushGen, WHEEL_SINK);
+                        }
+                    };
                     synchronized (STROKE_OBJ_LOCK) {
                         if (scheduledWheelRunnable != null) {
                             MAIN_HANDLER.removeCallbacks(scheduledWheelRunnable);
@@ -203,7 +211,9 @@ public class RustFlowsAccessibilityService extends AccessibilityService {
         return new GestureResultCallback() {
             @Override
             public void onCompleted(GestureDescription gestureDescription) {
-                POINTER_CTRL.onStrokeCompleted(gen, POINTER_SINK);
+                synchronized (RustFlowsAccessibilityService.class) {
+                    POINTER_CTRL.onStrokeCompleted(gen, POINTER_SINK);
+                }
             }
 
             @Override
@@ -222,10 +232,29 @@ public class RustFlowsAccessibilityService extends AccessibilityService {
     private static volatile WeakReference<RustFlowsAccessibilityService> instance =
             new WeakReference<>(null);
 
+    // Input may arrive from JNI workers. Keep each controller transition and its dispatch
+    // in the same critical section as a service switch, including delayed callbacks.
+    private static synchronized void switchService(
+            RustFlowsAccessibilityService owner, RustFlowsAccessibilityService next) {
+        if (owner != null && instance.get() != owner) {
+            return; // A superseded service can finish after its replacement connects.
+        }
+        POINTER_SINK.cancelHoldTimer();
+        WHEEL_SINK.cancelFlush();
+        // Invalidate callbacks already taken from the main queue. Never finish an old
+        // gesture through the new service's connection.
+        POINTER_CTRL.reset();
+        WHEEL_CTRL.reset();
+        synchronized (STROKE_OBJ_LOCK) {
+            activeStrokeObj = null;
+        }
+        instance = new WeakReference<>(next);
+    }
+
     @Override
     protected void onServiceConnected() {
         super.onServiceConnected();
-        instance = new WeakReference<>(this);
+        switchService(null, this);
     }
 
     @Override
@@ -240,17 +269,13 @@ public class RustFlowsAccessibilityService extends AccessibilityService {
 
     @Override
     public boolean onUnbind(Intent intent) {
-        if (instance.get() == this) {
-            instance = new WeakReference<>(null);
-        }
+        switchService(this, null);
         return super.onUnbind(intent);
     }
 
     @Override
     public void onDestroy() {
-        if (instance.get() == this) {
-            instance = new WeakReference<>(null);
-        }
+        switchService(this, null);
         super.onDestroy();
     }
 
@@ -339,7 +364,7 @@ public class RustFlowsAccessibilityService extends AccessibilityService {
     /**
      * Live pointer press delegated to {@link LiveInputEngine.LivePointerController}.
      */
-    public static boolean onPointerDown(float x, float y) {
+    public static synchronized boolean onPointerDown(float x, float y) {
         if (instance.get() == null) {
             return false;
         }
@@ -349,7 +374,7 @@ public class RustFlowsAccessibilityService extends AccessibilityService {
     /**
      * Live pointer move while button is held delegated to {@link LiveInputEngine.LivePointerController}.
      */
-    public static boolean onPointerMove(float x, float y) {
+    public static synchronized boolean onPointerMove(float x, float y) {
         if (instance.get() == null) {
             return false;
         }
@@ -359,7 +384,7 @@ public class RustFlowsAccessibilityService extends AccessibilityService {
     /**
      * Live pointer release delegated to {@link LiveInputEngine.LivePointerController}.
      */
-    public static boolean onPointerUp(float x, float y) {
+    public static synchronized boolean onPointerUp(float x, float y) {
         if (instance.get() == null) {
             cancelPointer();
             return false;
@@ -367,7 +392,7 @@ public class RustFlowsAccessibilityService extends AccessibilityService {
         return POINTER_CTRL.onPointerUp(x, y, POINTER_SINK);
     }
 
-    public static void cancelPointer() {
+    public static synchronized void cancelPointer() {
         POINTER_CTRL.cancel(POINTER_SINK);
         synchronized (STROKE_OBJ_LOCK) {
             activeStrokeObj = null;
@@ -378,7 +403,7 @@ public class RustFlowsAccessibilityService extends AccessibilityService {
      * Coalesces high-rate wheel/trackpad scroll ticks with automatic tail flushing and direction-reversal
      * isolation via {@link LiveInputEngine.WheelScrollController}.
      */
-    public static boolean injectWheelTick(
+    public static synchronized boolean injectWheelTick(
             float cx, float cy, int dx, int dy, int width, int height) {
         if (instance.get() == null) {
             return false;
@@ -395,42 +420,17 @@ public class RustFlowsAccessibilityService extends AccessibilityService {
         return svc.performGlobalAction(action);
     }
 
-    /**
-     * Appends {@code text} into the currently focused editable field using {@code ACTION_SET_TEXT}.
-     */
+    /** Insert at the caret, replacing a selection if present. */
     public static boolean injectText(String text) {
-        RustFlowsAccessibilityService svc = instance.get();
-        if (svc == null || text == null || text.isEmpty()) {
-            return false;
-        }
-        AccessibilityNodeInfo focused = findFocusedInput(svc);
-        if (focused == null) {
-            return false;
-        }
-        try {
-            String current = readEditableText(focused);
-            String next = current + text;
-            Bundle args = new Bundle();
-            args.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, next);
-            boolean ok = focused.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args);
-            if (ok) {
-                Bundle sel = new Bundle();
-                sel.putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, next.length());
-                sel.putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, next.length());
-                focused.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, sel);
-            }
-            return ok;
-        } catch (RuntimeException e) {
-            return false;
-        } finally {
-            recycleCompat(focused);
-        }
+        return text != null && !text.isEmpty() && editFocusedText(text);
     }
 
-    /**
-     * Removes the last Unicode code point from the currently focused editable field.
-     */
+    /** Delete the selection or the previous Unicode code point. */
     public static boolean injectBackspace() {
+        return editFocusedText(null);
+    }
+
+    private static boolean editFocusedText(String insertion) {
         RustFlowsAccessibilityService svc = instance.get();
         if (svc == null) {
             return false;
@@ -440,22 +440,7 @@ public class RustFlowsAccessibilityService extends AccessibilityService {
             return false;
         }
         try {
-            String current = readEditableText(focused);
-            if (current.isEmpty()) {
-                return true;
-            }
-            int cut = current.offsetByCodePoints(current.length(), -1);
-            String next = current.substring(0, cut);
-            Bundle args = new Bundle();
-            args.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, next);
-            boolean ok = focused.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args);
-            if (ok) {
-                Bundle sel = new Bundle();
-                sel.putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, next.length());
-                sel.putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, next.length());
-                focused.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, sel);
-            }
-            return ok;
+            return editText(focused, insertion);
         } catch (RuntimeException e) {
             return false;
         } finally {
@@ -463,8 +448,53 @@ public class RustFlowsAccessibilityService extends AccessibilityService {
         }
     }
 
+    // Android reports UTF-16 offsets, with -1 when the editor exposes no selection.
+    private static int[] selection(AccessibilityNodeInfo node, String current) {
+        int a = node.getTextSelectionStart();
+        int b = node.getTextSelectionEnd();
+        int len = current.length();
+        if (a < 0 || b < 0) {
+            return new int[]{len, len};
+        }
+        int start = Math.min(Math.min(a, b), len);
+        int end = Math.min(Math.max(a, b), len);
+        // A stale caret between surrogate halves must never produce malformed text.
+        boolean collapsed = start == end;
+        if (splitsPair(current, end)) {
+            end++;
+        }
+        if (collapsed) {
+            start = end;
+        } else if (splitsPair(current, start)) {
+            start--;
+        }
+        return new int[]{start, end};
+    }
+
+    private static boolean splitsPair(String text, int pos) {
+        return pos > 0 && pos < text.length()
+                && Character.isSurrogatePair(text.charAt(pos - 1), text.charAt(pos));
+    }
+
+    private static boolean editText(AccessibilityNodeInfo node, String insertion) {
+        String current = readEditableText(node);
+        int[] range = selection(node, current);
+        int start = range[0], end = range[1];
+        if (insertion == null) {
+            if (start == end) {
+                if (start == 0) {
+                    return true;
+                }
+                start = current.offsetByCodePoints(start, -1);
+            }
+            insertion = "";
+        }
+        String next = current.substring(0, start) + insertion + current.substring(end);
+        return replaceEditableText(node, next, start + insertion.length());
+    }
+
     /**
-     * Triggers IME Enter on API 30+, or appends a newline on multiline fields.
+     * Triggers IME Enter on API 30+, or inserts a newline at the selection on multiline fields.
      */
     public static boolean injectEnter() {
         RustFlowsAccessibilityService svc = instance.get();
@@ -482,14 +512,7 @@ public class RustFlowsAccessibilityService extends AccessibilityService {
                     return true;
                 }
             }
-            if (focused.isMultiLine()) {
-                String next = readEditableText(focused) + "\n";
-                Bundle args = new Bundle();
-                args.putCharSequence(
-                        AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, next);
-                return focused.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args);
-            }
-            return false;
+            return focused.isMultiLine() && editText(focused, "\n");
         } catch (RuntimeException e) {
             return false;
         } finally {
@@ -516,13 +539,8 @@ public class RustFlowsAccessibilityService extends AccessibilityService {
         try {
             String cur = readEditableText(focused);
             int len = cur.length();
-            int selStart = Math.max(0, Math.min(len, focused.getTextSelectionStart()));
-            int selEnd = Math.max(0, Math.min(len, focused.getTextSelectionEnd()));
-            if (selStart > selEnd) {
-                int tmp = selStart;
-                selStart = selEnd;
-                selEnd = tmp;
-            }
+            int[] range = selection(focused, cur);
+            int selStart = range[0], selEnd = range[1];
             switch (op) {
                 case 2: { // Delete forward
                     if (selStart < selEnd) {

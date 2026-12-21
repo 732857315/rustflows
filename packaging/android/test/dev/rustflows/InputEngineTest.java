@@ -18,6 +18,8 @@ public final class InputEngineTest {
         final List<String> events = new ArrayList<>();
         final List<float[]> segmentCoords = new ArrayList<>();
         final List<Boolean> segmentContinues = new ArrayList<>();
+        boolean acceptStart = true;
+        boolean acceptContinue = true;
         long scheduledHoldGen = -1L;
         long scheduledHoldDelay = -1L;
 
@@ -32,7 +34,7 @@ public final class InputEngineTest {
             events.add("start:g" + gen + ":pts=" + (coords.length / 2));
             segmentCoords.add(coords.clone());
             segmentContinues.add(true);
-            return true;
+            return acceptStart;
         }
 
         @Override
@@ -41,7 +43,7 @@ public final class InputEngineTest {
             events.add("cont:g" + gen + ":pts=" + (coords.length / 2) + ":c=" + willContinue);
             segmentCoords.add(coords.clone());
             segmentContinues.add(willContinue);
-            return true;
+            return acceptContinue;
         }
 
         @Override
@@ -250,12 +252,123 @@ public final class InputEngineTest {
         check(!ctrl.isStrokeActive(), "drag #2 finishes cleanly on release");
     }
 
+    private static void testPanelGestureBoundaries() {
+        for (boolean trackpad : new boolean[] {false, true}) {
+            PanelTouchController ctrl = new PanelTouchController();
+            for (String action : new String[] {"drag", "relift", "third", "move", "lift",
+                    "firstLift", "finalLift", "cancel", "focus", "tap"}) {
+                RecordingPanelCallbacks cb = new RecordingPanelCallbacks();
+                ctrl.onTouch(PanelTouchController.ACT_DOWN, 1, 10, 10, 1, 800, 600, 16, 6, trackpad, cb);
+                boolean drag = action.equals("drag") || action.equals("cancel") || action.equals("focus");
+                if (drag) {
+                    ctrl.onTouch(PanelTouchController.ACT_MOVE, 1, 100, 10, 20, 800, 600, 16, 6, trackpad, cb);
+                }
+                if (action.equals("focus")) {
+                    ctrl.cancelActiveGesture(cb);
+                } else if (action.equals("cancel")) {
+                    ctrl.onTouch(PanelTouchController.ACT_CANCEL, 1, 100, 10, 30, 800, 600, 16, 6, trackpad, cb);
+                } else {
+                    // Return to the origin after dragging to check full gesture history.
+                    ctrl.onTouch(PanelTouchController.ACT_POINTER_DOWN, 2, 10, 10, 60, 20,
+                            40, 800, 600, 16, 6, trackpad, cb);
+                    if (action.equals("third")) {
+                        ctrl.onTouch(PanelTouchController.ACT_POINTER_DOWN, 3, 10, 10, 60, 20,
+                                50, 800, 600, 16, 6, trackpad, cb);
+                    }
+                    if (action.equals("move")) {
+                        ctrl.onTouch(PanelTouchController.ACT_MOVE, 2, 10, 10, 140, 20,
+                                60, 800, 600, 16, 6, trackpad, cb);
+                    }
+                    ctrl.onTouch(PanelTouchController.ACT_POINTER_UP, 2,
+                            action.equals("firstLift") ? 80 : 10, 10, action.equals("lift") ? 140 : 60, 20,
+                            80, 800, 600, 16, 6, trackpad, cb);
+                    if (action.equals("relift")) {
+                        ctrl.onTouch(PanelTouchController.ACT_POINTER_DOWN, 2, 10, 10, 60, 20,
+                                90, 800, 600, 16, 6, trackpad, cb);
+                        ctrl.onTouch(PanelTouchController.ACT_POINTER_UP, 2, 10, 10, 60, 20,
+                                100, 800, 600, 16, 6, trackpad, cb);
+                    }
+                }
+                ctrl.onTouch(PanelTouchController.ACT_UP, 1, action.equals("finalLift") ? 120 : 10, 10,
+                        120, 800, 600, 16, 6, trackpad, cb);
+                List<String> buttons = new ArrayList<>();
+                for (String event : cb.events) {
+                    if (event.startsWith("btn:")) buttons.add(event);
+                }
+                List<String> expected = action.equals("tap") ? List.of("btn:2:true", "btn:2:false")
+                        : drag && !trackpad ? List.of("btn:1:true", "btn:1:false") : List.of();
+                check(buttons.equals(expected), action + " trackpad=" + trackpad + " " + buttons);
+            }
+        }
+    }
+
+    private static void testPanelPhysicalInputs() {
+        List<String> events = new ArrayList<>();
+        PanelTouchController.HeldInputs.Sink sink = new PanelTouchController.HeldInputs.Sink() {
+            public void key(int usage, boolean pressed) {
+                events.add("K" + usage + (pressed ? "+" : "-"));
+            }
+            public void button(int number, boolean pressed) {
+                events.add("B" + number + (pressed ? "+" : "-"));
+            }
+        };
+        var panel = new PanelTouchController.HeldInputs(sink);
+        var other = new PanelTouchController.HeldInputs(sink);
+        panel.key(224, true, false);
+        other.key(225, true, false);
+        panel.mouse(3, true);
+        panel.cancelMouse();
+        panel.mouse(3, false); // stale MOVE still reports both buttons after CANCEL
+        panel.mouse(1, true);
+        panel.releaseAll();
+        panel.releaseAll();
+        panel.key(224, true, true); // stale keyboard repeat
+        panel.key(224, false, false);
+        other.key(225, false, false);
+        check(events.equals(List.of("K224+", "K225+", "B1+", "B2+", "B1-", "B2-",
+                "B1+", "B1-", "K224-", "K225-")), "physical input ownership " + events);
+    }
+
+    private static void testAbortedStrokeNeverBecomesTap() {
+        for (String abort : new String[] {"move", "hold", "continue", "cancel"}) {
+            var ctrl = new LiveInputEngine.LivePointerController();
+            var sink = new RecordingPointerSink();
+            ctrl.onPointerDown(10, 10, sink);
+            long gen = ctrl.activeGeneration();
+            sink.acceptStart = !(abort.equals("move") || abort.equals("hold"));
+            if (abort.equals("hold")) {
+                ctrl.onHoldTimerFired(gen, sink);
+            } else {
+                ctrl.onPointerMove(100, 10, sink);
+                if (abort.equals("continue")) {
+                    sink.acceptContinue = false;
+                    ctrl.onStrokeCompleted(gen, sink);
+                } else if (abort.equals("cancel")) {
+                    ctrl.onStrokeCancelled(gen);
+                }
+            }
+            int before = sink.events.size();
+            ctrl.onHoldTimerFired(gen, sink);
+            ctrl.onPointerMove(200, 10, sink);
+            ctrl.onPointerUp(200, 10, sink);
+            check(before > 0 && sink.events.size() == before, abort + " " + sink.events);
+            ctrl.onPointerDown(30, 30, sink);
+            ctrl.onStrokeCancelled(gen);
+            ctrl.onPointerUp(30, 30, sink);
+            check(sink.events.size() == before + 1 && sink.events.get(before).startsWith("tap:"),
+                    abort + " must not block the next tap");
+        }
+    }
+
     public static void main(String[] args) {
         testPanelTwoFingerScrollNoRightClick();
         testPanelTwoFingerStationaryTapStillRightClicks();
         testWheelDoubleScrollTailAndReversal();
         testLivePointerRapidTurnaroundAndHold();
         testBackToBackDragStaleCallbacksCannotClobber();
-        System.out.println("InputEngineTest: ALL 5 JAVA PRODUCTION TESTS PASSED");
+        testPanelGestureBoundaries();
+        testPanelPhysicalInputs();
+        testAbortedStrokeNeverBecomesTap();
+        System.out.println("InputEngineTest: ALL 8 JAVA PRODUCTION TESTS PASSED");
     }
 }
