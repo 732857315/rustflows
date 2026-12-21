@@ -152,6 +152,9 @@ pub struct TileEncoder {
     scratch_lz4: Vec<u8>,
     /// 复用单图块 JPEG 编码缓冲。
     scratch_jpeg: Vec<u8>,
+    // 记录首个未入队图块的空间位置。下次重算脏块后从这里续发，避免活跃窗口
+    // 反复占满首包。只存坐标，不保留已过时的像素或上一帧列表的索引。
+    resume_at: Option<(u32, u32)>,
     seq: u32,
 }
 
@@ -163,12 +166,14 @@ impl TileEncoder {
 
     /// 让对方重新接收完整画面（例如对方刚切换了显示器）。
     pub fn reset(&mut self) {
+        self.resume_at = None;
         self.known.iter_mut().for_each(|k| *k = false);
         self.lossy.iter_mut().for_each(|l| *l = false);
     }
 
     /// 彻底释放参考帧与临时缓冲区内存（用于切入 H.264 或长时间暂停省内存）。
     pub fn release_memory(&mut self) {
+        self.resume_at = None;
         self.width = 0;
         self.height = 0;
         self.reference = Vec::new();
@@ -208,6 +213,7 @@ impl TileEncoder {
             return stats;
         }
         if frame.width != self.width || frame.height != self.height {
+            self.resume_at = None;
             self.width = frame.width;
             self.height = frame.height;
             self.reference = vec![0; frame.width as usize * frame.height as usize * 4];
@@ -236,7 +242,12 @@ impl TileEncoder {
         }
         stats.changed = changed_tiles.len() as u32;
         if changed_tiles.is_empty() {
+            self.resume_at = None;
             return stats;
+        }
+        if let Some((x, y)) = self.resume_at.take() {
+            let first = changed_tiles.partition_point(|&(tx, ty)| (ty, tx) < (y, x));
+            changed_tiles.rotate_left(first);
         }
 
         let v2 = !matches!(mode, TileMode::Lossless);
@@ -301,6 +312,7 @@ impl TileEncoder {
                     stats.jpeg_sent += pending_jpeg;
                     stats.bytes += bytes;
                 } else {
+                    self.resume_at = pending.first().map(|&(x, y, _)| (x, y));
                     stats.backlogged = true;
                 }
                 pending.clear();
@@ -315,6 +327,7 @@ impl TileEncoder {
                 stats.jpeg_sent += pending_jpeg;
                 stats.bytes += bytes;
             } else {
+                self.resume_at = pending.first().map(|&(x, y, _)| (x, y));
                 stats.backlogged = true;
             }
         }
@@ -669,6 +682,69 @@ mod tests {
             dec.apply(&p).unwrap();
             true
         })
+    }
+
+    #[test]
+    fn backpressure_rotates_fresh_tiles_and_converges() {
+        for mode in [TileMode::Lossless, TileMode::Smart { quality: 90 }] {
+            let mut enc = TileEncoder::new();
+            let mut dec = TileDecoder::new();
+            let (w, h) = (3 * TILE + 1, 2 * TILE + 3);
+            let mut visited = std::collections::BTreeSet::new();
+            for seed in 0..12 {
+                let src = frame(w, h, seed);
+                let mut accepted = false;
+                let s = enc.encode_with_mode(view(&src, w, h), 1, mode, |p| {
+                    if accepted {
+                        return false;
+                    }
+                    accepted = true;
+                    dec.apply(&p).unwrap();
+                    let tx = u32::from(u16::from_be_bytes([p[18], p[19]]));
+                    let ty = u32::from(u16::from_be_bytes([p[20], p[21]]));
+                    assert!(visited.insert((tx, ty)), "starvation at {tx},{ty}");
+                    let i = ((ty * w + tx) * TILE * 4) as usize;
+                    assert_eq!(dec.pixels()[i], src[i]);
+                    true
+                });
+                assert!(s.backlogged);
+                assert_eq!(s.sent, 1);
+            }
+            let last = frame(w, h, 20);
+            assert_eq!(run(&mut enc, &mut dec, &last, w, h).sent, 12);
+            assert!(dec.pixels() == last);
+            assert_eq!(run(&mut enc, &mut dec, &last, w, h).bytes, 0);
+        }
+    }
+
+    #[test]
+    fn rejected_tail_restarts_at_next_still_dirty_position() {
+        let mut enc = TileEncoder::new();
+        let (w, h) = (3 * TILE, TILE);
+        let src = frame(w, h, 0);
+        let mut accepted = false;
+        // First determine the size of a single full block, then reject the short tail.
+        let mut first_len = 0;
+        enc.encode(view(&src, w, h), 1, |p| {
+            first_len = p.len();
+            false
+        });
+        let s = enc.encode(view(&src, w, h), first_len + 1, |_| {
+            !std::mem::replace(&mut accepted, true)
+        });
+        assert!(s.backlogged);
+        assert_eq!(s.sent, 2);
+        let mut newer = src;
+        newer[0] ^= 1;
+        enc.encode(view(&newer, w, h), 1, |p| {
+            assert_eq!(p[19], 2);
+            false
+        });
+        enc.reset();
+        enc.encode(view(&newer, w, h), 1, |p| {
+            assert_eq!(p[19], 0);
+            false
+        });
     }
 
     #[test]
