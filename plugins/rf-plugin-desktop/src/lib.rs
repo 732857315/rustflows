@@ -4177,9 +4177,9 @@ impl Plugin for DesktopPlugin {
             }
             REQ_ACCESSIBILITY => {
                 if p.request_permission(Permission::Accessibility) {
-                    self.bus.toast("请在系统无障碍设置中启用 RustFlows 远程触控服务");
+                    self.bus.toast("请在系统无障碍设置中启用 RustFlows。若先打开应用信息，请查看是否需允许受限设置。");
                 } else {
-                    self.bus.toast("无法打开系统无障碍设置，请在系统设置中手动启用 RustFlows");
+                    self.bus.toast("未找到可打开的系统设置页。请手动检查无障碍服务，系统可能未提供该入口。");
                 }
             }
             CONFIRM_STOP_SHARE => {

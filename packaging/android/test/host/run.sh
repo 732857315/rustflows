@@ -12,3 +12,4 @@ src=../../java/dev/rustflows
 "$JAVA_HOME/bin/java" -cp "$tmp" dev.rustflows.InputEngineTest
 bash test-service.sh
 bash test-jni.sh
+bash test-settings.sh

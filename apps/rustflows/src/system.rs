@@ -1124,7 +1124,7 @@ impl Plugin for SystemPlugin {
                 let a11y_badge = if a11y_ok {
                     Badge::new("无障碍远程控制：已开启", Tone::Positive)
                 } else {
-                    Badge::new("无障碍远程控制：未开启", Tone::Warning)
+                    Badge::new("无障碍远程控制：未连接", Tone::Warning)
                 };
                 let mut actions = vec![if screen_ok {
                     ToolbarAction::new("停止屏幕共享", ANDROID_STOP_SCREEN)
@@ -1145,7 +1145,7 @@ impl Plugin for SystemPlugin {
                 View::new()
                     .section("头显空间工作站（Meta Quest / PICO / Android XR）")
                     .toolbar(badges, actions)
-                    .text("支持最多 6 块实时屏幕与 Horizon OS 独立 3D 空间面板，并与电脑/手机双向全功能互通（远程桌面 47802、键鼠共享 47801、无线触控板、隐私防窥背光降暗与断开自动锁屏）；若某版 Horizon OS 隐藏了无障碍设置页，也可在电脑通过 adb 启用无障碍服务。")
+                    .text("支持最多 6 块实时屏幕与 Horizon OS 独立 3D 空间面板，并与电脑/手机双向全功能互通（远程桌面 47802、键鼠共享 47801、无线触控板、隐私防窥背光降暗与断开自动锁屏）；系统若打开应用信息页，请查看是否有“允许受限设置”选项。启用服务并成功连接后才可远程触控。")
             } else {
                 let screen_badge = if screen_ok {
                     Badge::new("屏幕共享：已开启", Tone::Positive)
@@ -1155,7 +1155,7 @@ impl Plugin for SystemPlugin {
                 let a11y_badge = if a11y_ok {
                     Badge::new("无障碍触控：已开启", Tone::Positive)
                 } else {
-                    Badge::new("无障碍触控：未开启", Tone::Warning)
+                    Badge::new("无障碍触控：未连接", Tone::Warning)
                 };
                 let mut actions = vec![if screen_ok {
                     ToolbarAction::new("停止屏幕共享", ANDROID_STOP_SCREEN)
@@ -1473,9 +1473,9 @@ impl Plugin for SystemPlugin {
                 if rf_platform::platform_backend()
                     .request_permission(rf_platform::Permission::Accessibility)
                 {
-                    self.bus.toast("请在系统无障碍设置中启用 RustFlows 远程触控服务");
+                    self.bus.toast("请在系统无障碍设置中启用 RustFlows。若先打开应用信息，请查看是否需允许受限设置。");
                 } else {
-                    self.bus.toast("无法打开系统无障碍设置，请在系统设置中手动启用 RustFlows");
+                    self.bus.toast("未找到可打开的系统设置页。请手动检查无障碍服务，系统可能未提供该入口。");
                 }
             }
             TOGGLE_AUTO_CHECK => {
