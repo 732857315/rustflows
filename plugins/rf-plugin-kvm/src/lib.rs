@@ -311,6 +311,8 @@ struct KvmPlugin {
     core: Option<Arc<Mutex<ControllerCore>>>,
     /// 当前在线的远端设备指纹十六进制缓存：列表渲染无需抢占 `core.lock()`。
     connected_peers_hex: Vec<String>,
+    /// TLS 已连通、尚未获得 Input 授权，保留其连接名额但不计作在线。
+    awaiting_input: Vec<Fingerprint>,
     /// 每台远端设备独立的剪贴板同步器（放在 `core` 锁之外）。
     clipboards: HashMap<rf_kvm::DeviceId, Option<rf_session::ClipboardSync>>,
     /// 控制端无缝切屏画面解码器（独占于界面线程，完全在 `core` 锁之外，绝不阻塞全局键鼠钩子）。
@@ -533,6 +535,7 @@ pub fn plugin_with_bus(
         mismatch: None,
         core: None,
         connected_peers_hex: Vec::new(),
+        awaiting_input: Vec::new(),
         clipboards: HashMap::new(),
         video_decoder: controller::KvmVideoDecoder::new(),
         touchpad_mode: !matches!(
@@ -1058,14 +1061,15 @@ impl KvmPlugin {
     }
 
     pub(crate) fn is_dialing(&self, fp: Option<Fingerprint>, addr: Option<&str>) -> bool {
-        self.dials.iter().any(|d| {
-            (fp.is_some() && d.fp == fp)
-                || (addr.is_some_and(|a| !a.is_empty() && d.conn.addr == a))
-        })
+        fp.is_some_and(|f| self.awaiting_input.contains(&f))
+            || self.dials.iter().any(|d| {
+                (fp.is_some() && d.fp == fp)
+                    || addr.is_some_and(|a| !a.is_empty() && d.conn.addr == a)
+            })
     }
 
     pub(crate) fn active_and_dialing_count(&self) -> usize {
-        self.connected_peers_hex.len().saturating_add(self.dials.len())
+        self.connected_peers_hex.len() + self.awaiting_input.len() + self.dials.len()
     }
 
     pub(crate) fn can_add_peer(&self) -> bool {
@@ -1092,7 +1096,7 @@ impl KvmPlugin {
                 lines.push(format!("{fp_hex}|{addr}"));
             }
         }
-        for r in &self.reconnects {
+        for r in self.all_reconnects() {
             let fp_hex = r
                 .fp
                 .map(rf_personal::fingerprint_hex)
@@ -1130,7 +1134,8 @@ impl KvmPlugin {
     fn remove_reconnect_for(&mut self, fp: Option<Fingerprint>, addr: Option<&str>) {
         self.reconnects.retain(|r| {
             let match_fp = fp.is_some() && r.fp == fp;
-            let match_addr = addr.is_some_and(|a| !a.is_empty() && r.addr.as_deref() == Some(a));
+            let match_addr = (fp.is_none() || r.fp.is_none())
+                && addr.is_some_and(|a| !a.is_empty() && r.addr.as_deref() == Some(a));
             !(match_fp || match_addr)
         });
     }
@@ -1454,6 +1459,59 @@ impl KvmPlugin {
             .map_or(fallback_ip, |d| d.name)
     }
 
+    // 等待退避、后台拨号和等待授权互斥。持久化和 UI 仍能看到三阶段。
+    fn all_reconnects(&self) -> impl Iterator<Item = &ReconnectTarget> {
+        self.reconnects
+            .iter()
+            .chain(self.dials.iter().filter_map(|d| d.reconnect.as_ref()))
+            .chain(self.handshake_reconnects.iter().map(|(_, r)| r))
+    }
+
+    fn retry_failed(&mut self, mut target: ReconnectTarget, reason: impl std::fmt::Display) {
+        if target.attempt < RECONNECT_MAX_ATTEMPTS {
+            target.next_at = Instant::now() + Self::reconnect_delay(target.attempt);
+            self.push_reconnect_unique(target);
+        } else {
+            self.ctl_message = Some(format!("自动重连键鼠共享「{}」失败：{reason}", target.label));
+            self.persist_session_peers();
+        }
+    }
+
+    fn poll_reconnects(&mut self, now: Instant) {
+        // 拨号开始后由 PendingDial 持有目标，失败时重新入队，避免旧占位吞掉退避时间。
+        let mut i = 0;
+        while i < self.reconnects.len() {
+            let r = &self.reconnects[i];
+            if r.next_at > now || !self.can_add_peer() || self.is_dialing(r.fp, r.addr.as_deref()) {
+                i += 1;
+                continue;
+            }
+            let mut r = self.reconnects.remove(i);
+            if r.fp.is_some_and(|fp| self.is_kvm_connected(&rf_personal::fingerprint_hex(fp))) {
+                continue;
+            }
+            r.attempt += 1;
+            let before = self.dials.len();
+            self.dial_reconnect_target(r.clone());
+            if self.dials.len() == before {
+                self.retry_failed(r, "无法发起连接");
+            }
+        }
+    }
+
+    fn cancel_reconnects(&mut self) {
+        self.reconnects.clear();
+        self.dials.retain(|d| d.reconnect.is_none());
+        for (fp, _) in std::mem::take(&mut self.handshake_reconnects) {
+            if self.awaiting_input.contains(&fp)
+                && let Some(dev) = controller::device_id(fp)
+            {
+                self.disconnect_single_peer(dev);
+            }
+        }
+        self.persist_session_peers();
+    }
+
     fn dial_reconnect_target(&mut self, target: ReconnectTarget) {
         if !self.can_add_peer() {
             return;
@@ -1590,7 +1648,7 @@ impl KvmPlugin {
                 lines.push(format!("peer={fp_hex}|{addr}"));
             }
         }
-        for r in &self.reconnects {
+        for r in self.all_reconnects() {
             let fp_hex = r
                 .fp
                 .map(rf_personal::fingerprint_hex)
@@ -1658,6 +1716,7 @@ impl KvmPlugin {
         self.video_decoder.release_memory();
         self.capture = None;
         self.connected_peers_hex.clear();
+        self.awaiting_input.clear();
         if let Some(core) = self.core.take()
             && let Ok(mut c) = core.lock()
         {
@@ -1674,6 +1733,7 @@ impl KvmPlugin {
             if let Some(fp) = c.peer_fp(dev) {
                 self.handshake_reconnects.retain(|(f, _)| *f != fp);
                 self.remove_reconnect_for(Some(fp), None);
+                self.awaiting_input.retain(|f| *f != fp);
                 let hex = rf_personal::fingerprint_hex(fp);
                 self.connected_peers_hex.retain(|h| h != &hex);
             }
@@ -1691,11 +1751,11 @@ impl KvmPlugin {
         self.persist_session_peers();
     }
 
-    fn ensure_hub(&mut self) -> Option<Arc<Mutex<ControllerCore>>> {
+    fn ensure_hub(&mut self, p: &dyn PlatformBackend) -> Option<Arc<Mutex<ControllerCore>>> {
         if let Some(core) = &self.core {
             return Some(core.clone());
         }
-        let local = local_screens(&platform());
+        let local = local_screens(p);
         let id = self.identity.clone()?;
         if local.is_empty() {
             self.ctl_message = Some("无法获取本机显示器".to_owned());
@@ -1728,6 +1788,12 @@ impl KvmPlugin {
     }
 
     fn controller_tick(&mut self, now_ms: u64) {
+        if self.core.is_some() || !self.dials.is_empty() {
+            self.poll_controller(now_ms, platform());
+        }
+    }
+
+    fn poll_controller(&mut self, now_ms: u64, p: impl PlatformBackend) {
         let mut completed_dials = Vec::new();
         let mut idx = 0;
         while idx < self.dials.len() {
@@ -1750,71 +1816,74 @@ impl KvmPlugin {
                     let peer_fp = link.peer_fingerprint();
                     let peer_label = self.peer_label(peer_fp, link.remote_addr().ip().to_string());
                     let saved = load_layout(&layout_path(&self.data_dir, peer_fp));
-                    let Some(core) = self.ensure_hub() else {
+                    let Some(core) = self.ensure_hub(&p) else {
+                        if let Some(r) = dial.reconnect {
+                            self.retry_failed(r, "无法建立控制端");
+                        }
                         continue;
                     };
                     let added = if let Ok(mut c) = core.lock() {
                         let res = c.add_peer(Arc::new(link), peer_label.clone(), saved);
                         if res.is_ok() && dial.locked_restore {
-                            c.set_locked(true, &platform());
+                            c.set_locked(true, &p);
                         }
                         res
                     } else {
                         Err("控制端状态锁定失败".to_owned())
                     };
                     match added {
-                        Ok(dev) => {
-                            let hex = rf_personal::fingerprint_hex(peer_fp);
-                            if !self.connected_peers_hex.contains(&hex) {
-                                self.connected_peers_hex.push(hex);
-                            }
+                        Ok(_) => {
+                            self.awaiting_input.push(peer_fp);
                             self.remove_reconnect_for(Some(peer_fp), addr_remember.as_deref());
-                            if let Some(r) = dial.reconnect.clone() {
-                                self.handshake_reconnects.retain(|(f, _)| *f != peer_fp);
+                            if let Some(mut r) = dial.reconnect {
+                                r.fp = Some(peer_fp);
                                 self.handshake_reconnects.push((peer_fp, r));
-                                self.bus.toast(format!("已自动恢复键鼠共享「{peer_label}」"));
                             }
                             if let Some(addr) = addr_remember
                                 && let Err(e) = self.known.remember(&addr, peer_fp)
                             {
                                 self.ctl_message = Some(format!("无法保存已知设备：{e}"));
                             }
-                            let _ = dev;
                             self.persist_session_peers();
                         }
-                        Err(e) => self.ctl_message = Some(e),
+                        Err(e) => {
+                            if let Some(r) = dial.reconnect {
+                                self.retry_failed(r, e);
+                            } else {
+                                self.ctl_message = Some(e);
+                            }
+                        }
                     }
                 }
                 Ok(Err(LinkError::FingerprintMismatch)) if dial.conn.addr.is_empty() => {
                     self.remove_reconnect_for(dial.fp, None);
+                    self.persist_session_peers();
                     self.ctl_message =
                         Some("该地址上现在是另一台设备，请等它的网络信息更新后再试".to_owned());
                 }
                 Ok(Err(LinkError::FingerprintMismatch)) => {
                     self.remove_reconnect_for(dial.fp, Some(&dial.conn.addr));
+                    self.persist_session_peers();
                     self.mismatch = Some(dial.conn.addr);
                     self.ctl_message = None;
                 }
                 Ok(Err(e)) => {
-                    if let Some(mut r) = dial.reconnect {
-                        if r.attempt < RECONNECT_MAX_ATTEMPTS {
-                            r.next_at = Instant::now() + Self::reconnect_delay(r.attempt);
-                            self.push_reconnect_unique(r);
-                            self.ctl_message = None;
-                        } else {
-                            self.ctl_message = Some(format!("自动重连键鼠共享「{}」失败：{e}", r.label));
-                        }
+                    if let Some(r) = dial.reconnect {
+                        self.retry_failed(r, e);
                     } else {
                         self.ctl_message = Some(e.to_string());
                     }
                 }
-                Err(()) => {}
+                Err(()) => {
+                    if let Some(r) = dial.reconnect {
+                        self.retry_failed(r, "连接任务提前结束");
+                    }
+                }
             }
         }
         let Some(core) = self.core.clone() else {
             return;
         };
-        let p = platform();
         let polled_local = if now_ms.saturating_sub(self.displays_polled) >= DISPLAY_POLL_MS {
             self.displays_polled = now_ms;
             Some(local_screens(&p))
@@ -1880,7 +1949,14 @@ impl KvmPlugin {
             self.bus.toast(msg);
         }
         for fp in active_fps {
-            self.handshake_reconnects.retain(|(f, _)| *f != fp);
+            if let Some(i) = self.awaiting_input.iter().position(|f| *f == fp) {
+                self.awaiting_input.swap_remove(i);
+                self.connected_peers_hex.push(rf_personal::fingerprint_hex(fp));
+            }
+            if let Some(i) = self.handshake_reconnects.iter().position(|(f, _)| *f == fp) {
+                let (_, r) = self.handshake_reconnects.swap_remove(i);
+                self.bus.toast(format!("已自动恢复键鼠共享「{}」", r.label));
+            }
         }
         rf_plugin::set_hang_breadcrumb(30);
         for (dev, clip_link, granted, incoming) in clip_work {
@@ -1920,6 +1996,7 @@ impl KvmPlugin {
             for cp in closed_peers {
                 let hex = rf_personal::fingerprint_hex(cp.fp);
                 self.connected_peers_hex.retain(|h| h != &hex);
+                self.awaiting_input.retain(|f| *f != cp.fp);
                 self.clipboards.remove(&cp.dev);
                 let prior_reconnect = self
                     .handshake_reconnects
@@ -1970,7 +2047,7 @@ impl KvmPlugin {
             self.remote_settings_open = false;
             return;
         }
-        if any_active && self.capture.is_none() && page::can_global_capture() {
+        if any_active && self.capture.is_none() && p.info().capabilities.global_input_capture {
             rf_plugin::set_hang_breadcrumb(32);
             let mut dispatch = CaptureDispatch::new(core.clone(), self.waker.clone());
             let handler = Box::new(move |input| dispatch.handle(input, &platform()));
@@ -2807,9 +2884,7 @@ impl Plugin for KvmPlugin {
                 }
             }
             CANCEL_RECONNECT => {
-                self.reconnects.clear();
-                self.dials.clear();
-                self.persist_session_peers();
+                self.cancel_reconnects();
                 self.bus.toast("已取消自动重连");
             }
             other if self.handle_git_login_action(other) => {}
@@ -2922,21 +2997,7 @@ impl Plugin for KvmPlugin {
             p.sync_if_stale(ACCOUNT_SYNC);
         }
         rf_plugin::set_hang_breadcrumb(25);
-        let due_reconnects: Vec<ReconnectTarget> = {
-            let now = Instant::now();
-            let mut due = Vec::new();
-            for r in &mut self.reconnects {
-                if now >= r.next_at {
-                    r.attempt = r.attempt.saturating_add(1);
-                    r.next_at = now + Duration::from_secs(60);
-                    due.push(r.clone());
-                }
-            }
-            due
-        };
-        for target in due_reconnects {
-            self.dial_reconnect_target(target);
-        }
+        self.poll_reconnects(Instant::now());
         self.poll_git_login();
         rf_plugin::set_hang_breadcrumb(26);
         if !self.agent.is_running() {
@@ -4019,36 +4080,9 @@ mod tests {
         agent.stop();
     }
 
-    #[test]
-    fn device_hub_paginates_searches_and_auto_compacts_fifty_devices() {
-        let base = std::env::temp_dir().join(format!("rf-kvm-scale50-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
-        let hub = rf_personal::memory::MemoryHub::default();
-        {
-            let mut files = hub.files.lock().unwrap();
-            for i in 0..50u32 {
-                let fp_hex = format!("{i:064x}");
-                let os = if i % 2 == 0 { "Linux" } else { "Windows" };
-                let json = format!(
-                    r#"{{"fingerprint":"{fp_hex}","owner":"alice","name":"Cluster-Node-{i:02}","os":"{os}","addrs":["10.88.0.{ip}"],"services":{{"kvm":47801,"desktop":47802}},"updated":{ts}}}"#,
-                    ip = i + 1,
-                    ts = 1_700_000_000 + u64::from(i),
-                );
-                files.insert(
-                    format!(
-                        "alice/{}/{}/{fp_hex}.json",
-                        rf_personal::REPO,
-                        rf_personal::DEVICES_DIR
-                    ),
-                    (json.into_bytes(), format!("sha-{i}")),
-                );
-            }
-        }
-        let p = personal(&base, &hub, true);
-        synced(&p);
-
-        let mut plug = KvmPlugin {
-            personal: Some(p),
+    fn test_plugin(base: &Path, personal: Option<Personal>) -> KvmPlugin {
+        KvmPlugin {
+            personal,
             share_off: true,
             auto_share: false,
             prober: probe::Prober::default(),
@@ -4091,7 +4125,7 @@ mod tests {
             last_agent_input_at: None,
             git_login: None,
             quick_login_token: String::new(),
-            data_dir: base.clone(),
+            data_dir: base.to_owned(),
             identity: None,
             identity_error: None,
             waker: None,
@@ -4104,14 +4138,183 @@ mod tests {
             mismatch: None,
             core: None,
             connected_peers_hex: Vec::new(),
+            awaiting_input: Vec::new(),
             clipboards: HashMap::new(),
             video_decoder: controller::KvmVideoDecoder::new(),
             touchpad_mode: true,
             capture: None,
             received: Vec::new(),
             ctl_message: None,
-        };
+        }
+    }
 
+    fn retry_target(fp: Fingerprint, addr: String) -> ReconnectTarget {
+        ReconnectTarget {
+            fp: Some(fp),
+            addr: Some(addr),
+            locked: false,
+            attempt: 0,
+            next_at: Instant::now(),
+            label: "test".into(),
+        }
+    }
+
+    #[test]
+    fn retry_backoff_is_bounded_and_cancel_keeps_manual_dials() {
+        let dir = std::env::temp_dir().join(format!("rf-kvm-retry-{}", std::process::id()));
+        let mut plug = test_plugin(&dir, None);
+        let fp = Identity::generate().unwrap().fingerprint();
+        let addr = "127.0.0.1:47801".to_owned();
+        plug.push_reconnect_unique(retry_target(fp, addr.clone()));
+        // 无法发起后台拨号时也必须计入重试次数，不能卡在一个占位中。
+        plug.identity_error = Some("disabled".into());
+        for attempt in 1..=RECONNECT_MAX_ATTEMPTS {
+            let before = Instant::now();
+            plug.poll_reconnects(plug.reconnects[0].next_at);
+            if attempt < RECONNECT_MAX_ATTEMPTS {
+                assert_eq!(plug.reconnects.len(), 1);
+                let r = &plug.reconnects[0];
+                assert_eq!(r.attempt, attempt);
+                assert!(r.next_at >= before + KvmPlugin::reconnect_delay(attempt));
+                assert!(r.next_at <= Instant::now() + KvmPlugin::reconnect_delay(attempt));
+            }
+        }
+        assert!(plug.reconnects.is_empty());
+        assert!(plug.ctl_message.as_deref().unwrap().contains("失败"));
+        let manual = |reconnect| PendingDial {
+            conn: Connecting { rx: mpsc::channel().1, addr: addr.clone() },
+            fp: None,
+            reconnect,
+            label: "manual".into(),
+            locked_restore: false,
+        };
+        plug.dials.push(manual(Some(retry_target(fp, addr.clone()))));
+        plug.poll_controller(0, Mock::default());
+        assert_eq!(plug.reconnects.len(), 1, "拨号线程消失后应重新入队");
+        plug.dials.push(manual(None));
+        plug.dials.push(manual(Some(retry_target(fp, addr.clone()))));
+        plug.act(KVM_PAGE, CANCEL_RECONNECT);
+        assert_eq!(plug.dials.len(), 1);
+        assert!(plug.dials[0].reconnect.is_none());
+        assert!(plug.all_reconnects().next().is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn plugin_restores_only_dropped_peer_and_waits_for_input_grant() {
+        let dir = std::env::temp_dir().join(format!("rf-kvm-rejoin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut plug = test_plugin(&dir, None);
+        let (a, b, c) = (Mock::default(), Mock::default(), Mock::default());
+        let aid = Arc::new(Identity::generate().unwrap());
+        let bid = Identity::generate().unwrap();
+        let cid = Identity::generate().unwrap();
+        let mut ab = Agent::new(AGENT);
+        let mut ac = Agent::new(AGENT);
+        ab.start(&bid, None, 0);
+        ac.start(&cid, None, 0);
+        let b_addr = format!("127.0.0.1:{}", ab.listening().unwrap().port());
+        let c_addr = format!("127.0.0.1:{}", ac.listening().unwrap().port());
+        let b_fp = bid.fingerprint();
+        let c_fp = cid.fingerprint();
+        let b_hex = rf_personal::fingerprint_hex(b_fp);
+        let c_hex = rf_personal::fingerprint_hex(c_fp);
+        plug.identity = Some(aid.clone());
+        plug.push_reconnect_unique(retry_target(b_fp, b_addr));
+        plug.push_reconnect_unique(retry_target(c_fp, c_addr));
+        plug.poll_reconnects(Instant::now());
+        assert_eq!(plug.dials.len(), 2);
+        let poll = |plug: &mut KvmPlugin, ab: &mut Agent, ac: &mut Agent,
+                    done: &dyn Fn(&KvmPlugin, &Agent, &Agent) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                ab.tick(&b);
+                ac.tick(&c);
+                plug.poll_controller(0, a.clone());
+                if done(plug, ab, ac) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(done(plug, ab, ac), "timeout waiting for plugin transition: {:?}", plug.ctl_message);
+        };
+        let prompt = |agent: &Agent| agent.conn.as_ref().is_some_and(|c| c.prompt.is_some());
+        poll(&mut plug, &mut ab, &mut ac, &|_, ab, ac| prompt(ab) && prompt(ac));
+        assert!(!plug.is_kvm_connected(&c_hex));
+        assert_eq!(plug.active_and_dialing_count(), 2);
+        assert_eq!(plug.handshake_reconnects.len(), 2);
+        ab.decide(true, &b);
+        ac.decide(true, &c);
+        poll(&mut plug, &mut ab, &mut ac, &|p, _, _| p.is_kvm_connected(&b_hex) && p.is_kvm_connected(&c_hex));
+        assert!(plug.all_reconnects().next().is_none());
+
+        ac.stop();
+        poll(&mut plug, &mut ab, &mut ac, &|p, _, _| !p.reconnects.is_empty());
+        assert!(plug.is_kvm_connected(&b_hex));
+        assert_eq!(plug.reconnects[0].fp, Some(c_fp));
+        // 端口仍关闭时真实拨号一次，失败应进入第 1 次退避而非 60 秒占位。
+        plug.poll_reconnects(plug.reconnects[0].next_at);
+        poll(&mut plug, &mut ab, &mut ac, &|p, _, _| !p.reconnects.is_empty());
+        assert_eq!(plug.reconnects[0].attempt, 1);
+        assert!(plug.reconnects[0].next_at <= Instant::now() + KvmPlugin::reconnect_delay(1));
+        // 模拟设备目录刷新后 C 在新端口重新上线。
+        ac.start(&cid, None, 0);
+        plug.reconnects[0].addr = Some(format!("127.0.0.1:{}", ac.listening().unwrap().port()));
+        plug.poll_reconnects(plug.reconnects[0].next_at);
+        poll(&mut plug, &mut ab, &mut ac, &|_, _, ac| prompt(ac));
+        assert!(plug.is_kvm_connected(&b_hex));
+        assert!(!plug.is_kvm_connected(&c_hex));
+        ac.decide(true, &c);
+        poll(&mut plug, &mut ab, &mut ac, &|p, _, _| p.is_kvm_connected(&c_hex));
+        assert!(plug.is_kvm_connected(&b_hex));
+        assert_eq!(plug.active_and_dialing_count(), 2);
+        assert!(plug.all_reconnects().next().is_none());
+        ac.stop();
+        poll(&mut plug, &mut ab, &mut ac, &|p, _, _| !p.reconnects.is_empty());
+        ac.start(&cid, None, 0);
+        plug.reconnects[0].addr = Some(format!("127.0.0.1:{}", ac.listening().unwrap().port()));
+        plug.act(KVM_PAGE, RETRY_RECONNECT_NOW);
+        plug.poll_reconnects(Instant::now());
+        poll(&mut plug, &mut ab, &mut ac, &|_, _, ac| prompt(ac));
+        plug.act(KVM_PAGE, CANCEL_RECONNECT);
+        assert_eq!(plug.active_and_dialing_count(), 1);
+        assert!(plug.is_kvm_connected(&b_hex));
+        assert!(plug.all_reconnects().next().is_none());
+        plug.disconnect();
+        ab.stop();
+        ac.stop();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn device_hub_paginates_searches_and_auto_compacts_fifty_devices() {
+        let base = std::env::temp_dir().join(format!("rf-kvm-scale50-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let hub = rf_personal::memory::MemoryHub::default();
+        {
+            let mut files = hub.files.lock().unwrap();
+            for i in 0..50u32 {
+                let fp_hex = format!("{i:064x}");
+                let os = if i % 2 == 0 { "Linux" } else { "Windows" };
+                let json = format!(
+                    r#"{{"fingerprint":"{fp_hex}","owner":"alice","name":"Cluster-Node-{i:02}","os":"{os}","addrs":["10.88.0.{ip}"],"services":{{"kvm":47801,"desktop":47802}},"updated":{ts}}}"#,
+                    ip = i + 1,
+                    ts = 1_700_000_000 + u64::from(i),
+                );
+                files.insert(
+                    format!(
+                        "alice/{}/{}/{fp_hex}.json",
+                        rf_personal::REPO,
+                        rf_personal::DEVICES_DIR
+                    ),
+                    (json.into_bytes(), format!("sha-{i}")),
+                );
+            }
+        }
+        let p = personal(&base, &hub, true);
+        synced(&p);
+
+        let mut plug = test_plugin(&base, Some(p));
         assert_eq!(plug.all_devices().len(), 50);
         assert!(plug.use_compact_list(50), "50 台设备应自动启用紧凑列表");
 

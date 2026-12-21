@@ -388,12 +388,13 @@ impl KvmPlugin {
 
     /// 设备页顶部单行 KVM 活动提示条（含多台在线状态与断线自动重连状态）。
     fn active_kvm_banner(&self, mut view: View) -> View {
-        if let Some(r) = self.reconnects.first() {
+        if let Some(r) = self.all_reconnects().next() {
+            let count = self.all_reconnects().count();
             let step = r.attempt.max(1);
-            let title = if self.reconnects.len() > 1 {
+            let title = if count > 1 {
                 format!(
                     "正在自动重连 {} 台键鼠共享设备（含「{}」第 {step}/{RECONNECT_MAX_ATTEMPTS} 次）",
-                    self.reconnects.len(),
+                    count,
                     r.label
                 )
             } else {
@@ -1290,23 +1291,21 @@ impl KvmPlugin {
                 }
             }
         }
-        if !self.reconnects.is_empty() {
-            for r in &self.reconnects {
-                let step = r.attempt.max(1);
-                view = view.notice(
-                    Tone::Accent,
-                    format!(
-                        "正在自动重连键鼠共享「{}」（第 {step}/{RECONNECT_MAX_ATTEMPTS} 次）",
-                        r.label
-                    ),
-                    "对方可能正在自动更新重启或网络短暂波动，恢复在线后将自动还原屏幕排布与控制。",
-                    None,
-                    vec![
-                        ("立即重连".to_owned(), RETRY_RECONNECT_NOW, true),
-                        ("取消重连".to_owned(), CANCEL_RECONNECT, false),
-                    ],
-                );
-            }
+        for r in self.all_reconnects() {
+            let step = r.attempt.max(1);
+            view = view.notice(
+                Tone::Accent,
+                format!(
+                    "正在自动重连键鼠共享「{}」（第 {step}/{RECONNECT_MAX_ATTEMPTS} 次）",
+                    r.label
+                ),
+                "对方可能正在自动更新重启或网络短暂波动，恢复在线后将自动还原屏幕排布与控制。",
+                None,
+                vec![
+                    ("立即重连".to_owned(), RETRY_RECONNECT_NOW, true),
+                    ("取消重连".to_owned(), CANCEL_RECONNECT, false),
+                ],
+            );
         }
         if !self.dials.is_empty() {
             let names = self
