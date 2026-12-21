@@ -148,6 +148,7 @@ pub(crate) fn acquire(data_dir: &Path, wait_for_restart: bool) -> Acquire {
 }
 
 /// 非侵入检测同数据目录的桌面 GUI 主实例是否正在运行（不唤醒已有窗口，也不创建锁文件）。
+#[cfg(feature = "agent")]
 pub(crate) fn is_ui_running(data_dir: &Path) -> bool {
     let lock_path = data_dir.join(LOCK_FILE);
     let Ok(file) = OpenOptions::new().read(true).write(true).open(&lock_path) else {

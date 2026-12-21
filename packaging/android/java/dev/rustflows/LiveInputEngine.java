@@ -171,6 +171,7 @@ final class LiveInputEngine {
                 if (!ok) {
                     synchronized (lock) {
                         if (gen == activeGen) {
+                            pointerDown = false;
                             strokeActive = false;
                             strokeInFlight = false;
                             pendingPts.clear();
@@ -274,6 +275,7 @@ final class LiveInputEngine {
             if (!ok) {
                 synchronized (lock) {
                     if (gen == activeGen) {
+                        pointerDown = false;
                         strokeActive = false;
                         strokeInFlight = false;
                         pendingPts.clear();
@@ -314,6 +316,7 @@ final class LiveInputEngine {
             if (!ok && willContinue) {
                 synchronized (lock) {
                     if (gen == activeGen) {
+                        pointerDown = false;
                         strokeActive = false;
                         strokeInFlight = false;
                         pendingPts.clear();
@@ -328,6 +331,8 @@ final class LiveInputEngine {
                     // Stale cancellation from a superseded drag — MUST NOT touch the new drag.
                     return;
                 }
+                // An aborted drag is terminal. Its later UP is not a tap.
+                pointerDown = false;
                 strokeActive = false;
                 strokeInFlight = false;
                 pendingPts.clear();

@@ -947,9 +947,7 @@ impl DesktopPlugin {
             return;
         }
         // 切换活动图块前释放上一个图块的按键，防止卡键。
-        if let Some(prev) = self.viewers.get_mut(self.active_viewer) {
-            prev.input(VideoInput::FocusLost);
-        }
+        self.send_viewer_input(self.active_viewer, VideoInput::FocusLost);
         self.active_viewer = index;
     }
 
@@ -1207,9 +1205,13 @@ impl DesktopPlugin {
             return true;
         }
         let fp = v.link().peer_fingerprint();
-        self.viewers
-            .iter()
-            .any(|s| s.active && s.link().peer_fingerprint() == fp && s.granted.contains(Capability::Input))
+        v.display.is_some()
+            && self.viewers.iter().any(|s| {
+                s.active
+                    && !s.read_only
+                    && s.link().peer_fingerprint() == fp
+                    && s.granted.contains(Capability::Input)
+            })
     }
 
     /// 将输入发送到第 `idx` 路屏幕；若其为同主机多显示器辅助会话，自动借道主会话输入租约并指定目标显示器 ID。
@@ -1217,6 +1219,14 @@ impl DesktopPlugin {
         let Some(v) = self.viewers.get(idx) else {
             return;
         };
+        let source = v.input_id;
+        if matches!(input, VideoInput::FocusLost) {
+            // 借道的主会话可能已经变化，断开/收回时仍要找回原来持有按压的会话。
+            for viewer in &mut self.viewers {
+                viewer.release_source(source);
+            }
+            return;
+        }
         if !v.active || v.read_only {
             return;
         }
@@ -1225,11 +1235,16 @@ impl DesktopPlugin {
             return;
         }
         let fp = v.link().peer_fingerprint();
-        let target_display = v.display;
+        let Some(target_display) = v.display else {
+            return;
+        };
         if let Some(primary_idx) = self.viewers.iter().position(|s| {
-            s.active && s.link().peer_fingerprint() == fp && s.granted.contains(Capability::Input)
+            s.active
+                && !s.read_only
+                && s.link().peer_fingerprint() == fp
+                && s.granted.contains(Capability::Input)
         }) {
-            self.viewers[primary_idx].input_on_display(target_display, input);
+            self.viewers[primary_idx].input_on_display(source, Some(target_display), input);
         }
     }
 
@@ -1257,6 +1272,14 @@ impl DesktopPlugin {
             s.active && s.link().peer_fingerprint() == fp && s.granted.contains(Capability::Input)
         }) {
             self.viewers[primary_idx].send_key_with_mods(usage, c, a, sh, m);
+        }
+    }
+
+    /// 面板关闭时 Java 的松开事件可能尚在队列中。先通过原输入租约释放，再解绑槽位。
+    fn detach_panel(&mut self, idx: usize) {
+        if self.viewers[idx].panel_slot.is_some() {
+            self.send_viewer_input(idx, VideoInput::FocusLost);
+            self.viewers[idx].panel_slot = None;
         }
     }
 
@@ -1458,6 +1481,7 @@ impl DesktopPlugin {
         if index >= self.viewers.len() {
             return;
         }
+        self.send_viewer_input(index, VideoInput::FocusLost);
         let mut v = self.viewers.remove(index);
         if let Some(slot) = v.panel_slot.take() {
             platform().close_spatial_panel(slot);
@@ -1632,9 +1656,7 @@ impl DesktopPlugin {
                     let peer_ip = link.remote_addr().ip().to_string();
                     let peer_name = self.peer_name(peer_fp, peer_ip);
                     let prefs = Prefs::load(&prefs_path(&self.data_dir));
-                    if let Some(prev) = self.current_viewer_mut() {
-                        prev.input(VideoInput::FocusLost);
-                    }
+                    self.send_viewer_input(self.active_viewer, VideoInput::FocusLost);
                     let mut viewer = Viewer::with_keymap(
                         Arc::new(link),
                         self.decoder.clone(),
@@ -1721,6 +1743,7 @@ impl DesktopPlugin {
             }
         }
         for (idx, reason) in closed_indices.into_iter().rev() {
+            self.send_viewer_input(idx, VideoInput::FocusLost);
             let mut v = self.viewers.remove(idx);
             if let Some(slot) = v.panel_slot.take() {
                 p.close_spatial_panel(slot);
@@ -3341,9 +3364,12 @@ impl Plugin for DesktopPlugin {
                 }
             }
             TOGGLE_READONLY => {
+                // 辅屏的按键由持有租约的主会话跟踪，须在关闭发送权限之前释放。
+                self.send_viewer_input(self.active_viewer, VideoInput::FocusLost);
                 if let Some(v) = self.current_viewer_mut() {
                     v.toggle_read_only();
                     let ro = v.read_only;
+                    let _ = self.open_or_sync_panel(self.active_viewer, false);
                     self.bus.toast(if ro {
                         "已切换为只读观看（防止误操作）"
                     } else {
@@ -3547,10 +3573,8 @@ impl Plugin for DesktopPlugin {
             POPOUT_PANEL => {
                 let idx = self.active_viewer;
                 if let Some(slot) = self.viewers.get(idx).and_then(|v| v.panel_slot) {
+                    self.detach_panel(idx);
                     p.close_spatial_panel(slot);
-                    if let Some(v) = self.viewers.get_mut(idx) {
-                        v.panel_slot = None;
-                    }
                     self.bus.toast("已收回当前屏幕的 3D 独立空间窗口");
                 } else if self.open_or_sync_panel(idx, true) {
                     self.bus.toast("已弹出独立 3D 空间窗口，可在空间中自由拖拽摆放与缩放");
@@ -3569,10 +3593,10 @@ impl Plugin for DesktopPlugin {
                     .toast(format!("已将 {opened} 块屏幕弹出为独立 3D 空间窗口"));
             }
             RECALL_ALL_PANELS => {
-                p.close_all_spatial_panels();
-                for v in &mut self.viewers {
-                    v.panel_slot = None;
+                for idx in 0..self.viewers.len() {
+                    self.detach_panel(idx);
                 }
+                p.close_all_spatial_panels();
                 self.bus.toast("已收回全部 3D 独立空间窗口");
             }
             CYCLE_GRID_GAP => {
@@ -4153,9 +4177,9 @@ impl Plugin for DesktopPlugin {
             }
             REQ_ACCESSIBILITY => {
                 if p.request_permission(Permission::Accessibility) {
-                    self.bus.toast("请在系统无障碍设置中启用 RustFlows 远程触控服务");
+                    self.bus.toast("请在系统无障碍设置中启用 RustFlows。若先打开应用信息，请查看是否需允许受限设置。");
                 } else {
-                    self.bus.toast("无法打开系统无障碍设置，请在系统设置中手动启用 RustFlows");
+                    self.bus.toast("未找到可打开的系统设置页。请手动检查无障碍服务，系统可能未提供该入口。");
                 }
             }
             CONFIRM_STOP_SHARE => {
@@ -4431,10 +4455,11 @@ impl Plugin for DesktopPlugin {
             self.bus.toast(format!("已开始上传 {n} 个文件…"));
         }
         if plat.supports_spatial_panels() {
-            for v in &mut self.viewers {
+            for idx in 0..self.viewers.len() {
+                let v = &mut self.viewers[idx];
                 if let Some(slot) = v.panel_slot {
                     if !plat.is_spatial_panel_open(slot) {
-                        v.panel_slot = None;
+                        self.detach_panel(idx);
                         continue;
                     }
                     let buf = v.surface.lock();
@@ -4489,8 +4514,8 @@ impl Plugin for DesktopPlugin {
                         }
                     }
                     SpatialPanelEvent::Closed { slot } => {
-                        if let Some(v) = self.viewers.iter_mut().find(|v| v.panel_slot == Some(slot)) {
-                            v.panel_slot = None;
+                        if let Some(idx) = self.viewers.iter().position(|v| v.panel_slot == Some(slot)) {
+                            self.detach_panel(idx);
                         }
                     }
                     SpatialPanelEvent::AdjustProp { slot, kind, delta } => {

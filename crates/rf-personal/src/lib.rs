@@ -1498,11 +1498,6 @@ impl Personal {
         F: FnOnce() -> Result<Link, LinkError>,
     {
         let endpoints = self.labeled_endpoints_for_peer(target_fp);
-        if endpoints.is_empty() {
-            return Err(LinkError::Relay(
-                "当前没有可用的 Git 账号用于跨网打洞或通道连接".to_owned(),
-            ));
-        }
         let timing = self.lock().timing.clone();
         let mut failures = Vec::new();
         for (label, endpoint) in endpoints {
@@ -1521,6 +1516,16 @@ impl Personal {
                 }
                 Err(e) => failures.push(format!("{label}：{e}")),
             }
+        }
+        // 无账号或所有平台都在收到 ANSWER 前失败时，仍可凭已知指纹走独立中继。
+        // 收到 ANSWER 的路径已经 take() 过回调，不会重复拨号。
+        if let Some(try_relay) = relay_fallback {
+            return try_relay();
+        }
+        if failures.is_empty() {
+            return Err(LinkError::Relay(
+                "当前没有可用的 Git 账号用于跨网打洞或通道连接".to_owned(),
+            ));
         }
         Err(LinkError::Relay(format!(
             "全部 {} 个 Git 通道均连接失败（{}）",

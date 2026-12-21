@@ -89,6 +89,10 @@ pub(crate) struct Viewer {
     keymap: KeymapConfig,
     keys: BTreeSet<u16>,
     buttons: u8,
+    /// 输入归属跟随会话，不能用会变动的网格下标、显示器号或面板槽位判别。
+    pub(crate) input_id: usize,
+    held_source: usize,
+    pointer_source: usize,
     pub(crate) frames: u64,
     clipboard: Option<ClipboardSync>,
     /// 发给对方的文件。
@@ -161,6 +165,9 @@ impl Viewer {
         keymap: KeymapConfig,
         downloads_dir: PathBuf,
     ) -> Self {
+        static NEXT_INPUT_ID: std::sync::atomic::AtomicUsize =
+            std::sync::atomic::AtomicUsize::new(1);
+        let input_id = NEXT_INPUT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let session = ControllerSession::new(
             rf_session::controller_config_for(
                 link.path_kind(),
@@ -212,6 +219,9 @@ impl Viewer {
             keymap,
             keys: BTreeSet::new(),
             buttons: 0,
+            input_id,
+            held_source: input_id,
+            pointer_source: input_id,
             frames: 0,
             clipboard: None,
             outbox: Outbox::default(),
@@ -867,10 +877,12 @@ impl Viewer {
 
     /// 切换本地只读锁；切入只读时立刻释放所有按住的按键与鼠标按钮。
     pub(crate) fn toggle_read_only(&mut self) {
-        self.read_only = !self.read_only;
-        if self.read_only {
+        if !self.read_only {
+            // send_raw 已经拒绝只读会话的事件，必须先释放再上锁。
+            self.pending_pointer = None;
             self.release_all();
         }
+        self.read_only = !self.read_only;
     }
 
     /// 向远端发送真实 `Ctrl+Alt+Delete`（`SystemAction::SendSas`）。
@@ -1221,11 +1233,25 @@ impl Viewer {
 
     /// 画面上的输入。
     pub(crate) fn input(&mut self, input: VideoInput) {
-        self.input_on_display(None, input);
+        self.input_on_display(self.input_id, None, input);
     }
 
     /// 画面上的输入（支持覆盖目标显示器 ID，用于同主机多显示器副屏借道主会话输入租约）。
-    pub(crate) fn input_on_display(&mut self, display_override: Option<u32>, input: VideoInput) {
+    pub(crate) fn input_on_display(
+        &mut self,
+        source: usize,
+        display_override: Option<u32>,
+        input: VideoInput,
+    ) {
+        // 同一输入租约可能被几个面板共用。仅当前来源能结束一次按压。
+        if matches!(
+            input,
+            VideoInput::Key { pressed: true, .. } | VideoInput::Button { pressed: true, .. }
+        ) && self.held_source != source
+        {
+            self.release_all();
+            self.held_source = source;
+        }
         match input {
             VideoInput::PointerMove { x, y } => {
                 let Some(display) = display_override.or(self.display) else {
@@ -1233,6 +1259,7 @@ impl Viewer {
                 };
                 let n = |v: f64| (v.clamp(0.0, 1.0) * 65535.0).round() as u16;
                 let (nx, ny) = (n(x), n(y));
+                self.pointer_source = source;
                 let coords = (display, nx, ny);
                 if self.last_pointer == Some(coords) && self.pending_pointer.is_none() {
                     return;
@@ -1255,9 +1282,12 @@ impl Viewer {
                 }
             }
             VideoInput::Button { button, pressed } => {
-                self.flush_pending_pointer();
                 if let Ok(b) = MouseButton::from_wire(u32::from(button)) {
                     let bit = 1u8 << (button - 1);
+                    if !pressed && (self.held_source != source || self.buttons & bit == 0) {
+                        return;
+                    }
+                    self.flush_pending_pointer();
                     if pressed {
                         self.buttons |= bit;
                     } else {
@@ -1271,6 +1301,9 @@ impl Viewer {
                 self.send(InputEvent::Wheel { dx, dy });
             }
             VideoInput::Key { usage, pressed } => {
+                if !pressed && (self.held_source != source || !self.keys.contains(&usage)) {
+                    return;
+                }
                 self.flush_pending_pointer();
                 if let Ok(u) = HidUsage::new(usage) {
                     if pressed {
@@ -1285,9 +1318,18 @@ impl Viewer {
                 self.send_text(&text);
             }
             VideoInput::FocusLost => {
-                self.pending_pointer = None;
-                self.release_all();
+                self.release_source(source);
             }
+        }
+    }
+
+    /// 释放指定来源借用的输入，不影响当前已接手的另一块面板。
+    pub(crate) fn release_source(&mut self, source: usize) {
+        if self.pointer_source == source {
+            self.pending_pointer = None;
+        }
+        if self.held_source == source {
+            self.release_all();
         }
     }
 

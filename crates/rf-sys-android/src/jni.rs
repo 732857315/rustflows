@@ -6,7 +6,7 @@
 
 #![cfg(target_os = "android")]
 
-use std::ffi::{CStr, CString, c_char, c_void};
+use std::ffi::{CStr, c_char, c_void};
 use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 
@@ -66,9 +66,10 @@ const IDX_CALL_STATIC_OBJECT_METHOD_A: usize = 116;
 const IDX_CALL_STATIC_BOOLEAN_METHOD_A: usize = 119;
 const IDX_CALL_STATIC_INT_METHOD_A: usize = 131;
 const IDX_CALL_STATIC_VOID_METHOD_A: usize = 143;
-const IDX_NEW_STRING_UTF: usize = 167;
-const IDX_GET_STRING_UTF_CHARS: usize = 169;
-const IDX_RELEASE_STRING_UTF_CHARS: usize = 170;
+const IDX_NEW_STRING: usize = 163;
+const IDX_GET_STRING_LENGTH: usize = 164;
+const IDX_GET_STRING_CHARS: usize = 165;
+const IDX_RELEASE_STRING_CHARS: usize = 166;
 const IDX_GET_ARRAY_LENGTH: usize = 171;
 const IDX_GET_OBJECT_ARRAY_ELEMENT: usize = 173;
 const IDX_NEW_BYTE_ARRAY: usize = 176;
@@ -276,12 +277,15 @@ impl EnvGuard {
     }
 
     pub(crate) fn new_string(&self, s: &str) -> Option<JString> {
-        let c = CString::new(s).ok()?;
-        // SAFETY: NewStringUTF 槽位签名固定。
-        let f: unsafe extern "C" fn(*mut JniEnv, *const c_char) -> JString =
-            unsafe { self.fn_ptr(IDX_NEW_STRING_UTF) };
-        // SAFETY: c 为以 NUL 结尾的 UTF-8 字符串。
-        let js = unsafe { f(self.env, c.as_ptr()) };
+        // JNI 的 Modified UTF-8 与 Rust 的 UTF-8 在 NUL 和补充平面字符上不同。
+        // NewString 按 UTF-16 码元数读取，不要求字符串以 NUL 结尾。
+        let units: Vec<u16> = s.encode_utf16().collect();
+        let len = JInt::try_from(units.len()).ok()?;
+        // SAFETY: NewString 槽位签名固定。
+        let new: unsafe extern "C" fn(*mut JniEnv, *const u16, JInt) -> JString =
+            unsafe { self.fn_ptr(IDX_NEW_STRING) };
+        // SAFETY: units 在调用期间有效，len 是精确的 jchar 数。
+        let js = unsafe { new(self.env, units.as_ptr(), len) };
         if self.clear_exception() || js.is_null() {
             None
         } else {
@@ -293,21 +297,37 @@ impl EnvGuard {
         if js.is_null() {
             return None;
         }
-        // SAFETY: GetStringUTFChars 槽位签名固定。
-        let get: unsafe extern "C" fn(*mut JniEnv, JString, *mut JBoolean) -> *const c_char =
-            unsafe { self.fn_ptr(IDX_GET_STRING_UTF_CHARS) };
-        // SAFETY: ReleaseStringUTFChars 槽位签名固定。
-        let rel: unsafe extern "C" fn(*mut JniEnv, JString, *const c_char) =
-            unsafe { self.fn_ptr(IDX_RELEASE_STRING_UTF_CHARS) };
-        // SAFETY: js 为有效 Java String 引用。
+        // SAFETY: GetStringLength 槽位签名固定。
+        let length: unsafe extern "C" fn(*mut JniEnv, JString) -> JInt =
+            unsafe { self.fn_ptr(IDX_GET_STRING_LENGTH) };
+        // SAFETY: js 为非空 Java String 引用。
+        let len = unsafe { length(self.env, js) };
+        if self.clear_exception() || len < 0 {
+            return None;
+        }
+        if len == 0 {
+            return Some(String::new());
+        }
+        let len = len as usize;
+        if len > isize::MAX as usize / size_of::<u16>() {
+            return None;
+        }
+        // SAFETY: GetStringChars 槽位签名固定。
+        let get: unsafe extern "C" fn(*mut JniEnv, JString, *mut JBoolean) -> *const u16 =
+            unsafe { self.fn_ptr(IDX_GET_STRING_CHARS) };
+        // SAFETY: ReleaseStringChars 槽位签名固定。
+        let rel: unsafe extern "C" fn(*mut JniEnv, JString, *const u16) =
+            unsafe { self.fn_ptr(IDX_RELEASE_STRING_CHARS) };
+        // SAFETY: js 为有效 Java String 引用，允许忽略 isCopy。
         let ptr = unsafe { get(self.env, js, std::ptr::null_mut()) };
         if ptr.is_null() {
             self.clear_exception();
             return None;
         }
-        // SAFETY: ptr 由 GetStringUTFChars 返回且在 Release 前有效。
-        let out = unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned();
-        // SAFETY: 与上方 GetStringUTFChars 成对释放。
+        // SAFETY: 同一个不可变字符串在释放前提供 len 个连续的 UTF-16 码元。
+        let units = unsafe { std::slice::from_raw_parts(ptr, len) };
+        let out = String::from_utf16_lossy(units);
+        // SAFETY: 与上方 GetStringChars 成对释放。
         unsafe { rel(self.env, js, ptr) };
         Some(out)
     }

@@ -16,7 +16,6 @@ import android.graphics.Shader;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Build;
 import android.os.Bundle;
-import android.os.SystemClock;
 import android.text.InputType;
 import android.util.TypedValue;
 import android.view.Gravity;
@@ -104,7 +103,19 @@ public class RustFlowsPanelActivity extends Activity {
     private PanelImeView imeView;
     private boolean barVisible = false;
     private boolean imeVisible = false;
-    private int lastMouseButtons = 0;
+    private boolean inputSuspended;
+    private final PanelTouchController.HeldInputs held = new PanelTouchController.HeldInputs(
+            new PanelTouchController.HeldInputs.Sink() {
+                @Override
+                public void button(int number, boolean pressed) {
+                    emitButton(number, pressed);
+                }
+
+                @Override
+                public void key(int usage, boolean pressed) {
+                    emitKey(usage, pressed);
+                }
+            });
 
     // Live per-screen visual & interaction properties synced from Rust.
     private volatile int propBrightness = 0;
@@ -204,12 +215,16 @@ public class RustFlowsPanelActivity extends Activity {
         act.propPanYMilli = panYMilli;
         act.propFill = fill != 0;
         act.propTrackpad = trackpad != 0;
-        act.propReadOnly = readOnly != 0;
         act.propCurvature = curvature;
         act.runOnUiThread(() -> {
             if (act.isFinishing()) {
                 return;
             }
+            // Serialize policy changes with input dispatch. Release before closing the gate.
+            if (readOnly != 0 && !act.propReadOnly) {
+                act.releasePanelInputs();
+            }
+            act.propReadOnly = readOnly != 0;
             if (title != null && act.titleView != null) {
                 act.titleView.setText(title);
                 act.setTitle(title);
@@ -463,6 +478,10 @@ public class RustFlowsPanelActivity extends Activity {
     @Override
     public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
+        if (!hasFocus) {
+            releasePanelInputs();
+        }
+        inputSuspended = !hasFocus;
         if (hasFocus) {
             try {
                 nativeOnPanelFocused(slot);
@@ -472,8 +491,23 @@ public class RustFlowsPanelActivity extends Activity {
         }
     }
 
+    private void releasePanelInputs() {
+        if (canvasView != null) {
+            canvasView.touchController.cancelActiveGesture(canvasView.touchCallbacks);
+        }
+        held.releaseAll();
+    }
+
+    @Override
+    protected void onPause() {
+        releasePanelInputs();
+        super.onPause();
+    }
+
     @Override
     protected void onDestroy() {
+        releasePanelInputs();
+        inputSuspended = true;
         OPEN_PANELS.remove(slot, this);
         try {
             nativeOnPanelClosed(slot);
@@ -484,29 +518,19 @@ public class RustFlowsPanelActivity extends Activity {
     }
 
     private void dispatchMouseButtons(MotionEvent event) {
+        if (propReadOnly || inputSuspended) return;
+        int action = event.getActionMasked();
+        if (action == MotionEvent.ACTION_CANCEL) {
+            held.cancelMouse();
+            return;
+        }
         if (canvasView != null) {
             float[] uv = canvasView.mapToRemoteNormalized(event.getX(), event.getY());
             canvasView.touchController.setTrackpadPos(uv[0], uv[1]);
             emitPointer(uv[0], uv[1]);
         }
-        int buttons = event.getButtonState();
-        int changed = buttons ^ lastMouseButtons;
-        lastMouseButtons = buttons;
-        if ((changed & MotionEvent.BUTTON_PRIMARY) != 0) {
-            emitButton(1, (buttons & MotionEvent.BUTTON_PRIMARY) != 0);
-        }
-        if ((changed & MotionEvent.BUTTON_SECONDARY) != 0) {
-            emitButton(2, (buttons & MotionEvent.BUTTON_SECONDARY) != 0);
-        }
-        if ((changed & MotionEvent.BUTTON_TERTIARY) != 0) {
-            emitButton(3, (buttons & MotionEvent.BUTTON_TERTIARY) != 0);
-        }
-        if ((changed & MotionEvent.BUTTON_BACK) != 0) {
-            emitButton(4, (buttons & MotionEvent.BUTTON_BACK) != 0);
-        }
-        if ((changed & MotionEvent.BUTTON_FORWARD) != 0) {
-            emitButton(5, (buttons & MotionEvent.BUTTON_FORWARD) != 0);
-        }
+        held.mouse(event.getButtonState(),
+                action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_BUTTON_PRESS);
     }
 
     @Override
@@ -563,7 +587,7 @@ public class RustFlowsPanelActivity extends Activity {
             if (code == KeyEvent.KEYCODE_VOLUME_UP || code == KeyEvent.KEYCODE_VOLUME_DOWN) {
                 return super.dispatchKeyEvent(event);
             }
-            if (!propReadOnly) {
+            if (!propReadOnly && !inputSuspended) {
                 if (event.getAction() == KeyEvent.ACTION_MULTIPLE) {
                     @SuppressWarnings("deprecation")
                     String chars = event.getCharacters();
@@ -575,10 +599,10 @@ public class RustFlowsPanelActivity extends Activity {
                 int hid = androidKeyToHid(code);
                 if (hid > 0) {
                     if (event.getAction() == KeyEvent.ACTION_DOWN) {
-                        emitKey(hid, true);
+                        held.key(hid, true, event.getRepeatCount() > 0);
                         return true;
                     } else if (event.getAction() == KeyEvent.ACTION_UP) {
-                        emitKey(hid, false);
+                        held.key(hid, false, false);
                         return true;
                     }
                 }
@@ -588,7 +612,7 @@ public class RustFlowsPanelActivity extends Activity {
     }
 
     private void emitPointer(float nx, float ny) {
-        if (propReadOnly) {
+        if (propReadOnly || inputSuspended) {
             return;
         }
         try {
@@ -599,7 +623,7 @@ public class RustFlowsPanelActivity extends Activity {
     }
 
     private void emitButton(int button, boolean pressed) {
-        if (propReadOnly) {
+        if (propReadOnly || inputSuspended) {
             return;
         }
         try {
@@ -610,7 +634,7 @@ public class RustFlowsPanelActivity extends Activity {
     }
 
     private void emitWheel(int dx, int dy) {
-        if (propReadOnly) {
+        if (propReadOnly || inputSuspended) {
             return;
         }
         try {
@@ -621,7 +645,7 @@ public class RustFlowsPanelActivity extends Activity {
     }
 
     private void emitKey(int usage, boolean pressed) {
-        if (propReadOnly) {
+        if (propReadOnly || inputSuspended) {
             return;
         }
         try {
@@ -632,7 +656,7 @@ public class RustFlowsPanelActivity extends Activity {
     }
 
     private void emitText(String text) {
-        if (propReadOnly || text == null || text.isEmpty()) {
+        if (propReadOnly || inputSuspended || text == null || text.isEmpty()) {
             return;
         }
         try {
@@ -1023,6 +1047,7 @@ public class RustFlowsPanelActivity extends Activity {
             }
 
             int action = event.getActionMasked();
+            if (propReadOnly || inputSuspended) return true;
             float x0 = event.getPointerCount() > 0 ? event.getX(0) : event.getX();
             float y0 = event.getPointerCount() > 0 ? event.getY(0) : event.getY();
             return touchController.onTouch(
@@ -1030,7 +1055,9 @@ public class RustFlowsPanelActivity extends Activity {
                     event.getPointerCount(),
                     x0,
                     y0,
-                    SystemClock.uptimeMillis(),
+                    event.getPointerCount() >= 2 ? event.getX(1) : x0,
+                    event.getPointerCount() >= 2 ? event.getY(1) : y0,
+                    event.getEventTime(),
                     getWidth(),
                     getHeight(),
                     dp(16),

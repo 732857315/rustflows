@@ -529,22 +529,9 @@ public class RustFlowsActivity extends NativeActivity {
         }
     }
 
-    /**
-     * Opens the system Accessibility Settings screen so the user can enable the gesture service.
-     */
+    /** Requests a system settings page. Permission still depends on the service binding. */
     public static boolean openAccessibilitySettings() {
-        RustFlowsActivity act = current.get();
-        if (act == null) {
-            return false;
-        }
-        Intent intent = new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS);
-        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-        try {
-            act.startActivity(intent);
-            return true;
-        } catch (RuntimeException e) {
-            return false;
-        }
+        return AccessibilitySettingsLauncher.open(current.get());
     }
 
     /**
