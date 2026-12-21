@@ -150,12 +150,19 @@ fn shows(viewer: &Viewer, f: &ScreenFrame) -> bool {
 
 /// 被控端（带 `media`）与观看端（可选 H.264 解码器）经真实 TLS 建立会话。
 fn session(media: Media, decoder: Option<DecoderFactory>) -> (Agent, Viewer) {
+    session_as(media, decoder, &Identity::generate().unwrap())
+}
+
+fn session_as(
+    media: Media,
+    decoder: Option<DecoderFactory>,
+    agent_id: &Identity,
+) -> (Agent, Viewer) {
     let mut agent = Agent::new(AGENT).with_view(Box::new(move |link, displays| {
         stream::start(link, displays, media.clone())
     }));
-    let agent_id = Identity::generate().unwrap();
     let viewer_id = Identity::generate().unwrap();
-    agent.start(&agent_id, None, 0);
+    agent.start(agent_id, None, 0);
     let port = agent.listening().unwrap().port();
     let link = rf_link::connect(&format!("127.0.0.1:{port}"), &viewer_id, None, None).unwrap();
     (
@@ -620,5 +627,155 @@ fn multi_device_grid_routes_input_only_to_active_tile() {
     plugin.disconnect_all();
     agent1.stop();
     agent2.stop();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn panel_release_reaches_remote_before_read_only_or_detach() {
+    let mock = Mock::default();
+    let media = Media {
+        capture: mock_capture(),
+        encoder: None,
+        decoder: None,
+    };
+    let dir = std::env::temp_dir().join(format!("rf-panel-release-{}", std::process::id()));
+    let mut plugin = DesktopPlugin::new(dir.clone(), None, media.clone());
+    let (mut agent, mut viewer) = session(media, None);
+    assert!(pump(&mut agent, &mut viewer, &mock, |a, _| a
+        .conn
+        .as_ref()
+        .is_some_and(|c| c.prompt.is_some())));
+    agent.decide(true, &mock);
+    assert!(pump(&mut agent, &mut viewer, &mock, |_, v| v.active
+        && v.granted.contains(Capability::Input)));
+    plugin.viewers.push(viewer);
+
+    for action in [TOGGLE_READONLY, POPOUT_PANEL, RECALL_ALL_PANELS] {
+        plugin.viewers[0].panel_slot = Some(2);
+        mock.injected.lock().unwrap().clear();
+        let press = VideoInput::Key {
+            usage: 0x04,
+            pressed: true,
+        };
+        plugin.video_input(PAGE, press.clone());
+        plugin.video_input(
+            PAGE,
+            VideoInput::Button {
+                button: 1,
+                pressed: true,
+            },
+        );
+        plugin.act(PAGE, action);
+        if action == TOGGLE_READONLY {
+            assert!(plugin.viewers[0].read_only);
+            plugin.video_input(PAGE, press);
+            plugin.act(PAGE, TOGGLE_READONLY);
+        } else {
+            assert_eq!(plugin.viewers[0].panel_slot, None);
+        }
+        // A subsequent event is a transport barrier for all releases on this channel.
+        plugin.video_input(PAGE, VideoInput::Wheel { dx: 0, dy: -40 });
+        assert!(pump(&mut agent, &mut plugin.viewers[0], &mock, |_, _| mock
+            .injected
+            .lock()
+            .unwrap()
+            .contains(&Injected::Wheel(0, -40))));
+        let actual = mock.injected.lock().unwrap().clone();
+        assert_eq!(
+            actual,
+            vec![
+                Injected::Key(0x04, true),
+                Injected::Button(1, true),
+                Injected::Key(0x04, false),
+                Injected::Button(1, false),
+                Injected::Wheel(0, -40),
+            ],
+            "unbalanced input on {action:?}"
+        );
+    }
+    plugin.disconnect_all();
+    agent.stop();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn borrowed_panel_releases_only_its_own_input() {
+    let mock = Mock::default();
+    let media = Media {
+        capture: mock_capture(),
+        encoder: None,
+        decoder: None,
+    };
+    let dir = std::env::temp_dir().join(format!("rf-panel-borrow-{}", std::process::id()));
+    let mut plugin = DesktopPlugin::new(dir.clone(), None, media.clone());
+    let host = Identity::generate().unwrap();
+    let mut agents = Vec::new();
+    for _ in 0..2 {
+        let (mut agent, mut viewer) = session_as(media.clone(), None, &host);
+        assert!(pump(&mut agent, &mut viewer, &mock, |a, _| a
+            .conn
+            .as_ref()
+            .is_some_and(|c| c.prompt.is_some())));
+        agent.decide(true, &mock);
+        assert!(pump(&mut agent, &mut viewer, &mock, |_, v| v.active
+            && v.display.is_some()));
+        plugin.viewers.push(viewer);
+        agents.push(agent);
+    }
+    // 模拟副屏没有独立租约。两条链路来自同一个身份，只有主链路实际承载输入。
+    plugin.viewers[1].granted = plugin.viewers[1].granted.without(Capability::Input);
+    plugin.viewers[1].select_display(7);
+    plugin.viewers[1].panel_slot = Some(1);
+    plugin.select_viewer(1);
+    assert!(plugin.viewer_can_control(1));
+    let press = VideoInput::Button {
+        button: 1,
+        pressed: true,
+    };
+    plugin.video_input(PAGE, press.clone());
+    plugin.act(PAGE, TOGGLE_READONLY);
+    plugin.video_input(PAGE, press.clone());
+    plugin.act(PAGE, TOGGLE_READONLY);
+    plugin.video_input(PAGE, press.clone());
+    plugin.select_viewer(0);
+    plugin.video_input(PAGE, press);
+    // 旧面板关闭和迟到的 UP 不得影响新面板同一按钮；用滚轮作为顺序标记。
+    plugin.detach_panel(1);
+    let release = VideoInput::Button {
+        button: 1,
+        pressed: false,
+    };
+    plugin.send_viewer_input(1, release.clone());
+    plugin.video_input(PAGE, VideoInput::Wheel { dx: 0, dy: 10 });
+    plugin.video_input(PAGE, release);
+    plugin.video_input(PAGE, VideoInput::Wheel { dx: 0, dy: -10 });
+    assert!(pump(
+        &mut agents[0],
+        &mut plugin.viewers[0],
+        &mock,
+        |_, _| mock
+            .injected
+            .lock()
+            .unwrap()
+            .contains(&Injected::Wheel(0, -10))
+    ));
+    let actual = mock.injected.lock().unwrap().clone();
+    assert_eq!(
+        actual,
+        vec![
+            Injected::Button(1, true),
+            Injected::Button(1, false),
+            Injected::Button(1, true),
+            Injected::Button(1, false),
+            Injected::Button(1, true),
+            Injected::Wheel(0, 10),
+            Injected::Button(1, false),
+            Injected::Wheel(0, -10),
+        ]
+    );
+    plugin.disconnect_all();
+    for mut agent in agents {
+        agent.stop();
+    }
     let _ = std::fs::remove_dir_all(dir);
 }
