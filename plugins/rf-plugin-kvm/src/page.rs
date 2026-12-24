@@ -850,27 +850,52 @@ impl KvmPlugin {
             return view;
         }
         if !self.cached_ax_granted {
-            let (detail, actions) = match rf_platform::Os::current() {
+            let is_headset = rf_platform::device_profile().form == FormFactor::Headset;
+            let (tone, title, detail, actions) = match rf_platform::Os::current() {
                 rf_platform::Os::MacOs => (
+                    Tone::Warning,
+                    "需要“辅助功能 / 无障碍”权限以启用被控键鼠",
                     "在 系统设置 → 隐私与安全性 → 辅助功能 中允许 RustFlows（或启动它的终端），然后重新打开。",
                     vec![],
                 ),
-                rf_platform::Os::Android => (
-                    "请在系统「无障碍 / 已下载的应用」中开启 RustFlows 以允许其他设备远程触控与键鼠输入；Android 13–15 / 小米澎湃 OS 若提示受限，先在 应用信息 → 右上角「允许受限设置」后再开启。",
-                    vec![("去开启无障碍".to_owned(), OPEN_AX_SETTINGS, true)],
-                ),
+                rf_platform::Os::Android => {
+                    let st = self.cached_ax_status;
+                    let tone = if is_headset {
+                        Tone::Neutral
+                    } else {
+                        Tone::Warning
+                    };
+                    let title = if is_headset {
+                        match st {
+                            rf_platform::AccessibilityStatus::Restricted => {
+                                "本机被控无障碍受限（Quest 控制电脑无需此权限）"
+                            }
+                            rf_platform::AccessibilityStatus::EnabledUnbound => {
+                                "本机被控无障碍已启用但未绑定（控制电脑不受影响）"
+                            }
+                            rf_platform::AccessibilityStatus::Unavailable => {
+                                "本机无障碍系统页不可用（Quest 控制电脑无需此权限）"
+                            }
+                            _ => "本机被控无障碍未开启（Quest 控制电脑无需此权限）",
+                        }
+                    } else {
+                        st.badge_label(false)
+                    };
+                    (
+                        tone,
+                        title,
+                        st.guidance_text(is_headset),
+                        vec![(st.action_label().to_owned(), OPEN_AX_SETTINGS, !is_headset)],
+                    )
+                }
                 _ => (
+                    Tone::Warning,
+                    "需要“辅助功能 / 无障碍”权限以启用被控键鼠",
                     "当前系统尚未授予全局键鼠控制权限，请检查系统权限设置后重试。",
                     vec![],
                 ),
             };
-            return view.notice(
-                Tone::Warning,
-                "需要“辅助功能 / 无障碍”权限以启用被控键鼠",
-                detail,
-                None,
-                actions,
-            );
+            return view.notice(tone, title, detail, None, actions);
         }
         view
     }

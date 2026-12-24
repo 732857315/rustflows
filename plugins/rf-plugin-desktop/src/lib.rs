@@ -1306,7 +1306,12 @@ impl DesktopPlugin {
             p.update_spatial_panel_meta(slot, &title, &sub, props);
             if let Some(v) = self.viewers.get_mut(idx) {
                 v.panel_slot = Some(slot);
+                v.panel_launch_at = Some(Instant::now());
                 v.panel_pushed_seq = 0;
+                v.panel_dirty_full = true;
+                v.panel_dirty_rects.clear();
+                // 重开或新建独立 3D 空间面板时立刻请求关键帧，避免面板黑屏等待自然 IDR。
+                v.request_keyframe_now();
             }
             return true;
         }
@@ -1329,11 +1334,11 @@ impl DesktopPlugin {
         {
             targets.push(a);
         }
-        if let Some(dev) = self
+        let peer_dev = self
             .my_devices()
             .into_iter()
-            .find(|d| Fingerprint::parse(&d.fingerprint).ok() == Some(fp))
-        {
+            .find(|d| Fingerprint::parse(&d.fingerprint).ok() == Some(fp));
+        if let Some(dev) = &peer_dev {
             let port = dev.services.get("desktop").copied().unwrap_or(DEFAULT_PORT);
             for a in rf_personal::sort_peer_addrs(&dev.addrs) {
                 if let Some(hp) = format_host_port(&a, port)
@@ -1344,11 +1349,17 @@ impl DesktopPlugin {
             }
         }
         let prefs = Prefs::load(&prefs_path(&self.data_dir));
-        let relay = prefs.relay_addr().map(|addr| RelayTarget {
-            addr,
-            service: RelayService::Desktop,
-            token: prefs.relay_secret(),
-        });
+        // 副屏拨号继承远端设备登记的中继地址（其次回退本机偏好），与主屏跨网策略完全一致。
+        let relay = peer_dev
+            .as_ref()
+            .and_then(|d| d.relay.as_deref())
+            .and_then(|r| normalize_addr(r, rf_link::DEFAULT_RELAY_PORT))
+            .or_else(|| prefs.relay_addr())
+            .map(|addr| RelayTarget {
+                addr,
+                service: RelayService::Desktop,
+                token: prefs.relay_secret(),
+            });
         let git_connector: Option<GitConnector> = self.personal.clone().map(|personal| {
             Box::new(
                 move |id: Arc<Identity>,
@@ -1472,6 +1483,16 @@ impl DesktopPlugin {
         if self.viewers.len() <= 1 {
             self.grid_mode = false;
         }
+        let spatial_panels = self
+            .viewers
+            .iter()
+            .filter(|v| v.panel_slot.is_some())
+            .count();
+        let telemetry = self
+            .viewers
+            .get(self.active_viewer)
+            .map(|v| v.telemetry_summary(spatial_panels));
+        self.bus.set_stream_telemetry(telemetry);
     }
 
     fn reconnect_delay(attempt: u32) -> Duration {
@@ -1483,20 +1504,87 @@ impl DesktopPlugin {
         }
     }
 
-    /// 发起一次自动恢复/重连（优先同账号/共享仓库按指纹智能寻路，其次回退到上次直连地址）。
+    /// 发起一次自动恢复/重连（只要目标指纹已知，旧直连地址失败后也始终按指纹走完整智能路径：直连→P2P→中继→Git）。
     fn dial_reconnect_target(&mut self, fp: Option<Fingerprint>, addr: Option<String>) {
         if !self.can_add_viewer() {
             return;
         }
         if let Some(target_fp) = fp {
-            let known_in_personal = self
-                .personal
-                .as_ref()
-                .is_some_and(|p| p.same_account(target_fp).is_some() || p.shared_peer(target_fp).is_some());
-            if known_in_personal || addr.as_deref().is_none_or(str::is_empty) {
-                self.connect_by_fingerprint(target_fp);
+            let Some(identity) = self.identity() else {
                 return;
+            };
+            let peer_dev = self
+                .my_devices()
+                .into_iter()
+                .find(|d| Fingerprint::parse(&d.fingerprint).ok() == Some(target_fp));
+            let mut targets = Vec::new();
+            if let Some(raw) = addr.as_deref().filter(|a| !a.is_empty())
+                && let Some(norm) = normalize_addr(raw, DEFAULT_PORT)
+            {
+                targets.push(norm);
             }
+            if let Some(dev) = &peer_dev {
+                let port = dev.services.get("desktop").copied().unwrap_or(DEFAULT_PORT);
+                for a in rf_personal::sort_peer_addrs(&dev.addrs) {
+                    if let Some(hp) = format_host_port(&a, port)
+                        && !targets.contains(&hp)
+                    {
+                        targets.push(hp);
+                    }
+                }
+            }
+            let prefs = Prefs::load(&prefs_path(&self.data_dir));
+            let relay = peer_dev
+                .as_ref()
+                .and_then(|d| d.relay.as_deref())
+                .and_then(|r| normalize_addr(r, rf_link::DEFAULT_RELAY_PORT))
+                .or_else(|| prefs.relay_addr())
+                .map(|addr| RelayTarget {
+                    addr,
+                    service: RelayService::Desktop,
+                    token: prefs.relay_secret(),
+                });
+            let git_connector: Option<GitConnector> = self.personal.clone().map(|personal| {
+                Box::new(
+                    move |id: Arc<Identity>,
+                          target: Fingerprint,
+                          waker: Option<Waker>,
+                          relay_opt: Option<RelayTarget>| {
+                        let relay_cb = relay_opt.map(|r| {
+                            let id2 = id.clone();
+                            let w2 = waker.clone();
+                            move || {
+                                rf_link::connect_via_relay(
+                                    &r.addr,
+                                    target,
+                                    r.service,
+                                    r.token.as_deref(),
+                                    &id2,
+                                    w2,
+                                )
+                            }
+                        });
+                        personal.connect_via_git("desktop", target, &id, waker, relay_cb)
+                    },
+                ) as GitConnector
+            });
+            match connect_smart(
+                targets,
+                relay,
+                git_connector,
+                identity,
+                Some(target_fp),
+                self.waker.clone(),
+                String::new(),
+            ) {
+                Ok(c) => {
+                    self.connecting = Some(c);
+                    self.adding_peer = false;
+                    self.message = None;
+                }
+                Err(e) => self.message = Some(e.to_string()),
+            }
+            return;
         }
         if let Some(raw) = addr.filter(|a| !a.is_empty())
             && let Some(identity) = self.identity()
@@ -1691,22 +1779,17 @@ impl DesktopPlugin {
             }
         }
         if self.viewers.is_empty() {
+            self.bus.set_stream_telemetry(None);
             return;
         }
         let p = platform();
         let mut closed_indices = Vec::new();
+        // 严格限制单个 viewer 同步视频解码时间预算（10ms），优先处理输入与控制消息，绝不强制解满 4 包 / 40ms 卡死 UI。
+        const VIEWER_DECODE_BUDGET: Duration = Duration::from_millis(10);
         for (idx, v) in self.viewers.iter_mut().enumerate() {
-            let tick_started = Instant::now();
-            let mut processed = 0usize;
-            while let Some(event) = v.link().try_recv() {
-                v.on_link(event, &p);
-                processed += 1;
-                if processed >= 4 && tick_started.elapsed() >= Duration::from_millis(40) {
-                    if let Some(w) = &self.waker {
-                        w();
-                    }
-                    break;
-                }
+            let has_more = v.drain_link_prioritized(&p, VIEWER_DECODE_BUDGET);
+            if has_more && let Some(w) = &self.waker {
+                w();
             }
             v.tick(&p);
             if v.active
@@ -1779,6 +1862,16 @@ impl DesktopPlugin {
         if self.viewers.len() <= 1 {
             self.grid_mode = false;
         }
+        let spatial_panels = self
+            .viewers
+            .iter()
+            .filter(|v| v.panel_slot.is_some())
+            .count();
+        let telemetry = self
+            .viewers
+            .get(self.active_viewer)
+            .map(|v| v.telemetry_summary(spatial_panels));
+        self.bus.set_stream_telemetry(telemetry);
     }
 
     fn peer_name(&self, fp: Fingerprint, ip: String) -> String {
@@ -1818,15 +1911,21 @@ impl DesktopPlugin {
                         "正在查看本机屏幕"
                     };
                     let p = platform();
+                    let is_headset = rf_platform::device_profile().form == FormFactor::Headset;
                     let need_screen = cfg!(target_os = "android")
                         && p.permission(Permission::ScreenCapture) != PermissionState::Granted;
+                    let ax_status = if cfg!(target_os = "android") {
+                        p.accessibility_status()
+                    } else {
+                        rf_platform::AccessibilityStatus::Connected
+                    };
                     let need_a11y = cfg!(target_os = "android")
                         && !conn.granted.contains(Capability::Input)
-                        && p.permission(Permission::Accessibility) == PermissionState::Denied;
+                        && !ax_status.is_connected();
                     let detail = if need_screen {
                         "尚未授权系统投屏，点击下方「立即授权投屏」并在系统弹窗点「立即开始」后画面即刻同步到对方。"
                     } else if need_a11y {
-                        "当前为仅观看模式；如需对方点击/滑动控制本机，可点击「开启无障碍触控」后重新连接。"
+                        ax_status.guidance_text(is_headset)
                     } else {
                         ""
                     };
@@ -1835,7 +1934,11 @@ impl DesktopPlugin {
                         actions.push(("立即授权投屏".to_owned(), REQ_SCREEN_CAPTURE, true));
                     }
                     if need_a11y {
-                        actions.push(("开启无障碍触控".to_owned(), REQ_ACCESSIBILITY, false));
+                        actions.push((
+                            ax_status.action_label().to_owned(),
+                            REQ_ACCESSIBILITY,
+                            false,
+                        ));
                     }
                     actions.push((
                         if self.is_armed(DROP_PEER) {
@@ -2710,7 +2813,7 @@ impl DesktopPlugin {
             );
         }
         if let Some(v) = self.current_viewer() {
-            let (name, path, codec) = self.viewer_meta(v);
+            let (name, path, _codec) = self.viewer_meta(v);
             if v.active {
                 // 仅在多会话并发时显示标签切换栏；单会话保持极简单行顶栏，把超过 93% 空间留给远程画面。
                 if self.viewers.len() > 1 {
@@ -2788,10 +2891,16 @@ impl DesktopPlugin {
                         .unwrap_or_default();
                     badges.push(Badge::new(format!("{name}{disp} · {path}"), path_tone));
                 }
+                if v.link().path_kind() == PathKind::Git {
+                    badges.push(Badge::new(
+                        "Git 密文兜底（低速高延迟，建议直连/P2P 或配置中继）",
+                        Tone::Warning,
+                    ));
+                }
                 if self.cached_prefs.show_hud_stats {
                     let mut stat_parts = Vec::new();
                     if self.viewers.len() == 1 {
-                        stat_parts.push(codec.to_owned());
+                        stat_parts.push(v.active_codec_label().to_owned());
                     }
                     if w_px > 0 && h_px > 0 {
                         stat_parts.push(format!("{w_px}×{h_px}"));
@@ -2801,6 +2910,9 @@ impl DesktopPlugin {
                     }
                     if let Some(rtt) = v.rtt_ms {
                         stat_parts.push(format!("{rtt}ms"));
+                    }
+                    if let Some(dec_us) = v.decode_time_percentile_us(95) {
+                        stat_parts.push(format!("解码{:.1}ms", dec_us as f64 / 1000.0));
                     }
                     if !stat_parts.is_empty() {
                         badges.push(Badge::new(stat_parts.join(" · "), Tone::Neutral));
@@ -4152,11 +4264,9 @@ impl Plugin for DesktopPlugin {
                 }
             }
             REQ_ACCESSIBILITY => {
-                if p.request_permission(Permission::Accessibility) {
-                    self.bus.toast("请在系统无障碍设置中启用 RustFlows 远程触控服务");
-                } else {
-                    self.bus.toast("无法打开系统无障碍设置，请在系统设置中手动启用 RustFlows");
-                }
+                let is_headset = rf_platform::device_profile().form == FormFactor::Headset;
+                let outcome = p.open_accessibility_settings();
+                self.bus.toast(outcome.toast_message(is_headset));
             }
             CONFIRM_STOP_SHARE => {
                 self.confirm_stop_share = false;
@@ -4335,7 +4445,22 @@ impl Plugin for DesktopPlugin {
             .is_none_or(|t| now_ms.saturating_sub(t) >= 4_000)
         {
             self.env_synced_ms = Some(now_ms);
-            self.cached_local_ip = lan_addresses().into_iter().next();
+            let next_ip = lan_addresses().into_iter().next();
+            if next_ip != self.cached_local_ip {
+                self.cached_local_ip = next_ip;
+                // 切网 / 局域网 IP 变化：清空旧候选冷却、刷新账号目录与中继自注册，并立即唤醒待重连会话。
+                rf_session::clear_target_cooldowns();
+                if let Some(p) = &self.personal {
+                    p.sync();
+                }
+                if let Some(id) = self.identity.clone() {
+                    let w = self.waker.clone();
+                    self.agent.with(|a| a.force_reconnect_relay(id, w));
+                }
+                if let Some(r) = &mut self.reconnect {
+                    r.next_at = Instant::now();
+                }
+            }
         }
         if self
             .relay_synced_ms
@@ -4431,22 +4556,9 @@ impl Plugin for DesktopPlugin {
             self.bus.toast(format!("已开始上传 {n} 个文件…"));
         }
         if plat.supports_spatial_panels() {
+            let now = Instant::now();
             for v in &mut self.viewers {
-                if let Some(slot) = v.panel_slot {
-                    if !plat.is_spatial_panel_open(slot) {
-                        v.panel_slot = None;
-                        continue;
-                    }
-                    let buf = v.surface.lock();
-                    if buf.seq != v.panel_pushed_seq
-                        && buf.width > 0
-                        && buf.height > 0
-                        && buf.pixels.len() >= (buf.width as usize) * (buf.height as usize) * 4
-                    {
-                        plat.push_spatial_panel_frame(slot, buf.width, buf.height, &buf.pixels);
-                        v.panel_pushed_seq = buf.seq;
-                    }
-                }
+                let _ = sync_viewer_spatial_panel(v, &plat, now);
             }
             for ev in plat.drain_spatial_panel_events() {
                 match ev {
@@ -4491,6 +4603,10 @@ impl Plugin for DesktopPlugin {
                     SpatialPanelEvent::Closed { slot } => {
                         if let Some(v) = self.viewers.iter_mut().find(|v| v.panel_slot == Some(slot)) {
                             v.panel_slot = None;
+                            v.panel_launch_at = None;
+                            v.panel_pushed_seq = 0;
+                            v.panel_dirty_full = true;
+                            v.panel_dirty_rects.clear();
                         }
                     }
                     SpatialPanelEvent::AdjustProp { slot, kind, delta } => {
@@ -4856,6 +4972,7 @@ impl Plugin for DesktopPlugin {
     }
 
     fn stop(&mut self) {
+        self.bus.set_stream_telemetry(None);
         self.bus
             .set_remote_busy(rf_plugin::BUSY_DESKTOP_VIEWER, false);
         self.bus
@@ -4873,6 +4990,61 @@ impl Plugin for DesktopPlugin {
         self.lan_dock = None;
         self.agent.stop();
     }
+}
+
+/// 独立 3D 空间面板异步拉起宽限期：Horizon OS `startActivity` 创建 `RustFlowsPanelActivity`
+/// 可能需要 100–600ms，宽限期内绝不能因 `is_spatial_panel_open` 暂为 `false` 而提前清空槽位。
+pub(crate) const PANEL_LAUNCH_GRACE: Duration = Duration::from_millis(2_500);
+
+/// 同步单个 `Viewer` 与独立 3D 空间面板的生命周期与画面推帧（仅推帧真实成功才推进 `panel_pushed_seq`）。
+pub(crate) fn sync_viewer_spatial_panel(
+    v: &mut Viewer,
+    plat: &dyn PlatformBackend,
+    now: Instant,
+) -> bool {
+    let Some(slot) = v.panel_slot else {
+        return false;
+    };
+    let in_launch_grace = v
+        .panel_launch_at
+        .is_some_and(|at| now.saturating_duration_since(at) < PANEL_LAUNCH_GRACE);
+    if !plat.is_spatial_panel_open(slot) {
+        if !in_launch_grace {
+            v.panel_slot = None;
+            v.panel_launch_at = None;
+            v.panel_pushed_seq = 0;
+            v.panel_dirty_full = true;
+            v.panel_dirty_rects.clear();
+        }
+        return false;
+    }
+    let buf = v.surface.lock();
+    if buf.seq != v.panel_pushed_seq
+        && buf.width > 0
+        && buf.height > 0
+        && buf.pixels.len() >= (buf.width as usize) * (buf.height as usize) * 4
+    {
+        let pushed = if v.panel_pushed_seq == 0 || v.panel_dirty_full || v.panel_dirty_rects.is_empty() {
+            plat.push_spatial_panel_frame(slot, buf.width, buf.height, &buf.pixels)
+        } else {
+            plat.push_spatial_panel_frame_rects(
+                slot,
+                buf.width,
+                buf.height,
+                &buf.pixels,
+                &v.panel_dirty_rects,
+            )
+        };
+        if pushed {
+            v.panel_pushed_seq = buf.seq;
+            v.panel_launch_at = None;
+            v.panel_dirty_full = false;
+            v.panel_dirty_rects.clear();
+            return true;
+        }
+        return false;
+    }
+    false
 }
 
 #[cfg(test)]

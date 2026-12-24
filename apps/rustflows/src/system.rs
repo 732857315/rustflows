@@ -129,6 +129,8 @@ struct SystemPlugin {
     silent_check: bool,
     /// macOS / Android 权限缓存 `(ScreenCapture, Accessibility)`，避免每次 `settings_sections()` 同步查询系统。
     cached_perms: (bool, bool),
+    cached_ax_status: rf_platform::AccessibilityStatus,
+    cached_perm_gen: u64,
     perms_checked_ms: Option<u64>,
     /// Windows 系统服务状态缓存，避免每次 `settings_sections()` 都同步发起 SCM RPC（OpenSCManagerW）。
     cached_win_service: rf_platform::ServiceStatus,
@@ -144,16 +146,18 @@ struct SystemPlugin {
     stage_rx: Option<mpsc::Receiver<StageOutcome>>,
 }
 
-fn read_system_perms() -> (bool, bool) {
+fn read_system_perms() -> (bool, bool, rf_platform::AccessibilityStatus, u64) {
     if !cfg!(any(target_os = "macos", target_os = "android")) {
-        return (true, true);
+        return (true, true, rf_platform::AccessibilityStatus::Connected, 0);
     }
     let backend = rf_platform::platform_backend();
+    let ax = backend.accessibility_status();
     (
         backend.permission(rf_platform::Permission::ScreenCapture)
             == rf_platform::PermissionState::Granted,
-        backend.permission(rf_platform::Permission::Accessibility)
-            == rf_platform::PermissionState::Granted,
+        ax.is_connected(),
+        ax,
+        backend.permission_generation(),
     )
 }
 
@@ -161,6 +165,7 @@ pub(crate) fn plugin(data_dir: PathBuf, bus: AppBus) -> Box<dyn Plugin> {
     let prefs = UpdatePrefs::load(&data_dir);
     let ui_prefs = rf_session::Prefs::load(&rf_session::prefs_path(&data_dir));
     apply_orb_prefs_to_bus(&bus, &ui_prefs);
+    let (screen_ok, ax_ok, ax_status, perm_gen) = read_system_perms();
     Box::new(SystemPlugin {
         data_dir,
         bus,
@@ -176,7 +181,9 @@ pub(crate) fn plugin(data_dir: PathBuf, bus: AppBus) -> Box<dyn Plugin> {
         last_check_failed: false,
         last_silent_error: None,
         silent_check: false,
-        cached_perms: read_system_perms(),
+        cached_perms: (screen_ok, ax_ok),
+        cached_ax_status: ax_status,
+        cached_perm_gen: perm_gen,
         perms_checked_ms: None,
         cached_win_service: rf_platform::service_status(),
         win_service_checked_ms: None,
@@ -902,13 +909,22 @@ impl Plugin for SystemPlugin {
                 rf_platform::set_system_floating_orb(true, self.ui_prefs.orb_auto_hide);
             }
         }
+        let perm_gen_now = if cfg!(target_os = "android") {
+            rf_platform::platform_backend().permission_generation()
+        } else {
+            self.cached_perm_gen
+        };
         if cfg!(any(target_os = "macos", target_os = "android"))
-            && self
-                .perms_checked_ms
-                .is_none_or(|t| now_ms.saturating_sub(t) >= 1_500)
+            && (perm_gen_now != self.cached_perm_gen
+                || self
+                    .perms_checked_ms
+                    .is_none_or(|t| now_ms.saturating_sub(t) >= 1_500))
         {
             self.perms_checked_ms = Some(now_ms);
-            self.cached_perms = read_system_perms();
+            let (screen_ok, ax_ok, ax_status, perm_gen) = read_system_perms();
+            self.cached_perms = (screen_ok, ax_ok);
+            self.cached_ax_status = ax_status;
+            self.cached_perm_gen = perm_gen;
             if cfg!(target_os = "android") {
                 self.cached_overlay_perm = rf_platform::has_system_overlay_permission();
                 self.cached_mobile_boot = rf_platform::mobile_boot_autostart();
@@ -1114,70 +1130,97 @@ impl Plugin for SystemPlugin {
         } else if cfg!(target_os = "android") {
             let is_headset =
                 rf_platform::device_profile().form == rf_platform::FormFactor::Headset;
-            let (screen_ok, a11y_ok) = self.cached_perms;
+            let (screen_ok, _a11y_ok) = self.cached_perms;
+            let ax_status = self.cached_ax_status;
+            let ax_tone = match ax_status {
+                rf_platform::AccessibilityStatus::Connected => Tone::Positive,
+                rf_platform::AccessibilityStatus::Restricted
+                | rf_platform::AccessibilityStatus::Unavailable => Tone::Warning,
+                rf_platform::AccessibilityStatus::EnabledUnbound
+                | rf_platform::AccessibilityStatus::NotEnabled => {
+                    if is_headset {
+                        Tone::Neutral
+                    } else {
+                        Tone::Warning
+                    }
+                }
+            };
             let general = if is_headset {
                 let screen_badge = if screen_ok {
-                    Badge::new("屏幕共享：已开启", Tone::Positive)
+                    Badge::new("被控投屏：已开启", Tone::Positive)
                 } else {
-                    Badge::new("屏幕共享：未授权", Tone::Warning)
+                    Badge::new("被控投屏：未授权", Tone::Neutral)
                 };
-                let a11y_badge = if a11y_ok {
-                    Badge::new("无障碍远程控制：已开启", Tone::Positive)
-                } else {
-                    Badge::new("无障碍远程控制：未开启", Tone::Warning)
-                };
+                let a11y_badge = Badge::new(ax_status.badge_label(true), ax_tone);
                 let mut actions = vec![if screen_ok {
                     ToolbarAction::new("停止屏幕共享", ANDROID_STOP_SCREEN)
                 } else {
                     ToolbarAction::new("授权屏幕共享", ANDROID_REQ_SCREEN).with_active(true)
                 }];
-                if !a11y_ok {
-                    actions.push(ToolbarAction::new("开启无障碍控制", ANDROID_REQ_A11Y));
+                if !ax_status.is_connected() {
+                    actions.push(ToolbarAction::new(ax_status.action_label(), ANDROID_REQ_A11Y));
                 }
+                let stream_badge = if let Some(t) = self.bus.stream_telemetry() {
+                    let mut s = format!(
+                        "{} · {} · 协商 {} / 实显 {} FPS",
+                        t.route, t.codec, t.negotiated_fps, t.actual_fps
+                    );
+                    if let Some(rtt) = t.rtt_ms {
+                        s.push_str(&format!(" · RTT {rtt}ms"));
+                    }
+                    if let (Some(p50), Some(p95)) =
+                        (t.frame_interval_p50_ms, t.frame_interval_p95_ms)
+                    {
+                        s.push_str(&format!(" · 帧间隔 P50/P95 {p50}/{p95}ms"));
+                    }
+                    Badge::new(s, if t.actual_fps >= 24 { Tone::Positive } else { Tone::Warning })
+                } else if let Some(hz) = rf_platform::platform_backend().display_refresh_hz() {
+                    Badge::new(
+                        format!("屏幕 {hz}Hz · 待机（连接后显示协商与实显帧率）"),
+                        Tone::Neutral,
+                    )
+                } else {
+                    Badge::new("待机 · 连接后显示协商与实显帧率", Tone::Neutral)
+                };
                 let badges = vec![
                     Badge::new("多屏工作区 & 3D 独立窗", Tone::Positive),
-                    Badge::new("60/90 FPS H.264 硬编硬解", Tone::Positive),
-                    Badge::new("GPU 色彩/护眼/环幕/缩放", Tone::Positive),
-                    Badge::new("手柄 & 外接键鼠", Tone::Positive),
+                    stream_badge,
+                    Badge::new("手柄 & 外接键鼠（控制 PC 无需本机无障碍）", Tone::Positive),
                     screen_badge,
                     a11y_badge,
                 ];
                 View::new()
                     .section("头显空间工作站（Meta Quest / PICO / Android XR）")
                     .toolbar(badges, actions)
-                    .text("支持最多 6 块实时屏幕与 Horizon OS 独立 3D 空间面板，并与电脑/手机双向全功能互通（远程桌面 47802、键鼠共享 47801、无线触控板、隐私防窥背光降暗与断开自动锁屏）；若某版 Horizon OS 隐藏了无障碍设置页，也可在电脑通过 adb 启用无障碍服务。")
+                    .text(ax_status.guidance_text(true))
             } else {
                 let screen_badge = if screen_ok {
                     Badge::new("屏幕共享：已开启", Tone::Positive)
                 } else {
                     Badge::new("屏幕共享：未授权", Tone::Warning)
                 };
-                let a11y_badge = if a11y_ok {
-                    Badge::new("无障碍触控：已开启", Tone::Positive)
-                } else {
-                    Badge::new("无障碍触控：未开启", Tone::Warning)
-                };
+                let a11y_badge = Badge::new(ax_status.badge_label(false), ax_tone);
                 let mut actions = vec![if screen_ok {
                     ToolbarAction::new("停止屏幕共享", ANDROID_STOP_SCREEN)
                 } else {
                     ToolbarAction::new("授权屏幕共享", ANDROID_REQ_SCREEN).with_active(true)
                 }];
-                if !a11y_ok {
-                    actions.push(ToolbarAction::new("开启无障碍触控", ANDROID_REQ_A11Y));
+                if !ax_status.is_connected() {
+                    actions.push(ToolbarAction::new(ax_status.action_label(), ANDROID_REQ_A11Y));
                 }
                 View::new()
                     .section("移动工作站与被控权限（Android）")
                     .toolbar(
                         vec![
                             Badge::new("6 屏多视窗 & 分屏独立窗", Tone::Positive),
-                            Badge::new("H.264 硬编硬解 & 音频采集", Tone::Positive),
+                            Badge::new("H.264 编解码 & RFT2 混合回退", Tone::Positive),
                             Badge::new("原生文件上传 & 剪贴板图片", Tone::Positive),
                             screen_badge,
                             a11y_badge,
                         ],
                         actions,
                     )
-                    .text("本机已自动开启全功能被控监听（键鼠共享 47801 + 远程桌面 47802），支持电脑越边键鼠控制、独立手机浮窗、无线触控板、隐私黑屏防窥、断开自动锁屏、文件与终端；开启上方「无障碍触控」与「屏幕共享」后即可全功能操控。")
+                    .text(ax_status.guidance_text(false))
             };
             let mut orb_actions = vec![ToolbarAction::new("退到后台保持在线", MOVE_TO_BG)];
             if !self.cached_overlay_perm {
@@ -1465,18 +1508,22 @@ impl Plugin for SystemPlugin {
             ANDROID_STOP_SCREEN => {
                 self.perms_checked_ms = None;
                 rf_platform::platform_backend().stop_screen_capture();
-                self.cached_perms = read_system_perms();
+                let (screen_ok, ax_ok, ax_status, perm_gen) = read_system_perms();
+                self.cached_perms = (screen_ok, ax_ok);
+                self.cached_ax_status = ax_status;
+                self.cached_perm_gen = perm_gen;
                 self.bus.toast("已停止本机屏幕采集");
             }
             ANDROID_REQ_A11Y => {
                 self.perms_checked_ms = None;
-                if rf_platform::platform_backend()
-                    .request_permission(rf_platform::Permission::Accessibility)
-                {
-                    self.bus.toast("请在系统无障碍设置中启用 RustFlows 远程触控服务");
-                } else {
-                    self.bus.toast("无法打开系统无障碍设置，请在系统设置中手动启用 RustFlows");
-                }
+                let is_headset =
+                    rf_platform::device_profile().form == rf_platform::FormFactor::Headset;
+                let outcome = rf_platform::platform_backend().open_accessibility_settings();
+                let (screen_ok, ax_ok, ax_status, perm_gen) = read_system_perms();
+                self.cached_perms = (screen_ok, ax_ok);
+                self.cached_ax_status = ax_status;
+                self.cached_perm_gen = perm_gen;
+                self.bus.toast(outcome.toast_message(is_headset));
             }
             TOGGLE_AUTO_CHECK => {
                 self.prefs.auto_check = !self.prefs.auto_check;

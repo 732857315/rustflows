@@ -38,6 +38,19 @@
         android:name="oculus.software.handtracking"
         android:required="false" />
 
+    <!-- Android 11+ 包可见性声明：允许查询系统设置 Com.android.settings 的无障碍详情/列表与应用信息页，
+         避免 Horizon OS（Meta Quest 3）仅看到 VrShell 中转页而无法准确探测与引导用户手动授权。 -->
+    <queries>
+        <package android:name="com.android.settings" />
+        <intent>
+            <action android:name="android.settings.ACCESSIBILITY_SETTINGS" />
+        </intent>
+        <intent>
+            <action android:name="android.settings.APPLICATION_DETAILS_SETTINGS" />
+            <data android:scheme="package" />
+        </intent>
+    </queries>
+
     <application
         android:allowBackup="false"
         android:hasCode="true"
@@ -52,7 +65,7 @@
             android:value="true" />
         <activity
             android:name=".RustFlowsActivity"
-            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|keyboard|navigation|density|uiMode"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|keyboard|navigation|density|uiMode|fontScale|locale|layoutDirection|touchscreen"
             android:exported="true"
             android:resizeableActivity="true"
             android:windowSoftInputMode="adjustResize">
@@ -74,7 +87,7 @@
         <activity
             android:name=".RustFlowsPanelActivity"
             android:allowEmbedded="true"
-            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|keyboard|navigation|density|uiMode"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|keyboard|navigation|density|uiMode|fontScale|locale|layoutDirection|touchscreen"
             android:documentLaunchMode="always"
             android:exported="false"
             android:launchMode="standard"

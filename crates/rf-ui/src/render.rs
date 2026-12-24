@@ -342,36 +342,77 @@ impl Renderer {
             };
             if gpu.seq != Some(buf.seq) {
                 let full = (0, 0, w, h);
-                let (x, y, rw, rh) = if gpu.seq.is_none() {
-                    full
+                let full_area = u64::from(w) * u64::from(h);
+                let sparse_area: u64 = buf
+                    .dirty_rects
+                    .iter()
+                    .map(|&(_, _, rw, rh)| u64::from(rw) * u64::from(rh))
+                    .sum();
+                let use_sparse = gpu.seq.is_some()
+                    && !buf.dirty_rects.is_empty()
+                    && sparse_area > 0
+                    && sparse_area * 100 <= full_area * 65;
+                if use_sparse {
+                    for &(x, y, raw_rw, raw_rh) in &buf.dirty_rects {
+                        let rw = raw_rw.min(w.saturating_sub(x));
+                        let rh = raw_rh.min(h.saturating_sub(y));
+                        if rw == 0 || rh == 0 {
+                            continue;
+                        }
+                        let offset = (u64::from(y) * u64::from(w) + u64::from(x)) * 4;
+                        queue.write_texture(
+                            wgpu::TexelCopyTextureInfo {
+                                texture: &gpu.texture,
+                                mip_level: 0,
+                                origin: wgpu::Origin3d { x, y, z: 0 },
+                                aspect: wgpu::TextureAspect::All,
+                            },
+                            &buf.pixels,
+                            wgpu::TexelCopyBufferLayout {
+                                offset,
+                                bytes_per_row: Some(w * 4),
+                                rows_per_image: Some(h),
+                            },
+                            wgpu::Extent3d {
+                                width: rw,
+                                height: rh,
+                                depth_or_array_layers: 1,
+                            },
+                        );
+                    }
                 } else {
-                    buf.dirty.unwrap_or(full)
-                };
-                let (rw, rh) = (rw.min(w.saturating_sub(x)), rh.min(h.saturating_sub(y)));
-                if rw > 0 && rh > 0 {
-                    let offset = (y as u64 * u64::from(w) + u64::from(x)) * 4;
-                    queue.write_texture(
-                        wgpu::TexelCopyTextureInfo {
-                            texture: &gpu.texture,
-                            mip_level: 0,
-                            origin: wgpu::Origin3d { x, y, z: 0 },
-                            aspect: wgpu::TextureAspect::All,
-                        },
-                        &buf.pixels,
-                        wgpu::TexelCopyBufferLayout {
-                            offset,
-                            bytes_per_row: Some(w * 4),
-                            rows_per_image: Some(h),
-                        },
-                        wgpu::Extent3d {
-                            width: rw,
-                            height: rh,
-                            depth_or_array_layers: 1,
-                        },
-                    );
+                    let (x, y, rw, rh) = if gpu.seq.is_none() {
+                        full
+                    } else {
+                        buf.dirty.unwrap_or(full)
+                    };
+                    let (rw, rh) = (rw.min(w.saturating_sub(x)), rh.min(h.saturating_sub(y)));
+                    if rw > 0 && rh > 0 {
+                        let offset = (u64::from(y) * u64::from(w) + u64::from(x)) * 4;
+                        queue.write_texture(
+                            wgpu::TexelCopyTextureInfo {
+                                texture: &gpu.texture,
+                                mip_level: 0,
+                                origin: wgpu::Origin3d { x, y, z: 0 },
+                                aspect: wgpu::TextureAspect::All,
+                            },
+                            &buf.pixels,
+                            wgpu::TexelCopyBufferLayout {
+                                offset,
+                                bytes_per_row: Some(w * 4),
+                                rows_per_image: Some(h),
+                            },
+                            wgpu::Extent3d {
+                                width: rw,
+                                height: rh,
+                                depth_or_array_layers: 1,
+                            },
+                        );
+                    }
                 }
                 gpu.seq = Some(buf.seq);
                 buf.dirty = None;
+                buf.dirty_rects.clear();
             }
             let rot_steps = ((img.adjust.rotation_deg / 90) % 4) as f32;
             let mut params = [0u8; 80];

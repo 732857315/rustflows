@@ -342,6 +342,8 @@ struct KvmPlugin {
     pub(crate) cached_lan_addrs: Vec<String>,
     pub(crate) cached_local_screens: Vec<rf_session::Screen>,
     pub(crate) cached_ax_granted: bool,
+    pub(crate) cached_ax_status: rf_platform::AccessibilityStatus,
+    pub(crate) cached_perm_gen: u64,
     pub(crate) cached_keymap: KeymapConfig,
     local_keymap_init: bool,
     pub(crate) local_keymap_error: Option<String>,
@@ -487,8 +489,9 @@ pub fn plugin_with_bus(
         env_synced_ms: None,
         cached_lan_addrs: rf_personal::lan_addresses(),
         cached_local_screens: rf_session::local_screens(&platform()),
-        cached_ax_granted: platform().permission(rf_platform::Permission::Accessibility)
-            == rf_platform::PermissionState::Granted,
+        cached_ax_granted: platform().accessibility_status().is_connected(),
+        cached_ax_status: platform().accessibility_status(),
+        cached_perm_gen: platform().permission_generation(),
         cached_keymap: prefs.keymap,
         local_keymap_init: false,
         local_keymap_error: None,
@@ -944,11 +947,29 @@ impl KvmPlugin {
     }
 
     fn refresh_env(&mut self) {
-        self.cached_lan_addrs = rf_personal::lan_addresses();
+        let next_addrs = rf_personal::lan_addresses();
+        let net_changed = next_addrs != self.cached_lan_addrs;
+        self.cached_lan_addrs = next_addrs;
         let p = platform();
         self.cached_local_screens = rf_session::local_screens(&p);
-        self.cached_ax_granted =
-            p.permission(rf_platform::Permission::Accessibility) == rf_platform::PermissionState::Granted;
+        self.cached_ax_status = p.accessibility_status();
+        self.cached_ax_granted = self.cached_ax_status.is_connected();
+        self.cached_perm_gen = p.permission_generation();
+        if net_changed {
+            // 切换网络后立即清空旧地址失败冷却、刷新设备目录与中继待命注册，并提前触发重连。
+            rf_session::clear_target_cooldowns();
+            if let Some(personal) = &self.personal {
+                personal.sync();
+            }
+            if let Some(id) = self.identity.clone() {
+                let w = self.waker.clone();
+                self.agent.with(|a| a.force_reconnect_relay(id, w));
+            }
+            let now = Instant::now();
+            for r in &mut self.reconnects {
+                r.next_at = now;
+            }
+        }
     }
 
     fn apply_local_keymap(&mut self) {
@@ -1236,6 +1257,20 @@ impl KvmPlugin {
         })
     }
 
+    /// 统一解析目标设备用于 KVM 建连的端口、中继服务类型与 Git 信令服务名，
+    /// 避免对方仅开放 `desktop` 服务时直连走 desktop 端口而跨网中继/Git 错配为 `kvm` 服务导致配对失败。
+    pub(crate) fn resolve_kvm_service_binding(
+        device: &DeviceRecord,
+    ) -> (u16, RelayService, &'static str) {
+        if let Some(&port) = device.services.get("kvm") {
+            (port, RelayService::Kvm, "kvm")
+        } else if let Some(&port) = device.services.get("desktop") {
+            (port, RelayService::Desktop, "desktop")
+        } else {
+            (DEFAULT_PORT, RelayService::Kvm, "kvm")
+        }
+    }
+
     pub(crate) fn device_has_kvm(d: &DeviceRecord) -> bool {
         if d.services.contains_key("kvm") || d.services.contains_key("desktop") {
             return true;
@@ -1355,12 +1390,7 @@ impl KvmPlugin {
             ));
             return;
         }
-        let port = device
-            .services
-            .get("kvm")
-            .or_else(|| device.services.get("desktop"))
-            .copied()
-            .unwrap_or(DEFAULT_PORT);
+        let (port, relay_service, git_service) = Self::resolve_kvm_service_binding(&device);
         let targets: Vec<String> = rf_personal::sort_peer_addrs(&device.addrs)
             .into_iter()
             .filter_map(|a| format_host_port(&a, port))
@@ -1372,7 +1402,7 @@ impl KvmPlugin {
             .or(local_relay)
             .map(|addr| RelayTarget {
                 addr,
-                service: RelayService::Kvm,
+                service: relay_service,
                 token: prefs.relay_secret(),
             });
         let git_connector: Option<GitConnector> = self.personal.clone().map(|personal| {
@@ -1395,7 +1425,7 @@ impl KvmPlugin {
                             )
                         }
                     });
-                    personal.connect_via_git("kvm", target, &id, waker, relay_cb)
+                    personal.connect_via_git(git_service, target, &id, waker, relay_cb)
                 },
             ) as GitConnector
         });
@@ -1492,40 +1522,47 @@ impl KvmPlugin {
                 self.connect_device_record_with_reconnect(dev, Some(orig), locked);
                 return;
             }
-            if addr.as_deref().is_none_or(str::is_empty)
-                && let Some(identity) = self.identity()
-                && let Some(personal) = self.personal.clone()
-            {
+            // 目标指纹已知但不在当前账号目录中（如账号发现关闭或曾手填地址直连）：
+            // 旧直连地址失败后仍按指纹走 connect_smart（直连→中继→Git），绝不锁死在失效旧 IP。
+            if let Some(identity) = self.identity() {
+                let mut targets = Vec::new();
+                if let Some(raw) = addr.as_deref().filter(|a| !a.is_empty())
+                    && let Some(norm) = normalize_addr(raw, DEFAULT_PORT)
+                {
+                    targets.push(norm);
+                }
                 let prefs = Prefs::load(&prefs_path(&self.data_dir));
                 let relay = prefs.relay_addr().map(|r| RelayTarget {
                     addr: r,
                     service: RelayService::Kvm,
                     token: prefs.relay_secret(),
                 });
-                let git_connector: Option<GitConnector> = Some(Box::new(
-                    move |id: Arc<Identity>,
-                          target: Fingerprint,
-                          waker: Option<Waker>,
-                          relay_opt: Option<RelayTarget>| {
-                        let relay_cb = relay_opt.map(|r| {
-                            let id2 = id.clone();
-                            let w2 = waker.clone();
-                            move || {
-                                rf_link::connect_via_relay(
-                                    &r.addr,
-                                    target,
-                                    r.service,
-                                    r.token.as_deref(),
-                                    &id2,
-                                    w2,
-                                )
-                            }
-                        });
-                        personal.connect_via_git("kvm", target, &id, waker, relay_cb)
-                    },
-                ) as GitConnector);
+                let git_connector: Option<GitConnector> = self.personal.clone().map(|personal| {
+                    Box::new(
+                        move |id: Arc<Identity>,
+                              target: Fingerprint,
+                              waker: Option<Waker>,
+                              relay_opt: Option<RelayTarget>| {
+                            let relay_cb = relay_opt.map(|r| {
+                                let id2 = id.clone();
+                                let w2 = waker.clone();
+                                move || {
+                                    rf_link::connect_via_relay(
+                                        &r.addr,
+                                        target,
+                                        r.service,
+                                        r.token.as_deref(),
+                                        &id2,
+                                        w2,
+                                    )
+                                }
+                            });
+                            personal.connect_via_git("kvm", target, &id, waker, relay_cb)
+                        },
+                    ) as GitConnector
+                });
                 if let Ok(c) = connect_smart(
-                    Vec::new(),
+                    targets,
                     relay,
                     git_connector,
                     identity,
@@ -2445,7 +2482,13 @@ impl Plugin for KvmPlugin {
             }
             OPEN_KVM_PAGE => self.bus.select_page(KVM_PAGE),
             OPEN_AX_SETTINGS => {
-                let _ = p.request_permission(rf_platform::Permission::Accessibility);
+                let is_headset =
+                    rf_platform::device_profile().form == rf_platform::FormFactor::Headset;
+                let outcome = p.open_accessibility_settings();
+                self.cached_ax_status = p.accessibility_status();
+                self.cached_ax_granted = self.cached_ax_status.is_connected();
+                self.cached_perm_gen = p.permission_generation();
+                self.bus.toast(outcome.toast_message(is_headset));
             }
             TOGGLE_TOUCHPAD_MODE => {
                 self.touchpad_mode = !self.touchpad_mode;
@@ -2898,9 +2941,11 @@ impl Plugin for KvmPlugin {
             }
         }
         rf_plugin::set_hang_breadcrumb(22);
-        if self
-            .env_synced_ms
-            .is_none_or(|t| now_ms.saturating_sub(t) >= 4_000)
+        let perm_gen_now = platform().permission_generation();
+        if perm_gen_now != self.cached_perm_gen
+            || self
+                .env_synced_ms
+                .is_none_or(|t| now_ms.saturating_sub(t) >= 4_000)
         {
             self.env_synced_ms = Some(now_ms);
             self.refresh_env();
@@ -4060,6 +4105,8 @@ mod tests {
             cached_lan_addrs: Vec::new(),
             cached_local_screens: Vec::new(),
             cached_ax_granted: true,
+            cached_ax_status: rf_platform::AccessibilityStatus::Connected,
+            cached_perm_gen: 0,
             cached_keymap: KeymapConfig::default(),
             local_keymap_init: false,
             local_keymap_error: None,
@@ -4815,5 +4862,178 @@ mod tests {
             }
         }
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn resolve_kvm_service_binding_aligns_desktop_only_peer_across_lan_relay_and_git() {
+        let mut kvm_peer = DeviceRecord {
+            name: "KvmHost".to_owned(),
+            os: "Windows".to_owned(),
+            fingerprint: "aa".repeat(32),
+            addrs: vec!["127.0.0.1".to_owned()],
+            services: std::collections::BTreeMap::from([
+                ("kvm".to_owned(), 47802),
+                ("desktop".to_owned(), 47801),
+            ]),
+            relay: None,
+            owner: None,
+            updated: 0,
+        };
+        assert_eq!(
+            KvmPlugin::resolve_kvm_service_binding(&kvm_peer),
+            (47802, RelayService::Kvm, "kvm")
+        );
+
+        kvm_peer.services.remove("kvm");
+        assert_eq!(
+            KvmPlugin::resolve_kvm_service_binding(&kvm_peer),
+            (47801, RelayService::Desktop, "desktop")
+        );
+
+        kvm_peer.services.clear();
+        assert_eq!(
+            KvmPlugin::resolve_kvm_service_binding(&kvm_peer),
+            (DEFAULT_PORT, RelayService::Kvm, "kvm")
+        );
+    }
+
+    /// 真实插件路径跨网回归：KvmPlugin 挂接 Personal（账号发现关闭）+ 真实 RelayServer/RelayStandby，
+    /// 直连 127.0.0.1:1 失败，连续 4 轮均必须通过在线中继成功建链且双向指纹匹配（无 USB/LAN 驻留干扰）。
+    #[test]
+    fn kvm_plugin_connect_device_record_uses_relay_with_personal_discovery_off_4_rounds() {
+        use rf_link::{PathKind, RelayConfig, RelayServer, RelayStandby};
+
+        let base = std::env::temp_dir().join(format!(
+            "rf-kvm-relay-plugin-{}-{}",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let dir_ctl = base.join("ctl");
+        let hub = rf_personal::memory::MemoryHub::default();
+        // 关闭账号发现（未登录任何 Git 账号），精确复现用户报告的 Some(Personal) 场景。
+        let pers = personal(&dir_ctl, &hub, false);
+        let ctl_id = Identity::load_or_create(&dir_ctl.join("identity")).unwrap();
+        let ctl_fp = ctl_id.fingerprint();
+        let agent_id = Arc::new(Identity::generate().unwrap());
+        let agent_fp = agent_id.fingerprint();
+
+        let relay = RelayServer::start(RelayConfig {
+            listen: std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
+            ..RelayConfig::default()
+        })
+        .unwrap();
+        let relay_addr = relay.local_addr().to_string();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let standby = RelayStandby::start(
+            relay_addr.clone(),
+            RelayService::Kvm,
+            None,
+            agent_id.clone(),
+            tx,
+            None,
+        )
+        .unwrap();
+
+        let mut plugin = KvmPlugin {
+            personal: Some(pers),
+            share_off: true,
+            auto_share: false,
+            prober: probe::Prober::default(),
+            probe_version: 0,
+            dock_revision: 0,
+            probe_updated: None,
+            relay_synced_ms: None,
+            env_synced_ms: None,
+            cached_lan_addrs: Vec::new(),
+            cached_local_screens: Vec::new(),
+            cached_ax_granted: true,
+            cached_ax_status: rf_platform::AccessibilityStatus::Connected,
+            cached_perm_gen: 0,
+            cached_keymap: Prefs::default().keymap,
+            local_keymap_init: false,
+            local_keymap_error: None,
+            cached_dwell_ms: 0,
+            cached_pointer_scale: 100,
+            cached_remote_screen: true,
+            token: String::new(),
+            backup_label: String::new(),
+            custom_git_url: String::new(),
+            add_account_open: false,
+            pair_qr_open: false,
+            pair_qr_surface: VideoSurface::new(),
+            shared_repo: String::new(),
+            relay_addr: String::new(),
+            relay_token: String::new(),
+            device_filter: DeviceFilter::All,
+            device_search: String::new(),
+            device_page: 0,
+            kvm_page_idx: 0,
+            compact_list: None,
+            bus: AppBus::new(),
+            confirm: None,
+            confirm_stop_share: false,
+            remote_settings_open: false,
+            restore_checked: true,
+            reconnects: Vec::new(),
+            handshake_reconnects: Vec::new(),
+            last_agent_injected: 0,
+            last_agent_input_at: None,
+            git_login: None,
+            quick_login_token: String::new(),
+            data_dir: dir_ctl.clone(),
+            identity: Some(Arc::new(ctl_id)),
+            identity_error: None,
+            waker: None,
+            agent: AgentWorker::new(Agent::new(AGENT)),
+            addr: String::new(),
+            displays_polled: 0,
+            dials: Vec::new(),
+            known: KnownPeers::load(dir_ctl.join("devices").join("known.txt")),
+            allowed: AllowedControllers::load(dir_ctl.join("devices").join("allowed.txt")),
+            mismatch: None,
+            core: None,
+            connected_peers_hex: Vec::new(),
+            clipboards: HashMap::new(),
+            video_decoder: controller::KvmVideoDecoder::new(),
+            touchpad_mode: false,
+            capture: None,
+            received: Vec::new(),
+            ctl_message: None,
+        };
+
+        let record = DeviceRecord {
+            name: "RemoteKvm".to_owned(),
+            os: "Linux".to_owned(),
+            fingerprint: agent_fp.to_string(),
+            addrs: vec!["127.0.0.1".to_owned()],
+            services: std::collections::BTreeMap::from([("kvm".to_owned(), 1)]), // 127.0.0.1:1 直连必败
+            relay: Some(relay_addr.clone()),
+            owner: None,
+            updated: 0,
+        };
+
+        for round in 0..4 {
+            let dl = Instant::now() + Duration::from_secs(5);
+            while !standby.is_connected() && Instant::now() < dl {
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            assert!(standby.is_connected(), "round {round} standby not connected");
+            plugin.dials.clear();
+            plugin.connect_device_record(record.clone());
+            assert_eq!(plugin.dials.len(), 1, "round {round} 未启动拨号");
+            let dial = plugin.dials.pop().unwrap();
+            let ctl_link = dial
+                .conn
+                .rx
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .expect("KvmPlugin 跨网中继应建链成功");
+            let agent_link = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(ctl_link.path_kind(), PathKind::Relay);
+            assert_eq!(ctl_link.peer_fingerprint(), agent_fp);
+            assert_eq!(agent_link.peer_fingerprint(), ctl_fp);
+        }
+        let _ = std::fs::remove_dir_all(base);
     }
 }

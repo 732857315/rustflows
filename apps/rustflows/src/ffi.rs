@@ -12,7 +12,22 @@
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
 pub fn android_main(app: rf_ui::AndroidApp) {
-    rf_platform::init_android_app(app.vm_as_ptr(), app.activity_as_ptr());
+    struct SessionGuard {
+        session_gen: u64,
+        activity: *mut std::ffi::c_void,
+    }
+    impl Drop for SessionGuard {
+        fn drop(&mut self) {
+            rf_platform::end_android_session(self.session_gen, self.activity);
+        }
+    }
+
+    let activity_ptr = app.activity_as_ptr();
+    let session_gen = rf_platform::begin_android_session(app.vm_as_ptr(), activity_ptr);
+    let _session_guard = SessionGuard {
+        session_gen,
+        activity: activity_ptr,
+    };
     if let Some(dir) = app.internal_data_path() {
         crate::set_android_data_dir(dir);
     }
@@ -24,7 +39,13 @@ pub fn android_main(app: rf_ui::AndroidApp) {
             rf_platform::FormFactor::Headset => 1.25,
             _ => 1.0,
         };
-        let _ = rf_ui::run_android(app, Box::new(host), zoom);
+        let _ = rf_ui::run_android_with_lifecycle(
+            app,
+            Box::new(host),
+            zoom,
+            rf_platform::register_android_exit_waker,
+            std::sync::Arc::new(rf_platform::is_android_destroy_requested),
+        );
     }
 }
 

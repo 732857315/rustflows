@@ -1499,8 +1499,12 @@ impl Personal {
     {
         let endpoints = self.labeled_endpoints_for_peer(target_fp);
         if endpoints.is_empty() {
+            // 跨网中继独立于 Git 账号：无可用 Git 账号或账号发现关闭时，仍必须尝试已配置的密文中继。
+            if let Some(try_relay) = relay_fallback.take() {
+                return try_relay();
+            }
             return Err(LinkError::Relay(
-                "当前没有可用的 Git 账号用于跨网打洞或通道连接".to_owned(),
+                "当前没有可用的 Git 账号用于跨网打洞或通道连接，且未配置可用的中继服务器".to_owned(),
             ));
         }
         let timing = self.lock().timing.clone();
@@ -1522,9 +1526,18 @@ impl Personal {
                 Err(e) => failures.push(format!("{label}：{e}")),
             }
         }
+        // 若所有 Git 通道均因信令失败/超时而提前返回，且尚未尝试过中继，则独立回退到中继服务器。
+        if let Some(try_relay) = relay_fallback.take() {
+            match try_relay() {
+                Ok(link) => return Ok(link),
+                Err(LinkError::FingerprintMismatch) => {
+                    return Err(LinkError::FingerprintMismatch);
+                }
+                Err(relay_err) => failures.push(format!("密文中继：{relay_err}")),
+            }
+        }
         Err(LinkError::Relay(format!(
-            "全部 {} 个 Git 通道均连接失败（{}）",
-            failures.len(),
+            "全部跨网通道均连接失败（{}）",
             failures.join("；")
         )))
     }

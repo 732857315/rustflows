@@ -228,6 +228,119 @@ fn custom_self_hosted_git_and_relay_sync() {
 }
 
 #[test]
+fn relay_connects_without_account_and_after_issue_creation_failure() {
+    use rf_link::{
+        PathKind, RelayConfig, RelayServer, RelayService, RelayStandby, connect_via_relay,
+    };
+
+    let hub = FakeHub::default();
+    let logged_in = Arc::new(AtomicBool::new(false));
+    let (a, dir) = device("relay", &hub, logged_in.clone());
+    a.set_tunnel_timing(TunnelTiming::fast_for_test(false, Vec::new()));
+    let local = Identity::load_or_create(&dir.join("identity")).unwrap();
+    let peer = Arc::new(Identity::generate().unwrap());
+    let target = peer.fingerprint();
+    let relay = RelayServer::start(RelayConfig {
+        listen: ([127, 0, 0, 1], 0).into(),
+        ..RelayConfig::default()
+    })
+    .unwrap();
+    let addr = relay.local_addr().to_string();
+    assert!(a.endpoints_for_peer(target).is_empty());
+    for service in [RelayService::Desktop, RelayService::Kvm] {
+        if service == RelayService::Kvm {
+            logged_in.store(true, Ordering::SeqCst);
+            sync(&a);
+            assert_eq!(a.endpoints_for_peer(target).len(), 1);
+            hub.set_down(true);
+        }
+        let (tx, rx) = mpsc::channel();
+        let standby =
+            RelayStandby::start(addr.clone(), service, None, peer.clone(), tx, None).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !standby.is_connected() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(standby.is_connected());
+        let ctl = a
+            .connect_via_git(
+                service.as_str(),
+                target,
+                &local,
+                None,
+                Some(|| connect_via_relay(&addr, target, service, None, &local, None)),
+            )
+            .unwrap();
+        let agent = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(ctl.path_kind(), PathKind::Relay);
+        assert_eq!(ctl.peer_fingerprint(), target);
+        assert_eq!(agent.peer_fingerprint(), local.fingerprint());
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn unanswered_issue_uses_unused_relay_once_for_both_entry_points() {
+    let hub = FakeHub::default();
+    let (a, dir) = device("relay-timeout", &hub, Arc::new(AtomicBool::new(true)));
+    sync(&a);
+    let local = Identity::load_or_create(&dir.join("identity")).unwrap();
+    let target = Identity::generate().unwrap().fingerprint();
+    let endpoint = a.endpoint_for_peer(target).unwrap();
+    let mut timing = TunnelTiming::fast_for_test(false, Vec::new());
+    timing.signal_timeout = Duration::from_millis(50);
+    a.set_tunnel_timing(timing.clone());
+    for single in [false, true] {
+        let mut calls = 0;
+        let fallback = Some(|| {
+            calls += 1;
+            Err(LinkError::Busy)
+        });
+        let result = if single {
+            connect_via_git_issue(
+                &endpoint, "desktop", target, &local, None, fallback, &timing,
+            )
+        } else {
+            a.connect_via_git("desktop", target, &local, None, fallback)
+        };
+        assert!(result.is_err());
+        assert_eq!(calls, 1, "single={single}");
+        assert_eq!(hub.open_issue_count("alice", REPO), 0);
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn relay_fingerprint_mismatch_never_falls_back_to_git() {
+    let hub = FakeHub::default();
+    let logged_in = Arc::new(AtomicBool::new(true));
+    let (a, da) = device("relay-reject-a", &hub, logged_in.clone());
+    let (b, db) = device("relay-reject-b", &hub, logged_in);
+    for dev in [&a, &b] {
+        dev.set_tunnel_timing(TunnelTiming::fast_for_test(false, Vec::new()));
+        sync(dev);
+    }
+    sync(&a);
+    let local = Identity::load_or_create(&da.join("identity")).unwrap();
+    let peer = Arc::new(Identity::load_or_create(&db.join("identity")).unwrap());
+    let rx = b.register_issue_listener("desktop", peer.clone(), None);
+    let result = a.connect_via_git(
+        "desktop",
+        peer.fingerprint(),
+        &local,
+        None,
+        Some(|| Err(LinkError::FingerprintMismatch)),
+    );
+    assert!(matches!(result, Err(LinkError::FingerprintMismatch)));
+    assert_eq!(hub.open_issue_count("alice", REPO), 0);
+    assert!(rx.try_recv().is_err());
+    b.unregister_issue_listener("desktop");
+    for dir in [da, db] {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[test]
 fn git_issue_p2p_punch_and_closes_issue() {
     use rf_link::{ChannelKind, LinkEvent, PathKind};
 

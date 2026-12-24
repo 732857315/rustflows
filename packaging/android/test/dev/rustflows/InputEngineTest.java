@@ -1,11 +1,14 @@
 package dev.rustflows;
 
+import java.nio.ByteBuffer;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 
 /**
  * Direct host-JVM regression tests executing the exact production Java controllers
- * ({@link LiveInputEngine} &amp; {@link PanelTouchController}) compiled into the Android/Quest APK.
+ * ({@link LiveInputEngine}, {@link PanelTouchController}, {@link AccessibilitySupport}, &amp;
+ * {@link PanelFrameConverter}) compiled into the Android/Quest APK.
  */
 public final class InputEngineTest {
     private static void check(boolean cond, String msg) {
@@ -83,6 +86,10 @@ public final class InputEngineTest {
         final List<String> events = new ArrayList<>();
         int wheelCount = 0;
         int rightClickPresses = 0;
+        final int[] buttonDepth = new int[8];
+        int orphanReleases = 0;
+        int leftPresses = 0;
+        int leftReleases = 0;
 
         @Override
         public float[] mapToRemoteNormalized(float x, float y) {
@@ -97,6 +104,24 @@ public final class InputEngineTest {
         @Override
         public void emitButton(int button, boolean pressed) {
             events.add("btn:" + button + ":" + pressed);
+            if (button >= 0 && button < buttonDepth.length) {
+                if (pressed) {
+                    buttonDepth[button]++;
+                } else {
+                    if (buttonDepth[button] <= 0) {
+                        orphanReleases++;
+                    } else {
+                        buttonDepth[button]--;
+                    }
+                }
+            }
+            if (button == 1) {
+                if (pressed) {
+                    leftPresses++;
+                } else {
+                    leftReleases++;
+                }
+            }
             if (button == 2 && pressed) {
                 rightClickPresses++;
             }
@@ -106,6 +131,13 @@ public final class InputEngineTest {
         public void emitWheel(int dx, int dy) {
             wheelCount++;
             events.add("wheel:" + dx + "," + dy);
+        }
+
+        void assertBalanced(String context) {
+            check(orphanReleases == 0, context + ": orphan button releases=" + orphanReleases + " events=" + events);
+            for (int b = 0; b < buttonDepth.length; b++) {
+                check(buttonDepth[b] == 0, context + ": stuck button " + b + " depth=" + buttonDepth[b] + " events=" + events);
+            }
         }
     }
 
@@ -250,12 +282,262 @@ public final class InputEngineTest {
         check(!ctrl.isStrokeActive(), "drag #2 finishes cleanly on release");
     }
 
+    // 6. Production regression (100/100 in direct & touchpad): single finger moves 70px at 50ms ->
+    //    2nd finger lands at 70ms -> lift at 155/176ms MUST NOT emit right-click or orphan left release.
+    private static void testPanelMove70pxThenSecondFingerNoRightClickOrOrphanRelease() {
+        for (boolean touchpad : new boolean[] {false, true}) {
+            PanelTouchController ctrl = new PanelTouchController();
+            String mode = touchpad ? "touchpad" : "direct";
+            for (int iter = 0; iter < 100; iter++) {
+                RecordingPanelCallbacks cb = new RecordingPanelCallbacks();
+                long base = 10_000L + iter * 500L;
+                ctrl.onTouch(PanelTouchController.ACT_DOWN, 1, 300, 300, base, 1280, 760, 16, 6, touchpad, cb);
+                ctrl.onTouch(PanelTouchController.ACT_MOVE, 1, 370, 300, base + 50, 1280, 760, 16, 6, touchpad, cb);
+                ctrl.onTouch(PanelTouchController.ACT_POINTER_DOWN, 2, 370, 300, base + 70, 1280, 760, 16, 6, touchpad, cb);
+                ctrl.onTouch(PanelTouchController.ACT_POINTER_UP, 2, 370, 300, base + 155, 1280, 760, 16, 6, touchpad, cb);
+                ctrl.onTouch(PanelTouchController.ACT_UP, 1, 370, 300, base + 176, 1280, 760, 16, 6, touchpad, cb);
+                cb.assertBalanced("move70px+2ndFinger[" + mode + "]#" + iter);
+                check(cb.rightClickPresses == 0,
+                        "move70px+2ndFinger[" + mode + "] must NOT emit right-click: " + cb.events);
+                if (touchpad) {
+                    check(cb.leftPresses == 0 && cb.leftReleases == 0,
+                            "touchpad move70px+2ndFinger must emit 0 left-button events: " + cb.events);
+                } else {
+                    check(cb.leftPresses == 1 && cb.leftReleases == 1,
+                            "direct drag+2ndFinger must emit exact 1 press + 1 release: " + cb.events);
+                }
+            }
+        }
+    }
+
+    // 7. Production regression: two-finger scroll -> lift 2nd finger -> re-press 2nd finger -> lift
+    //    within 320ms MUST NOT emit right-click in either mode.
+    private static void testPanelTwoFingerScrollReLandSecondFingerNoRightClick() {
+        for (boolean touchpad : new boolean[] {false, true}) {
+            PanelTouchController ctrl = new PanelTouchController();
+            String mode = touchpad ? "touchpad" : "direct";
+            for (int iter = 0; iter < 100; iter++) {
+                RecordingPanelCallbacks cb = new RecordingPanelCallbacks();
+                long base = 80_000L + iter * 500L;
+                ctrl.onTouch(PanelTouchController.ACT_DOWN, 1, 500, 500, base, 1280, 760, 16, 6, touchpad, cb);
+                ctrl.onTouch(PanelTouchController.ACT_POINTER_DOWN, 2, 500, 500, base + 10, 1280, 760, 16, 6, touchpad, cb);
+                ctrl.onTouch(PanelTouchController.ACT_MOVE, 2, 500, 560, base + 60, 1280, 760, 16, 6, touchpad, cb);
+                ctrl.onTouch(PanelTouchController.ACT_POINTER_UP, 2, 500, 560, base + 90, 1280, 760, 16, 6, touchpad, cb);
+                // Re-land 2nd finger within 320ms window!
+                ctrl.onTouch(PanelTouchController.ACT_POINTER_DOWN, 2, 500, 560, base + 130, 1280, 760, 16, 6, touchpad, cb);
+                ctrl.onTouch(PanelTouchController.ACT_POINTER_UP, 2, 500, 560, base + 170, 1280, 760, 16, 6, touchpad, cb);
+                ctrl.onTouch(PanelTouchController.ACT_UP, 1, 500, 560, base + 200, 1280, 760, 16, 6, touchpad, cb);
+                cb.assertBalanced("scrollReLand[" + mode + "]#" + iter);
+                check(cb.wheelCount >= 1, "expected scroll wheel events before re-land");
+                check(cb.rightClickPresses == 0,
+                        "re-landing 2nd finger after scroll[" + mode + "] must NOT emit right-click: " + cb.events);
+            }
+        }
+    }
+
+    // 8. Production regression: drag cancelled (ACT_CANCEL or focus loss) -> subsequent lift
+    //    MUST NOT emit compensating click or unbalanced button release.
+    private static void testPanelCancelledDragNoCompensatingClick() {
+        for (boolean touchpad : new boolean[] {false, true}) {
+            PanelTouchController ctrl = new PanelTouchController();
+            RecordingPanelCallbacks cb = new RecordingPanelCallbacks();
+            String mode = touchpad ? "touchpad" : "direct";
+            ctrl.onTouch(PanelTouchController.ACT_DOWN, 1, 200, 200, 1000, 1280, 760, 16, 6, touchpad, cb);
+            ctrl.onTouch(PanelTouchController.ACT_MOVE, 1, 280, 200, 1050, 1280, 760, 16, 6, touchpad, cb);
+            ctrl.onTouch(PanelTouchController.ACT_CANCEL, 1, 280, 200, 1080, 1280, 760, 16, 6, touchpad, cb);
+            // Simulate stray late ACT_UP after cancellation.
+            int eventsAfterCancel = cb.events.size();
+            ctrl.onTouch(PanelTouchController.ACT_UP, 1, 280, 200, 1110, 1280, 760, 16, 6, touchpad, cb);
+            cb.assertBalanced("cancelDrag[" + mode + "]");
+            check(cb.events.size() == eventsAfterCancel,
+                    "late ACT_UP after ACT_CANCEL[" + mode + "] must not emit compensating click: " + cb.events);
+            check(cb.rightClickPresses == 0, "cancelled drag must not right-click");
+
+            // Also verify stationary 2-finger tap works in BOTH direct and touchpad modes right after!
+            RecordingPanelCallbacks cb2 = new RecordingPanelCallbacks();
+            ctrl.onTouch(PanelTouchController.ACT_DOWN, 1, 400, 400, 2000, 1280, 760, 16, 6, touchpad, cb2);
+            ctrl.onTouch(PanelTouchController.ACT_POINTER_DOWN, 2, 400, 400, 2020, 1280, 760, 16, 6, touchpad, cb2);
+            ctrl.onTouch(PanelTouchController.ACT_POINTER_UP, 2, 400, 400, 2110, 1280, 760, 16, 6, touchpad, cb2);
+            ctrl.onTouch(PanelTouchController.ACT_UP, 1, 400, 400, 2150, 1280, 760, 16, 6, touchpad, cb2);
+            cb2.assertBalanced("normalTwoFingerTap[" + mode + "]");
+            check(cb2.rightClickPresses == 1,
+                    "stationary two-finger tap[" + mode + "] must still trigger right-click");
+        }
+    }
+
+    // 9. Quest 3 AccessibilitySupport: reject VrShell relay dead-ends, classify all 5 states,
+    //    prioritize App Details when ACCESS_RESTRICTED_SETTINGS=deny.
+    private static void testQuestAccessibilityStatusAndLaunchPlan() {
+        String pkg = "dev.rustflows";
+        String svc = "dev.rustflows.RustFlowsAccessibilityService";
+
+        // VrShell relay MUST be blocked and NEVER treated as a usable settings entry.
+        check(AccessibilitySupport.isBlockedRelayComponent(
+                        AccessibilitySupport.VRSHELL_PACKAGE,
+                        AccessibilitySupport.VRSHELL_RELAY_CLASS),
+                "VrShell relay must be blocked");
+        List<AccessibilitySupport.LaunchCandidate> onlyRelay =
+                Arrays.asList(
+                        new AccessibilitySupport.LaunchCandidate(
+                                AccessibilitySupport.TARGET_IMPLICIT_A11Y,
+                                AccessibilitySupport.VRSHELL_PACKAGE,
+                                AccessibilitySupport.VRSHELL_RELAY_CLASS,
+                                true));
+        check(AccessibilitySupport.planLaunchOrder(AccessibilitySupport.STATUS_NOT_ENABLED, onlyRelay).isEmpty(),
+                "VrShell-only resolution must yield empty launch plan (OPEN_UNAVAILABLE)");
+
+        // Quest 3 real-device baseline state: ACCESS_RESTRICTED_SETTINGS=deny + com.android.settings present.
+        int restrictedStatus =
+                AccessibilitySupport.classifyStatus(false, false, null, pkg, svc, true, true, true);
+        check(restrictedStatus == AccessibilitySupport.STATUS_RESTRICTED,
+                "restricted settings denied must classify as STATUS_RESTRICTED");
+        List<AccessibilitySupport.LaunchCandidate> questCandidates =
+                Arrays.asList(
+                        new AccessibilitySupport.LaunchCandidate(
+                                AccessibilitySupport.TARGET_SERVICE_DETAILS,
+                                AccessibilitySupport.SETTINGS_PACKAGE,
+                                AccessibilitySupport.CLS_A11Y_DETAILS,
+                                true),
+                        new AccessibilitySupport.LaunchCandidate(
+                                AccessibilitySupport.TARGET_A11Y_LIST,
+                                AccessibilitySupport.SETTINGS_PACKAGE,
+                                AccessibilitySupport.CLS_A11Y_LIST,
+                                true),
+                        new AccessibilitySupport.LaunchCandidate(
+                                AccessibilitySupport.TARGET_APP_DETAILS,
+                                AccessibilitySupport.SETTINGS_PACKAGE,
+                                AccessibilitySupport.CLS_APP_DETAILS,
+                                true),
+                        new AccessibilitySupport.LaunchCandidate(
+                                AccessibilitySupport.TARGET_IMPLICIT_A11Y,
+                                AccessibilitySupport.VRSHELL_PACKAGE,
+                                AccessibilitySupport.VRSHELL_RELAY_CLASS,
+                                true));
+        List<AccessibilitySupport.LaunchCandidate> restrictedPlan =
+                AccessibilitySupport.planLaunchOrder(restrictedStatus, questCandidates);
+        check(restrictedPlan.size() == 3, "VrShell relay must be stripped from plan");
+        check(restrictedPlan.get(0).targetKind == AccessibilitySupport.TARGET_APP_DETAILS,
+                "when restricted, App Details must be launched first");
+        check(AccessibilitySupport.outcomeForTarget(restrictedStatus, restrictedPlan.get(0).targetKind)
+                        == AccessibilitySupport.OPEN_APP_DETAILS_FOR_RESTRICTED,
+                "outcome must identify restricted App Details guidance");
+
+        // After user allows restricted settings -> prioritize AccessibilityDetailsSettingsActivity.
+        int normalStatus =
+                AccessibilitySupport.classifyStatus(false, false, null, pkg, svc, false, true, true);
+        check(normalStatus == AccessibilitySupport.STATUS_NOT_ENABLED, "expected STATUS_NOT_ENABLED");
+        List<AccessibilitySupport.LaunchCandidate> normalPlan =
+                AccessibilitySupport.planLaunchOrder(normalStatus, questCandidates);
+        check(normalPlan.get(0).targetKind == AccessibilitySupport.TARGET_SERVICE_DETAILS,
+                "normal state must prioritize explicit AccessibilityDetailsSettingsActivity");
+        check(normalPlan.get(1).targetKind == AccessibilitySupport.TARGET_A11Y_LIST,
+                "second fallback must be AccessibilitySettingsActivity");
+        check(normalPlan.get(2).targetKind == AccessibilitySupport.TARGET_APP_DETAILS,
+                "third fallback must be InstalledAppDetails");
+
+        // Enabled in Settings.Secure (shorthand or full) but service not bound -> ENABLED_UNBOUND.
+        check(AccessibilitySupport.classifyStatus(
+                        false, true, "dev.rustflows/.RustFlowsAccessibilityService", pkg, svc, false, true, true)
+                == AccessibilitySupport.STATUS_ENABLED_UNBOUND,
+                "enabled setting without bound service must be STATUS_ENABLED_UNBOUND");
+        // Connected takes highest priority.
+        check(AccessibilitySupport.classifyStatus(true, true, null, pkg, svc, true, false, false)
+                == AccessibilitySupport.STATUS_CONNECTED,
+                "bound service must always be STATUS_CONNECTED");
+        // No usable entry -> STATUS_UNAVAILABLE.
+        check(AccessibilitySupport.classifyStatus(false, false, null, pkg, svc, false, false, false)
+                == AccessibilitySupport.STATUS_UNAVAILABLE,
+                "missing usable entry must be STATUS_UNAVAILABLE");
+    }
+
+    // 10. PanelFrameConverter: bit-exact BGRA->ARGB full & sparse partial-rect + 1080p micro-bench.
+    private static void testPanelFrameConverterExactAndFast() {
+        int w = 1920;
+        int h = 1080;
+        int pixels = w * h;
+        ByteBuffer direct = ByteBuffer.allocateDirect(pixels * 4);
+        for (int i = 0; i < pixels; i++) {
+            direct.put((byte) (i & 0xFF)); // B
+            direct.put((byte) ((i >> 3) & 0xFF)); // G
+            direct.put((byte) ((i >> 6) & 0xFF)); // R
+            direct.put((byte) 0x00); // A=0 must become opaque 0xFF
+        }
+        direct.flip();
+        int[] argb = new int[pixels];
+        check(PanelFrameConverter.bgraBufferToArgb(w, h, direct, argb), "full direct convert failed");
+        for (int sample : new int[] {0, 1, 1919, pixels / 2, pixels - 1}) {
+            int b = sample & 0xFF;
+            int g = (sample >> 3) & 0xFF;
+            int r = (sample >> 6) & 0xFF;
+            int expected = 0xFF000000 | (r << 16) | (g << 8) | b;
+            check(argb[sample] == expected,
+                    "pixel mismatch at " + sample + ": got " + Integer.toHexString(argb[sample]));
+        }
+
+        // Mutate two opposite 64x64 corners in BGRA and convert ONLY those two sparse rects.
+        int[] sparseArg = argb.clone();
+        direct.put(0, (byte) 0x11);
+        direct.put(1, (byte) 0x22);
+        direct.put(2, (byte) 0x33);
+        int brOff = ((h - 1) * w + (w - 1)) * 4;
+        direct.put(brOff, (byte) 0x44);
+        direct.put(brOff + 1, (byte) 0x55);
+        direct.put(brOff + 2, (byte) 0x66);
+        check(PanelFrameConverter.bgraBufferRectToArgb(w, h, direct, 0, 0, 64, 64, sparseArg),
+                "top-left rect convert failed");
+        check(PanelFrameConverter.bgraBufferRectToArgb(w, h, direct, w - 64, h - 56, 64, 56, sparseArg),
+                "bottom-right rect convert failed");
+        check(sparseArg[0] == 0xFF332211, "top-left sparse pixel mismatch");
+        check(sparseArg[pixels - 1] == 0xFF665544, "bottom-right sparse pixel mismatch");
+        check(sparseArg[pixels / 2] == argb[pixels / 2], "untouched center pixel must stay identical");
+
+        // Local JVM micro-benchmark (10 rounds @ 1080p): old byte loop vs IntBuffer vs sparse 2-corner.
+        int[] benchDst = new int[pixels];
+        byte[] rowScratch = new byte[w * 4];
+        long t0 = System.nanoTime();
+        for (int r = 0; r < 10; r++) {
+            direct.rewind();
+            for (int y = 0, dst = 0; y < h; y++) {
+                direct.get(rowScratch, 0, w * 4);
+                for (int p = 0; p < w * 4; p += 4, dst++) {
+                    int b = rowScratch[p] & 0xFF;
+                    int g = rowScratch[p + 1] & 0xFF;
+                    int red = rowScratch[p + 2] & 0xFF;
+                    benchDst[dst] = 0xFF000000 | (red << 16) | (g << 8) | b;
+                }
+            }
+        }
+        double oldFullMs = (System.nanoTime() - t0) / 1e6 / 10.0;
+
+        long t1 = System.nanoTime();
+        for (int r = 0; r < 10; r++) {
+            PanelFrameConverter.bgraBufferToArgb(w, h, direct, benchDst);
+        }
+        double newFullMs = (System.nanoTime() - t1) / 1e6 / 10.0;
+
+        long t2 = System.nanoTime();
+        for (int r = 0; r < 100; r++) {
+            PanelFrameConverter.bgraBufferRectToArgb(w, h, direct, 0, 0, 64, 64, benchDst);
+            PanelFrameConverter.bgraBufferRectToArgb(w, h, direct, w - 64, h - 56, 64, 56, benchDst);
+        }
+        double sparseMs = (System.nanoTime() - t2) / 1e6 / 100.0;
+
+        System.out.printf(
+                "PanelFrameConverter 1080p JVM bench: old_byte_loop=%.3fms/frame, new_intbuf_full=%.3fms/frame, sparse_2corners=%.3fms/frame%n",
+                oldFullMs, newFullMs, sparseMs);
+    }
+
     public static void main(String[] args) {
         testPanelTwoFingerScrollNoRightClick();
         testPanelTwoFingerStationaryTapStillRightClicks();
         testWheelDoubleScrollTailAndReversal();
         testLivePointerRapidTurnaroundAndHold();
         testBackToBackDragStaleCallbacksCannotClobber();
-        System.out.println("InputEngineTest: ALL 5 JAVA PRODUCTION TESTS PASSED");
+        testPanelMove70pxThenSecondFingerNoRightClickOrOrphanRelease();
+        testPanelTwoFingerScrollReLandSecondFingerNoRightClick();
+        testPanelCancelledDragNoCompensatingClick();
+        testQuestAccessibilityStatusAndLaunchPlan();
+        testPanelFrameConverterExactAndFast();
+        System.out.println("InputEngineTest: ALL 10 JAVA PRODUCTION TESTS PASSED");
     }
 }

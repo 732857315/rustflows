@@ -1,10 +1,15 @@
 package dev.rustflows;
 
+import android.app.AppOpsManager;
 import android.app.NativeActivity;
 import android.content.ClipData;
 import android.content.ClipboardManager;
+import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.ActivityInfo;
+import android.content.pm.PackageManager;
+import android.content.pm.ResolveInfo;
 import android.content.res.Configuration;
 import android.database.Cursor;
 import android.graphics.Bitmap;
@@ -17,6 +22,7 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.PowerManager;
+import android.os.Process;
 import android.provider.OpenableColumns;
 import android.provider.Settings;
 import android.text.InputType;
@@ -91,6 +97,7 @@ public class RustFlowsActivity extends NativeActivity {
     private static volatile WeakReference<RustFlowsActivity> current = new WeakReference<>(null);
     private static volatile int cachedWidth = 0;
     private static volatile int cachedHeight = 0;
+    private static volatile int cachedRefreshHz = 0;
     private static volatile boolean windowFocused = false;
     private static volatile boolean imeRequested = false;
     private static volatile boolean privacyScreenActive = false;
@@ -115,7 +122,12 @@ public class RustFlowsActivity extends NativeActivity {
 
     private static native void nativeOnFilesPicked(String[] paths);
 
+    private static native void nativeRequestDestroy();
+
+    private static native void nativeOnResumeRecheck();
+
     private int lastMouseButtons = 0;
+    private boolean destroying = false;
 
     static RustFlowsActivity currentActivity() {
         return current.get();
@@ -137,11 +149,13 @@ public class RustFlowsActivity extends NativeActivity {
         refreshDisplayMetrics();
         attachImeBridge();
         windowFocused = hasWindowFocus();
+        notifyAccessibilityStateChanged();
     }
 
     @Override
     protected void onPause() {
         windowFocused = false;
+        releaseStaleMouseButtons();
         super.onPause();
     }
 
@@ -150,11 +164,15 @@ public class RustFlowsActivity extends NativeActivity {
         super.onWindowFocusChanged(hasFocus);
         windowFocused = hasFocus;
         if (hasFocus) {
-            // Re-sync clipboard once upon returning to RustFlows (e.g. after copying token in Browser).
+            // Re-sync clipboard and re-check accessibility/capture permissions upon returning
+            // from system settings or browser.
             clipboardGen.incrementAndGet();
+            notifyAccessibilityStateChanged();
             if (imeRequested) {
                 applySoftKeyboard(true);
             }
+        } else {
+            releaseStaleMouseButtons();
         }
     }
 
@@ -165,15 +183,61 @@ public class RustFlowsActivity extends NativeActivity {
     }
 
     @Override
+    public void finish() {
+        // During Activity relaunch/recreation, android-activity calls ANativeActivity_finish() on
+        // the old Activity while onDestroy() is unwinding; guard against finishing a shared token.
+        if (destroying) {
+            return;
+        }
+        super.finish();
+    }
+
+    @Override
     protected void onDestroy() {
+        destroying = true;
         windowFocused = false;
         imeRequested = false;
+        releaseStaleMouseButtons();
         unregisterClipboardListener();
+        if (imeBridge != null) {
+            if (imeBridge.getParent() instanceof ViewGroup) {
+                ((ViewGroup) imeBridge.getParent()).removeView(imeBridge);
+            }
+            imeBridge = null;
+        }
         RustFlowsPanelActivity.closeAllPanels();
         if (current.get() == this) {
             current = new WeakReference<>(null);
         }
+        // Wake android_main's winit EventLoop BEFORE super.onDestroy() calls
+        // NativeActivity.unloadNativeCode() -> android-activity notify_destroyed(), which blocks
+        // the Java main thread waiting for android_main to return (preventing 5000ms ANR).
+        try {
+            nativeRequestDestroy();
+        } catch (UnsatisfiedLinkError ignored) {
+            // Native library not yet loaded.
+        }
         super.onDestroy();
+    }
+
+    static void notifyAccessibilityStateChanged() {
+        try {
+            nativeOnResumeRecheck();
+        } catch (UnsatisfiedLinkError ignored) {
+            // Native library not yet bound.
+        }
+    }
+
+    private void releaseStaleMouseButtons() {
+        int prev = lastMouseButtons;
+        if (prev == 0) {
+            return;
+        }
+        lastMouseButtons = 0;
+        emitMouseButtonDelta(prev, 0, MotionEvent.BUTTON_SECONDARY, 2);
+        emitMouseButtonDelta(prev, 0, MotionEvent.BUTTON_TERTIARY, 3);
+        emitMouseButtonDelta(prev, 0, MotionEvent.BUTTON_BACK, 4);
+        emitMouseButtonDelta(prev, 0, MotionEvent.BUTTON_FORWARD, 5);
     }
 
     @Override
@@ -459,6 +523,26 @@ public class RustFlowsActivity extends NativeActivity {
             cachedWidth = w;
             cachedHeight = h;
         }
+        float hz = 0f;
+        try {
+            Display display = null;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                display = getDisplay();
+            }
+            if (display == null && wm != null) {
+                @SuppressWarnings("deprecation")
+                Display fallback = wm.getDefaultDisplay();
+                display = fallback;
+            }
+            if (display != null) {
+                hz = display.getRefreshRate();
+            }
+        } catch (RuntimeException ignored) {
+            // Leave refresh rate as unknown (0).
+        }
+        if (hz >= 24f && hz <= 240f) {
+            cachedRefreshHz = Math.round(hz);
+        }
     }
 
     @SuppressWarnings("deprecation")
@@ -477,6 +561,10 @@ public class RustFlowsActivity extends NativeActivity {
 
     public static int getDisplayHeight() {
         return cachedHeight;
+    }
+
+    public static int getDisplayRefreshHz() {
+        return cachedRefreshHz;
     }
 
     /**
@@ -530,21 +618,238 @@ public class RustFlowsActivity extends NativeActivity {
     }
 
     /**
+     * Reports the exact accessibility status code ({@link AccessibilitySupport#STATUS_NOT_ENABLED}
+     * through {@link AccessibilitySupport#STATUS_UNAVAILABLE}), distinguishing true service
+     * binding, enabled-but-unbound settings, Android 13+/Horizon OS restricted-settings denial,
+     * and VrShell-only relay dead-ends.
+     */
+    public static int getAccessibilityStatusCode() {
+        boolean bound = RustFlowsAccessibilityService.isServiceEnabled();
+        if (bound) {
+            return AccessibilitySupport.STATUS_CONNECTED;
+        }
+        RustFlowsActivity act = current.get();
+        if (act == null || act.isDestroyed()) {
+            return AccessibilitySupport.STATUS_NOT_ENABLED;
+        }
+        boolean a11ySettingOn = false;
+        String enabledList = null;
+        try {
+            a11ySettingOn =
+                    Settings.Secure.getInt(
+                                    act.getContentResolver(),
+                                    Settings.Secure.ACCESSIBILITY_ENABLED,
+                                    0)
+                            == 1;
+            enabledList =
+                    Settings.Secure.getString(
+                            act.getContentResolver(),
+                            Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES);
+        } catch (RuntimeException ignored) {
+            // Read-only probe failure falls through cleanly.
+        }
+        boolean restrictedDenied = isRestrictedSettingsDenied(act);
+        List<AccessibilitySupport.LaunchCandidate> candidates = discoverAccessibilityCandidates(act);
+        boolean hasUsableA11y = false;
+        boolean hasUsableAppDetails = false;
+        for (AccessibilitySupport.LaunchCandidate c : candidates) {
+            if (!c.exported || AccessibilitySupport.isBlockedRelayComponent(c.packageName, c.className)) {
+                continue;
+            }
+            if (c.targetKind == AccessibilitySupport.TARGET_APP_DETAILS) {
+                hasUsableAppDetails = true;
+            } else {
+                hasUsableA11y = true;
+            }
+        }
+        return AccessibilitySupport.classifyStatus(
+                false,
+                a11ySettingOn,
+                enabledList,
+                act.getPackageName(),
+                RustFlowsAccessibilityService.class.getName(),
+                restrictedDenied,
+                hasUsableA11y,
+                hasUsableAppDetails);
+    }
+
+    private static boolean isRestrictedSettingsDenied(Context ctx) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+            return false;
+        }
+        try {
+            AppOpsManager ops = (AppOpsManager) ctx.getSystemService(Context.APP_OPS_SERVICE);
+            if (ops == null) {
+                return false;
+            }
+            int mode =
+                    ops.unsafeCheckOpNoThrow(
+                            "android:access_restricted_settings",
+                            Process.myUid(),
+                            ctx.getPackageName());
+            return mode == AppOpsManager.MODE_ERRORED || mode == AppOpsManager.MODE_IGNORED;
+        } catch (RuntimeException ignored) {
+            return false;
+        }
+    }
+
+    private static Intent buildAccessibilityIntent(
+            RustFlowsActivity act, AccessibilitySupport.LaunchCandidate candidate) {
+        String pkg = act.getPackageName();
+        ComponentName svcComp =
+                new ComponentName(pkg, RustFlowsAccessibilityService.class.getName());
+        String flatSvc = svcComp.flattenToString();
+        Intent intent;
+        if (candidate.targetKind == AccessibilitySupport.TARGET_APP_DETAILS) {
+            intent = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS);
+            intent.setData(Uri.parse("package:" + pkg));
+            intent.setComponent(new ComponentName(candidate.packageName, candidate.className));
+        } else if (candidate.targetKind == AccessibilitySupport.TARGET_SERVICE_DETAILS) {
+            intent = new Intent();
+            intent.setComponent(new ComponentName(candidate.packageName, candidate.className));
+            intent.putExtra(Intent.EXTRA_COMPONENT_NAME, svcComp);
+            intent.putExtra(":settings:fragment_args_key", flatSvc);
+            Bundle args = new Bundle();
+            args.putString(":settings:fragment_args_key", flatSvc);
+            args.putParcelable("component_name", svcComp);
+            intent.putExtra(":settings:show_fragment_args", args);
+        } else {
+            intent = new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS);
+            intent.setComponent(new ComponentName(candidate.packageName, candidate.className));
+            intent.putExtra(":settings:fragment_args_key", flatSvc);
+            Bundle args = new Bundle();
+            args.putString(":settings:fragment_args_key", flatSvc);
+            intent.putExtra(":settings:show_fragment_args", args);
+        }
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        return intent;
+    }
+
+    private static List<AccessibilitySupport.LaunchCandidate> discoverAccessibilityCandidates(
+            RustFlowsActivity act) {
+        List<AccessibilitySupport.LaunchCandidate> list = new ArrayList<>();
+        PackageManager pm = act.getPackageManager();
+        if (pm == null) {
+            return list;
+        }
+        addExplicitCandidate(
+                pm,
+                list,
+                AccessibilitySupport.TARGET_SERVICE_DETAILS,
+                AccessibilitySupport.SETTINGS_PACKAGE,
+                AccessibilitySupport.CLS_A11Y_DETAILS);
+        addExplicitCandidate(
+                pm,
+                list,
+                AccessibilitySupport.TARGET_A11Y_LIST,
+                AccessibilitySupport.SETTINGS_PACKAGE,
+                AccessibilitySupport.CLS_A11Y_LIST);
+        addExplicitCandidate(
+                pm,
+                list,
+                AccessibilitySupport.TARGET_APP_DETAILS,
+                AccessibilitySupport.SETTINGS_PACKAGE,
+                AccessibilitySupport.CLS_APP_DETAILS);
+        addImplicitCandidates(
+                pm,
+                list,
+                AccessibilitySupport.TARGET_IMPLICIT_A11Y,
+                new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS));
+        addImplicitCandidates(
+                pm,
+                list,
+                AccessibilitySupport.TARGET_APP_DETAILS,
+                new Intent(
+                        Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                        Uri.parse("package:" + act.getPackageName())));
+        return list;
+    }
+
+    private static void addExplicitCandidate(
+            PackageManager pm,
+            List<AccessibilitySupport.LaunchCandidate> out,
+            int kind,
+            String pkg,
+            String cls) {
+        try {
+            ActivityInfo info = pm.getActivityInfo(new ComponentName(pkg, cls), 0);
+            if (info != null && info.enabled) {
+                out.add(
+                        new AccessibilitySupport.LaunchCandidate(
+                                kind, info.packageName, info.name, info.exported));
+            }
+        } catch (PackageManager.NameNotFoundException | RuntimeException ignored) {
+            // Component not exposed on this OS image.
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    private static void addImplicitCandidates(
+            PackageManager pm,
+            List<AccessibilitySupport.LaunchCandidate> out,
+            int kind,
+            Intent intent) {
+        try {
+            List<ResolveInfo> resolved =
+                    pm.queryIntentActivities(intent, PackageManager.MATCH_DEFAULT_ONLY);
+            if (resolved == null) {
+                return;
+            }
+            for (ResolveInfo ri : resolved) {
+                if (ri != null && ri.activityInfo != null && ri.activityInfo.enabled) {
+                    out.add(
+                            new AccessibilitySupport.LaunchCandidate(
+                                    kind,
+                                    ri.activityInfo.packageName,
+                                    ri.activityInfo.name,
+                                    ri.activityInfo.exported));
+                }
+            }
+        } catch (RuntimeException ignored) {
+            // Query blocked or unavailable.
+        }
+    }
+
+    /**
+     * Opens a verified, non-VrShell-relay Accessibility Details / Settings / App Details page so
+     * the user can manually authorize restricted settings or enable the Accessibility service.
+     *
+     * @return one of {@link AccessibilitySupport#OPEN_UNAVAILABLE}..{@link
+     *     AccessibilitySupport#OPEN_APP_DETAILS_FALLBACK}.
+     */
+    public static int openAccessibilitySettingsDetailed() {
+        RustFlowsActivity act = current.get();
+        if (act == null || act.isFinishing() || act.isDestroyed()) {
+            return AccessibilitySupport.OPEN_UNAVAILABLE;
+        }
+        int status = getAccessibilityStatusCode();
+        List<AccessibilitySupport.LaunchCandidate> candidates = discoverAccessibilityCandidates(act);
+        List<AccessibilitySupport.LaunchCandidate> plan =
+                AccessibilitySupport.planLaunchOrder(status, candidates);
+        for (AccessibilitySupport.LaunchCandidate target : plan) {
+            Intent intent = buildAccessibilityIntent(act, target);
+            try {
+                act.startActivity(intent);
+                return AccessibilitySupport.outcomeForTarget(status, target.targetKind);
+            } catch (RuntimeException e) {
+                Log.w(
+                        "RustFlowsActivity",
+                        "Failed to open settings component "
+                                + target.packageName
+                                + "/"
+                                + target.className
+                                + ": "
+                                + e.getMessage());
+            }
+        }
+        return AccessibilitySupport.OPEN_UNAVAILABLE;
+    }
+
+    /**
      * Opens the system Accessibility Settings screen so the user can enable the gesture service.
      */
     public static boolean openAccessibilitySettings() {
-        RustFlowsActivity act = current.get();
-        if (act == null) {
-            return false;
-        }
-        Intent intent = new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS);
-        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-        try {
-            act.startActivity(intent);
-            return true;
-        } catch (RuntimeException e) {
-            return false;
-        }
+        return openAccessibilitySettingsDetailed() != AccessibilitySupport.OPEN_UNAVAILABLE;
     }
 
     /**

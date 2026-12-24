@@ -63,6 +63,12 @@ fn record_target_success(target: &str) {
     map.remove(target);
 }
 
+/// 切换网络接口或 IP 变化后清空历史失败冷却表，避免新网络下的可用候选地址被旧记录降权。
+pub fn clear_target_cooldowns() {
+    let mut map = cooldown_map();
+    map.clear();
+}
+
 fn demote_cooled_down(targets: &mut Vec<String>) {
     if targets.len() <= 1 {
         return;
@@ -657,8 +663,15 @@ pub fn connect_smart_with_policy(
             // 1. USB ADB 本地直连（插线时 <2ms，完全不受 VPN / 路由器影响）；
             // 2. Wi-Fi 局域网反向驻留通道（RFLR，拔掉 USB 且手机/头显开着全局 Clash TUN VPN 仍 ~15ms 满速直连）；
             // 3. 局域网/公网直连 TCP + UDP 反向敲门（RFRK）；
-            // 4. Git Issue 信令（含 rcand 反向 TCP / STUN UDP P2P / 中继 / Git 密文通道）。
+            // 4. Git Issue 信令（含 rcand 反向 TCP / STUN UDP P2P / 密文中继 / Git 密文通道）；
+            // 5. 独立密文中继（彻底解耦于 Git：无 Git 账号、账号发现关闭、Git 信令失败/超时或自定义 GitConnector
+            //    未执行中继时，仍必须独立尝试在线中继）。
+            // 安全不变量：任意阶段返回 FingerprintMismatch 立即中止，绝不降级到其他通道！
             let mut result = Err(LinkError::Closed);
+            let mut direct_diag: Option<String> = None;
+            let mut git_diag: Option<String> = None;
+            let mut relay_diag: Option<String> = None;
+
             if let Some(ref usb_s) = usb_target {
                 result = rf_link::connect_with_timeout(
                     usb_s,
@@ -668,6 +681,13 @@ pub fn connect_smart_with_policy(
                     waker.clone(),
                 );
             }
+            if matches!(result, Err(LinkError::FingerprintMismatch)) {
+                let _ = tx.send(result);
+                if let Some(w) = waker {
+                    w();
+                }
+                return;
+            }
             if result.is_err()
                 && allow_lan
                 && let Some(fp) = expected
@@ -675,7 +695,14 @@ pub fn connect_smart_with_policy(
             {
                 result = rf_link::dock::take_docked_link(fp, &identity, waker.clone());
             }
-            if result.is_err() {
+            if matches!(result, Err(LinkError::FingerprintMismatch)) {
+                let _ = tx.send(result);
+                if let Some(w) = waker {
+                    w();
+                }
+                return;
+            }
+            if result.is_err() && !plan.direct_targets.is_empty() {
                 result = try_direct_targets(
                     &plan.direct_targets,
                     has_fallback,
@@ -683,21 +710,90 @@ pub fn connect_smart_with_policy(
                     expected,
                     &waker,
                 );
+                if let Err(ref e) = result {
+                    if matches!(e, LinkError::FingerprintMismatch) {
+                        let _ = tx.send(result);
+                        if let Some(w) = waker {
+                            w();
+                        }
+                        return;
+                    }
+                    direct_diag = Some(e.to_string());
+                }
             }
             if result.is_err()
                 && let Some(target_fp) = expected
             {
+                let mut relay_already_tried = false;
                 if let Some(git_fn) = git_connector {
-                    result = git_fn(identity.clone(), target_fp, waker.clone(), relay);
-                } else if let Some(r) = relay {
-                    result = rf_link::connect_via_relay(
+                    let relay_for_git = relay.clone();
+                    match git_fn(identity.clone(), target_fp, waker.clone(), relay_for_git) {
+                        Ok(link) => {
+                            result = Ok(link);
+                        }
+                        Err(LinkError::FingerprintMismatch) => {
+                            let _ = tx.send(Err(LinkError::FingerprintMismatch));
+                            if let Some(w) = waker {
+                                w();
+                            }
+                            return;
+                        }
+                        Err(e) => {
+                            let msg = e.to_string();
+                            if msg.contains("密文中继") {
+                                relay_already_tried = true;
+                            }
+                            git_diag = Some(msg);
+                            result = Err(e);
+                        }
+                    }
+                }
+                if result.is_err()
+                    && !relay_already_tried
+                    && let Some(r) = relay
+                {
+                    match rf_link::connect_via_relay(
                         &r.addr,
                         target_fp,
                         r.service,
                         r.token.as_deref(),
                         &identity,
                         waker.clone(),
-                    );
+                    ) {
+                        Ok(link) => {
+                            result = Ok(link);
+                        }
+                        Err(LinkError::FingerprintMismatch) => {
+                            let _ = tx.send(Err(LinkError::FingerprintMismatch));
+                            if let Some(w) = waker {
+                                w();
+                            }
+                            return;
+                        }
+                        Err(e) => {
+                            relay_diag = Some(format!("中继 {} 失败（{e}）", r.addr));
+                            result = Err(e);
+                        }
+                    }
+                }
+                if result.is_err() && !matches!(result, Err(LinkError::FingerprintMismatch)) {
+                    let mut parts = Vec::new();
+                    if let Some(d) = direct_diag {
+                        parts.push(format!("直连：{d}"));
+                    }
+                    if let Some(g) = git_diag {
+                        parts.push(format!("跨网打洞/Git：{g}"));
+                    }
+                    if let Some(r) = relay_diag {
+                        parts.push(r);
+                    }
+                    if parts.is_empty() {
+                        parts.push("未发现可用的直连地址、Git 跨网账号或中继服务器".to_owned());
+                    }
+                    result = Err(LinkError::Relay(format!(
+                        "无法建立连接（{}）。建议：确认对方在线并开启共享；同局域网请放行防火墙，跨网请登录同账号 Git 用于 P2P 打洞或在设置中配置可互通的中继服务器。",
+                        parts.join("；")
+                    )));
                 }
             }
             let _ = tx.send(result);
@@ -1081,5 +1177,124 @@ mod tests {
         assert_eq!(desktop_link.path_kind(), PathKind::Direct);
         stop.store(true, Ordering::Release);
         drop(listener);
+    }
+
+    /// 跨网 P0 精确复现：直连 127.0.0.1:1 失败 + GitConnector 返回“无可用 Git”（对应 Personal 关闭账号发现），
+    /// Desktop 与 Kvm 各 4 轮均必须通过在线中继成功建链且双向指纹匹配；指纹错配绝不降级；全路径失败给出明确诊断与建议。
+    #[test]
+    fn connect_smart_decouples_relay_from_failing_git_and_enforces_fp_security() {
+        let relay = RelayServer::start(RelayConfig {
+            listen: SocketAddr::from(([127, 0, 0, 1], 0)),
+            ..RelayConfig::default()
+        })
+        .unwrap();
+        let relay_addr = relay.local_addr().to_string();
+        let agent_id = Arc::new(Identity::generate().unwrap());
+        let ctl_id = Arc::new(Identity::generate().unwrap());
+        let target_fp = agent_id.fingerprint();
+
+        for service in [RelayService::Desktop, RelayService::Kvm] {
+            let (tx, rx) = mpsc::channel();
+            let standby = RelayStandby::start(
+                relay_addr.clone(),
+                service,
+                None,
+                agent_id.clone(),
+                tx,
+                None,
+            )
+            .unwrap();
+            for round in 0..4 {
+                for _ in 0..100 {
+                    if standby.is_connected() {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(20));
+                }
+                assert!(standby.is_connected(), "{service:?} round {round} standby not connected");
+                // 模拟 Some(Personal) 且关闭账号发现：GitConnector 立即报错且未消耗 relay_fallback。
+                let git_conn: GitConnector = Box::new(|_fp, _id, _waker, _relay_fb| {
+                    Err(LinkError::Relay("无可用 Git".to_owned()))
+                });
+                let connecting = connect_smart_with_policy(
+                    vec!["127.0.0.1:1".to_owned()],
+                    Some(RelayTarget {
+                        addr: relay_addr.clone(),
+                        service,
+                        token: None,
+                    }),
+                    Some(git_conn),
+                    ctl_id.clone(),
+                    Some(target_fp),
+                    None,
+                    String::new(),
+                    RoutePolicy::default(),
+                )
+                .unwrap();
+                let ctl = connecting
+                    .rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap()
+                    .expect("跨网中继不应因 Git 账号关闭被跳过");
+                let agent = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                assert_eq!(ctl.path_kind(), PathKind::Relay);
+                assert_eq!(ctl.peer_fingerprint(), target_fp);
+                assert_eq!(agent.peer_fingerprint(), ctl_id.fingerprint());
+            }
+        }
+
+        // 指纹错误不得降级到中继或 Git。
+        let wrong_id = Identity::generate().unwrap();
+        let direct_listener = rf_link::Listener::bind("127.0.0.1:0".parse().unwrap(), &wrong_id).unwrap();
+        let direct_addr = direct_listener.local_addr().unwrap().to_string();
+        let accept_h = thread::spawn(move || {
+            let _ = direct_listener.accept(None);
+        });
+        let git_called = Arc::new(AtomicBool::new(false));
+        let git_called_c = git_called.clone();
+        let c = connect_smart_with_policy(
+            vec![direct_addr],
+            Some(RelayTarget {
+                addr: relay_addr.clone(),
+                service: RelayService::Desktop,
+                token: None,
+            }),
+            Some(Box::new(move |_, _, _, _| {
+                git_called_c.store(true, Ordering::SeqCst);
+                Err(LinkError::Closed)
+            })),
+            ctl_id.clone(),
+            Some(target_fp),
+            None,
+            String::new(),
+            RoutePolicy::default(),
+        )
+        .unwrap();
+        let err = c.rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap_err();
+        assert!(matches!(err, LinkError::FingerprintMismatch), "指纹不匹配必须立即终止: {err}");
+        assert!(!git_called.load(Ordering::SeqCst), "指纹错配绝不能继续降级到 Git/中继");
+        let _ = accept_h.join();
+
+        // 所有路径失败时给出清晰原因与排查建议。
+        let c_fail = connect_smart_with_policy(
+            vec!["127.0.0.1:1".to_owned()],
+            Some(RelayTarget {
+                addr: "127.0.0.1:1".to_owned(),
+                service: RelayService::Desktop,
+                token: None,
+            }),
+            Some(Box::new(|_, _, _, _| Err(LinkError::Relay("无可用 Git".to_owned())))),
+            ctl_id,
+            Some(target_fp),
+            None,
+            String::new(),
+            RoutePolicy::default(),
+        )
+        .unwrap();
+        let diag = c_fail.rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap_err().to_string();
+        assert!(
+            diag.contains("直连") && diag.contains("Git") && diag.contains("中继") && diag.contains("建议"),
+            "全路径失败诊断应包含直连/Git/中继原因与建议，实际：{diag}"
+        );
     }
 }

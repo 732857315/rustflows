@@ -3,9 +3,20 @@ package dev.rustflows;
 /**
  * Pure-Java touch gesture controller used directly by {@link RustFlowsPanelActivity}.
  *
- * <p>Correctly distinguishes two-finger scroll vs stationary two-finger right-click tap, and stops
- * scrolling immediately once the second finger lifts ({@code ACTION_POINTER_UP}) so the remaining
- * finger never continues emitting accidental wheel ticks.
+ * <p>Guarantees whole-gesture invariants across both direct-touch and touchpad modes:
+ * <ul>
+ *   <li>Strict button down/up balance: {@code emitButton(1, false)} is ONLY emitted when
+ *       {@code leftButtonDown} is true (touchpad cursor moves never emit orphan left releases).</li>
+ *   <li>Single-finger movement beyond {@code tapSlopPx} permanently disqualifies two-finger
+ *       right-click tap for the rest of the gesture (e.g. 50ms 70px move -> 2nd finger down -> lift
+ *       never emits right-click).</li>
+ *   <li>Two-finger scrolling permanently disqualifies two-finger right-click tap even if the
+ *       second finger lifts and lands again within 320ms.</li>
+ *   <li>Any {@code ACT_CANCEL} or external gesture cancellation cleanly releases any pressed left
+ *       button and suppresses any compensating tap/click on subsequent lift.</li>
+ *   <li>Normal stationary two-finger tap (&lt;=320ms, movement below slop, single entry into
+ *       two-finger state) still reliably triggers right-click.</li>
+ * </ul>
  */
 final class PanelTouchController {
     static final int ACT_DOWN = 0;
@@ -35,16 +46,42 @@ final class PanelTouchController {
     private float twoFingerOriginX;
     private float twoFingerOriginY;
     private long downAtMs;
-    private boolean dragging;
-    private boolean twoFinger;
+
+    // Whole-gesture state latches (cleared strictly on fresh ACT_DOWN).
+    private boolean gestureActive;
+    private boolean gestureCancelled;
+    private boolean pointerMoved;
+    private boolean leftButtonDown;
+    private boolean multiTouchSeen;
+    private boolean twoFingerActive;
     private boolean twoFingerScrolled;
-    private boolean twoFingerSettled;
+    private boolean twoFingerTapEligible;
+
     private float trackpadX = 0.5f;
     private float trackpadY = 0.5f;
 
     void setTrackpadPos(float nx, float ny) {
         trackpadX = nx;
         trackpadY = ny;
+    }
+
+    boolean isLeftButtonDown() {
+        return leftButtonDown;
+    }
+
+    /**
+     * Releases any active left button press and marks the current gesture cancelled so no
+     * compensating click can fire on focus loss, pause, or destroy.
+     */
+    void cancelActiveGesture(Callbacks cb) {
+        if (leftButtonDown && cb != null) {
+            cb.emitButton(1, false);
+        }
+        leftButtonDown = false;
+        gestureActive = false;
+        gestureCancelled = true;
+        twoFingerActive = false;
+        twoFingerTapEligible = false;
     }
 
     boolean onTouch(
@@ -61,13 +98,22 @@ final class PanelTouchController {
             Callbacks cb) {
         switch (actionMasked) {
             case ACT_DOWN:
+                // Defensive pairing: if OS ever starts a new gesture without a prior UP/CANCEL,
+                // release any still-held button first.
+                if (leftButtonDown) {
+                    cb.emitButton(1, false);
+                    leftButtonDown = false;
+                }
                 downX = lastX = x0;
                 downY = lastY = y0;
                 downAtMs = eventTimeMs;
-                dragging = false;
-                twoFinger = false;
+                gestureActive = true;
+                gestureCancelled = false;
+                pointerMoved = false;
+                multiTouchSeen = false;
+                twoFingerActive = false;
                 twoFingerScrolled = false;
-                twoFingerSettled = false;
+                twoFingerTapEligible = false;
                 if (!propTrackpad) {
                     float[] uv = cb.mapToRemoteNormalized(downX, downY);
                     trackpadX = uv[0];
@@ -77,37 +123,60 @@ final class PanelTouchController {
                 return true;
 
             case ACT_POINTER_DOWN:
-                if (dragging) {
-                    cb.emitButton(1, false);
-                    dragging = false;
+                if (!gestureActive || gestureCancelled) {
+                    return true;
                 }
-                twoFinger = true;
-                twoFingerScrolled = false;
-                twoFingerSettled = false;
+                // Release left button ONLY if it was actually pressed (never in touchpad mode).
+                if (leftButtonDown) {
+                    cb.emitButton(1, false);
+                    leftButtonDown = false;
+                }
+                // Two-finger right-click tap is ONLY eligible on the first entry into 2-finger
+                // state when the first finger has not moved/dragged and no prior scroll occurred.
+                if (!multiTouchSeen
+                        && pointerCount == 2
+                        && !pointerMoved
+                        && !twoFingerScrolled) {
+                    twoFingerTapEligible = true;
+                } else {
+                    twoFingerTapEligible = false;
+                }
+                multiTouchSeen = true;
+                twoFingerActive = pointerCount >= 2;
                 twoFingerOriginX = lastX = x0;
                 twoFingerOriginY = lastY = y0;
                 return true;
 
             case ACT_POINTER_UP:
-                if (twoFinger && pointerCount <= 2) {
-                    // Second finger lifted: lock out further scrolling until all fingers lift.
-                    twoFingerSettled = true;
+                if (!gestureActive || gestureCancelled) {
+                    return true;
+                }
+                if (multiTouchSeen && pointerCount <= 2) {
+                    // Second finger lifted: lock out scrolling and single-finger drag for the
+                    // remainder of the gesture.
+                    twoFingerActive = false;
                 }
                 return true;
 
             case ACT_MOVE: {
+                if (!gestureActive || gestureCancelled) {
+                    return true;
+                }
                 float dx = x0 - lastX;
                 float dy = y0 - lastY;
                 lastX = x0;
                 lastY = y0;
-                if (twoFinger) {
-                    if (twoFingerSettled || pointerCount < 2) {
+                if (multiTouchSeen) {
+                    if (!twoFingerActive || pointerCount < 2) {
                         return true;
                     }
                     float totalMove =
-                            Math.max(Math.abs(x0 - twoFingerOriginX), Math.abs(y0 - twoFingerOriginY));
+                            Math.max(
+                                    Math.abs(x0 - twoFingerOriginX),
+                                    Math.abs(y0 - twoFingerOriginY));
                     if (!twoFingerScrolled && totalMove >= Math.max(2f, twoFingerSlopPx)) {
                         twoFingerScrolled = true;
+                        twoFingerTapEligible = false;
                     }
                     if (twoFingerScrolled && (Math.abs(dx) >= 1f || Math.abs(dy) >= 1f)) {
                         cb.emitWheel(Math.round(dx), Math.round(dy));
@@ -115,11 +184,12 @@ final class PanelTouchController {
                     return true;
                 }
                 float dist = Math.max(Math.abs(x0 - downX), Math.abs(y0 - downY));
+                if (dist > tapSlopPx) {
+                    pointerMoved = true;
+                    twoFingerTapEligible = false;
+                }
                 if (propTrackpad) {
-                    if (dist > tapSlopPx) {
-                        dragging = true;
-                    }
-                    if (dragging) {
+                    if (pointerMoved) {
                         trackpadX = Math.max(
                                 0f, Math.min(1f, trackpadX + dx / Math.max(1f, viewW) * 1.35f));
                         trackpadY = Math.max(
@@ -127,11 +197,11 @@ final class PanelTouchController {
                         cb.emitPointer(trackpadX, trackpadY);
                     }
                 } else {
-                    if (!dragging && dist > tapSlopPx) {
-                        dragging = true;
+                    if (pointerMoved && !leftButtonDown) {
+                        leftButtonDown = true;
                         cb.emitButton(1, true);
                     }
-                    if (dragging) {
+                    if (leftButtonDown) {
                         float[] uv = cb.mapToRemoteNormalized(x0, y0);
                         trackpadX = uv[0];
                         trackpadY = uv[1];
@@ -141,24 +211,46 @@ final class PanelTouchController {
                 return true;
             }
 
-            case ACT_UP:
             case ACT_CANCEL:
-                if (twoFinger) {
-                    if (actionMasked == ACT_UP
-                            && !twoFingerScrolled
-                            && (eventTimeMs - downAtMs) <= TWO_FINGER_TAP_MAX_MS) {
+                cancelActiveGesture(cb);
+                return true;
+
+            case ACT_UP: {
+                if (!gestureActive || gestureCancelled) {
+                    if (leftButtonDown) {
+                        cb.emitButton(1, false);
+                        leftButtonDown = false;
+                    }
+                    gestureActive = false;
+                    return true;
+                }
+                boolean wasMulti = multiTouchSeen;
+                boolean canTwoFingerTap =
+                        wasMulti
+                                && twoFingerTapEligible
+                                && !twoFingerScrolled
+                                && !pointerMoved
+                                && (eventTimeMs - downAtMs) <= TWO_FINGER_TAP_MAX_MS;
+                boolean wasLeftDown = leftButtonDown;
+                boolean wasMoved = pointerMoved;
+
+                gestureActive = false;
+                twoFingerActive = false;
+                twoFingerTapEligible = false;
+
+                if (wasLeftDown) {
+                    leftButtonDown = false;
+                    cb.emitButton(1, false);
+                    return true;
+                }
+                if (wasMulti) {
+                    if (canTwoFingerTap) {
                         cb.emitButton(2, true);
                         cb.emitButton(2, false);
                     }
-                    twoFinger = false;
-                    twoFingerScrolled = false;
-                    twoFingerSettled = false;
-                    dragging = false;
                     return true;
                 }
-                if (!propTrackpad && dragging) {
-                    cb.emitButton(1, false);
-                } else if (actionMasked == ACT_UP && !dragging) {
+                if (!wasMoved) {
                     long held = eventTimeMs - downAtMs;
                     int btn = held >= LONG_PRESS_RIGHT_CLICK_MS ? 2 : 1;
                     if (propTrackpad) {
@@ -170,8 +262,8 @@ final class PanelTouchController {
                     cb.emitButton(btn, true);
                     cb.emitButton(btn, false);
                 }
-                dragging = false;
                 return true;
+            }
 
             default:
                 return true;

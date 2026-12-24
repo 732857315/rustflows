@@ -406,15 +406,170 @@ pub(crate) fn decode_panel_prop(code: i32) -> Option<SpatialPanelPropKind> {
     }
 }
 
+/// Android `NativeActivity` 生命周期代际协调器（跨平台可单测）。
+///
+/// 解决 `winit 0.30.13` 对 `MainEvent::Destroy` 仅打印 warn 而不退出事件循环、
+/// 导致 `android-activity 0.6.1 notify_destroyed()` 阻塞 Java 主线程触发 5000ms ANR 的问题：
+/// - 每次 `android_main` 启动分配递增代际 `gen`；
+/// - `RustFlowsActivity.onDestroy` 在 `super.onDestroy()` 前调用 `request_destroy()`，
+///   立即标记该代际并调用已注册的 `EventLoopProxy` 退出唤醒器；
+/// - 若 `onDestroy` 早于事件循环注册唤醒器到达，`register_exit_waker()` 会立即补发唤醒；
+/// - Activity 重建时新代际自动隔离旧状态，不残留旧宿主、旧面板或旧 JNI 指针。
+pub struct AndroidLifecycle {
+    inner: std::sync::Mutex<LifecycleState>,
+}
+
+impl std::fmt::Debug for AndroidLifecycle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let st = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        f.debug_struct("AndroidLifecycle")
+            .field("active_gen", &st.active_gen)
+            .field("destroy_requested_gen", &st.destroy_requested_gen)
+            .field("stopped_gen", &st.stopped_gen)
+            .field("has_exit_waker", &st.exit_waker.is_some())
+            .finish()
+    }
+}
+
+type ExitWaker = std::sync::Arc<dyn Fn() + Send + Sync>;
+
+#[derive(Default)]
+struct LifecycleState {
+    active_gen: u64,
+    destroy_requested_gen: u64,
+    stopped_gen: u64,
+    exit_waker: Option<(u64, ExitWaker)>,
+}
+
+impl Default for AndroidLifecycle {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AndroidLifecycle {
+    pub const fn new() -> Self {
+        Self {
+            inner: std::sync::Mutex::new(LifecycleState {
+                active_gen: 0,
+                destroy_requested_gen: 0,
+                stopped_gen: 0,
+                exit_waker: None,
+            }),
+        }
+    }
+
+    pub fn begin_session(&self) -> u64 {
+        let mut st = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        st.active_gen = st.active_gen.saturating_add(1);
+        st.exit_waker = None;
+        st.active_gen
+    }
+
+    pub fn register_exit_waker(&self, waker: ExitWaker) {
+        let fire_now = {
+            let mut st = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let session_gen = st.active_gen;
+            st.exit_waker = Some((session_gen, waker.clone()));
+            session_gen > 0 && st.destroy_requested_gen >= session_gen
+        };
+        if fire_now {
+            waker();
+        }
+    }
+
+    pub fn request_destroy(&self) -> bool {
+        let waker = {
+            let mut st = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if st.active_gen == 0 {
+                return false;
+            }
+            let session_gen = st.active_gen;
+            st.destroy_requested_gen = st.destroy_requested_gen.max(session_gen);
+            st.exit_waker
+                .as_ref()
+                .filter(|(g, _)| *g == session_gen)
+                .map(|(_, w)| w.clone())
+        };
+        if let Some(w) = waker {
+            w();
+        }
+        true
+    }
+
+    pub fn is_destroy_requested(&self) -> bool {
+        let st = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        st.active_gen > 0 && st.destroy_requested_gen >= st.active_gen
+    }
+
+    pub fn finish_session(&self, session_gen: u64) {
+        let mut st = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if st.exit_waker.as_ref().is_some_and(|(g, _)| *g == session_gen) {
+            st.exit_waker = None;
+        }
+        st.stopped_gen = st.stopped_gen.max(session_gen);
+    }
+
+    pub fn stopped_gen(&self) -> u64 {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .stopped_gen
+    }
+}
+
+#[cfg(target_os = "android")]
+static ANDROID_LIFECYCLE: AndroidLifecycle = AndroidLifecycle::new();
+
+#[cfg(target_os = "android")]
+pub(crate) fn lifecycle_begin_session() -> u64 {
+    ANDROID_LIFECYCLE.begin_session()
+}
+
+#[cfg(target_os = "android")]
+pub(crate) fn lifecycle_finish_session(session_gen: u64) {
+    ANDROID_LIFECYCLE.finish_session(session_gen);
+}
+
+#[cfg(target_os = "android")]
+pub fn register_android_exit_waker(waker: ExitWaker) {
+    ANDROID_LIFECYCLE.register_exit_waker(waker);
+}
+
+#[cfg(target_os = "android")]
+pub fn is_android_destroy_requested() -> bool {
+    ANDROID_LIFECYCLE.is_destroy_requested()
+}
+
 #[cfg(target_os = "android")]
 pub use native::{
     Java_dev_rustflows_RustFlowsActivity_nativeOnFilesPicked,
     Java_dev_rustflows_RustFlowsActivity_nativeOnImeCommit,
     Java_dev_rustflows_RustFlowsActivity_nativeOnImeKey,
     Java_dev_rustflows_RustFlowsActivity_nativeOnMouseButton,
+    Java_dev_rustflows_RustFlowsActivity_nativeOnResumeRecheck,
     Java_dev_rustflows_RustFlowsActivity_nativeOnScroll,
     Java_dev_rustflows_RustFlowsActivity_nativeOnShortcut,
     Java_dev_rustflows_RustFlowsActivity_nativeOnThumbstick,
+    Java_dev_rustflows_RustFlowsActivity_nativeRequestDestroy,
     Java_dev_rustflows_RustFlowsCaptureService_nativeIsStreamingActive,
     Java_dev_rustflows_RustFlowsCaptureService_nativeOnAudioPcm,
     Java_dev_rustflows_RustFlowsCaptureService_nativeOnScreenFrame,
@@ -430,13 +585,16 @@ pub use native::{
 };
 #[cfg(target_os = "android")]
 pub(crate) use native::{
-    AndroidGestureInjector, AndroidScreenStream, capture_last_error, clipboard_gen, clipboard_png,
-    close_all_spatial_panels, close_spatial_panel, display_size, drain_ime_events,
-    drain_picked_files, drain_platform_input_events, drain_spatial_panel_events, ensure_jni_linked,
+    AndroidGestureInjector, AndroidScreenStream, accessibility_status, capture_last_error,
+    clear_session_state, clipboard_gen, clipboard_png, close_all_spatial_panels,
+    close_spatial_panel, display_refresh_hz, display_size, drain_ime_events, drain_picked_files,
+    drain_platform_input_events, drain_spatial_panel_events, ensure_jni_linked,
     has_system_overlay_permission, install_apk, is_accessibility_enabled, is_audio_capturing,
     is_capturing, is_privacy_screen_active, is_spatial_panel_open, is_window_focused, lock_screen,
-    mobile_boot_autostart, move_app_to_background, open_accessibility_settings, open_file_picker,
-    open_local_file, open_spatial_panel, push_spatial_panel_frame, request_screen_capture,
+    mobile_boot_autostart, move_app_to_background, open_accessibility_settings,
+    open_accessibility_settings_detailed, open_file_picker, open_local_file, open_spatial_panel,
+    permission_generation, push_spatial_panel_frame, push_spatial_panel_frame_rects,
+    request_screen_capture,
     request_system_overlay_permission, set_clipboard_png, set_ime_waker, set_keep_screen_on,
     set_mobile_boot_autostart, set_privacy_screen, set_soft_keyboard, set_system_floating_orb,
     set_system_volume, stop_screen_capture, system_volume, update_spatial_panel_meta, wake_display,
@@ -452,8 +610,9 @@ mod native {
     use std::time::{Duration, Instant};
 
     use rf_platform_api::{
-        AudioVolume, InputInjector, PlatformError, PlatformImeEvent, PlatformInputEvent,
-        ScreenFrame, ScreenStream, SpatialPanelEvent, SpatialPanelProps,
+        AccessibilityOpenResult, AccessibilityStatus, AudioVolume, InputInjector, PlatformError,
+        PlatformImeEvent, PlatformInputEvent, ScreenFrame, ScreenStream, SpatialPanelEvent,
+        SpatialPanelProps,
     };
 
     use super::{
@@ -544,6 +703,31 @@ mod native {
     static PICKED_FILES_QUEUE: Mutex<VecDeque<PathBuf>> = Mutex::new(VecDeque::new());
     static PANEL_EVENT_QUEUE: Mutex<VecDeque<SpatialPanelEvent>> = Mutex::new(VecDeque::new());
     static IME_WAKER: Mutex<Option<ImeWaker>> = Mutex::new(None);
+    static PERM_REFRESH_GEN: AtomicU64 = AtomicU64::new(1);
+
+    pub(crate) fn clear_session_state() {
+        *IME_WAKER.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        IME_QUEUE
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+        EXTRA_INPUT_QUEUE
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+        PANEL_EVENT_QUEUE
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+        PICKED_FILES_QUEUE
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+    }
+
+    pub(crate) fn permission_generation() -> u64 {
+        PERM_REFRESH_GEN.load(Ordering::Acquire)
+    }
 
     fn wake_ui() {
         let waker = IME_WAKER
@@ -1056,9 +1240,38 @@ mod native {
         }
     }
 
+    /// 由 `RustFlowsActivity.onDestroy` 在 `super.onDestroy()` 之前调用，立刻唤醒并退出 `android_main` 事件循环，
+    /// 防止 `android-activity notify_destroyed()` 阻塞主线程导致 5000ms ANR。
+    ///
+    /// # Safety
+    /// 标准 JNI 签名，无指针解引用。
+    #[unsafe(no_mangle)]
+    #[allow(non_snake_case)]
+    pub unsafe extern "system" fn Java_dev_rustflows_RustFlowsActivity_nativeRequestDestroy(
+        _env: *mut c_void,
+        _cls: *mut c_void,
+    ) {
+        let _ = super::ANDROID_LIFECYCLE.request_destroy();
+    }
+
+    /// 由 `RustFlowsActivity.onResume` / `onWindowFocusChanged(true)` 与无障碍服务连接回调触发，
+    /// 递增权限复查代际并唤醒 UI，确保从系统设置返回后立刻重新检查无障碍与投屏权限状态。
+    ///
+    /// # Safety
+    /// 标准 JNI 签名，无指针解引用。
+    #[unsafe(no_mangle)]
+    #[allow(non_snake_case)]
+    pub unsafe extern "system" fn Java_dev_rustflows_RustFlowsActivity_nativeOnResumeRecheck(
+        _env: *mut c_void,
+        _cls: *mut c_void,
+    ) {
+        PERM_REFRESH_GEN.fetch_add(1, Ordering::AcqRel);
+        wake_ui();
+    }
+
     /// 阻止链接器裁掉所有 JNI 导出符号。
     pub(crate) fn ensure_jni_linked() {
-        let syms: [usize; 19] = [
+        let syms: [usize; 21] = [
             Java_dev_rustflows_RustFlowsCaptureService_nativeOnScreenFrame as *const () as usize,
             Java_dev_rustflows_RustFlowsCaptureService_nativeOnScreenFrameDirect as *const ()
                 as usize,
@@ -1072,6 +1285,8 @@ mod native {
             Java_dev_rustflows_RustFlowsActivity_nativeOnThumbstick as *const () as usize,
             Java_dev_rustflows_RustFlowsActivity_nativeOnShortcut as *const () as usize,
             Java_dev_rustflows_RustFlowsActivity_nativeOnFilesPicked as *const () as usize,
+            Java_dev_rustflows_RustFlowsActivity_nativeRequestDestroy as *const () as usize,
+            Java_dev_rustflows_RustFlowsActivity_nativeOnResumeRecheck as *const () as usize,
             Java_dev_rustflows_RustFlowsPanelActivity_nativeOnPanelPointer as *const () as usize,
             Java_dev_rustflows_RustFlowsPanelActivity_nativeOnPanelButton as *const () as usize,
             Java_dev_rustflows_RustFlowsPanelActivity_nativeOnPanelWheel as *const () as usize,
@@ -1203,6 +1418,36 @@ mod native {
 
     pub(crate) fn is_accessibility_enabled() -> bool {
         call_static_bool(A11Y_CLASS, c"isServiceEnabled", c"()Z", &[])
+    }
+
+    pub(crate) fn accessibility_status() -> AccessibilityStatus {
+        let Some((env, act)) = EnvGuard::attach() else {
+            return if is_accessibility_enabled() {
+                AccessibilityStatus::Connected
+            } else {
+                AccessibilityStatus::NotEnabled
+            };
+        };
+        let Some(cls) = env.load_app_class(act, ACTIVITY_CLASS) else {
+            return AccessibilityStatus::NotEnabled;
+        };
+        let code = env
+            .static_method_id(cls, c"getAccessibilityStatusCode", c"()I")
+            .and_then(|mid| env.call_static_int(cls, mid, &[]))
+            .unwrap_or(0);
+        env.delete_local(cls);
+        AccessibilityStatus::from_android_code(code)
+    }
+
+    pub(crate) fn display_refresh_hz() -> Option<u32> {
+        let (env, act) = EnvGuard::attach()?;
+        let cls = env.load_app_class(act, ACTIVITY_CLASS)?;
+        let hz = env
+            .static_method_id(cls, c"getDisplayRefreshHz", c"()I")
+            .and_then(|mid| env.call_static_int(cls, mid, &[]))
+            .unwrap_or(0);
+        env.delete_local(cls);
+        (hz >= 24).then_some(hz as u32)
     }
 
     pub(crate) fn set_keep_screen_on(enabled: bool) {
@@ -1449,23 +1694,30 @@ mod native {
         env.delete_local(cls);
     }
 
-    pub(crate) fn push_spatial_panel_frame(slot: usize, width: u32, height: u32, bgra: &[u8]) {
+    pub(crate) fn push_spatial_panel_frame(
+        slot: usize,
+        width: u32,
+        height: u32,
+        bgra: &[u8],
+    ) -> bool {
         if width == 0 || height == 0 || bgra.is_empty() {
-            return;
+            return false;
         }
         let Some((env, act)) = EnvGuard::attach() else {
-            return;
+            return false;
         };
         let Some(cls) = env.load_app_class(act, PANEL_CLASS) else {
-            return;
+            return false;
         };
-        // 优先走 Direct ByteBuffer 零 GC 推帧（Quest 3 多达 6 块 3D 独立窗并发 60/90 FPS 无堆抖动）。
-        let pushed_direct = if let Some(mid) =
-            env.static_method_id(cls, c"pushPanelFrameDirect", c"(IIILjava/nio/ByteBuffer;)V")
+        // 优先走 Direct ByteBuffer 零 GC 推帧，并严格返回 Java 端真实接收结果，
+        // 避免推帧失败（窗口尚未就绪或已关闭）却被上层错误标记为已上传。
+        let mut pushed = false;
+        let tried_direct = if let Some(mid) =
+            env.static_method_id(cls, c"pushPanelFrameDirect", c"(IIILjava/nio/ByteBuffer;)Z")
         {
-            // SAFETY: bgra 切片在同步 call_static_void 返回前始终有效，Java 端在返回前已完成像素拷贝。
+            // SAFETY: bgra 切片在同步 call_static_bool 返回前始终有效，Java 端在返回前已完成像素拷贝。
             if let Some(buf) = unsafe { env.new_direct_byte_buffer(bgra) } {
-                let _ = env.call_static_void(
+                pushed = env.call_static_bool(
                     cls,
                     mid,
                     &[
@@ -1483,11 +1735,11 @@ mod native {
         } else {
             false
         };
-        if !pushed_direct
-            && let Some(mid) = env.static_method_id(cls, c"pushPanelFrame", c"(III[B)V")
+        if !tried_direct
+            && let Some(mid) = env.static_method_id(cls, c"pushPanelFrame", c"(III[B)Z")
             && let Some(arr) = env.new_byte_array(bgra)
         {
-            let _ = env.call_static_void(
+            pushed = env.call_static_bool(
                 cls,
                 mid,
                 &[
@@ -1500,6 +1752,67 @@ mod native {
             env.delete_local(arr);
         }
         env.delete_local(cls);
+        pushed
+    }
+
+    pub(crate) fn push_spatial_panel_frame_rects(
+        slot: usize,
+        width: u32,
+        height: u32,
+        bgra: &[u8],
+        dirty_rects: &[(u32, u32, u32, u32)],
+    ) -> bool {
+        if dirty_rects.is_empty() {
+            return push_spatial_panel_frame(slot, width, height, bgra);
+        }
+        if width == 0 || height == 0 || bgra.is_empty() {
+            return false;
+        }
+        let Some((env, act)) = EnvGuard::attach() else {
+            return false;
+        };
+        let Some(cls) = env.load_app_class(act, PANEL_CLASS) else {
+            return false;
+        };
+        let mut packed = Vec::with_capacity(dirty_rects.len() * 4);
+        for &(x, y, w, h) in dirty_rects {
+            packed.push(x as i32);
+            packed.push(y as i32);
+            packed.push(w as i32);
+            packed.push(h as i32);
+        }
+        let mut pushed = false;
+        let mut called = false;
+        if let Some(mid) = env.static_method_id(
+            cls,
+            c"pushPanelFrameRectsDirect",
+            c"(IIILjava/nio/ByteBuffer;[I)Z",
+        ) && let Some(rect_arr) = env.new_int_array(&packed)
+        {
+            // SAFETY: bgra 切片在同步 call_static_bool 返回前始终有效，Java 端仅拷贝脏矩形像素。
+            if let Some(buf) = unsafe { env.new_direct_byte_buffer(bgra) } {
+                pushed = env.call_static_bool(
+                    cls,
+                    mid,
+                    &[
+                        JValue::int(slot as i32),
+                        JValue::int(width as i32),
+                        JValue::int(height as i32),
+                        JValue::obj(buf),
+                        JValue::obj(rect_arr),
+                    ],
+                );
+                env.delete_local(buf);
+                called = true;
+            }
+            env.delete_local(rect_arr);
+        }
+        env.delete_local(cls);
+        if called {
+            pushed
+        } else {
+            push_spatial_panel_frame(slot, width, height, bgra)
+        }
     }
 
     pub(crate) fn request_screen_capture() -> bool {
@@ -1523,7 +1836,22 @@ mod native {
     }
 
     pub(crate) fn open_accessibility_settings() -> bool {
-        call_static_bool(ACTIVITY_CLASS, c"openAccessibilitySettings", c"()Z", &[])
+        open_accessibility_settings_detailed().opened()
+    }
+
+    pub(crate) fn open_accessibility_settings_detailed() -> AccessibilityOpenResult {
+        let Some((env, act)) = EnvGuard::attach() else {
+            return AccessibilityOpenResult::Unavailable;
+        };
+        let Some(cls) = env.load_app_class(act, ACTIVITY_CLASS) else {
+            return AccessibilityOpenResult::Unavailable;
+        };
+        let code = env
+            .static_method_id(cls, c"openAccessibilitySettingsDetailed", c"()I")
+            .and_then(|mid| env.call_static_int(cls, mid, &[]))
+            .unwrap_or(0);
+        env.delete_local(cls);
+        AccessibilityOpenResult::from_android_code(code)
     }
 
     pub(crate) fn set_system_floating_orb(enabled: bool, auto_hide: bool) {
@@ -2171,5 +2499,58 @@ mod tests {
         assert_eq!(decode_panel_prop(8), Some(SpatialPanelPropKind::CycleColorTemp));
         assert_eq!(decode_panel_prop(9), Some(SpatialPanelPropKind::Reset));
         assert_eq!(decode_panel_prop(0), None);
+    }
+
+    #[test]
+    fn android_lifecycle_destroy_before_and_during_run_and_recreation() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let lc = AndroidLifecycle::new();
+
+        // 1. 场景 A：destroy 在注册 waker 之前先到达（Activity 启动期间被 CONFIG_FONT_SCALE 重建），
+        //    随后 register_exit_waker 必须立刻触发退出回调，避免主线程 unloadNativeCode ANR。
+        let g1 = lc.begin_session();
+        assert_eq!(g1, 1);
+        assert!(!lc.is_destroy_requested());
+        lc.request_destroy();
+        assert!(lc.is_destroy_requested());
+        let woke1 = Arc::new(AtomicUsize::new(0));
+        let w1 = woke1.clone();
+        lc.register_exit_waker(Arc::new(move || {
+            w1.fetch_add(1, Ordering::SeqCst);
+        }));
+        assert_eq!(woke1.load(Ordering::SeqCst), 1);
+        lc.finish_session(g1);
+        assert_eq!(lc.stopped_gen(), g1);
+
+        // 2. 场景 B：同进程重建第二次 android_main（g2），destroy_requested 必须清零；运行中触发 destroy 立刻唤醒。
+        let g2 = lc.begin_session();
+        assert_eq!(g2, 2);
+        assert!(!lc.is_destroy_requested());
+        let woke2 = Arc::new(AtomicUsize::new(0));
+        let w2 = woke2.clone();
+        lc.register_exit_waker(Arc::new(move || {
+            w2.fetch_add(1, Ordering::SeqCst);
+        }));
+        assert_eq!(woke2.load(Ordering::SeqCst), 0);
+        lc.request_destroy();
+        assert_eq!(woke2.load(Ordering::SeqCst), 1);
+        assert!(lc.is_destroy_requested());
+
+        // 3. 场景 C：第三次重建（g3）启动后，旧代 g2 晚到 finish_session 绝不能覆盖 g3 的 waker。
+        let g3 = lc.begin_session();
+        assert_eq!(g3, 3);
+        assert!(!lc.is_destroy_requested());
+        let woke3 = Arc::new(AtomicUsize::new(0));
+        let w3 = woke3.clone();
+        lc.register_exit_waker(Arc::new(move || {
+            w3.fetch_add(1, Ordering::SeqCst);
+        }));
+        lc.finish_session(g2);
+        lc.request_destroy();
+        assert_eq!(woke3.load(Ordering::SeqCst), 1);
+        lc.finish_session(g3);
+        assert_eq!(lc.stopped_gen(), g3);
     }
 }

@@ -874,11 +874,45 @@ mod native {
             Ok(true)
         }
 
+        fn drain_discard_outputs(&mut self) -> bool {
+            let mut freed = false;
+            for _ in 0..8 {
+                let mut info = AMediaCodecBufferInfo::default();
+                // SAFETY: codec 已启动，非阻塞取出已就绪输出缓冲以腾空解码器管线。
+                let out_idx = unsafe { AMediaCodec_dequeueOutputBuffer(self.codec, &mut info, 0) };
+                if out_idx == AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED {
+                    self.refresh_output_format();
+                    continue;
+                }
+                if out_idx == AMEDIACODEC_INFO_OUTPUT_BUFFERS_CHANGED {
+                    continue;
+                }
+                if out_idx < 0 {
+                    break;
+                }
+                // SAFETY: 归还本次取出的输出缓冲，避免解码器因输出队列满而死锁输入队列。
+                unsafe { AMediaCodec_releaseOutputBuffer(self.codec, out_idx as usize, false) };
+                freed = true;
+            }
+            freed
+        }
+
         fn queue_bytes(&mut self, bytes: &[u8], flags: u32) -> Result<(), PlatformError> {
-            // SAFETY: codec 已启动；等待最多 10ms 取空闲输入缓冲。
-            let idx = unsafe { AMediaCodec_dequeueInputBuffer(self.codec, 10_000) };
+            // 先等待 8ms；若输入缓冲满，主动清空待取输出缓冲再重试，避免静默丢包破坏参考帧链。
+            let mut idx = -1;
+            for attempt in 0..3 {
+                let timeout_us = if attempt == 0 { 8_000 } else { 4_000 };
+                // SAFETY: codec 已启动；短超时获取空闲输入缓冲。
+                idx = unsafe { AMediaCodec_dequeueInputBuffer(self.codec, timeout_us) };
+                if idx >= 0 {
+                    break;
+                }
+                let _ = self.drain_discard_outputs();
+            }
             if idx < 0 {
-                return Ok(());
+                return Err(PlatformError::Failed(
+                    "MediaCodec 输入缓冲超时，触发关键帧与软解恢复".to_owned(),
+                ));
             }
             let idx = idx as usize;
             let mut cap = 0usize;
@@ -1117,6 +1151,23 @@ mod native {
             }
             self.queue_bytes(annex_b, 0)?;
             self.drain_output()
+        }
+
+        fn is_software(&self) -> bool {
+            self.use_software
+        }
+
+        fn prefer_software(&mut self) -> bool {
+            if self.use_software {
+                return false;
+            }
+            self.use_software = true;
+            self.destroy();
+            true
+        }
+
+        fn reset_for_keyframe(&mut self) {
+            self.destroy();
         }
     }
 

@@ -60,6 +60,29 @@ fn monotonic_ms() -> u64 {
         + 1
 }
 
+/// 远程桌面活动流的真实协商与实显遥测摘要（供系统设置/头显状态页展示，取代固定写死的 60/90 FPS 文案）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamTelemetrySummary {
+    /// 传输路由（例如 `"直连"` / `"P2P"` / `"中继"` / `"Git 兜底"`）。
+    pub route: &'static str,
+    /// 当前解码方式（例如 `"H.264 硬件"` / `"H.264 软件"` / `"RFT2 图块"` / `"等待首帧"`）。
+    pub codec: &'static str,
+    /// 协商目标帧率（FPS）。
+    pub negotiated_fps: u32,
+    /// 实际新帧显示帧率（FPS）。
+    pub actual_fps: u32,
+    /// 实测网络 RTT（毫秒）。
+    pub rtt_ms: Option<u32>,
+    /// 实显帧间隔 P50 / P95（毫秒）。
+    pub frame_interval_p50_ms: Option<u32>,
+    pub frame_interval_p95_ms: Option<u32>,
+    /// 当前是否运行在独立 3D 空间面板模式（统计活动独立面板数）。
+    pub spatial_panels: usize,
+    /// 当前分辨率。
+    pub width: u32,
+    pub height: u32,
+}
+
 /// 跨插件启动总线与浮动提示（Toast）通道，在宿主与各插件之间共享。
 #[derive(Clone, Default)]
 pub struct AppBus {
@@ -83,6 +106,7 @@ pub struct AppBus {
     exit_requested: Arc<AtomicBool>,
     pending_orb_pos: Arc<Mutex<Option<(u8, u8)>>>,
     installed_plugins: Arc<Mutex<BTreeSet<&'static str>>>,
+    stream_telemetry: Arc<Mutex<Option<StreamTelemetrySummary>>>,
 }
 
 impl std::fmt::Debug for AppBus {
@@ -116,6 +140,22 @@ impl AppBus {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .contains(id)
+    }
+
+    /// 更新当前活动远程桌面流的真实协商与实显遥测（无活动流时传入 `None`）。
+    pub fn set_stream_telemetry(&self, telemetry: Option<StreamTelemetrySummary>) {
+        *self
+            .stream_telemetry
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = telemetry;
+    }
+
+    /// 读取当前活动远程桌面流的真实协商与实显遥测。
+    pub fn stream_telemetry(&self) -> Option<StreamTelemetrySummary> {
+        self.stream_telemetry
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// 请求跳转到远程桌面并连接目标设备（按指纹或地址）。
@@ -1120,6 +1160,10 @@ impl UiHost for Host {
 
     fn tick(&mut self, now_ms: u64) {
         Host::tick(self, now_ms);
+    }
+
+    fn stop(&mut self) {
+        Host::stop(self);
     }
 
     fn field_changed(&mut self, page: PageId, field: FieldId, value: String) {

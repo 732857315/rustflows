@@ -926,7 +926,7 @@ pub fn connect_via_git_issue<F>(
 where
     F: FnOnce() -> Result<Link, LinkError>,
 {
-    connect_via_git_issue_mut(
+    let result = connect_via_git_issue_mut(
         endpoint,
         service,
         target_fp,
@@ -934,7 +934,13 @@ where
         waker,
         &mut relay_fallback,
         timing,
-    )
+    );
+    // 单仓库入口没有备用平台；信令提前失败时仍可尝试尚未使用的中继。
+    match (result, relay_fallback) {
+        (Err(LinkError::FingerprintMismatch), _) => Err(LinkError::FingerprintMismatch),
+        (Err(_), Some(try_relay)) => try_relay(),
+        (result, _) => result,
+    }
 }
 
 /// 内部可变中继回调版本：多平台故障切换时，若主平台连建 Issue 都失败，保留 `relay_fallback` 供备用平台使用。
@@ -1094,18 +1100,27 @@ where
         }
     }
 
-    // 2. 若配置了密文中继，优先于 Git 慢速通道尝试。
-    if let Some(try_relay) = relay_fallback.take()
-        && let Ok(link) = try_relay()
-    {
-        let _ = api.create_issue_comment(
-            &endpoint.owner,
-            &endpoint.repo,
-            &issue.number,
-            "RFI1 MODE relay",
-        );
-        let _ = api.close_issue(&endpoint.owner, &endpoint.repo, &issue.number);
-        return Ok(link);
+    // 2. 若配置了密文中继，优先于 Git 慢速通道尝试（指纹不匹配绝不降级到 Git）。
+    if let Some(try_relay) = relay_fallback.take() {
+        match try_relay() {
+            Ok(link) => {
+                let _ = api.create_issue_comment(
+                    &endpoint.owner,
+                    &endpoint.repo,
+                    &issue.number,
+                    "RFI1 MODE relay",
+                );
+                let _ = api.close_issue(&endpoint.owner, &endpoint.repo, &issue.number);
+                return Ok(link);
+            }
+            Err(LinkError::FingerprintMismatch) => {
+                let _ = api.close_issue(&endpoint.owner, &endpoint.repo, &issue.number);
+                return Err(LinkError::FingerprintMismatch);
+            }
+            Err(_) => {
+                // 中继不可达或对端未在中继待命，继续回退到 Git 密文兜底通道。
+            }
+        }
     }
 
     // 3. 终极兜底：复用同一个 Issue 升级为端到端 TLS 1.3 Git 密文通道。

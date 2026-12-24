@@ -506,6 +506,20 @@ impl Agent {
         }
     }
 
+    /// 切换网络接口 / 变更局域网 IP 后强制重建中继待命 TCP，避免旧 NAT 映射上的半开连接长时间失效。
+    pub fn force_reconnect_relay(&mut self, identity: Arc<Identity>, waker: Option<Waker>) {
+        let Some((addr, token, svc)) = self.relay_spec.clone() else {
+            return;
+        };
+        let Some(tx) = self.incoming_tx.clone() else {
+            return;
+        };
+        self.relay = None;
+        if let Ok(standby) = RelayStandby::start(addr, svc, token, identity, tx, waker) {
+            self.relay = Some(standby);
+        }
+    }
+
     /// 设置额外的跨网/局域网接入连接源（替换已有列表；传 `None` 清空）。
     pub fn set_external_incoming(&mut self, rx: Option<Receiver<Link>>) {
         self.external_incomings.clear();

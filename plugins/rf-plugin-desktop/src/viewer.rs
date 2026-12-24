@@ -4,15 +4,16 @@
 //! - 只有对方授予键鼠时才发送输入；只授予画面时为纯观看；
 //! - 画面失去焦点或断开时释放所有按住的键和按钮（rf-core 会话账本另有兜底）。
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use rf_codec::rft3::{MAGIC_V3, Rft3Decoder};
 use rf_codec::tiles::TileDecoder;
 use rf_core::{ControllerOutput, ControllerSession};
 use rf_input::{DisplayId, HidUsage, InputEvent, MouseButton};
-use rf_link::{ChannelKind, Link, LinkEvent};
+use rf_link::{ChannelKind, Link, LinkEvent, PathKind};
 use rf_platform::{AudioVolume, PlatformBackend, SpatialPanelProps, SystemAction};
 use rf_plugin::{VideoAdjust, VideoInput, VideoSurface};
 use rf_proto::msg::{CloseReason, control_message::Body as Control};
@@ -28,15 +29,24 @@ use rf_session::{
 };
 
 use crate::stream::{
-    CAP_H264, CAP_TILES, CAP_TILES_V2, DecoderFactory, QualityMode, decode_capture_error,
-    decode_h264, decode_pong, decode_privacy_state, decode_sleep_on_disconnect_state, encode_caps,
-    encode_keyframe_request, encode_ping, encode_privacy_set, encode_quality, encode_select,
-    encode_sleep_on_disconnect_set, encode_stream_config,
+    CAP_H264, CAP_TILES, CAP_TILES_V2, CAP_TILES_V3, DecoderFactory, QualityMode,
+    decode_capture_error, decode_h264, decode_pong, decode_privacy_state,
+    decode_sleep_on_disconnect_state, encode_caps, encode_focus_hint, encode_keyframe_request,
+    encode_ping, encode_privacy_set, encode_quality, encode_rtt_report, encode_select,
+    encode_sleep_on_disconnect_set, encode_stream_config, encode_tile_ack, encode_tile_miss,
 };
 use rf_platform::VideoDecoder;
 
 /// 远程桌面窗口指针移动最小发送间隔（8ms ≈ 125Hz，避免 1000Hz 鼠标产生冗余网络包，点击前立即冲刷）。
 const DESKTOP_POINTER_COALESCE: Duration = Duration::from_millis(8);
+/// 连续 H.264 无输出达到该阈值时触发软件解码/图块回退（无论是否已出过首帧，彻底杜绝首帧后永久冻屏）。
+pub(crate) const H264_EMPTY_STALL_LIMIT: u32 = 60;
+/// 帧间隔 / 解码耗时滑动窗口样本数（用于真实 P50/P95 遥测）。
+const TELEMETRY_WINDOW: usize = 120;
+/// 单次 UI tick 最多拉取的网络事件数（控制/输入全部即时处理，视频受解码时间预算约束）。
+const MAX_TICK_RECV_EVENTS: usize = 64;
+/// H.264 非关键帧积压超过该阈值时丢弃旧队列并立刻请求关键帧，优先恢复实时低延迟。
+const MAX_PENDING_H264_PFRAMES: usize = 12;
 
 /// 观看一台设备。
 pub(crate) struct Viewer {
@@ -44,17 +54,35 @@ pub(crate) struct Viewer {
     session: ControllerSession,
     start: Instant,
     decoder: TileDecoder,
+    rft3: Rft3Decoder,
     h264_factory: Option<DecoderFactory>,
     h264: Option<Box<dyn VideoDecoder>>,
     /// 上次请求关键帧的时间（限制频率）。
     key_requested: Option<Instant>,
-    /// 连续 H.264 解码失败或无输出计数（超限时自动降级 RFT2 智能图块，杜绝永久黑屏）。
+    /// 连续 H.264 解码失败或无输出计数（超限时自动先保留实例切软解，再降级 RFT2 智能图块，杜绝永久冻屏）。
     h264_err_streak: u32,
     h264_empty_streak: u32,
+    /// 当前是否已升级至软件 H.264 回退（跨关键帧重置保留，不因短暂报错退回已损坏的硬解）。
+    h264_force_software: bool,
+    /// 待解码视频帧缓冲队列（与控制/输入通道分离，支持超时预算让出与过期帧丢弃）。
+    pending_video: VecDeque<(Instant, Vec<u8>)>,
+    /// 收到的视频包总数、因积压/新关键帧跳过丢弃的旧帧数、解码器卡死/回退次数。
+    pub(crate) recv_video_frames: u64,
+    pub(crate) dropped_stale_frames: u64,
+    pub(crate) decoder_stalls: u64,
+    /// 真实新帧显示间隔（ms）与解码耗时（us）滑动窗口，用于计算 P50 / P95。
+    frame_intervals_ms: VecDeque<u32>,
+    decode_times_us: VecDeque<u32>,
+    last_display_frame_at: Option<Instant>,
+    pub(crate) last_queue_age_ms: u32,
     /// 收到的 H.264 帧数。
     pub(crate) h264_frames: u64,
     /// 收到的 RFT2 智能混合帧数。
     pub(crate) rft2_frames: u64,
+    /// 收到的 RFT3 差值/缓存/位移帧数及累计短 ID 缓存命中块数。
+    pub(crate) rft3_frames: u64,
+    pub(crate) rft3_cache_hits: u64,
+    last_focus_hint_at: Option<Instant>,
     /// 当前画质模式（智能 / 无损 / 流畅）。
     pub(crate) quality: QualityMode,
     /// 实时往返延迟（毫秒）。
@@ -73,8 +101,14 @@ pub(crate) struct Viewer {
     pub(crate) stream_bitrate_mbps: u32,
     /// 若已弹出为 Horizon OS / Android 独立 3D 空间窗口，记录占用的槽位号（0..6）。
     pub(crate) panel_slot: Option<usize>,
-    /// 上次推送到独立 3D 空间窗口的画面序号（避免重复上传同一帧）。
+    /// 独立 3D 空间窗口异步拉起时刻（宽限期内不因 Activity 尚未完成 onCreate 而提前清空槽位）。
+    pub(crate) panel_launch_at: Option<Instant>,
+    /// 上次推送到独立 3D 空间窗口的画面序号（仅推帧真实成功时推进，避免失败帧漏重推）。
     pub(crate) panel_pushed_seq: u64,
+    /// 独立 3D 空间窗口专用的待推稀疏脏矩形队列（与主窗 GPU 清理解耦，推帧失败不丢区）。
+    pub(crate) panel_dirty_rects: Vec<(u32, u32, u32, u32)>,
+    /// 是否需要对独立 3D 空间窗口执行整帧推送（首帧、重开、尺寸变化、H.264 或脏区超限时置位）。
+    pub(crate) panel_dirty_full: bool,
     pub(crate) active: bool,
     /// 会话是否曾进入激活态（用于区分“已连接后因对端更新重启断开”与“握手未通过即关闭”）。
     pub(crate) ever_active: bool,
@@ -181,13 +215,26 @@ impl Viewer {
             session,
             start: now,
             decoder: TileDecoder::new(),
+            rft3: Rft3Decoder::new(),
             h264_factory: h264,
             h264: None,
             key_requested: None,
             h264_err_streak: 0,
             h264_empty_streak: 0,
+            h264_force_software: false,
+            pending_video: VecDeque::new(),
+            recv_video_frames: 0,
+            dropped_stale_frames: 0,
+            decoder_stalls: 0,
+            frame_intervals_ms: VecDeque::with_capacity(TELEMETRY_WINDOW),
+            decode_times_us: VecDeque::with_capacity(TELEMETRY_WINDOW),
+            last_display_frame_at: None,
+            last_queue_age_ms: 0,
             h264_frames: 0,
             rft2_frames: 0,
+            rft3_frames: 0,
+            rft3_cache_hits: 0,
+            last_focus_hint_at: None,
             quality: QualityMode::Smart,
             rtt_ms: None,
             last_ping: None,
@@ -200,7 +247,10 @@ impl Viewer {
             stream_fps: 0,
             stream_bitrate_mbps: 0,
             panel_slot: None,
+            panel_launch_at: None,
             panel_pushed_seq: 0,
+            panel_dirty_rects: Vec::new(),
+            panel_dirty_full: true,
             active: false,
             ever_active: false,
             reconnect_attempt: None,
@@ -279,11 +329,11 @@ impl Viewer {
                     if self.active {
                         self.ever_active = true;
                         self.reconnect_attempt = None;
-                        // 告诉对方本机能解码的格式（兼容 RFT1、支持 RFT2 智能混合，有硬件解码器时优先 H.264）。
+                        // 告诉对方本机能解码的格式（兼容 RFT1/RFT2，优先启用 RFT3 差值+缓存+位移，支持按需 H.264 混合）。
                         let caps = if self.h264_factory.is_some() {
-                            CAP_TILES | CAP_TILES_V2 | CAP_H264
+                            CAP_TILES | CAP_TILES_V2 | CAP_TILES_V3 | CAP_H264
                         } else {
-                            CAP_TILES | CAP_TILES_V2
+                            CAP_TILES | CAP_TILES_V2 | CAP_TILES_V3
                         };
                         let _ = self.link.send(ChannelKind::Data, encode_caps(caps));
                         let _ = self
@@ -341,6 +391,8 @@ impl Viewer {
                 if !self.active {
                 } else if let Some((w, h, _, annex_b)) = decode_h264(&payload) {
                     self.on_h264(w, h, annex_b);
+                } else if payload.starts_with(MAGIC_V3) {
+                    self.on_rft3(&payload);
                 } else if self.decoder.apply(&payload).is_ok() {
                     if payload.starts_with(b"RFT2") {
                         self.rft2_frames += 1;
@@ -440,6 +492,8 @@ impl Viewer {
                 if let Some(sent) = decode_pong(&payload) {
                     let rtt = now.saturating_sub(sent).min(u64::from(u32::MAX)) as u32;
                     self.rtt_ms = Some(rtt);
+                    // 将实测 RTT 回传给推流端，替代固定写死的 40ms。
+                    let _ = self.link.send(ChannelKind::Data, encode_rtt_report(rtt));
                 }
             }
             LinkEvent::Frame {
@@ -530,12 +584,203 @@ impl Viewer {
         self.pump();
     }
 
-    /// H.264 画面：解码后整幅更新共享画面。兼容解码器宏块对齐裁剪，连续失败或长期无输出时自动退回 RFT2 智能图块。
-    fn on_h264(&mut self, width: u32, height: u32, annex_b: &[u8]) {
+    /// 立即向被控端请求新的关键帧（用于独立面板重开、软解回退或队列丢帧后的即时画面恢复）。
+    pub(crate) fn request_keyframe_now(&mut self) {
+        self.key_requested = Some(Instant::now());
+        let _ = self.link.send(ChannelKind::Data, encode_keyframe_request());
+    }
+
+    /// 优先处理输入与控制消息，再在严格时间预算内解码最新视频帧，避免 40ms 同步批量解码饿死输入与渲染。
+    /// 返回 `true` 表示队列中仍有未处理事件，调用方应尽快再次唤醒。
+    pub(crate) fn drain_link_prioritized(
+        &mut self,
+        platform: &dyn PlatformBackend,
+        decode_budget: Duration,
+    ) -> bool {
+        // 输入最高优先级：先冲刷待发指针，再读网络包。
+        self.flush_pending_pointer();
+
+        let mut received = 0usize;
+        let mut hit_recv_cap = false;
+        while let Some(event) = self.link.try_recv() {
+            received += 1;
+            match event {
+                LinkEvent::Frame {
+                    kind: ChannelKind::Video,
+                    payload,
+                } => {
+                    self.recv_video_frames = self.recv_video_frames.saturating_add(1);
+                    if self.active {
+                        self.pending_video.push_back((Instant::now(), payload));
+                    }
+                }
+                other => {
+                    self.on_link(other, platform);
+                }
+            }
+            if received >= MAX_TICK_RECV_EVENTS {
+                hit_recv_cap = true;
+                break;
+            }
+        }
+
+        // 若队列中已到达更新的 H.264 IDR 关键帧，直接跳过其前面的旧视频包避免解旧帧拖垮实时性。
+        if self.pending_video.len() > 1 {
+            if let Some(last_idr_idx) = self
+                .pending_video
+                .iter()
+                .rposition(|(_, p)| decode_h264(p).is_some_and(|(_, _, key, _)| key))
+                && last_idr_idx > 0
+            {
+                self.pending_video.drain(..last_idr_idx);
+                self.dropped_stale_frames = self
+                    .dropped_stale_frames
+                    .saturating_add(last_idr_idx as u64);
+            } else if self.pending_video.len() > MAX_PENDING_H264_PFRAMES
+                && self
+                    .pending_video
+                    .iter()
+                    .all(|(_, p)| decode_h264(p).is_some())
+            {
+                let dropped = self.pending_video.len() as u64;
+                self.pending_video.clear();
+                self.dropped_stale_frames = self.dropped_stale_frames.saturating_add(dropped);
+                if let Some(dec) = &mut self.h264 {
+                    dec.reset_for_keyframe();
+                }
+                self.request_keyframe_now();
+            }
+        }
+
+        let decode_started = Instant::now();
+        let mut decoded_count = 0usize;
+        while let Some((enqueued_at, payload)) = self.pending_video.pop_front() {
+            let queue_age = enqueued_at.elapsed().as_millis().min(u128::from(u32::MAX)) as u32;
+            let frame_start = Instant::now();
+            let before_frames = self.frames;
+            if let Some((w, h, _, annex_b)) = decode_h264(&payload) {
+                self.on_h264(w, h, annex_b);
+            } else if payload.starts_with(MAGIC_V3) {
+                self.on_rft3(&payload);
+            } else if self.decoder.apply(&payload).is_ok() {
+                if payload.starts_with(b"RFT2") {
+                    self.rft2_frames += 1;
+                }
+                self.present();
+            }
+            if self.frames > before_frames {
+                self.record_display_timing(frame_start.elapsed(), queue_age);
+            }
+            decoded_count += 1;
+            // 至少推进 1 帧避免饿死，超过严格时间预算立即交还 UI 主线程处理触摸/绘制。
+            if decoded_count >= 1 && decode_started.elapsed() >= decode_budget {
+                break;
+            }
+        }
+
+        !self.pending_video.is_empty() || hit_recv_cap
+    }
+
+    fn record_display_timing(&mut self, decode_dur: Duration, queue_age_ms: u32) {
+        let now = Instant::now();
+        self.last_queue_age_ms = queue_age_ms;
+        if let Some(prev) = self.last_display_frame_at {
+            let interval_ms = now
+                .saturating_duration_since(prev)
+                .as_millis()
+                .min(u128::from(u32::MAX)) as u32;
+            if self.frame_intervals_ms.len() >= TELEMETRY_WINDOW {
+                self.frame_intervals_ms.pop_front();
+            }
+            self.frame_intervals_ms.push_back(interval_ms);
+        }
+        self.last_display_frame_at = Some(now);
+        let us = decode_dur.as_micros().min(u128::from(u32::MAX)) as u32;
+        if self.decode_times_us.len() >= TELEMETRY_WINDOW {
+            self.decode_times_us.pop_front();
+        }
+        self.decode_times_us.push_back(us);
+    }
+
+    pub(crate) fn frame_interval_percentile_ms(&self, pct: usize) -> Option<u32> {
+        percentile_u32(&self.frame_intervals_ms, pct)
+    }
+
+    pub(crate) fn decode_time_percentile_us(&self, pct: usize) -> Option<u32> {
+        percentile_u32(&self.decode_times_us, pct)
+    }
+
+    pub(crate) fn active_codec_label(&self) -> &'static str {
+        if let Some(dec) = &self.h264 {
+            if dec.is_software() || self.h264_force_software {
+                "H.264 软件"
+            } else {
+                "H.264 硬件"
+            }
+        } else if self.rft3_frames > 0 {
+            "RFT3 智能图块"
+        } else if self.rft2_frames > 0 {
+            "RFT2 图块"
+        } else if self.frames > 0 {
+            "RFT1 图块"
+        } else {
+            "等待首帧"
+        }
+    }
+
+    pub(crate) fn route_label(&self) -> &'static str {
+        match self.link.path_kind() {
+            PathKind::Direct => "直连",
+            PathKind::P2p => "P2P",
+            PathKind::Relay => "中继",
+            PathKind::Git => "Git 兜底",
+        }
+    }
+
+    pub(crate) fn negotiated_fps(&self) -> u32 {
+        if self.stream_fps > 0 {
+            self.stream_fps
+        } else if self.link.path_kind() == PathKind::Git {
+            4
+        } else {
+            60
+        }
+    }
+
+    pub(crate) fn telemetry_summary(
+        &self,
+        spatial_panels: usize,
+    ) -> rf_plugin::StreamTelemetrySummary {
+        let (width, height) = {
+            let b = self.surface.lock();
+            (b.width, b.height)
+        };
+        rf_plugin::StreamTelemetrySummary {
+            route: self.route_label(),
+            codec: self.active_codec_label(),
+            negotiated_fps: self.negotiated_fps(),
+            actual_fps: self.fps,
+            rtt_ms: self.rtt_ms,
+            frame_interval_p50_ms: self.frame_interval_percentile_ms(50),
+            frame_interval_p95_ms: self.frame_interval_percentile_ms(95),
+            spatial_panels,
+            width,
+            height,
+        }
+    }
+
+    /// H.264 画面：解码后整幅更新共享画面。兼容解码器宏块对齐裁剪，连续无输出（含首帧之后）或失败时
+    /// 优先原地保留并切换软件 H.264，彻底失败时才退回 RFT2 智能图块，杜绝首帧后永久冻屏与软件回退丢失。
+    pub(crate) fn on_h264(&mut self, width: u32, height: u32, annex_b: &[u8]) {
         self.capture_error = None;
         if self.h264.is_none() {
             match self.h264_factory.as_ref().map(|make| make()) {
-                Some(Ok(d)) => self.h264 = Some(d),
+                Some(Ok(mut d)) => {
+                    if self.h264_force_software {
+                        let _ = d.prefer_software();
+                    }
+                    self.h264 = Some(d);
+                }
                 _ => {
                     self.fallback_to_tiles();
                     return;
@@ -551,6 +796,9 @@ impl Viewer {
                 let needed = row_bytes.saturating_mul(frame.height as usize);
                 if frame.data.len() < needed {
                     return;
+                }
+                if dec.is_software() {
+                    self.h264_force_software = true;
                 }
                 self.h264_err_streak = 0;
                 self.h264_empty_streak = 0;
@@ -593,46 +841,187 @@ impl Viewer {
                 buf.height = out_h;
                 buf.pixels = pixels;
                 buf.dirty = None;
+                buf.dirty_rects.clear();
                 buf.seq += 1;
                 drop(buf);
+                self.panel_dirty_full = true;
+                self.panel_dirty_rects.clear();
                 self.frames += 1;
             }
             Ok(_) => {
-                if self.h264_frames == 0 {
-                    self.h264_empty_streak = self.h264_empty_streak.saturating_add(1);
-                    if self.h264_empty_streak >= 45 {
+                // 无论是否已出过首帧，都持续统计连续无输出，彻底消除首帧后永久冻屏。
+                self.h264_empty_streak = self.h264_empty_streak.saturating_add(1);
+                if self.h264_empty_streak == 15 || self.h264_empty_streak == 35 {
+                    self.request_keyframe_now();
+                } else if self.h264_empty_streak >= H264_EMPTY_STALL_LIMIT {
+                    self.decoder_stalls = self.decoder_stalls.saturating_add(1);
+                    self.h264_empty_streak = 0;
+                    let switched_to_sw = self
+                        .h264
+                        .as_mut()
+                        .is_some_and(|d| !self.h264_force_software && d.prefer_software());
+                    if switched_to_sw {
+                        self.h264_force_software = true;
+                        self.request_keyframe_now();
+                    } else {
                         self.fallback_to_tiles();
                     }
                 }
             }
             Err(_) => {
-                self.h264 = None;
+                self.decoder_stalls = self.decoder_stalls.saturating_add(1);
                 self.h264_err_streak = self.h264_err_streak.saturating_add(1);
+                self.h264_empty_streak = 0;
+                // 关键修复：绝不在首次报错时直接丢弃 self.h264（会丢失 MediaCodecDecoder 内部的 use_software 状态）；
+                // 优先保留已切到软解或可原地切软解的实例并立刻请求关键帧恢复。
+                let preserved_sw = if let Some(d) = &mut self.h264 {
+                    if !self.h264_force_software && (d.is_software() || d.prefer_software()) {
+                        self.h264_force_software = true;
+                        d.reset_for_keyframe();
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if preserved_sw {
+                    self.h264_err_streak = 0;
+                    self.request_keyframe_now();
+                    return;
+                }
                 if self.h264_err_streak >= 3
                     || (self.h264_frames == 0 && self.h264_err_streak >= 2)
                 {
                     self.fallback_to_tiles();
                     return;
                 }
+                if let Some(d) = &mut self.h264 {
+                    d.reset_for_keyframe();
+                }
                 let due = self
                     .key_requested
                     .is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(1));
                 if due {
-                    self.key_requested = Some(Instant::now());
-                    let _ = self.link.send(ChannelKind::Data, encode_keyframe_request());
+                    self.request_keyframe_now();
                 }
             }
         }
     }
 
-    /// 硬件 H.264 解码不可用或持续失败时自动退回 RFT2 智能图块编码，确保任意设备始终可见画面。
+    /// 硬件 H.264 解码不可用或持续失败时自动退回 RFT3/RFT2 智能图块编码，确保任意设备始终可见画面。
     fn fallback_to_tiles(&mut self) {
         self.h264 = None;
         self.h264_factory = None;
-        let _ = self
-            .link
-            .send(ChannelKind::Data, encode_caps(CAP_TILES | CAP_TILES_V2));
+        let _ = self.link.send(
+            ChannelKind::Data,
+            encode_caps(CAP_TILES | CAP_TILES_V2 | CAP_TILES_V3),
+        );
         let _ = self.link.send(ChannelKind::Data, encode_keyframe_request());
+    }
+
+    /// 仅测试用：显式淘汰观看端 RFT3 缓存槽以注入缓存引用丢失故障。
+    #[cfg(test)]
+    pub(crate) fn evict_rft3_slot(&mut self, slot: u16) {
+        self.rft3.evict_slot(slot);
+    }
+
+    /// 应用 `RFT3` 差值/缓存/CopyRect 图块包，保留稀疏脏矩形并即时回传缓存 ACK / 局部未命中重传请求。
+    fn on_rft3(&mut self, payload: &[u8]) {
+        let Ok(fb) = self.rft3.apply(payload) else {
+            let due = self
+                .key_requested
+                .is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(1));
+            if due {
+                self.request_keyframe_now();
+            }
+            return;
+        };
+        self.rft3_frames = self.rft3_frames.saturating_add(1);
+        self.rft3_cache_hits = self.rft3_cache_hits.saturating_add(u64::from(fb.cache_hits));
+        if let Some((epoch, seq)) = fb.ack {
+            let _ = self
+                .link
+                .send(ChannelKind::Data, encode_tile_ack(epoch, seq));
+        }
+        if !fb.misses.is_empty() {
+            // 单条 RFDMRQ 上限 32 块，超限时分片回传，避免大面积缓存未命中时丢失尾部图块。
+            for chunk in fb.misses.chunks(32) {
+                let _ = self
+                    .link
+                    .send(ChannelKind::Data, encode_tile_miss(fb.cache_epoch, chunk));
+            }
+        }
+        self.present_rft3();
+    }
+
+    /// 把 `RFT3` 解码出的稀疏脏矩形逐区复制到共享画面，绝不把屏幕两对角合并成整屏拷贝。
+    fn present_rft3(&mut self) {
+        let (w, h) = self.rft3.size();
+        if w == 0 || h == 0 {
+            return;
+        }
+        let rects = self.rft3.take_dirty_rects();
+        if rects.is_empty() {
+            return;
+        }
+        let src = self.rft3.pixels();
+        let mut buf = self.surface.lock();
+        let resized = (buf.width, buf.height) != (w, h);
+        if resized {
+            buf.width = w;
+            buf.height = h;
+            buf.pixels = src.to_vec();
+            buf.dirty = Some((0, 0, w, h));
+            buf.dirty_rects.clear();
+            buf.dirty_rects.push((0, 0, w, h));
+            self.panel_dirty_full = true;
+            self.panel_dirty_rects.clear();
+        } else {
+            let row = w as usize * 4;
+            for &(x, y, rw, rh) in &rects {
+                let cw = rw.min(w.saturating_sub(x));
+                let ch = rh.min(h.saturating_sub(y));
+                if cw == 0 || ch == 0 {
+                    continue;
+                }
+                for r in y as usize..(y + ch) as usize {
+                    let a = r * row + x as usize * 4;
+                    let b = a + cw as usize * 4;
+                    buf.pixels[a..b].copy_from_slice(&src[a..b]);
+                }
+                buf.dirty = Some(match buf.dirty {
+                    None => (x, y, cw, ch),
+                    Some((dx, dy, dw, dh)) => {
+                        let (x0, y0) = (dx.min(x), dy.min(y));
+                        let (x1, y1) = ((dx + dw).max(x + cw), (dy + dh).max(y + ch));
+                        (x0, y0, x1 - x0, y1 - y0)
+                    }
+                });
+                if buf.dirty_rects.len() < 32 {
+                    buf.dirty_rects.push((x, y, cw, ch));
+                } else {
+                    // 超过上限时回退单包围盒。
+                    let bb = buf.dirty;
+                    buf.dirty_rects.clear();
+                    if let Some(r) = bb {
+                        buf.dirty_rects.push(r);
+                    }
+                }
+                if !self.panel_dirty_full {
+                    if self.panel_dirty_rects.len() < 32 {
+                        self.panel_dirty_rects.push((x, y, cw, ch));
+                    } else {
+                        self.panel_dirty_full = true;
+                        self.panel_dirty_rects.clear();
+                    }
+                }
+            }
+        }
+        buf.seq += 1;
+        drop(buf);
+        self.frames += 1;
+        self.capture_error = None;
     }
 
     /// 把解码后的变化区域复制到共享画面。
@@ -668,7 +1057,11 @@ impl Viewer {
                 (x0, y0, x1 - x0, y1 - y0)
             }
         });
+        buf.dirty_rects.clear();
         buf.seq += 1;
+        drop(buf);
+        self.panel_dirty_full = true;
+        self.panel_dirty_rects.clear();
         self.frames += 1;
         self.capture_error = None;
     }
@@ -1203,7 +1596,9 @@ impl Viewer {
 
     fn release_video_memory(&mut self) {
         self.decoder.release_memory();
+        self.rft3.release_memory();
         self.h264 = None;
+        self.pending_video.clear();
         self.surface.clear();
         self.pending_pointer = None;
         self.last_pointer = None;
@@ -1250,6 +1645,13 @@ impl Viewer {
                     self.last_pointer = Some(coords);
                     self.last_pointer_at = Some(Instant::now());
                     self.send(ev);
+                    if self
+                        .last_focus_hint_at
+                        .is_none_or(|t| t.elapsed() >= Duration::from_millis(100))
+                    {
+                        self.last_focus_hint_at = Some(Instant::now());
+                        let _ = self.link.send(ChannelKind::Data, encode_focus_hint(nx, ny));
+                    }
                 } else {
                     self.pending_pointer = Some(ev);
                 }
@@ -1384,6 +1786,16 @@ pub(crate) fn ascii_char_to_hid(ch: char) -> Option<(u16, bool)> {
         _ => return None,
     };
     Some(pair)
+}
+
+pub(crate) fn percentile_u32(samples: &VecDeque<u32>, pct: usize) -> Option<u32> {
+    if samples.is_empty() {
+        return None;
+    }
+    let mut sorted: Vec<u32> = samples.iter().copied().collect();
+    sorted.sort_unstable();
+    let idx = ((sorted.len() - 1) * pct.min(100)) / 100;
+    sorted.get(idx).copied()
 }
 
 #[cfg(test)]

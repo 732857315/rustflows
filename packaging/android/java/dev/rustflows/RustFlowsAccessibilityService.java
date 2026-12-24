@@ -226,6 +226,7 @@ public class RustFlowsAccessibilityService extends AccessibilityService {
     protected void onServiceConnected() {
         super.onServiceConnected();
         instance = new WeakReference<>(this);
+        RustFlowsActivity.notifyAccessibilityStateChanged();
     }
 
     @Override
@@ -243,6 +244,7 @@ public class RustFlowsAccessibilityService extends AccessibilityService {
         if (instance.get() == this) {
             instance = new WeakReference<>(null);
         }
+        RustFlowsActivity.notifyAccessibilityStateChanged();
         return super.onUnbind(intent);
     }
 
@@ -251,6 +253,7 @@ public class RustFlowsAccessibilityService extends AccessibilityService {
         if (instance.get() == this) {
             instance = new WeakReference<>(null);
         }
+        RustFlowsActivity.notifyAccessibilityStateChanged();
         super.onDestroy();
     }
 

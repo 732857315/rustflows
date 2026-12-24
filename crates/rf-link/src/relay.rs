@@ -10,13 +10,13 @@
 //! - **安全边界**：中继永远只能看到密文；即使中继恶意撮合错误设备，TLS 1.3 握手期的公钥指纹固定
 //!   也会立即失败关闭（[`LinkError::FingerprintMismatch`]）。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 
@@ -403,11 +403,17 @@ pub struct RelayStats {
 
 type WaitingKey = (Fingerprint, RelayService);
 
+struct WaitingTable {
+    entries: HashMap<WaitingKey, TcpStream>,
+    probing: HashSet<WaitingKey>,
+}
+
 struct ServerState {
     expected_tag: Option<[u8; 32]>,
     max_waiting: usize,
     max_sessions: usize,
-    waiting: Mutex<HashMap<WaitingKey, TcpStream>>,
+    waiting: Mutex<WaitingTable>,
+    waiting_cv: Condvar,
     active_sessions: AtomicUsize,
     total_paired: AtomicU64,
     stop: AtomicBool,
@@ -464,7 +470,11 @@ impl RelayServer {
             expected_tag,
             max_waiting: config.max_waiting.max(1),
             max_sessions: config.max_sessions.max(1),
-            waiting: Mutex::new(HashMap::new()),
+            waiting: Mutex::new(WaitingTable {
+                entries: HashMap::new(),
+                probing: HashSet::new(),
+            }),
+            waiting_cv: Condvar::new(),
             active_sessions: AtomicUsize::new(0),
             total_paired: AtomicU64::new(0),
             stop: AtomicBool::new(false),
@@ -519,7 +529,12 @@ impl RelayServer {
 
     /// 运行统计。
     pub fn stats(&self) -> RelayStats {
-        let waiting = self.state.waiting.lock().map(|m| m.len()).unwrap_or(0);
+        let waiting = self
+            .state
+            .waiting
+            .lock()
+            .map(|t| t.entries.len() + t.probing.len())
+            .unwrap_or(0);
         RelayStats {
             waiting,
             active_sessions: self.state.active_sessions.load(Ordering::SeqCst),
@@ -534,10 +549,12 @@ impl RelayServer {
         }
         // 连接一次自己唤醒阻塞中的 accept。
         let _ = TcpStream::connect(SocketAddr::from(([127, 0, 0, 1], self.addr.port())));
-        if let Ok(mut map) = self.state.waiting.lock() {
-            for (_, s) in map.drain() {
+        if let Ok(mut table) = self.state.waiting.lock() {
+            for (_, s) in table.entries.drain() {
                 let _ = s.shutdown(Shutdown::Both);
             }
+            table.probing.clear();
+            self.state.waiting_cv.notify_all();
         }
         if let Some(t) = self.accept_thread.take() {
             let _ = t.join();
@@ -555,14 +572,19 @@ impl Drop for RelayServer {
 }
 
 fn keepalive_sweep(state: &ServerState) {
-    // 取出快照避免持锁做网络 IO。
+    // 取出快照避免持锁做网络 IO，同时在 probing 集合中登记正在心跳探测的键，
+    // 避免并发 OP_CONNECT 在心跳 1–3 秒探测窗口内误判设备离线（心跳配对竞态修复）。
     let keys: Vec<WaitingKey> = state
         .waiting
         .lock()
-        .map(|m| m.keys().copied().collect())
+        .map(|t| t.entries.keys().copied().collect())
         .unwrap_or_default();
     for key in keys {
-        let popped = state.waiting.lock().ok().and_then(|mut m| m.remove(&key));
+        let popped = state.waiting.lock().ok().and_then(|mut t| {
+            let s = t.entries.remove(&key)?;
+            t.probing.insert(key);
+            Some(s)
+        });
         let Some(mut s) = popped else {
             continue;
         };
@@ -572,11 +594,15 @@ fn keepalive_sweep(state: &ServerState) {
         let alive = s.write_all(&[BYTE_KEEPALIVE]).is_ok()
             && s.read_exact(&mut pong).is_ok()
             && pong[0] == BYTE_KEEPALIVE;
-        if alive && !state.stop.load(Ordering::SeqCst) {
-            if let Ok(mut m) = state.waiting.lock() {
+        if let Ok(mut t) = state.waiting.lock() {
+            t.probing.remove(&key);
+            if alive && !state.stop.load(Ordering::SeqCst) {
                 // 只在期间没有新注册覆盖时放回。
-                m.entry(key).or_insert(s);
+                t.entries.entry(key).or_insert(s);
+            } else {
+                let _ = s.shutdown(Shutdown::Both);
             }
+            state.waiting_cv.notify_all();
         } else {
             let _ = s.shutdown(Shutdown::Both);
         }
@@ -602,21 +628,24 @@ fn handle_client(mut stream: TcpStream, state: Arc<ServerState>) {
     let key = (fp, service);
     match op {
         OP_REGISTER => {
-            let Ok(mut waiting) = state.waiting.lock() else {
+            let Ok(mut table) = state.waiting.lock() else {
                 return;
             };
-            if !waiting.contains_key(&key) && waiting.len() >= state.max_waiting {
-                drop(waiting);
+            if !table.entries.contains_key(&key)
+                && (table.entries.len() + table.probing.len()) >= state.max_waiting
+            {
+                drop(table);
                 let _ = stream.write_all(&[STATUS_ERR_FULL]);
                 return;
             }
             if stream.write_all(&[STATUS_REGISTERED]).is_err() {
                 return;
             }
-            // 同设备重新注册时关闭旧槽位。
-            if let Some(old) = waiting.insert(key, stream) {
+            // 同设备重新注册时关闭旧槽位并唤醒可能正在等待的配对请求。
+            if let Some(old) = table.entries.insert(key, stream) {
                 let _ = old.shutdown(Shutdown::Both);
             }
+            state.waiting_cv.notify_all();
         }
         OP_CONNECT => {
             // 原子检查会话上限。
@@ -629,7 +658,27 @@ fn handle_client(mut stream: TcpStream, state: Arc<ServerState>) {
             let guard = SessionGuard {
                 state: state.clone(),
             };
-            let agent = state.waiting.lock().ok().and_then(|mut m| m.remove(&key));
+            // 若目标设备恰好处于 keepalive_sweep 探测中，短暂等待探测归还槽位，避免误报离线。
+            let agent = (|| -> Option<TcpStream> {
+                let mut table = state.waiting.lock().ok()?;
+                let deadline = Instant::now() + Duration::from_secs(4);
+                loop {
+                    if let Some(s) = table.entries.remove(&key) {
+                        return Some(s);
+                    }
+                    if !table.probing.contains(&key) || state.stop.load(Ordering::SeqCst) {
+                        return None;
+                    }
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        return None;
+                    }
+                    match state.waiting_cv.wait_timeout(table, rem) {
+                        Ok((t, _)) => table = t,
+                        Err(_) => return None,
+                    }
+                }
+            })();
             let Some(mut agent_stream) = agent else {
                 let _ = stream.write_all(&[STATUS_ERR_OFFLINE]);
                 return;
@@ -825,5 +874,77 @@ mod tests {
         .unwrap_err();
         assert!(matches!(err, LinkError::FingerprintMismatch), "{err}");
         server_thread.join().unwrap();
+    }
+
+    /// 回归：中继 keepalive 心跳巡检与并发 OP_CONNECT 配对竞态时，绝不能把在线待命设备误判为离线。
+    #[test]
+    fn keepalive_sweep_concurrent_with_connect_never_drops_online_standby() {
+        let relay = start_relay(None);
+        let addr = relay.local_addr().to_string();
+        let agent_id = Arc::new(Identity::generate().unwrap());
+        let ctl_id = Identity::generate().unwrap();
+        let (tx, rx) = mpsc::channel();
+        let standby = RelayStandby::start(
+            addr.clone(),
+            RelayService::Desktop,
+            None,
+            agent_id.clone(),
+            tx,
+            None,
+        )
+        .unwrap();
+
+        // 1. 确定性命中 probing 窗口：把在线待命流移入 probing 150ms，期间并发 OP_CONNECT 必须等待归还并配对成功。
+        wait_until(|| standby.is_connected());
+        let key = (agent_id.fingerprint(), RelayService::Desktop);
+        let held_stream = {
+            let mut t = relay.state.waiting.lock().unwrap();
+            let s = t.entries.remove(&key).expect("standby must be registered");
+            t.probing.insert(key);
+            s
+        };
+        let state_bg = relay.state.clone();
+        let return_h = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(150));
+            let mut t = state_bg.waiting.lock().unwrap();
+            t.probing.remove(&key);
+            t.entries.entry(key).or_insert(held_stream);
+            state_bg.waiting_cv.notify_all();
+        });
+        let ctl = connect_via_relay(
+            &addr,
+            agent_id.fingerprint(),
+            RelayService::Desktop,
+            None,
+            &ctl_id,
+            None,
+        )
+        .expect("probing 期间到达的 OP_CONNECT 绝不能误报离线");
+        let agent = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        return_h.join().unwrap();
+        assert_eq!(ctl.path_kind(), PathKind::Relay);
+        assert_eq!(ctl.peer_fingerprint(), agent_id.fingerprint());
+        assert_eq!(agent.peer_fingerprint(), ctl_id.fingerprint());
+
+        // 2. 连续 8 轮并发触发真实 keepalive_sweep 与 OP_CONNECT 配对。
+        for _round in 0..8 {
+            wait_until(|| standby.is_connected());
+            let st = relay.state.clone();
+            let sweep_h = thread::spawn(move || keepalive_sweep(&st));
+            let ctl = connect_via_relay(
+                &addr,
+                agent_id.fingerprint(),
+                RelayService::Desktop,
+                None,
+                &ctl_id,
+                None,
+            )
+            .expect("并发 keepalive_sweep 不应影响配对");
+            let agent = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            sweep_h.join().unwrap();
+            assert_eq!(ctl.path_kind(), PathKind::Relay);
+            assert_eq!(ctl.peer_fingerprint(), agent_id.fingerprint());
+            assert_eq!(agent.peer_fingerprint(), ctl_id.fingerprint());
+        }
     }
 }

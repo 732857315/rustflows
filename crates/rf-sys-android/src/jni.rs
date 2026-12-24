@@ -72,11 +72,13 @@ const IDX_RELEASE_STRING_UTF_CHARS: usize = 170;
 const IDX_GET_ARRAY_LENGTH: usize = 171;
 const IDX_GET_OBJECT_ARRAY_ELEMENT: usize = 173;
 const IDX_NEW_BYTE_ARRAY: usize = 176;
+const IDX_NEW_INT_ARRAY: usize = 179;
 const IDX_GET_BYTE_ARRAY_ELEMENTS: usize = 184;
 const IDX_GET_SHORT_ARRAY_ELEMENTS: usize = 186;
 const IDX_RELEASE_BYTE_ARRAY_ELEMENTS: usize = 192;
 const IDX_RELEASE_SHORT_ARRAY_ELEMENTS: usize = 194;
 const IDX_SET_BYTE_ARRAY_REGION: usize = 208;
+const IDX_SET_INT_ARRAY_REGION: usize = 211;
 
 #[repr(C)]
 #[derive(Copy, Clone)]
@@ -114,6 +116,29 @@ pub fn init_android_app(vm: *mut c_void, activity: *mut c_void) {
     JAVA_VM.store(vm, Ordering::SeqCst);
     ACTIVITY.store(activity, Ordering::SeqCst);
     crate::host::ensure_jni_linked();
+}
+
+/// 在 `android_main` 开启新 Activity 会话代际时绑定 `JavaVM *` / `Activity`，并清理旧会话残留队列。
+pub fn begin_android_session(vm: *mut c_void, activity: *mut c_void) -> u64 {
+    let session_gen = crate::host::lifecycle_begin_session();
+    crate::host::clear_session_state();
+    JAVA_VM.store(vm, Ordering::SeqCst);
+    ACTIVITY.store(activity, Ordering::SeqCst);
+    crate::host::ensure_jni_linked();
+    session_gen
+}
+
+/// 在 `android_main` 退出前原子解绑旧 Activity 指针（仅当仍指向本实例时清零，绝不误伤重建后的新实例），
+/// 并释放会话唤醒器与输入队列，确保 `NativeActivity.unloadNativeCode` 毫秒级返回无 ANR。
+pub fn end_android_session(session_gen: u64, activity: *mut c_void) {
+    let _ = ACTIVITY.compare_exchange(
+        activity,
+        std::ptr::null_mut(),
+        Ordering::SeqCst,
+        Ordering::SeqCst,
+    );
+    crate::host::clear_session_state();
+    crate::host::lifecycle_finish_session(session_gen);
 }
 
 pub(crate) struct EnvGuard {
@@ -527,6 +552,30 @@ impl EnvGuard {
                 unsafe { self.fn_ptr(IDX_SET_BYTE_ARRAY_REGION) };
             // SAFETY: arr 长度为 len，bytes.as_ptr() 包含 len 字节且 u8/i8 布局一致。
             unsafe { set_region(self.env, arr, 0, len, bytes.as_ptr().cast::<i8>()) };
+            if self.clear_exception() {
+                self.delete_local(arr);
+                return None;
+            }
+        }
+        Some(arr)
+    }
+
+    pub(crate) fn new_int_array(&self, vals: &[i32]) -> Option<JObject> {
+        let len = i32::try_from(vals.len()).ok()?;
+        // SAFETY: NewIntArray 槽位签名固定（NDK jni.h #179）。
+        let alloc: unsafe extern "C" fn(*mut JniEnv, JInt) -> JObject =
+            unsafe { self.fn_ptr(IDX_NEW_INT_ARRAY) };
+        // SAFETY: self.env 有效且 len >= 0。
+        let arr = unsafe { alloc(self.env, len) };
+        if self.clear_exception() || arr.is_null() {
+            return None;
+        }
+        if !vals.is_empty() {
+            // SAFETY: SetIntArrayRegion 槽位签名固定（NDK jni.h #211）。
+            let set_region: unsafe extern "C" fn(*mut JniEnv, JObject, JInt, JInt, *const JInt) =
+                unsafe { self.fn_ptr(IDX_SET_INT_ARRAY_REGION) };
+            // SAFETY: arr 长度为 len，vals.as_ptr() 包含 len 个连续 i32。
+            unsafe { set_region(self.env, arr, 0, len, vals.as_ptr()) };
             if self.clear_exception() {
                 self.delete_local(arr);
                 return None;

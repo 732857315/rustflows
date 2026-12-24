@@ -6,10 +6,11 @@ use rf_link::Link;
 use rf_session::{Screen, ViewStream};
 
 pub(crate) use rf_session::video::{
-    CAP_H264, CAP_TILES, CAP_TILES_V2, DecoderFactory, Media, QualityMode, decode_capture_error,
-    decode_h264, decode_pong, decode_privacy_state, decode_sleep_on_disconnect_state, encode_caps,
-    encode_keyframe_request, encode_ping, encode_privacy_set, encode_quality, encode_select,
-    encode_sleep_on_disconnect_set, encode_stream_config,
+    CAP_H264, CAP_TILES, CAP_TILES_V2, CAP_TILES_V3, DecoderFactory, Media, QualityMode,
+    decode_capture_error, decode_h264, decode_pong, decode_privacy_state,
+    decode_sleep_on_disconnect_state, encode_caps, encode_focus_hint, encode_keyframe_request,
+    encode_ping, encode_privacy_set, encode_quality, encode_rtt_report, encode_select,
+    encode_sleep_on_disconnect_set, encode_stream_config, encode_tile_ack, encode_tile_miss,
 };
 #[cfg(test)]
 pub(crate) use rf_session::video::{Capture, EncoderFactory};

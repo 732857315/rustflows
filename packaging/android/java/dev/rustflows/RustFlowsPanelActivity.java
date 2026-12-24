@@ -72,7 +72,11 @@ public class RustFlowsPanelActivity extends Activity {
     private static final int PROP_CYCLE_CURVATURE = 11;
     private static final int PROP_SATURATION = 12;
 
+    private static final long PANEL_LAUNCH_GRACE_MS = 3_000L;
+
     private static final ConcurrentHashMap<Integer, RustFlowsPanelActivity> OPEN_PANELS =
+            new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<Integer, Long> PENDING_PANEL_LAUNCHES =
             new ConcurrentHashMap<>();
 
     private static native void nativeOnPanelPointer(int slot, float nx, float ny);
@@ -139,19 +143,23 @@ public class RustFlowsPanelActivity extends Activity {
                 Intent.FLAG_ACTIVITY_NEW_TASK
                         | Intent.FLAG_ACTIVITY_MULTIPLE_TASK
                         | Intent.FLAG_ACTIVITY_LAUNCH_ADJACENT);
+        PENDING_PANEL_LAUNCHES.put(slot, SystemClock.uptimeMillis());
         host.runOnUiThread(() -> {
             if (!host.isFinishing()) {
                 try {
                     host.startActivity(intent);
                 } catch (RuntimeException ignored) {
-                    // Multi-window launch not permitted on this device.
+                    PENDING_PANEL_LAUNCHES.remove(slot);
                 }
+            } else {
+                PENDING_PANEL_LAUNCHES.remove(slot);
             }
         });
         return true;
     }
 
     public static void closePanel(int slot) {
+        PENDING_PANEL_LAUNCHES.remove(slot);
         RustFlowsPanelActivity act = OPEN_PANELS.remove(slot);
         if (act != null && !act.isFinishing()) {
             act.runOnUiThread(act::finish);
@@ -159,6 +167,7 @@ public class RustFlowsPanelActivity extends Activity {
     }
 
     public static void closeAllPanels() {
+        PENDING_PANEL_LAUNCHES.clear();
         for (Map.Entry<Integer, RustFlowsPanelActivity> e : OPEN_PANELS.entrySet()) {
             RustFlowsPanelActivity act = e.getValue();
             if (act != null && !act.isFinishing()) {
@@ -170,7 +179,17 @@ public class RustFlowsPanelActivity extends Activity {
 
     public static boolean isPanelOpen(int slot) {
         RustFlowsPanelActivity act = OPEN_PANELS.get(slot);
-        return act != null && !act.isFinishing() && !act.isDestroyed();
+        if (act != null && !act.isFinishing() && !act.isDestroyed()) {
+            return true;
+        }
+        Long launchAt = PENDING_PANEL_LAUNCHES.get(slot);
+        if (launchAt != null) {
+            if (SystemClock.uptimeMillis() - launchAt <= PANEL_LAUNCH_GRACE_MS) {
+                return true;
+            }
+            PENDING_PANEL_LAUNCHES.remove(slot, launchAt);
+        }
+        return false;
     }
 
     public static void updatePanelMeta(
@@ -225,20 +244,33 @@ public class RustFlowsPanelActivity extends Activity {
         });
     }
 
-    public static void pushPanelFrame(int slot, int width, int height, byte[] bgra) {
+    public static boolean pushPanelFrame(int slot, int width, int height, byte[] bgra) {
         RustFlowsPanelActivity act = OPEN_PANELS.get(slot);
-        if (act == null || act.isFinishing() || act.canvasView == null) {
-            return;
+        if (act == null || act.isFinishing() || act.isDestroyed() || act.canvasView == null) {
+            return false;
         }
-        act.canvasView.updateFrame(width, height, bgra);
+        return act.canvasView.updateFrame(width, height, bgra);
     }
 
-    public static void pushPanelFrameDirect(int slot, int width, int height, ByteBuffer bgra) {
+    public static boolean pushPanelFrameDirect(int slot, int width, int height, ByteBuffer bgra) {
         RustFlowsPanelActivity act = OPEN_PANELS.get(slot);
-        if (act == null || act.isFinishing() || act.canvasView == null) {
-            return;
+        if (act == null || act.isFinishing() || act.isDestroyed() || act.canvasView == null) {
+            return false;
         }
-        act.canvasView.updateFrameDirect(width, height, bgra);
+        return act.canvasView.updateFrameDirect(width, height, bgra);
+    }
+
+    /**
+     * Pushes sparse dirty rectangles {@code rects = [x0, y0, w0, h0, ...]} from a Direct BGRA
+     * frame into the open panel without converting unchanged pixels.
+     */
+    public static boolean pushPanelFrameRectsDirect(
+            int slot, int width, int height, ByteBuffer bgra, int[] rects) {
+        RustFlowsPanelActivity act = OPEN_PANELS.get(slot);
+        if (act == null || act.isFinishing() || act.isDestroyed() || act.canvasView == null) {
+            return false;
+        }
+        return act.canvasView.updateFrameRectsDirect(width, height, bgra, rects);
     }
 
     @Override
@@ -252,6 +284,7 @@ public class RustFlowsPanelActivity extends Activity {
             initialTitle = "RustFlows 屏 " + (slot + 1);
         }
         setTitle(initialTitle);
+        PENDING_PANEL_LAUNCHES.remove(slot);
         OPEN_PANELS.put(slot, this);
 
         FrameLayout root = new FrameLayout(this);
@@ -469,18 +502,56 @@ public class RustFlowsPanelActivity extends Activity {
             } catch (UnsatisfiedLinkError ignored) {
                 // Native library not yet bound.
             }
+        } else {
+            releaseAllPressedButtons();
         }
     }
 
     @Override
+    protected void onPause() {
+        releaseAllPressedButtons();
+        super.onPause();
+    }
+
+    @Override
     protected void onDestroy() {
+        releaseAllPressedButtons();
+        PENDING_PANEL_LAUNCHES.remove(slot);
         OPEN_PANELS.remove(slot, this);
+        if (canvasView != null) {
+            canvasView.releaseBuffers();
+        }
         try {
             nativeOnPanelClosed(slot);
         } catch (UnsatisfiedLinkError ignored) {
             // Native library not yet bound.
         }
         super.onDestroy();
+    }
+
+    private void releaseAllPressedButtons() {
+        if (canvasView != null) {
+            canvasView.touchController.cancelActiveGesture(canvasView.touchCallbacks);
+        }
+        int prev = lastMouseButtons;
+        if (prev != 0) {
+            lastMouseButtons = 0;
+            if ((prev & MotionEvent.BUTTON_PRIMARY) != 0) {
+                emitButton(1, false);
+            }
+            if ((prev & MotionEvent.BUTTON_SECONDARY) != 0) {
+                emitButton(2, false);
+            }
+            if ((prev & MotionEvent.BUTTON_TERTIARY) != 0) {
+                emitButton(3, false);
+            }
+            if ((prev & MotionEvent.BUTTON_BACK) != 0) {
+                emitButton(4, false);
+            }
+            if ((prev & MotionEvent.BUTTON_FORWARD) != 0) {
+                emitButton(5, false);
+            }
+        }
     }
 
     private void dispatchMouseButtons(MotionEvent event) {
@@ -797,10 +868,21 @@ public class RustFlowsPanelActivity extends Activity {
     }
 
     private final class PanelCanvasView extends View {
+        // Triple-buffered bitmap handoff: writer converts BGRA->ARGB and uploads into writeBitmap
+        // under writeLock with ZERO contention against UI onDraw; frameLock is only held for the
+        // 3-reference swap (microseconds instead of 15-30ms).
+        private final Object writeLock = new Object();
         private final Object frameLock = new Object();
-        private Bitmap bitmap;
+        private Bitmap frontBitmap;
+        private Bitmap readyBitmap;
+        private Bitmap writeBitmap;
+        private boolean readyFresh = false;
+        private volatile boolean buffersReleased = false;
         private int[] argbScratch;
-        private byte[] rowScratch;
+        private int canonicalW = 0;
+        private int canonicalH = 0;
+        private int[] prevRects1 = null;
+        private int[] prevRects2 = null;
         private final Paint paint = new Paint(Paint.FILTER_BITMAP_FLAG | Paint.ANTI_ALIAS_FLAG);
         private final Paint vignettePaint = new Paint();
         private final Matrix drawMatrix = new Matrix();
@@ -857,68 +939,189 @@ public class RustFlowsPanelActivity extends Activity {
             paint.setColorFilter(new ColorMatrixColorFilter(cm));
         }
 
-        void updateFrameDirect(int w, int h, ByteBuffer bgra) {
-            if (w <= 0 || h <= 0 || bgra == null) {
-                return;
+        private Bitmap ensureWriteBitmap(int w, int h) {
+            if (writeBitmap == null
+                    || writeBitmap.isRecycled()
+                    || writeBitmap.getWidth() != w
+                    || writeBitmap.getHeight() != h) {
+                if (writeBitmap != null && !writeBitmap.isRecycled()) {
+                    writeBitmap.recycle();
+                }
+                writeBitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
             }
-            int pixels = w * h;
-            int needBytes = pixels * 4;
-            if (bgra.capacity() < needBytes) {
-                return;
-            }
-            int rowBytes = w * 4;
-            synchronized (frameLock) {
-                if (argbScratch == null || argbScratch.length < pixels) {
-                    argbScratch = new int[pixels];
-                }
-                if (rowScratch == null || rowScratch.length < rowBytes) {
-                    rowScratch = new byte[rowBytes];
-                }
-                bgra.rewind();
-                for (int y = 0, dst = 0; y < h; y++) {
-                    bgra.get(rowScratch, 0, rowBytes);
-                    for (int p = 0; p < rowBytes; p += 4, dst++) {
-                        int b = rowScratch[p] & 0xFF;
-                        int g = rowScratch[p + 1] & 0xFF;
-                        int r = rowScratch[p + 2] & 0xFF;
-                        argbScratch[dst] = 0xFF000000 | (r << 16) | (g << 8) | b;
-                    }
-                }
-                if (bitmap == null || bitmap.getWidth() != w || bitmap.getHeight() != h) {
-                    if (bitmap != null) {
-                        bitmap.recycle();
-                    }
-                    bitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
-                }
-                bitmap.setPixels(argbScratch, 0, w, 0, 0, w, h);
-            }
-            postInvalidateOnAnimation();
+            return writeBitmap;
         }
 
-        void updateFrame(int w, int h, byte[] bgra) {
-            if (w <= 0 || h <= 0 || bgra == null || bgra.length < w * h * 4) {
-                return;
-            }
-            int pixels = w * h;
+        private boolean publishWriteBitmap(int w, int h) {
             synchronized (frameLock) {
+                if (buffersReleased) {
+                    return false;
+                }
+                Bitmap oldReady = readyBitmap;
+                readyBitmap = writeBitmap;
+                writeBitmap = oldReady;
+                readyFresh = true;
+            }
+            if (writeBitmap != null
+                    && !writeBitmap.isRecycled()
+                    && (writeBitmap.getWidth() != w || writeBitmap.getHeight() != h)) {
+                writeBitmap.recycle();
+                writeBitmap = null;
+            }
+            postInvalidateOnAnimation();
+            return true;
+        }
+
+        void releaseBuffers() {
+            Bitmap oldReady;
+            Bitmap oldFront;
+            synchronized (frameLock) {
+                buffersReleased = true;
+                readyFresh = false;
+                oldReady = readyBitmap;
+                readyBitmap = null;
+                oldFront = frontBitmap;
+                frontBitmap = null;
+            }
+            if (oldReady != null && !oldReady.isRecycled()) {
+                oldReady.recycle();
+            }
+            if (oldFront != null && !oldFront.isRecycled()) {
+                oldFront.recycle();
+            }
+            synchronized (writeLock) {
+                if (writeBitmap != null && !writeBitmap.isRecycled()) {
+                    writeBitmap.recycle();
+                }
+                writeBitmap = null;
+                argbScratch = null;
+            }
+        }
+
+        boolean updateFrameDirect(int w, int h, ByteBuffer bgra) {
+            if (buffersReleased || w <= 0 || h <= 0 || bgra == null) {
+                return false;
+            }
+            long pixelsLong = (long) w * (long) h;
+            if (pixelsLong <= 0 || pixelsLong > Integer.MAX_VALUE / 4) {
+                return false;
+            }
+            int pixels = (int) pixelsLong;
+            if (bgra.capacity() < pixels * 4) {
+                return false;
+            }
+            synchronized (writeLock) {
+                if (buffersReleased) {
+                    return false;
+                }
                 if (argbScratch == null || argbScratch.length < pixels) {
                     argbScratch = new int[pixels];
                 }
-                for (int i = 0, p = 0; i < pixels; i++, p += 4) {
-                    int b = bgra[p] & 0xFF;
-                    int g = bgra[p + 1] & 0xFF;
-                    int r = bgra[p + 2] & 0xFF;
-                    argbScratch[i] = 0xFF000000 | (r << 16) | (g << 8) | b;
+                if (!PanelFrameConverter.bgraBufferToArgb(w, h, bgra, argbScratch)) {
+                    return false;
                 }
-                if (bitmap == null || bitmap.getWidth() != w || bitmap.getHeight() != h) {
-                    if (bitmap != null) {
-                        bitmap.recycle();
-                    }
-                    bitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
-                }
-                bitmap.setPixels(argbScratch, 0, w, 0, 0, w, h);
+                canonicalW = w;
+                canonicalH = h;
+                prevRects1 = new int[] {0, 0, w, h};
+                prevRects2 = prevRects1;
+                Bitmap dst = ensureWriteBitmap(w, h);
+                dst.setPixels(argbScratch, 0, w, 0, 0, w, h);
+                return publishWriteBitmap(w, h);
             }
-            postInvalidateOnAnimation();
+        }
+
+        private void uploadPackedRects(Bitmap dst, int w, int h, int[] rects) {
+            if (rects == null) {
+                return;
+            }
+            for (int i = 0; i + 3 < rects.length; i += 4) {
+                int rx = rects[i];
+                int ry = rects[i + 1];
+                int rw = rects[i + 2];
+                int rh = rects[i + 3];
+                if (rx >= 0 && ry >= 0 && rw > 0 && rh > 0 && rx + rw <= w && ry + rh <= h) {
+                    dst.setPixels(argbScratch, ry * w + rx, w, rx, ry, rw, rh);
+                }
+            }
+        }
+
+        boolean updateFrameRectsDirect(int w, int h, ByteBuffer bgra, int[] rects) {
+            if (buffersReleased || w <= 0 || h <= 0 || bgra == null) {
+                return false;
+            }
+            if (rects == null || rects.length < 4 || (rects.length & 3) != 0) {
+                return updateFrameDirect(w, h, bgra);
+            }
+            long fullArea = (long) w * (long) h;
+            long dirtyArea = 0L;
+            for (int i = 0; i + 3 < rects.length; i += 4) {
+                dirtyArea += (long) Math.max(0, rects[i + 2]) * (long) Math.max(0, rects[i + 3]);
+            }
+            // If canonical buffer isn't initialized for this size or dirty area > 50%, do full frame.
+            synchronized (writeLock) {
+                if (buffersReleased) {
+                    return false;
+                }
+                boolean sizeChanged = canonicalW != w || canonicalH != h || argbScratch == null;
+                boolean writeNew =
+                        writeBitmap == null
+                                || writeBitmap.isRecycled()
+                                || writeBitmap.getWidth() != w
+                                || writeBitmap.getHeight() != h;
+                if (sizeChanged || dirtyArea * 2L > fullArea) {
+                    return updateFrameDirect(w, h, bgra);
+                }
+                for (int i = 0; i + 3 < rects.length; i += 4) {
+                    if (!PanelFrameConverter.bgraBufferRectToArgb(
+                            w, h, bgra, rects[i], rects[i + 1], rects[i + 2], rects[i + 3], argbScratch)) {
+                        return false;
+                    }
+                }
+                Bitmap dst = ensureWriteBitmap(w, h);
+                if (writeNew) {
+                    dst.setPixels(argbScratch, 0, w, 0, 0, w, h);
+                } else {
+                    // Triple buffer may lag canonical argbScratch by at most 2 frames' dirty rects.
+                    uploadPackedRects(dst, w, h, prevRects2);
+                    uploadPackedRects(dst, w, h, prevRects1);
+                    uploadPackedRects(dst, w, h, rects);
+                }
+                prevRects2 = prevRects1;
+                prevRects1 = rects.clone();
+                return publishWriteBitmap(w, h);
+            }
+        }
+
+        boolean updateFrame(int w, int h, byte[] bgra) {
+            if (buffersReleased || w <= 0 || h <= 0 || bgra == null) {
+                return false;
+            }
+            long pixelsLong = (long) w * (long) h;
+            if (pixelsLong <= 0 || pixelsLong > Integer.MAX_VALUE / 4) {
+                return false;
+            }
+            int pixels = (int) pixelsLong;
+            if (bgra.length < pixels * 4) {
+                return false;
+            }
+            synchronized (writeLock) {
+                if (buffersReleased) {
+                    return false;
+                }
+                if (argbScratch == null || argbScratch.length < pixels) {
+                    argbScratch = new int[pixels];
+                }
+                if (!PanelFrameConverter.bgraBytesToArgb(w, h, bgra, argbScratch)) {
+                    return false;
+                }
+                canonicalW = w;
+                canonicalH = h;
+                prevRects1 = new int[] {0, 0, w, h};
+                prevRects2 = prevRects1;
+                Bitmap dst = ensureWriteBitmap(w, h);
+                dst.setPixels(argbScratch, 0, w, 0, 0, w, h);
+                return publishWriteBitmap(w, h);
+            }
         }
 
         @Override
@@ -926,44 +1129,55 @@ public class RustFlowsPanelActivity extends Activity {
             canvas.drawColor(Color.BLACK);
             int vw = getWidth();
             int vh = getHeight();
-            if (vw <= 0 || vh <= 0) {
+            if (vw <= 0 || vh <= 0 || buffersReleased) {
                 return;
             }
+            Bitmap bmp;
             synchronized (frameLock) {
-                if (bitmap == null || bitmap.isRecycled()) {
+                if (buffersReleased) {
                     return;
                 }
-                int bw = bitmap.getWidth();
-                int bh = bitmap.getHeight();
-                int rot = ((propRotation % 360) + 360) % 360;
-                boolean swap = rot == 90 || rot == 270;
-                float effW = swap ? bh : bw;
-                float effH = swap ? bw : bh;
-                float scaleX = vw / effW;
-                float scaleY = vh / effH;
-                float baseScale = propFill ? Math.max(scaleX, scaleY) : Math.min(scaleX, scaleY);
-                float zoom = Math.max(1.0f, Math.min(2.5f, propZoomPct / 100f));
-                float scale = baseScale * zoom;
-                float panX = (propPanXMilli / 1000f) * vw;
-                float panY = (propPanYMilli / 1000f) * vh;
-
-                drawMatrix.reset();
-                drawMatrix.postTranslate(-bw * 0.5f, -bh * 0.5f);
-                if (rot != 0) {
-                    drawMatrix.postRotate(rot);
+                if (readyFresh && readyBitmap != null && !readyBitmap.isRecycled()) {
+                    Bitmap prevFront = frontBitmap;
+                    frontBitmap = readyBitmap;
+                    readyBitmap = prevFront;
+                    readyFresh = false;
                 }
-                drawMatrix.postScale(scale, scale);
-                drawMatrix.postTranslate(vw * 0.5f - panX, vh * 0.5f - panY);
-                canvas.drawBitmap(bitmap, drawMatrix, paint);
-
-                float drawnW = effW * scale;
-                float drawnH = effH * scale;
-                dstRect.set(
-                        vw * 0.5f - drawnW * 0.5f - panX,
-                        vh * 0.5f - drawnH * 0.5f - panY,
-                        vw * 0.5f + drawnW * 0.5f - panX,
-                        vh * 0.5f + drawnH * 0.5f - panY);
+                bmp = frontBitmap;
             }
+            if (bmp == null || bmp.isRecycled()) {
+                return;
+            }
+            int bw = bmp.getWidth();
+            int bh = bmp.getHeight();
+            int rot = ((propRotation % 360) + 360) % 360;
+            boolean swap = rot == 90 || rot == 270;
+            float effW = swap ? bh : bw;
+            float effH = swap ? bw : bh;
+            float scaleX = vw / effW;
+            float scaleY = vh / effH;
+            float baseScale = propFill ? Math.max(scaleX, scaleY) : Math.min(scaleX, scaleY);
+            float zoom = Math.max(1.0f, Math.min(2.5f, propZoomPct / 100f));
+            float scale = baseScale * zoom;
+            float panX = (propPanXMilli / 1000f) * vw;
+            float panY = (propPanYMilli / 1000f) * vh;
+
+            drawMatrix.reset();
+            drawMatrix.postTranslate(-bw * 0.5f, -bh * 0.5f);
+            if (rot != 0) {
+                drawMatrix.postRotate(rot);
+            }
+            drawMatrix.postScale(scale, scale);
+            drawMatrix.postTranslate(vw * 0.5f - panX, vh * 0.5f - panY);
+            canvas.drawBitmap(bmp, drawMatrix, paint);
+
+            float drawnW = effW * scale;
+            float drawnH = effH * scale;
+            dstRect.set(
+                    vw * 0.5f - drawnW * 0.5f - panX,
+                    vh * 0.5f - drawnH * 0.5f - panY,
+                    vw * 0.5f + drawnW * 0.5f - panX,
+                    vh * 0.5f + drawnH * 0.5f - panY);
             if (propCurvature > 0) {
                 float strength = Math.min(1f, propCurvature / 100f) * 0.42f;
                 int edgeAlpha = Math.round(strength * 255f);

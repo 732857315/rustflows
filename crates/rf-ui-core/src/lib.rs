@@ -105,6 +105,8 @@ pub struct VideoBuffer {
     pub seq: u64,
     /// 自界面上次读取以来变化的区域 (x, y, w, h)；None 表示整幅可能都变了。
     pub dirty: Option<(u32, u32, u32, u32)>,
+    /// 稀疏独立脏矩形列表（`RFT3` 局部更新时保留分散区域，避免把屏幕两对角膨胀为整屏 GPU/Quest 上传）。
+    pub dirty_rects: Vec<(u32, u32, u32, u32)>,
 }
 
 /// 插件与界面共享的视频画面。比较时只比较是否同一块画面。
@@ -145,6 +147,7 @@ impl VideoSurface {
         b.height = 0;
         b.pixels = Vec::new();
         b.dirty = None;
+        b.dirty_rects.clear();
         b.seq = b.seq.wrapping_add(1);
     }
 }
@@ -1470,6 +1473,8 @@ pub trait UiHost {
     }
     /// 将头显手柄或外设触发的快捷操作分发给当前页面所属插件。
     fn platform_shortcut(&mut self, _page: PageId, _shortcut: UiShortcut) {}
+    /// 优雅停止所有插件与后台连接（Android `onDestroy` / 事件循环退出时立即释放端口与原生句柄）。
+    fn stop(&mut self) {}
 }
 
 /// 用户操作。

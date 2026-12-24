@@ -102,6 +102,13 @@ lto = "thin"
 codegen-units = 1
 strip = "symbols"
 
+[patch.crates-io]
+# 修复 winit 0.30.13 Android 生命周期缺陷：
+# 1) MainEvent::Destroy 主动退出事件循环，消除 NativeActivity.onDestroy 5000ms ANR；
+# 2) PollEvent::Wake 在暂停态仍投递用户事件（含退出唤醒）；
+# 3) Android EventLoop Drop 时重置 EVENT_LOOP_CREATED，允许同进程 Activity 重建而不报 RecreationAttempt。
+winit = { path = "patches/winit" }
+
 [workspace.lints.rust]
 # 纯逻辑 crate 禁止 unsafe（README §3）。rf-sys-* 不继承本节，自行声明 lint。
 unsafe_code = "forbid"
