@@ -192,7 +192,7 @@ pub(crate) fn can_share() -> bool {
     c.inject_pointer && c.inject_keyboard
 }
 
-/// 本机是否支持 SSH 终端（桌面平台支持，移动/头显隐藏不可用入口）。
+/// 本机是否支持终端控制（桌面 OpenSSH 或移动端内置 SSH）。
 fn can_ssh() -> bool {
     platform().info().capabilities.terminal
 }
@@ -374,7 +374,7 @@ impl KvmPlugin {
                 ADDR,
                 "",
                 self.addr.clone(),
-                "输入 IP（192.168.1.20）、设备短码或 64 位指纹",
+                "IP、设备短码或指纹",
                 if self.active_and_dialing_count() > 0 {
                     "添加设备"
                 } else {
@@ -805,16 +805,22 @@ impl KvmPlugin {
         let desktop_avail = self.bus.has_plugin(rf_plugin::PLUGIN_DESKTOP);
         let terminal_avail = can_ssh() && self.bus.has_plugin(rf_plugin::PLUGIN_TERMINAL);
         let placeholder = if terminal_avail {
-            "输入 IP（192.168.1.20）、设备短码、64 位指纹或 user@host"
+            "IP、短码、指纹或 user@host"
         } else {
-            "输入 IP（192.168.1.20）、设备短码或 64 位指纹"
+            "IP、设备短码或指纹"
         };
+        // 明确的终端目标应让回车直接进入终端，避免把用户名当作桌面地址。
+        if terminal_avail && super::is_terminal_address(&self.addr) {
+            return view.section("快速直连").field_button(
+                ADDR, "", self.addr.clone(), placeholder, "连接终端", LAUNCH_SSH_ADDR,
+            );
+        }
         let (primary_label, primary_action, secondary_kvm) = if desktop_avail {
             ("远程桌面", LAUNCH_DESKTOP_ADDR, can_control())
         } else if can_control() {
             ("键鼠共享", CONNECT, false)
         } else if terminal_avail {
-            ("SSH 终端", LAUNCH_SSH_ADDR, false)
+            ("终端", LAUNCH_SSH_ADDR, false)
         } else {
             ("键鼠共享", CONNECT, false)
         };
@@ -830,7 +836,7 @@ impl KvmPlugin {
             view = view.button("键鼠共享", CONNECT, false);
         }
         if terminal_avail && primary_action != LAUNCH_SSH_ADDR {
-            view = view.button("SSH 终端", LAUNCH_SSH_ADDR, false);
+            view = view.button("终端", LAUNCH_SSH_ADDR, false);
         }
         view
     }

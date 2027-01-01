@@ -660,6 +660,11 @@ fn load_saved_session_peers(data_dir: &Path) -> Vec<(Option<Fingerprint>, Option
     out
 }
 
+fn is_terminal_address(addr: &str) -> bool {
+    let addr = addr.trim();
+    addr.contains('@') || addr.starts_with("pty://") || addr.starts_with("shell://")
+}
+
 impl KvmPlugin {
     fn identity(&mut self) -> Option<Arc<Identity>> {
         if self.identity.is_none() && self.identity_error.is_none() {
@@ -786,10 +791,7 @@ impl KvmPlugin {
             self.bus.toast("请先输入主机地址，如 root@192.168.1.20");
             return;
         }
-        let target = if trimmed.contains('@')
-            || trimmed.starts_with("pty://")
-            || trimmed.starts_with("shell://")
-        {
+        let target = if is_terminal_address(trimmed) {
             trimmed.to_owned()
         } else if Fingerprint::parse(trimmed).is_ok() {
             format!("pty://{trimmed}")
@@ -4331,6 +4333,24 @@ mod tests {
         ab.stop();
         ac.stop();
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn quick_connect_routes_explicit_terminal_targets_only_when_available() {
+        let base = std::env::temp_dir().join(format!("rf-quick-terminal-{}", std::process::id()));
+        let mut plug = test_plugin(&base, None);
+        plug.bus.set_installed_plugins([rf_plugin::PLUGIN_DESKTOP, rf_plugin::PLUGIN_TERMINAL]);
+        for addr in ["user@host", "user@rf://abcdef", " pty://dev ", "shell://host"] {
+            plug.addr = addr.into();
+            let actions = plug.home().actions();
+            assert!(actions.contains(&LAUNCH_SSH_ADDR));
+            assert!(!actions.contains(&LAUNCH_DESKTOP_ADDR));
+        }
+        plug.addr = "192.168.0.10".into();
+        assert!(plug.home().actions().contains(&LAUNCH_DESKTOP_ADDR));
+        plug.bus.set_installed_plugins([rf_plugin::PLUGIN_DESKTOP]);
+        plug.addr = "user@host".into();
+        assert!(!plug.home().actions().contains(&LAUNCH_SSH_ADDR));
     }
 
     #[test]

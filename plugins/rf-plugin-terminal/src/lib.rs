@@ -67,6 +67,7 @@ const SCROLL_DOWN: ActionId = ActionId("terminal-scroll-down");
 const SCROLL_BOTTOM: ActionId = ActionId("terminal-scroll-bottom");
 const COPY_SCREEN: ActionId = ActionId("terminal-copy-screen");
 const CLEAR_SCREEN: ActionId = ActionId("terminal-clear");
+const TOGGLE_TOOLS: ActionId = ActionId("terminal-tools");
 const TOGGLE_SNIPPETS: ActionId = ActionId("terminal-snippets");
 const SWITCH_PROFILE: ActionId = ActionId("terminal-switch-profile");
 const MORE_KEYS: ActionId = ActionId("terminal-more-keys");
@@ -355,6 +356,7 @@ struct TerminalPlugin {
     ssh_config_hosts: Vec<hosts::SshConfigHost>,
     recent: Vec<String>,
     snippets_open: bool,
+    tools_open: bool,
     more_keys: bool,
     rf_dev_search: String,
     rf_dev_page: usize,
@@ -859,7 +861,7 @@ impl TerminalPlugin {
                         service: RelayService::Desktop,
                         token: prefs.relay_secret(),
                     });
-                (format!("{} (PTY)", dev.name), targets, Some(fp), relay, true)
+                (dev.name, targets, Some(fp), relay, true)
             } else if let Ok(fp) = Fingerprint::parse(q) {
                 let relay = prefs.relay_addr().map(|addr| RelayTarget {
                     addr,
@@ -867,13 +869,13 @@ impl TerminalPlugin {
                     token: prefs.relay_secret(),
                 });
                 let short = q.get(..12).unwrap_or(q);
-                (format!("{short}… (PTY)"), Vec::new(), Some(fp), relay, true)
+                (format!("{short}…"), Vec::new(), Some(fp), relay, true)
             } else {
                 let addr = normalize_addr(q, DEFAULT_DESKTOP_PORT)
                     .ok_or_else(|| format!("无效的内置终端目标：{q}"))?;
                 let known = KnownPeers::load(dir.join("devices").join("known.txt"));
                 let expected = known.get(host_of(&addr));
-                (format!("{q} (PTY)"), vec![addr], expected, None, false)
+                (q.to_owned(), vec![addr], expected, None, false)
             };
 
             let git_connector: Option<GitConnector> = if use_git && expected.is_some() {
@@ -1040,25 +1042,21 @@ impl TerminalPlugin {
                 };
                 badges.push(Badge::new(short, Tone::Neutral));
             }
-            let mut actions = vec![
-                ToolbarAction::new("上翻", SCROLL_UP),
-                ToolbarAction::new("下翻", SCROLL_DOWN),
-            ];
+            let mut actions = Vec::new();
             if s.scroll_offset > 0 {
                 actions.push(ToolbarAction::primary("回到底部", SCROLL_BOTTOM));
             }
-            actions.push(ToolbarAction::new("复制屏幕", COPY_SCREEN));
             if running {
-                if !DESKTOP {
+                if DESKTOP {
+                    actions.push(ToolbarAction::new("复制屏幕", COPY_SCREEN));
+                } else {
                     actions.push(ToolbarAction::primary("键盘", SHOW_SOFT_KEYBOARD));
                 }
-                actions.push(ToolbarAction::new("清屏", CLEAR_SCREEN));
-                actions.push(
-                    ToolbarAction::new("快捷命令", TOGGLE_SNIPPETS)
-                        .with_active(self.snippets_open),
-                );
+                actions.push(ToolbarAction::new("命令", TOGGLE_SNIPPETS).with_active(self.snippets_open));
+                actions.push(ToolbarAction::new("工具", TOGGLE_TOOLS).with_active(self.tools_open));
                 actions.push(ToolbarAction::danger("断开", DISCONNECT));
             } else {
+                actions.push(ToolbarAction::new("复制屏幕", COPY_SCREEN));
                 let needs_shell_perm = active.target.starts_with("pty://")
                     && matches!(&s.state, session::State::Exited(w) if w.contains("未授予内置命令行权限"));
                 if needs_shell_perm {
@@ -1069,6 +1067,19 @@ impl TerminalPlugin {
                 actions.push(ToolbarAction::new("关闭标签", CLOSE));
             }
             view = view.toolbar(badges, actions);
+            if self.tools_open || !running {
+                let mut tools = vec![
+                    ToolbarAction::new("上翻", SCROLL_UP),
+                    ToolbarAction::new("下翻", SCROLL_DOWN),
+                ];
+                if !DESKTOP && running {
+                    tools.push(ToolbarAction::new("复制屏幕", COPY_SCREEN));
+                }
+                if running {
+                    tools.push(ToolbarAction::new("清屏", CLEAR_SCREEN));
+                }
+                view = view.toolbar(Vec::new(), tools);
+            }
             if !DESKTOP && running {
                 let count = if self.more_keys {
                     SOFT_KEYS.len()
@@ -1394,7 +1405,16 @@ impl Plugin for TerminalPlugin {
                     a.session.write(b"\x0c");
                 }
             }
-            TOGGLE_SNIPPETS => self.snippets_open = !self.snippets_open,
+            TOGGLE_TOOLS => {
+                self.tools_open = !self.tools_open;
+                self.snippets_open = false;
+                self.more_keys = false;
+            }
+            TOGGLE_SNIPPETS => {
+                self.snippets_open = !self.snippets_open;
+                self.tools_open = false;
+                self.more_keys = false;
+            }
             TERM_DEV_PREV => {
                 self.rf_dev_page = self.rf_dev_page.saturating_sub(1);
             }
@@ -1404,7 +1424,11 @@ impl Plugin for TerminalPlugin {
                     self.rf_dev_page = cur + 1;
                 }
             }
-            MORE_KEYS => self.more_keys = !self.more_keys,
+            MORE_KEYS => {
+                self.more_keys = !self.more_keys;
+                self.tools_open = false;
+                self.snippets_open = false;
+            }
             SWITCH_PROFILE => {
                 if let Some(a) = self.current_session_mut() {
                     a.profile = a.profile.next();

@@ -69,6 +69,9 @@ rustflows ctl settings MSI2024 set allow_remote_shell=1
 
 # 命令行（单次执行与交互式 PTY 终端）
 rustflows ctl exec MSI2024 -- hostname
+rustflows ctl exec --help
+rustflows ctl exec MSI2024 --preset disk
+rustflows ctl --json exec MSI2024 --timeout 15000 --preset system
 rustflows ctl shell MSI2024 --cols 120 --rows 36
 
 # 画面截图与键鼠
@@ -91,6 +94,21 @@ rustflows ctl identity seal        # Windows 走 DPAPI；macOS/Linux 走系统�
 rustflows ctl identity rotate --yes
 rustflows ctl policy status
 ```
+
+#### 1.3.0 跨平台终端
+
+设备页输入 `user@host`、`user@rf://指纹` 或 `pty://设备名` 后按回车即可连接终端。会话中的「命令」菜单与 `ctl exec --preset` 共用下表。已识别的设备按目标系统选择命令。直接 SSH 连接默认使用 Unix 命令，在「命令」中可以为当前标签切换平台。点击命令会立即执行。
+
+| 预设 | Windows PowerShell | macOS / Linux | Android / Quest |
+|---|---|---|---|
+| `system` | 系统版本 | 内核信息 | Android 版本 |
+| `disk` | 文件系统驱动器 | 已挂载磁盘 | 数据分区 |
+| `uptime`、`pwd`、`user` | 运行时间、当前目录和用户 | 同左 | 同左 |
+| `git`、`docker` | 需要对应工具 | 需要对应工具 | 不提供 |
+
+桌面和无图形客户端可运行 `ctl`。Android 与 Quest 从应用内进入终端，被控时优先用系统伪终端，系统限制下退回管道，回退时不保证全屏交互与窗口缩放。远程命令行仍需同账号授权和远端开启相应权限。
+
+`ctl --json exec` 在命令结束后输出一个 JSON 对象。`code` 为远端退出码，`output` 合并标准输出与错误输出，按 UTF-8 保留前 4 MiB，超出时 `truncated` 为真。连接、权限或超时错误返回 `ok=false` 与 `error`。不带 `--json` 则实时输出。使用 `--` 分隔远端命令，避免将命令参数解析为本地选项。原始命令使用被控端的 Shell 语法。
 
 ### 3. Windows SYSTEM 系统服务（锁屏 / UAC / `Ctrl+Alt+Del`）
 

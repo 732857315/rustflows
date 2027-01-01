@@ -3407,10 +3407,11 @@ fn terminal(
     let ox = x + pad;
     let oy = y + pad;
     let saved = b.clip;
-    b.clip = saved.intersect(&Rect::new(ox, oy, w - 2.0 * pad, f32::from(rows) * cell_h));
+    // 页面滚动在排版之后统一平移。纵向裁剪必须保留视口坐标，避免滚动后末行消失。
+    b.clip = saved.intersect(&Rect::new(ox, saved.y, w - 2.0 * pad, saved.h));
     for (row, runs) in term.lines.iter().enumerate() {
         let ry = oy + row as f32 * cell_h;
-        if ry >= b.clip.bottom() {
+        if ry >= b.clip.bottom() + f.scroll.max(0.0) {
             break;
         }
         if ry + cell_h <= b.clip.y {
@@ -3626,6 +3627,24 @@ mod tests {
             trackpad_cursor: None,
             fullscreen_drawer: false,
         }
+    }
+
+    #[test]
+    fn scrolling_a_short_window_reveals_the_last_terminal_line() {
+        let mut text = TextEngine::new();
+        let pages = pages();
+        let mut term = TerminalView { cols: 40, rows: 24, lines: vec![vec![]; 24], cursor: None };
+        term.lines[23].push(rf_ui_core::TermRun {
+            col: 0, width: 4, text: "last".to_owned(), fg: None, bg: None,
+            bold: false, underline: false, inverse: false,
+        });
+        let view = View::new().terminal(term);
+        let before = build(&frame(&pages, 0, &view, 320.0, 290.0, 0.0), &mut text);
+        let end = build(&frame(&pages, 0, &view, 320.0, 290.0, 5000.0), &mut text);
+        assert_eq!(end.texts.len(), before.texts.len() + 1);
+        assert!(end.texts.iter().any(|t| {
+            t.laid.buffer.lines.first().is_some_and(|l| l.text() == "last") && t.clip.contains(t.x, t.y)
+        }));
     }
 
     #[test]
