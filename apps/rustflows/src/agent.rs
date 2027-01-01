@@ -3,7 +3,7 @@
 //! 不依赖任何图形界面，可在无图形 Linux 服务器（`linux-headless` musl 静态二进制）和桌面系统运行：
 //! - 同时监听局域网直连端口与可选的零信任密文中继；
 //! - 默认仅自动同意同一 Git 账号的设备或本地白名单（`--allow-fingerprint` / `allowed.txt`）；
-//!   无人值守完全放行必须由本地管理员显式指定 `--unattended`；
+//!   `--unattended` 只允许自动接入，不授予同账号身份；
 //! - 可选通过 `--ssh-forward 127.0.0.1:22` 暴露受限本机回环 SSH 转发（拒绝任何非回环目标）；
 //! - 仅输出会话审计元数据（指纹前缀、路径、授权能力、结束原因），不记录按键、剪贴板或终端正文。
 
@@ -196,6 +196,18 @@ impl AgentCliOptions {
 
 fn short_fp(fp: Fingerprint) -> String {
     fp.to_string().chars().take(19).collect()
+}
+
+/// 接入许可与设备归属是两个独立判断。白名单和无人值守不能代替账号目录。
+fn agent_approval(
+    personal: &rf_personal::Personal,
+    fp: Fingerprint,
+    listed: bool,
+    unattended: bool,
+) -> (bool, bool, Option<String>) {
+    let same_account = personal.same_account(fp).is_some();
+    let label = personal.auto_accept(fp).map(|device| device.name);
+    (label.is_some() || listed || unattended, same_account, label)
 }
 
 /// 启动独立被控端并常驻运行。
@@ -440,33 +452,20 @@ pub fn run_agent(opts: AgentCliOptions) -> Result<(), RunError> {
         }
         agent.tick(&backend);
 
-        // 并发辅助会话自动按同账号 / 管理员白名单 / 无人值守策略审批。
-        agent.approve_aux_where(&backend, |fp| {
-            let own = personal.auto_accept(fp);
-            let same = personal.same_account(fp).is_some();
-            let listed = opts.allowed_fingerprints.contains(&fp) || allowed.contains(fp);
-            let allow = own.is_some() || listed || opts.unattended;
-            let label = own.map(|d| d.name);
-            (allow, same || opts.unattended, label)
-        });
+        let listed =
+            |fp: Fingerprint| opts.allowed_fingerprints.contains(&fp) || allowed.contains(fp);
+        let approve = |fp| agent_approval(&personal, fp, listed(fp), opts.unattended);
+        agent.approve_aux_where(&backend, approve);
 
         if let Some(conn) = &mut agent.conn {
             let fp = conn.peer_fingerprint();
-            let listed = opts.allowed_fingerprints.contains(&fp) || allowed.contains(fp);
-            conn.same_account =
-                personal.same_account(fp).is_some() || listed || opts.unattended;
-        }
-        if let Some(conn) = &agent.conn {
             if let Some(requested) = conn.prompt {
-                let fp = conn.peer_fingerprint();
                 let path = conn.path_kind().label();
-                let own = personal.auto_accept(fp);
-                let listed =
-                    opts.allowed_fingerprints.contains(&fp) || allowed.contains(fp);
-                let allow = own.is_some() || listed || opts.unattended;
-                let why = if let Some(dev) = own {
-                    format!("同账号设备「{}」", dev.name)
-                } else if listed {
+                let (allow, same, label) = approve(fp);
+                conn.same_account = same;
+                let why = if let Some(name) = label {
+                    format!("同账号设备「{name}」")
+                } else if listed(fp) {
                     "管理员白名单".to_owned()
                 } else if opts.unattended {
                     "无人值守策略".to_owned()
@@ -479,14 +478,17 @@ pub fn run_agent(opts: AgentCliOptions) -> Result<(), RunError> {
                     if allow { "允许" } else { "拒绝" }
                 );
                 agent.decide(allow, &backend);
-            } else if conn.active && !logged_active {
-                logged_active = true;
-                eprintln!(
-                    "[audit] 会话激活 {} · 路径={} · 授予={:?}",
-                    short_fp(conn.peer_fingerprint()),
-                    conn.path_kind().label(),
-                    conn.granted
-                );
+            } else {
+                conn.same_account = personal.same_account(fp).is_some();
+                if conn.active && !logged_active {
+                    logged_active = true;
+                    eprintln!(
+                        "[audit] 会话激活 {} · 路径={} · 授予={:?}",
+                        short_fp(fp),
+                        conn.path_kind().label(),
+                        conn.granted
+                    );
+                }
             }
         } else if logged_active {
             logged_active = false;
@@ -512,6 +514,24 @@ fn ui_primary_running(dir: &std::path::Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn standalone_admission_does_not_confer_account_ownership() {
+        let fp = rf_link::Identity::generate().unwrap().fingerprint();
+        let dir = std::env::temp_dir()
+            .join(format!("rf-approval-{}", rf_personal::fingerprint_hex(fp)));
+        let personal = rf_personal::Personal::open(&dir, "test");
+        for listed in [false, true] {
+            for unattended in [false, true] {
+                assert_eq!(
+                    agent_approval(&personal, fp, listed, unattended),
+                    (listed || unattended, false, None)
+                );
+            }
+        }
+        drop(personal);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn parses_agent_cli_options_and_enforces_loopback() {
