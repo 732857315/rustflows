@@ -67,18 +67,60 @@ const SCROLL_BOTTOM: ActionId = ActionId("terminal-scroll-bottom");
 const COPY_SCREEN: ActionId = ActionId("terminal-copy-screen");
 const CLEAR_SCREEN: ActionId = ActionId("terminal-clear");
 const TOGGLE_SNIPPETS: ActionId = ActionId("terminal-snippets");
-const TERM_KEY_ESC: ActionId = ActionId("terminal-key-esc");
-const TERM_KEY_TAB: ActionId = ActionId("terminal-key-tab");
-const TERM_KEY_CTRL_C: ActionId = ActionId("terminal-key-ctrl-c");
-const TERM_KEY_CTRL_D: ActionId = ActionId("terminal-key-ctrl-d");
-const TERM_KEY_CTRL_Z: ActionId = ActionId("terminal-key-ctrl-z");
-const TERM_KEY_LEFT: ActionId = ActionId("terminal-key-left");
-const TERM_KEY_RIGHT: ActionId = ActionId("terminal-key-right");
-const TERM_KEY_UP: ActionId = ActionId("terminal-key-up");
-const TERM_KEY_DOWN: ActionId = ActionId("terminal-key-down");
-const TERM_KEY_PIPE: ActionId = ActionId("terminal-key-pipe");
-const TERM_KEY_TILDE: ActionId = ActionId("terminal-key-tilde");
-const TERM_KEY_SLASH: ActionId = ActionId("terminal-key-slash");
+const SWITCH_PROFILE: ActionId = ActionId("terminal-switch-profile");
+const MORE_KEYS: ActionId = ActionId("terminal-more-keys");
+const PRIMARY_KEYS: usize = 7;
+// 触摸、手柄点击和实体键共用键盘编码器，包括 DECCKM 应用光标模式。
+const SOFT_KEYS: &[(ActionId, &str, Key, bool)] = &[
+    (ActionId("terminal-key-esc"), "Esc", Key::Escape, false),
+    (ActionId("terminal-key-tab"), "Tab", Key::Tab, false),
+    (
+        ActionId("terminal-key-ctrl-c"),
+        "Ctrl+C",
+        Key::Char('c'),
+        true,
+    ),
+    (ActionId("terminal-key-left"), "←", Key::Left, false),
+    (ActionId("terminal-key-up"), "↑", Key::Up, false),
+    (ActionId("terminal-key-down"), "↓", Key::Down, false),
+    (ActionId("terminal-key-right"), "→", Key::Right, false),
+    (ActionId("terminal-key-enter"), "回车", Key::Enter, false),
+    (
+        ActionId("terminal-key-backspace"),
+        "退格",
+        Key::Backspace,
+        false,
+    ),
+    (ActionId("terminal-key-home"), "Home", Key::Home, false),
+    (ActionId("terminal-key-end"), "End", Key::End, false),
+    (
+        ActionId("terminal-key-ctrl-d"),
+        "Ctrl+D",
+        Key::Char('d'),
+        true,
+    ),
+    (
+        ActionId("terminal-key-ctrl-z"),
+        "Ctrl+Z",
+        Key::Char('z'),
+        true,
+    ),
+    (ActionId("terminal-key-pipe"), "|", Key::Char('|'), false),
+    (ActionId("terminal-key-tilde"), "~", Key::Char('~'), false),
+    (ActionId("terminal-key-slash"), "/", Key::Char('/'), false),
+];
+
+fn soft_key(action: ActionId) -> Option<KeyInput> {
+    let &(_, _, key, ctrl) = SOFT_KEYS.iter().find(|(id, ..)| *id == action)?;
+    Some(KeyInput::Key {
+        key,
+        mods: Modifiers {
+            ctrl,
+            ..Modifiers::default()
+        },
+    })
+}
+
 const REFRESH_CONFIG: ActionId = ActionId("terminal-refresh-config");
 const RECONNECT: ActionId = ActionId("terminal-reconnect");
 const ENABLE_AND_RECONNECT: ActionId = ActionId("terminal-enable-reconnect");
@@ -288,6 +330,7 @@ struct ActiveTerminal {
     label: String,
     target: String,
     path_tag: Option<String>,
+    profile: ShellProfile,
     session: session::Session,
     _proxy: Option<rf_session::LocalSshProxy>,
 }
@@ -311,6 +354,7 @@ struct TerminalPlugin {
     ssh_config_hosts: Vec<hosts::SshConfigHost>,
     recent: Vec<String>,
     snippets_open: bool,
+    more_keys: bool,
     rf_dev_search: String,
     rf_dev_page: usize,
     restore_checked: bool,
@@ -468,6 +512,7 @@ impl TerminalPlugin {
                 self.push_session(ActiveTerminal {
                     label: alias.to_owned(),
                     target: alias.to_owned(),
+                    profile: ShellProfile::Unix,
                     path_tag: Some("SSH Config".to_owned()),
                     session: s,
                     _proxy: None,
@@ -519,6 +564,7 @@ impl TerminalPlugin {
                 Ok(ActiveTerminal {
                     label,
                     target: raw.to_owned(),
+                    profile: ShellProfile::Unix,
                     path_tag: Some("直连".to_owned()),
                     session,
                     _proxy: None,
@@ -549,6 +595,7 @@ impl TerminalPlugin {
             Ok(ActiveTerminal {
                 label,
                 target: raw.to_owned(),
+                profile: ShellProfile::Unix,
                 path_tag: Some("内置 SSH".to_owned()),
                 session,
                 _proxy: None,
@@ -592,6 +639,7 @@ impl TerminalPlugin {
                 rf_session::load_device_identity(&dir.join("identity")).map_err(|e| e.to_string())?;
             let prefs = Prefs::load(&prefs_path(&dir));
 
+            let mut profile = ShellProfile::Unix;
             let link = if let Ok(fp) = Fingerprint::parse(dest) {
                 let relay_addr = prefs.relay_addr();
                 let relay_secret = prefs.relay_secret();
@@ -599,6 +647,7 @@ impl TerminalPlugin {
                 if let Some(p) = &self.personal
                     && let Some(rec) = p.same_account(fp).or_else(|| p.shared_peer(fp))
                 {
+                    profile = ShellProfile::for_os(&rec.os).unwrap_or_default();
                     let port = rec
                         .services
                         .get("terminal")
@@ -719,6 +768,7 @@ impl TerminalPlugin {
             Ok(ActiveTerminal {
                 label: format!("{user}@{short_dest}"),
                 target: format!("{user}@rf://{dest}"),
+                profile,
                 path_tag: Some(path_label),
                 session,
                 _proxy: Some(proxy),
@@ -781,6 +831,10 @@ impl TerminalPlugin {
                     .cloned()
             });
 
+            let profile = matched_dev
+                .as_ref()
+                .and_then(|d| ShellProfile::for_os(&d.os))
+                .unwrap_or_default();
             let (label, targets, expected, relay, use_git) = if let Some(dev) = matched_dev {
                 let fp = Fingerprint::parse(&dev.fingerprint)
                     .map_err(|e| format!("设备 {} 指纹无效：{e}", dev.name))?;
@@ -870,6 +924,7 @@ impl TerminalPlugin {
             Ok(ActiveTerminal {
                 label,
                 target: format!("pty://{q}"),
+                profile,
                 path_tag: Some("内置 PTY".to_owned()),
                 session,
                 _proxy: None,
@@ -894,21 +949,19 @@ impl TerminalPlugin {
             .collect()
     }
 
-    fn rf_terminal_paged(&self) -> (Vec<rf_personal::DeviceRecord>, usize, usize, usize) {
+    fn rf_terminal_paged(
+        &self,
+        mut filtered: Vec<rf_personal::DeviceRecord>,
+    ) -> (Vec<rf_personal::DeviceRecord>, usize, usize, usize) {
         let q = self.rf_dev_search.trim().to_ascii_lowercase();
-        let filtered: Vec<_> = self
-            .rf_terminal_devices()
-            .into_iter()
-            .filter(|d| {
-                q.is_empty()
-                    || d.name.to_ascii_lowercase().contains(&q)
+        if !q.is_empty() {
+            filtered.retain(|d| {
+                d.name.to_ascii_lowercase().contains(&q)
                     || d.os.to_ascii_lowercase().contains(&q)
                     || d.fingerprint.to_ascii_lowercase().contains(&q)
-                    || d.addrs
-                        .iter()
-                        .any(|a| a.to_ascii_lowercase().contains(&q))
-            })
-            .collect();
+                    || d.addrs.iter().any(|a| a.to_ascii_lowercase().contains(&q))
+            });
+        }
         let total = filtered.len();
         let total_pages = total.div_ceil(DEV_PAGE_SIZE).max(1);
         let page = self.rf_dev_page.min(total_pages - 1);
@@ -949,7 +1002,7 @@ impl TerminalPlugin {
             .collect();
         if self.sessions.len() < MAX_TABS {
             items.push(TabItem {
-                label: "+ 主机簿 / 新建".to_owned(),
+                label: "+ 新建".to_owned(),
                 active: self.active_tab.is_none(),
                 action: NEW_TAB,
                 badge: None,
@@ -969,17 +1022,9 @@ impl TerminalPlugin {
             let s = &active.session;
             let running = s.state == session::State::Running;
             let mut badges = vec![Badge::new(
-                if running {
-                    active.path_tag.as_deref().unwrap_or("已连接")
-                } else {
-                    "已结束"
-                },
-                if running { Tone::Positive } else { Tone::Neutral },
-            )];
-            badges.push(Badge::new(
                 format!("{}×{}", s.term.size().cols, s.term.size().rows),
                 Tone::Neutral,
-            ));
+            )];
             if s.scroll_offset > 0 {
                 badges.push(Badge::new(
                     format!("回看 -{} 行", s.scroll_offset),
@@ -1024,38 +1069,41 @@ impl TerminalPlugin {
             }
             view = view.toolbar(badges, actions);
             if !DESKTOP && running {
-                view = view.toolbar(
-                    vec![Badge::new("终端快捷键", Tone::Neutral)],
-                    vec![
-                        ToolbarAction::new("Esc", TERM_KEY_ESC),
-                        ToolbarAction::new("Tab", TERM_KEY_TAB),
-                        ToolbarAction::new("Ctrl+C", TERM_KEY_CTRL_C),
-                        ToolbarAction::new("Ctrl+D", TERM_KEY_CTRL_D),
-                        ToolbarAction::new("Ctrl+Z", TERM_KEY_CTRL_Z),
-                        ToolbarAction::new("←", TERM_KEY_LEFT),
-                        ToolbarAction::new("↑", TERM_KEY_UP),
-                        ToolbarAction::new("↓", TERM_KEY_DOWN),
-                        ToolbarAction::new("→", TERM_KEY_RIGHT),
-                        ToolbarAction::new("|", TERM_KEY_PIPE),
-                        ToolbarAction::new("~", TERM_KEY_TILDE),
-                        ToolbarAction::new("/", TERM_KEY_SLASH),
-                    ],
-                );
+                let count = if self.more_keys {
+                    SOFT_KEYS.len()
+                } else {
+                    PRIMARY_KEYS
+                };
+                let mut keys: Vec<_> = SOFT_KEYS[..count]
+                    .iter()
+                    .map(|&(id, label, ..)| ToolbarAction::new(label, id))
+                    .collect();
+                keys.push(ToolbarAction::new(
+                    if self.more_keys { "收起" } else { "更多" },
+                    MORE_KEYS,
+                ));
+                view = view.toolbar(Vec::new(), keys);
             }
             if self.snippets_open && running {
-                let snip_actions: Vec<ToolbarAction> = hosts::SNIPPETS
-                    .iter()
-                    .enumerate()
-                    .take(RUN_SNIPPET.len())
-                    .map(|(i, (label, _))| ToolbarAction::new(*label, RUN_SNIPPET[i]))
-                    .collect();
-                view = view.toolbar(vec![Badge::new("点击即执行", Tone::Accent)], snip_actions);
+                let mut actions = vec![ToolbarAction::primary(
+                    format!("切换 · {}", active.profile.label()),
+                    SWITCH_PROFILE,
+                )];
+                actions.extend(
+                    PRESETS
+                        .iter()
+                        .zip(RUN_SNIPPET)
+                        .filter(|(preset, _)| preset.command(active.profile).is_some())
+                        .map(|(preset, id)| ToolbarAction::new(preset.label, id)),
+                );
+                view = view.toolbar(vec![Badge::new("点击执行", Tone::Accent)], actions);
             }
             return view.terminal(s.snapshot());
         }
 
         // 主机簿 / 新建连接视图。仅在有会话或主机时展示单行紧凑摘要，避免空页堆叠 4 个 0 指标卡。
         let rf_devs = self.rf_terminal_devices();
+        let device_count = rf_devs.len();
         let has_any = !self.sessions.is_empty()
             || !self.saved_hosts.is_empty()
             || !self.ssh_config_hosts.is_empty()
@@ -1094,11 +1142,7 @@ impl TerminalPlugin {
             view = view.toolbar(badges, toolbar_actions);
         }
 
-        let placeholder = if DESKTOP {
-            "pty://设备名 · user@host[:端口] · ~/.ssh/config 别名 · user@rf://指纹"
-        } else {
-            "pty://设备名 · user@host[:端口] · user@rf://指纹"
-        };
+        let placeholder = "pty://设备名 或 user@host";
         view = view.section("快速连接").field_button(
             TARGET,
             "",
@@ -1157,14 +1201,14 @@ impl TerminalPlugin {
         }
 
         if !rf_devs.is_empty() {
-            let (page_devs, page, total_pages, filtered_total) = self.rf_terminal_paged();
-            view = view.section(format!("账号内的远程终端设备（共 {} 台）", rf_devs.len()));
-            if rf_devs.len() >= 5 || !self.rf_dev_search.is_empty() {
+            let (page_devs, page, total_pages, filtered_total) = self.rf_terminal_paged(rf_devs);
+            view = view.section(format!("远程终端设备 · {device_count}"));
+            if device_count >= 5 || !self.rf_dev_search.is_empty() {
                 view = view.field(
                     TERM_DEV_SEARCH,
                     "",
                     self.rf_dev_search.clone(),
-                    "按设备名称、系统或指纹搜索加密 SSH 节点…",
+                    "搜索设备名、系统、IP 或指纹",
                     None,
                 );
             }
@@ -1199,7 +1243,7 @@ impl TerminalPlugin {
                     .collect();
                 view = view.list_rows(rows);
             } else {
-                view = view.text("没有匹配的加密 SSH 节点。");
+                view = view.text("没有匹配的终端设备。");
             }
             if total_pages > 1 {
                 let mut pager = Vec::new();
@@ -1225,27 +1269,38 @@ impl TerminalPlugin {
                 .iter()
                 .take(CONNECT_RECENT.len())
                 .enumerate()
+                .filter(|(i, t)| {
+                    !self.saved_hosts.iter().any(|h| &h.target == *t)
+                        && !self
+                            .ssh_config_hosts
+                            .iter()
+                            .take(CONNECT_SSH_CFG.len())
+                            .any(|h| &h.alias == *t)
+                        && !self.recent[..*i].contains(t)
+                })
                 .map(|(i, t)| ListRow {
-                    badge: Some(Badge::new("最近", Tone::Neutral)),
+                    badge: None,
                     title: t.clone(),
-                    detail: "点击立即在新标签打开".to_owned(),
+                    detail: String::new(),
                     actions: vec![("重连".to_owned(), CONNECT_RECENT[i], false)],
                 })
                 .collect();
-            view = view.section("最近连接").list_rows(rows);
+            if !rows.is_empty() {
+                view = view.section("最近连接").list_rows(rows);
+            }
         }
 
         if self.saved_hosts.is_empty()
             && self.ssh_config_hosts.is_empty()
-            && rf_devs.is_empty()
+            && device_count == 0
             && self.recent.is_empty()
         {
-            let empty_hint = if DESKTOP {
-                "在上方输入 user@host 后填写别名点击「保存主机」即可收藏；若本机配置了 ~/.ssh/config 或其他设备运行了 rustflows agent，也会自动出现在这里。"
+            let hint = if DESKTOP {
+                "用 pty://设备名 打开内置终端，或连接 user@host:端口、SSH 别名和 user@rf://指纹。填写地址后可保存主机。"
             } else {
-                "在上方输入 pty://设备名、user@host 或 user@rf://指纹 后填写别名点击「保存主机」即可收藏；同账号内开启远程终端的设备也会自动出现在这里。"
+                "用 pty://设备名 打开内置终端，也可连接 user@host:端口 或 user@rf://指纹。填写地址后可保存主机。"
             };
-            view = view.section("主机簿").empty("尚未保存任何 SSH 主机", empty_hint, None);
+            view = view.empty("连接第一台设备", hint, None);
         }
 
         view
@@ -1343,73 +1398,21 @@ impl Plugin for TerminalPlugin {
                 self.rf_dev_page = self.rf_dev_page.saturating_sub(1);
             }
             TERM_DEV_NEXT => {
-                let (_, cur, total_pages, _) = self.rf_terminal_paged();
+                let (_, cur, total_pages, _) = self.rf_terminal_paged(self.rf_terminal_devices());
                 if cur + 1 < total_pages {
                     self.rf_dev_page = cur + 1;
                 }
             }
-            TERM_KEY_ESC => {
+            MORE_KEYS => self.more_keys = !self.more_keys,
+            SWITCH_PROFILE => {
                 if let Some(a) = self.current_session_mut() {
-                    a.session.write(&[0x1B]);
-                }
-            }
-            TERM_KEY_TAB => {
-                if let Some(a) = self.current_session_mut() {
-                    a.session.write(b"\t");
-                }
-            }
-            TERM_KEY_CTRL_C => {
-                if let Some(a) = self.current_session_mut() {
-                    a.session.write(&[0x03]);
-                }
-            }
-            TERM_KEY_CTRL_D => {
-                if let Some(a) = self.current_session_mut() {
-                    a.session.write(&[0x04]);
-                }
-            }
-            TERM_KEY_CTRL_Z => {
-                if let Some(a) = self.current_session_mut() {
-                    a.session.write(&[0x1A]);
-                }
-            }
-            TERM_KEY_LEFT => {
-                if let Some(a) = self.current_session_mut() {
-                    a.session.write(b"\x1B[D");
-                }
-            }
-            TERM_KEY_RIGHT => {
-                if let Some(a) = self.current_session_mut() {
-                    a.session.write(b"\x1B[C");
-                }
-            }
-            TERM_KEY_UP => {
-                if let Some(a) = self.current_session_mut() {
-                    a.session.write(b"\x1B[A");
-                }
-            }
-            TERM_KEY_DOWN => {
-                if let Some(a) = self.current_session_mut() {
-                    a.session.write(b"\x1B[B");
-                }
-            }
-            TERM_KEY_PIPE => {
-                if let Some(a) = self.current_session_mut() {
-                    a.session.write(b"|");
-                }
-            }
-            TERM_KEY_TILDE => {
-                if let Some(a) = self.current_session_mut() {
-                    a.session.write(b"~");
-                }
-            }
-            TERM_KEY_SLASH => {
-                if let Some(a) = self.current_session_mut() {
-                    a.session.write(b"/");
+                    a.profile = a.profile.next();
                 }
             }
             other => {
-                if let Some(i) = SELECT_TAB.iter().position(|a| *a == other) {
+                if let Some(input) = soft_key(other) {
+                    self.key_input(PAGE, input);
+                } else if let Some(i) = SELECT_TAB.iter().position(|a| *a == other) {
                     if i < self.sessions.len() {
                         self.active_tab = Some(i);
                     }
@@ -1439,11 +1442,21 @@ impl Plugin for TerminalPlugin {
                     )))]
                     let _ = i;
                 } else if let Some(i) = CONNECT_RF_PTY.iter().position(|a| *a == other) {
-                    if let Some(dev) = self.rf_terminal_paged().0.into_iter().nth(i) {
+                    if let Some(dev) = self
+                        .rf_terminal_paged(self.rf_terminal_devices())
+                        .0
+                        .into_iter()
+                        .nth(i)
+                    {
                         self.connect_rf_pty(&dev.fingerprint);
                     }
                 } else if let Some(i) = CONNECT_RF_DEV.iter().position(|a| *a == other) {
-                    if let Some(dev) = self.rf_terminal_paged().0.into_iter().nth(i) {
+                    if let Some(dev) = self
+                        .rf_terminal_paged(self.rf_terminal_devices())
+                        .0
+                        .into_iter()
+                        .nth(i)
+                    {
                         let user = std::env::var("USER")
                             .or_else(|_| std::env::var("USERNAME"))
                             .unwrap_or_else(|_| "root".to_owned());
@@ -1455,8 +1468,8 @@ impl Plugin for TerminalPlugin {
                         self.connect_target(&target);
                     }
                 } else if let Some(i) = RUN_SNIPPET.iter().position(|a| *a == other)
-                    && let Some((_, cmd)) = hosts::SNIPPETS.get(i)
                     && let Some(a) = self.current_session_mut()
+                    && let Some(cmd) = PRESETS.get(i).and_then(|p| p.command(a.profile))
                 {
                     a.session.write(format!("{cmd}\r").as_bytes());
                 }
@@ -1587,6 +1600,58 @@ impl Plugin for TerminalPlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mobile_keys_follow_application_cursor_mode() {
+        for (idx, &(action, _, _, _)) in SOFT_KEYS.iter().enumerate() {
+            assert!(!SOFT_KEYS[..idx].iter().any(|(id, ..)| *id == action));
+            let key = soft_key(action).unwrap();
+            assert!(!keys::encode(&key, false).is_empty());
+            if let Some(letter) = match action.0 {
+                "terminal-key-up" => Some('A'),
+                "terminal-key-down" => Some('B'),
+                "terminal-key-right" => Some('C'),
+                "terminal-key-left" => Some('D'),
+                _ => None,
+            } {
+                assert_eq!(
+                    keys::encode(&key, false),
+                    format!("\x1b[{letter}").as_bytes()
+                );
+                assert_eq!(
+                    keys::encode(&key, true),
+                    format!("\x1bO{letter}").as_bytes()
+                );
+            }
+        }
+        assert!(PRESETS.len() <= RUN_SNIPPET.len());
+    }
+
+    #[test]
+    fn hiding_duplicate_recents_preserves_the_remaining_target_index() {
+        let plugin = TerminalPlugin {
+            saved_hosts: vec![hosts::SavedHost {
+                name: "dev".into(),
+                target: "user@dev".into(),
+                group: "SSH".into(),
+            }],
+            recent: vec!["user@dev".into(), "user@mac".into(), "user@mac".into()],
+            ..Default::default()
+        };
+        let view = plugin.desktop_view();
+        let rows: Vec<_> = view
+            .blocks
+            .iter()
+            .filter_map(|block| match block {
+                rf_plugin::Block::ListRows(rows) => Some(rows),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1].title, "user@mac");
+        assert_eq!(rows[1].actions[0].1, CONNECT_RECENT[1]);
+    }
 
     #[test]
     fn targets() {

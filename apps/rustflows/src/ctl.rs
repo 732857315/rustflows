@@ -4,6 +4,8 @@
 //! 主实例在账号目录中发布的服务端口），连接路径与桌面 GUI 一致（局域网直连 → P2P 打洞
 //! → 密文中继 → Git 兜底通道），全部经 TLS 1.3 公钥指纹固定认证。
 
+mod exec;
+
 use std::collections::HashSet;
 use std::fs::File;
 use std::io::{self, BufWriter, IsTerminal, Read, Write};
@@ -49,7 +51,7 @@ const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(25);
 const DEFAULT_OP_TIMEOUT: Duration = Duration::from_secs(15);
 
 const CTL_USAGE: &str = "\
-用法：rustflows ctl <子命令> [参数]
+用法：rustflows ctl [--json] <子命令> [参数]
 
 设备发现与信息：
   devices [--sync] [--no-probe]     列出账号缓存设备与实时 TLS 1.3 在线状态
@@ -60,6 +62,7 @@ const CTL_USAGE: &str = "\
 命令行（需同账号且远端开启「允许同账号远程命令行」）：
   exec <设备> [--timeout 毫秒] [--] <命令...>
                                     执行单条远端命令，实时输出并返回远端退出码
+  exec <设备> --preset <名称>       按远端系统选择命令，使用 exec --help 查看名称
   shell <设备> [--cols 列] [--rows 行]
                                     打开交互式远端 PTY 终端（Windows ConPTY / Unix PTY）
 
@@ -108,7 +111,7 @@ const CTL_USAGE: &str = "\
   lease status|pause|resume|pause-device <设备>|resume-device <设备>
                                     查看 AI/SI 租约与审计日志，或执行人类一键接管暂停/恢复
 
-可加前置参数 --json 切换为机器可读 JSON 输出。
+devices、info、exec 支持前置 --json。fleet-exec 默认输出 JSON。
 <设备> 可填设备名（如 MSI2024，不区分大小写）、角色别名、local、裸机别名、公钥指纹前缀（>=6 位）或 IP[:端口]。";
 
 /// 执行 `rustflows ctl [--json] <args...>`。
@@ -164,7 +167,7 @@ fn dispatch(sub: &str, args: &[String], json_mode: bool) -> Result<ExitCode, Str
         "devices" => cmd_devices(args).map(|()| ExitCode::SUCCESS),
         "info" => cmd_info(args).map(|()| ExitCode::SUCCESS),
         "settings" => cmd_settings(args).map(|()| ExitCode::SUCCESS),
-        "exec" => cmd_exec(args),
+        "exec" => exec::run(args, json_mode),
         "fleet-exec" => cmd_fleet_exec(args),
         "shell" => cmd_shell(args),
         "screenshot" => cmd_screenshot(args).map(|()| ExitCode::SUCCESS),
@@ -712,6 +715,13 @@ fn cmd_info(args: &[String]) -> Result<(), String> {
             .with(Capability::DeviceAdmin),
         DEFAULT_CONNECT_TIMEOUT,
     )?;
+    let info = remote_info(&mut ctl);
+    ctl.close();
+    println!("{}", info?);
+    Ok(())
+}
+
+fn remote_info(ctl: &mut CtlSession) -> Result<String, String> {
     ctl.link
         .send(ChannelKind::Data, encode_system_ctl(&SystemCtlMsg::InfoReq))
         .map_err(|e| e.to_string())?;
@@ -724,12 +734,9 @@ fn cmd_info(args: &[String]) -> Result<(), String> {
             && is_system_ctl_message(&payload)
             && let Some(SystemCtlMsg::InfoResp(json)) = decode_system_ctl(&payload)
         {
-            println!("{json}");
-            ctl.close();
-            return Ok(());
+            return Ok(json);
         }
     }
-    ctl.close();
     Err("等待远端信息响应超时（对方可能尚未升级至 v0.5.0）".to_owned())
 }
 
@@ -885,91 +892,6 @@ fn check_terminal_granted(ctl: &CtlSession, peer: &str) -> Result<(), String> {
     Err(format!(
         "远端未授予内置命令行权限：请确认双方为同一账号且远端已升级至 v0.5.0+，并在远端「设置 → 常规 → 被控与隐私」开启「允许同账号远程命令行（PTY）」（或执行：rustflows ctl settings {peer} set allow_remote_shell=1）"
     ))
-}
-
-fn cmd_exec(args: &[String]) -> Result<ExitCode, String> {
-    let peer = require_arg(args, 0, "rustflows ctl exec <设备> [--timeout 毫秒] [--] <命令...>")?;
-    let mut timeout = Duration::from_secs(60);
-    let mut i = 1;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--timeout" => {
-                let raw = require_arg(args, i + 1, "--timeout <毫秒>")?;
-                let ms = raw.parse::<u64>().map_err(|_| format!("无效毫秒数：{raw}"))?;
-                timeout = Duration::from_millis(ms.max(500));
-                i += 2;
-            }
-            "--" => {
-                i += 1;
-                break;
-            }
-            _ => break,
-        }
-    }
-    let cmd_parts = args.get(i..).unwrap_or_default();
-    if cmd_parts.is_empty() {
-        return Err("请提供要执行的命令".to_owned());
-    }
-    let command = cmd_parts.join(" ");
-    let mut ctl = CtlSession::connect(
-        peer,
-        CapabilitySet::EMPTY
-            .with(Capability::Terminal)
-            .with(Capability::Input),
-        DEFAULT_CONNECT_TIMEOUT,
-    )?;
-    if let Err(e) = check_terminal_granted(&ctl, peer) {
-        ctl.close();
-        return Err(e);
-    }
-    let id = 1u32;
-    ctl.link
-        .send(
-            ChannelKind::Terminal,
-            encode_shell(&ShellMsg::Exec { id, command }),
-        )
-        .map_err(|e| e.to_string())?;
-    let deadline = Instant::now() + timeout;
-    let mut stdout = io::stdout().lock();
-    while Instant::now() < deadline {
-        if let Some(LinkEvent::Frame {
-            kind: ChannelKind::Terminal,
-            payload,
-        }) = ctl.next_event(Duration::from_millis(30))?
-            && is_shell_message(&payload)
-            && let Some(msg) = decode_shell(&payload)
-        {
-            match msg {
-                ShellMsg::Stdout { id: mid, data } if mid == id => {
-                    let _ = stdout.write_all(&data);
-                    let _ = stdout.flush();
-                }
-                ShellMsg::Exit {
-                    id: mid,
-                    code,
-                    error,
-                } if mid == id => {
-                    let _ = stdout.flush();
-                    drop(stdout);
-                    if !error.is_empty() {
-                        eprintln!("rustflows ctl exec: {error}");
-                    }
-                    ctl.close();
-                    return Ok(ExitCode::from(if code == 0 {
-                        0
-                    } else {
-                        u8::try_from(code.clamp(1, 255)).unwrap_or(1)
-                    }));
-                }
-                _ => {}
-            }
-        }
-    }
-    let _ = ctl
-        .link
-        .send(ChannelKind::Terminal, encode_shell(&ShellMsg::Close { id }));
-    ctl.close();
-    Err(format!("远端命令执行超时（{} 秒）", timeout.as_secs()))
 }
 
 #[cfg(unix)]
@@ -2347,27 +2269,11 @@ fn cmd_fleet_exec(args: &[String]) -> Result<ExitCode, String> {
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
         .collect();
-    let mut timeout_ms = 30_000u64;
-    let mut i = 1usize;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--timeout" => {
-                let raw = require_arg(args, i + 1, "--timeout <毫秒>")?;
-                timeout_ms = raw.parse::<u64>().map_err(|_| format!("无效毫秒数：{raw}"))?;
-                i += 2;
-            }
-            "--" => {
-                i += 1;
-                break;
-            }
-            _ => break,
-        }
+    if devices.is_empty() {
+        return Err("请提供至少一台设备".to_owned());
     }
-    let cmd_parts = args.get(i..).unwrap_or_default();
-    if cmd_parts.is_empty() {
-        return Err("请提供要在目标设备上并发执行的命令".to_owned());
-    }
-    let command = cmd_parts.join(" ");
+    let (timeout_ms, parts) = exec::parse_options(&args[1..], 30_000)?;
+    let command = exec::script(parts)?;
     let val = call_fabric_or_daemon(
         "fleet_exec",
         serde_json::json!({

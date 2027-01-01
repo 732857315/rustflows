@@ -20,6 +20,7 @@ mod remote_settings;
 pub mod restore;
 mod screen;
 mod shell;
+pub mod shell_presets;
 mod ssh_tunnel;
 mod system_ctl;
 mod trust;
@@ -69,7 +70,9 @@ pub use remote_settings::{
     encode_remote_settings_update, encode_remote_settings_update_resp, is_remote_settings_message,
 };
 pub use screen::{Screen, local_screens};
-pub use shell::{SHELL_CHUNK_BYTES, ShellMsg, decode_shell, encode_shell, is_shell_message};
+pub use shell::{
+    MAX_EXEC_BYTES, SHELL_CHUNK_BYTES, ShellMsg, decode_shell, encode_shell, is_shell_message,
+};
 pub use ssh_tunnel::{LocalSshProxy, LoopbackAddr};
 pub use system_ctl::{
     SystemCtlMsg, decode_system_ctl, encode_system_ctl, is_system_ctl_message,

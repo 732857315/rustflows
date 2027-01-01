@@ -1870,21 +1870,35 @@ fn tabs(
     let s = b.s;
     let th = f.theme;
     let px = s.max(1.0).round();
-    let item_h = 34.0 * s;
+    let touch = cfg!(any(target_os = "android", target_os = "ios"));
+    let item_h = if touch { 42.0 } else { 34.0 } * s;
     let gap = 4.0 * s;
     let mut cx = x;
     let mut cy = y;
     let mut active_indicator: Option<Rect> = None;
     for item in items {
-        let style = if item.active { Style::Strong } else { Style::Muted };
-        let laid = b.layout(&item.label, style, None, false);
-        let (lw, lh) = (laid.width, laid.height);
-        let badge_w = item
+        let style = if item.active {
+            Style::Strong
+        } else {
+            Style::Muted
+        };
+        let pad_x = 12.0 * s;
+        let close_w = if item.close.is_none() {
+            0.0
+        } else if touch {
+            38.0 * s
+        } else {
+            26.0 * s
+        };
+        let budget = (w - 2.0 * pad_x - close_w).max(1.0);
+        let shown_badge = item
             .badge
             .as_ref()
-            .map_or(0.0, |tg| badge_width(b, tg) + 6.0 * s);
-        let close_w = if item.close.is_some() { 20.0 * s } else { 0.0 };
-        let pad_x = 12.0 * s;
+            .filter(|tg| badge_width(b, tg) + 62.0 * s <= budget);
+        let badge_w = shown_badge.map_or(0.0, |tg| badge_width(b, tg) + 6.0 * s);
+        let label_limit = (budget - badge_w).min(240.0 * s);
+        let laid = b.text.single_line(&item.label, style, s, label_limit);
+        let (lw, lh) = (laid.width.min(label_limit), laid.height);
         let iw = (lw + 2.0 * pad_x + badge_w + close_w).min(w);
         if cx > x && cx + iw > x + w {
             cx = x;
@@ -1908,12 +1922,15 @@ fn tabs(
             th.muted
         };
         b.place(laid, cx + pad_x, cy + (item_h - lh) / 2.0, tc);
-        let mut rx = cx + pad_x + lw;
-        if let Some(tg) = &item.badge {
-            rx += 6.0 * s;
+        if let Some(tg) = shown_badge {
             let bh = b.layout(&tg.text, Style::Small, None, false).height + 4.0 * s;
-            let _ = badge(b, &th, tg, rx, cy + (item_h - bh) / 2.0);
-            rx += badge_width(b, tg);
+            badge(
+                b,
+                &th,
+                tg,
+                cx + pad_x + lw + 6.0 * s,
+                cy + (item_h - bh) / 2.0,
+            );
         }
         if item.active {
             let ind_h = (2.5 * s).max(2.0).round();
@@ -1926,12 +1943,7 @@ fn tabs(
         }
         if let Some(close_act) = item.close {
             let ca = Action::Invoke(page, close_act);
-            let cr = Rect::new(
-                cx + iw - 22.0 * s,
-                cy + 6.0 * s,
-                18.0 * s,
-                item_h - 12.0 * s,
-            );
+            let cr = Rect::new(cx + iw - close_w, cy + 2.0 * s, close_w, item_h - 4.0 * s);
             if f.hover == Some(ca) {
                 b.rect(cr, th.danger_soft, 5.0 * s);
             }
@@ -1944,12 +1956,11 @@ fn tabs(
                 if f.hover == Some(ca) { th.danger } else { th.muted },
             );
             // 先注册标签主体，再注册关闭按钮（命中检测从后向前优先关闭按钮）。
-            b.hit(Rect::new(rect.x, rect.y, rect.w - 22.0 * s, rect.h), act);
+            b.hit(Rect::new(rect.x, rect.y, rect.w - close_w, rect.h), act);
             b.hit(cr, ca);
         } else {
             b.hit(rect, act);
         }
-        let _ = rx;
         cx += iw + gap;
     }
     let total_h = (cy + item_h + px) - y;
@@ -2002,12 +2013,19 @@ fn toolbar(
         cx += bw + 6.0 * s;
     }
     // 若右侧操作按钮与左侧徽章能放进同一行，则右对齐贴靠工具栏右侧，呈现专业原生桌面顶栏观感。
-    let action_widths: Vec<f32> = actions
+    let available = (w - 2.0 * pad_x).max(1.0);
+    let labels: Vec<_> = actions
         .iter()
-        .map(|a| b.layout(&a.label, Style::Small, None, false).width + 20.0 * s)
+        .map(|a| {
+            let laid = b
+                .text
+                .single_line(&a.label, Style::Small, s, available - 20.0 * s);
+            let width = (laid.width + 20.0 * s).max(btn_h).min(available);
+            (laid, width)
+        })
         .collect();
-    let total_actions_w: f32 = action_widths.iter().sum::<f32>()
-        + gap * actions.len().saturating_sub(1) as f32;
+    let total_actions_w: f32 =
+        labels.iter().map(|(_, w)| w).sum::<f32>() + gap * actions.len().saturating_sub(1) as f32;
     let right_start = x + w - pad_x - total_actions_w;
     let right_aligned = !actions.is_empty() && right_start >= cx + 8.0 * s;
     if right_aligned {
@@ -2015,8 +2033,7 @@ fn toolbar(
     } else if !badges.is_empty() && !actions.is_empty() {
         cx += 6.0 * s;
     }
-    for (act, bw) in actions.iter().zip(action_widths) {
-        let laid = b.layout(&act.label, Style::Small, None, false);
+    for (act, (laid, bw)) in actions.iter().zip(labels) {
         let (lw, lh) = (laid.width, laid.height);
         // `right_aligned` 分支已验证整组按钮总宽能放进同一行；
         // 用 `+ 0.5` 避免 `f32` 累加舍入误差导致最后一个按钮（如 Escape）被误判换行。
@@ -2754,7 +2771,16 @@ fn field(
     } else {
         (value, th.text)
     };
-    let laid = b.layout(shown, Style::Body, None, false);
+    let laid = if value.is_empty() {
+        b.text.single_line(
+            shown,
+            Style::Body,
+            s,
+            inner.w - if focused { 6.0 * s } else { 0.0 },
+        )
+    } else {
+        b.layout(shown, Style::Body, None, false)
+    };
     let (tw, tht) = (laid.width, laid.height);
     let typed_w = if value.is_empty() { 0.0 } else { tw };
     let caret_x_rel = if !focused || value.is_empty() {
@@ -3384,8 +3410,17 @@ fn terminal(
     b.clip = saved.intersect(&Rect::new(ox, oy, w - 2.0 * pad, f32::from(rows) * cell_h));
     for (row, runs) in term.lines.iter().enumerate() {
         let ry = oy + row as f32 * cell_h;
+        if ry >= b.clip.bottom() {
+            break;
+        }
+        if ry + cell_h <= b.clip.y {
+            continue;
+        }
         for run in runs {
             let rx = ox + f32::from(run.col) * cell_w;
+            if rx >= b.clip.right() {
+                break;
+            }
             let rw = f32::from(run.width) * cell_w;
             let mut fg = term_color(run.fg, th.term_fg);
             let mut bg = run.bg.map(|c| term_color(Some(c), th.term_bg));
@@ -3590,6 +3625,42 @@ mod tests {
             float_always_on_top: true,
             trackpad_cursor: None,
             fullscreen_drawer: false,
+        }
+    }
+
+    #[test]
+    fn long_tabs_keep_labels_and_close_buttons_separate_across_screen_sizes() {
+        let mut text = TextEngine::new();
+        let pages = pages();
+        let close = ActionId("close-tab");
+        let view = View::new().tabs(vec![TabItem {
+            label: "开发设备非常长的名称🚀-build-user@workstation.local".repeat(3),
+            action: RUN,
+            active: true,
+            close: Some(close),
+            badge: Some(Badge::new("内置 PTY", Tone::Positive)),
+        }]);
+        for (width, scale) in [(280.0, 1.0), (360.0, 2.0), (1024.0, 1.25), (1366.0, 1.0)] {
+            let mut f = frame(&pages, 0, &view, width * scale, 740.0 * scale, 0.0);
+            f.scale = scale;
+            let scene = build(&f, &mut text);
+            let hit = |id| {
+                scene
+                    .hits
+                    .iter()
+                    .find(|h| h.action == Action::Invoke(pages[0].id, id))
+                    .unwrap()
+                    .rect
+            };
+            let body = hit(RUN);
+            let button = hit(close);
+            assert!(body.right() <= button.x + 0.1 && button.right() <= f.width);
+            assert!(scene.texts.iter().any(|t| body.contains(t.x, t.y)));
+            for t in &scene.texts {
+                if body.contains(t.x, t.y) {
+                    assert!(t.x + t.laid.width <= button.x + 0.5);
+                }
+            }
         }
     }
 

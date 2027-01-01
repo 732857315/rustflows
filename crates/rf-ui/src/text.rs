@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use glyphon::cosmic_text::{Align, Wrap};
+use glyphon::cosmic_text::{Align, Ellipsize, EllipsizeHeightLimit, Wrap};
 use glyphon::{Attrs, Buffer, Family, FontSystem, Metrics, Shaping, Weight};
 
 /// 排版缓存最大条目数：控制常驻内存上限，同时覆盖一整页所有文本与重绘热点。
@@ -85,9 +85,8 @@ pub(crate) struct Laid {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct LayoutKey {
-    text: String,
     style: Style,
-    scale_milli: u32,
+    single_line: bool,
     max_w_tenth: Option<u32>,
     center: bool,
 }
@@ -101,7 +100,8 @@ pub(crate) struct TextEngine {
     /// 缓存的等宽单元格宽度：(缩放 × 1000, 宽度)。
     mono_cell: Option<(u32, f32)>,
     /// 有界文本排版缓存：消除同帧「测量+绘制」重复排版与跨帧重绘时的 CPU 开销。
-    cache: HashMap<LayoutKey, Laid>,
+    cache: HashMap<LayoutKey, HashMap<String, Laid>>,
+    cache_len: usize,
     cache_scale: u32,
 }
 
@@ -176,6 +176,7 @@ impl TextEngine {
             mono_cell: None,
             cache: HashMap::new(),
             cache_scale: 0,
+            cache_len: 0,
         }
     }
 
@@ -211,32 +212,60 @@ impl TextEngine {
         max_width: Option<f32>,
         center: bool,
     ) -> Laid {
+        self.cached(text, style, scale, max_width, center, false)
+    }
+
+    /// 受限宽度的单行标签。使用字体引擎的省略号处理宽字符和组合字符。
+    pub(crate) fn single_line(&mut self, text: &str, style: Style, scale: f32, width: f32) -> Laid {
+        self.cached(
+            text.lines().next().unwrap_or(""),
+            style,
+            scale,
+            Some(width.max(1.0)),
+            false,
+            true,
+        )
+    }
+
+    fn cached(
+        &mut self,
+        text: &str,
+        style: Style,
+        scale: f32,
+        max_width: Option<f32>,
+        center: bool,
+        single_line: bool,
+    ) -> Laid {
         let scale_milli = (scale * 1000.0).round().max(1.0) as u32;
-        let max_w_tenth = max_width.map(|w| (w * 10.0).round().max(0.0) as u32);
-        let cacheable = text.len() <= 512;
-        if cacheable {
-            if self.cache_scale != scale_milli {
-                self.cache.clear();
-                self.cache_scale = scale_milli;
-            }
-            let key = LayoutKey {
-                text: text.to_owned(),
-                style,
-                scale_milli,
-                max_w_tenth,
-                center,
-            };
-            if let Some(hit) = self.cache.get(&key) {
-                return hit.clone();
-            }
-            let laid = self.layout_uncached(text, style, scale, max_width, center);
-            if self.cache.len() >= MAX_LAYOUT_CACHE {
-                self.cache.clear();
-            }
-            self.cache.insert(key, laid.clone());
-            return laid;
+        if self.cache_scale != scale_milli {
+            self.cache.clear();
+            self.cache_len = 0;
+            self.cache_scale = scale_milli;
         }
-        self.layout_uncached(text, style, scale, max_width, center)
+        let key = LayoutKey {
+            style,
+            max_w_tenth: max_width.map(|w| (w * 10.0).round().max(0.0) as u32),
+            center,
+            single_line,
+        };
+        let cacheable = text.len() <= 512;
+        // 最常见的命中路径直接用 &str 查询，避免每次测量或绘制都分配字符串。
+        if cacheable && let Some(hit) = self.cache.get(&key).and_then(|group| group.get(text)) {
+            return hit.clone();
+        }
+        let laid = self.layout_uncached(text, style, scale, max_width, center, single_line);
+        if cacheable {
+            if self.cache_len >= MAX_LAYOUT_CACHE {
+                self.cache.clear();
+                self.cache_len = 0;
+            }
+            self.cache
+                .entry(key)
+                .or_default()
+                .insert(text.to_owned(), laid.clone());
+            self.cache_len += 1;
+        }
+        laid
     }
 
     fn layout_uncached(
@@ -246,12 +275,16 @@ impl TextEngine {
         scale: f32,
         max_width: Option<f32>,
         center: bool,
+        single_line: bool,
     ) -> Laid {
         let size = style.size() * scale;
         let mono = matches!(style, Style::Mono | Style::MonoBold | Style::Code);
         let line_height = if mono { size * 1.3 } else { size * 1.45 };
         let mut buffer = Buffer::new(&mut self.fonts, Metrics::new(size, line_height.ceil()));
         buffer.set_wrap(if mono { Wrap::None } else { Wrap::WordOrGlyph });
+        if single_line {
+            buffer.set_ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)));
+        }
         buffer.set_size(max_width, None);
         let family = match (mono, &self.family, &self.mono_family) {
             (true, _, Some(name)) => Family::Name(name),
@@ -273,5 +306,26 @@ impl TextEngine {
             width,
             height,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn single_line_layout_cache_separates_wrapping_and_respects_scale() {
+        let mut engine = TextEngine::new();
+        let text = "Long terminal name 开发设备".repeat(3);
+        let one = engine.single_line(&text, Style::Body, 1.0, 90.0);
+        let again = engine.single_line(&text, Style::Body, 1.0, 90.0);
+        assert!(Arc::ptr_eq(&one.buffer, &again.buffer));
+        assert!(one.width <= 90.5 && one.height <= 21.0);
+        let wrapped = engine.layout(&text, Style::Body, 1.0, Some(90.0), false);
+        assert!(wrapped.height > one.height);
+        assert_eq!(engine.cache_len, 2);
+        let zoom = engine.single_line(&text, Style::Body, 1.25, 90.0);
+        assert!(!Arc::ptr_eq(&zoom.buffer, &one.buffer));
+        assert_eq!(engine.cache_len, 1);
     }
 }

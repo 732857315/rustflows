@@ -22,6 +22,8 @@ const OP_EXIT: u8 = 7;
 pub const SHELL_CHUNK_BYTES: usize = 16 * 1024;
 /// 单条命令或输入帧的最大字节数。
 const MAX_FRAME_BYTES: usize = 60 * 1024;
+/// Exec 帧在魔数、操作码、会话号和长度字段之后可容纳的 UTF-8 命令字节数。
+pub const MAX_EXEC_BYTES: usize = MAX_FRAME_BYTES - (MAGIC.len() + 1 + 4 + 2);
 /// 单条连接最多并发运行的终端/命令会话数。
 #[cfg(any(
     target_os = "macos",

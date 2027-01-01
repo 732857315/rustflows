@@ -1,4 +1,4 @@
-//! SSH 主机簿、最近连接、`~/.ssh/config` 自动发现与快捷命令片段。
+//! SSH 主机簿、最近连接、`~/.ssh/config` 自动发现。
 
 use std::path::{Path, PathBuf};
 
@@ -18,15 +18,6 @@ pub(crate) struct SshConfigHost {
     /// 用于展示的摘要（`user@hostname:port`）。
     pub(crate) detail: String,
 }
-
-/// 常用运维快捷命令片段（点击直接写入当前终端并回车）。
-pub(crate) const SNIPPETS: &[(&str, &str)] = &[
-    ("系统信息", "uname -a"),
-    ("磁盘空间", "df -h"),
-    ("负载", "uptime"),
-    ("容器", "docker ps"),
-    ("Git 状态", "git status"),
-];
 
 fn hosts_path(data_dir: &Path) -> PathBuf {
     data_dir.join("terminal").join("hosts.txt")
