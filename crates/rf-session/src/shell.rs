@@ -219,7 +219,7 @@ mod host {
 
     enum ActiveShell {
         Pty {
-            master: Box<dyn MasterPty + Send>,
+            master: std::sync::Weak<Mutex<Box<dyn MasterPty + Send>>>,
             writer: Box<dyn Write + Send>,
             killer: Box<dyn ChildKiller + Send + Sync>,
             done: Arc<AtomicBool>,
@@ -290,7 +290,10 @@ mod host {
                     }
                 }
                 ShellMsg::Resize { id, cols, rows } => {
-                    if let Some(ActiveShell::Pty { master, .. }) = self.sessions.get(&id) {
+                    if let Some(ActiveShell::Pty { master, .. }) = self.sessions.get(&id)
+                        && let Some(handle) = master.upgrade()
+                    {
+                        let master = handle.lock().unwrap_or_else(PoisonError::into_inner);
                         let _ = master.resize(PtySize {
                             rows: rows.max(1),
                             cols: cols.max(1),
@@ -341,7 +344,7 @@ mod host {
                 }
             };
             drop(pair.slave);
-            let killer = child.clone_killer();
+            let mut killer = child.clone_killer();
             let mut reader = match pair.master.try_clone_reader() {
                 Ok(r) => r,
                 Err(e) => {
@@ -358,50 +361,41 @@ mod host {
                     return;
                 }
             };
+            // ConPTY 的输出管道要等伪控制台释放才会 EOF。并行排空输出和等待子进程，
+            // 由等待线程持有 master，退出时先关闭它，再等最后一段输出发送完毕。
+            let output_link = self.link.clone();
+            let Ok(output) = thread::Builder::new()
+                .name(format!("rf-pty-read-{id}"))
+                .spawn(move || pipe_stream(&mut reader, &output_link, id))
+            else {
+                let _ = child.kill();
+                send_exit(&self.link, id, -1, "无法启动伪终端读取线程");
+                return;
+            };
+            let master = Arc::new(Mutex::new(pair.master));
+            let resize_handle = Arc::downgrade(&master);
             let done = Arc::new(AtomicBool::new(false));
             let done_bg = done.clone();
             let link_bg = self.link.clone();
             if thread::Builder::new()
-                .name(format!("rf-pty-{id}"))
+                .name(format!("rf-pty-wait-{id}"))
                 .spawn(move || {
-                    let mut buf = vec![0u8; SHELL_CHUNK_BYTES];
-                    loop {
-                        match reader.read(&mut buf) {
-                            Ok(0) => break,
-                            Ok(n) => {
-                                if link_bg
-                                    .send(
-                                        ChannelKind::Terminal,
-                                        encode_shell(&ShellMsg::Stdout {
-                                            id,
-                                            data: buf[..n].to_vec(),
-                                        }),
-                                    )
-                                    .is_err()
-                                {
-                                    break;
-                                }
-                            }
-                            Err(_) => break,
-                        }
-                    }
-                    let code = child
-                        .wait()
-                        .map(|s| s.exit_code() as i32)
-                        .unwrap_or(-1);
-                    done_bg.store(true, Ordering::Release);
+                    let code = child.wait().map(|s| s.exit_code() as i32).unwrap_or(-1);
+                    drop(master);
+                    let _ = output.join();
                     send_exit(&link_bg, id, code, "");
+                    done_bg.store(true, Ordering::Release);
                 })
                 .is_err()
             {
-                done.store(true, Ordering::Release);
-                send_exit(&self.link, id, -1, "无法启动伪终端读取线程");
+                let _ = killer.kill();
+                send_exit(&self.link, id, -1, "无法启动伪终端等待线程");
                 return;
             }
             self.sessions.insert(
                 id,
                 ActiveShell::Pty {
-                    master: pair.master,
+                    master: resize_handle,
                     writer,
                     killer,
                     done,
@@ -861,9 +855,8 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn exec_once_streams_output_and_exit_code() {
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+    fn run_shell_test(open: ShellMsg, input: Option<&[u8]>, expected: i32) -> Vec<u8> {
         use std::sync::Arc;
         use std::time::Duration;
         use rf_link::{Identity, LinkEvent, Listener, connect};
@@ -878,11 +871,11 @@ mod tests {
         let server = Arc::new(h.join().unwrap());
 
         let mut hub = AgentShellHub::new(server);
-        hub.on_message(ShellMsg::Exec {
-            id: 7,
-            command: "echo rf-shell-ok".into(),
-        });
-
+        hub.on_message(open);
+        let mut pending = input;
+        if !cfg!(windows) && let Some(data) = pending.take() {
+            hub.on_message(ShellMsg::Stdin { id: 7, data: data.to_vec() });
+        }
         let mut out = Vec::new();
         let mut exit = None;
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
@@ -893,17 +886,51 @@ mod tests {
             }) = client.recv_timeout(Duration::from_millis(50))
             {
                 match decode_shell(&payload) {
-                    Some(ShellMsg::Stdout { id: 7, data }) => out.extend_from_slice(&data),
+                    Some(ShellMsg::Stdout { id: 7, data }) => {
+                        out.extend_from_slice(&data);
+                        if out.windows(4).any(|w| w == b"\x1b[6n")
+                            && let Some(command) = pending.take()
+                        {
+                            // ConPTY 启动时先查询终端光标位置。
+                            hub.on_message(ShellMsg::Stdin {
+                                id: 7,
+                                data: [b"\x1b[1;1R".as_slice(), command].concat(),
+                            });
+                        }
+                    }
                     Some(ShellMsg::Exit { id: 7, code, .. }) => exit = Some(code),
                     _ => {}
                 }
             }
         }
-        assert_eq!(exit, Some(0));
-        assert!(
-            String::from_utf8_lossy(&out).contains("rf-shell-ok"),
-            "unexpected stdout: {:?}",
-            String::from_utf8_lossy(&out)
+        assert_eq!(exit, Some(expected), "pty output: {:?}", String::from_utf8_lossy(&out));
+        out
+    }
+
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn exec_once_streams_output_and_exit_code() {
+        let out = run_shell_test(
+            ShellMsg::Exec { id: 7, command: "echo rf-shell-ok; exit 13".into() },
+            None,
+            13,
         );
+        assert!(String::from_utf8_lossy(&out).contains("rf-shell-ok"));
+    }
+
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn pty_exit_flushes_output_without_waiting_for_controller_close() {
+        let (shell, command) = if cfg!(windows) {
+            ("cmd.exe", "set /a 814*37 & exit 7\r")
+        } else {
+            ("/bin/sh", "echo $((814*37)); exit 7\n")
+        };
+        let out = run_shell_test(
+            ShellMsg::OpenPty { id: 7, cols: 90, rows: 30, shell: shell.into() },
+            Some(command.as_bytes()),
+            7,
+        );
+        assert!(String::from_utf8_lossy(&out).contains("30118"));
     }
 }

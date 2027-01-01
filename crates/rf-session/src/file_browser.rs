@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 const MAGIC: &[u8; 4] = b"RFFB";
 const OP_LIST_REQ: u8 = 1;
 const OP_LIST_RESP: u8 = 2;
-const OP_DOWNLOAD_REQ: u8 = 3;
+pub(crate) const OP_DOWNLOAD_REQ: u8 = 3;
 /// 设置后续上传的目标目录（空字符串恢复默认下载目录）。
 pub const OP_SET_UPLOAD_DIR: u8 = 4;
 /// 创建远端目录。
