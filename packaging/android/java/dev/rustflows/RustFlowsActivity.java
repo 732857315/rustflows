@@ -1,6 +1,5 @@
 package dev.rustflows;
 
-import android.app.AppOpsManager;
 import android.app.NativeActivity;
 import android.content.ClipData;
 import android.content.ClipboardManager;
@@ -22,7 +21,6 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.PowerManager;
-import android.os.Process;
 import android.provider.OpenableColumns;
 import android.provider.Settings;
 import android.text.InputType;
@@ -648,7 +646,7 @@ public class RustFlowsActivity extends NativeActivity {
         } catch (RuntimeException ignored) {
             // Read-only probe failure falls through cleanly.
         }
-        boolean restrictedDenied = isRestrictedSettingsDenied(act);
+        boolean restrictedDenied = AccessibilitySettingsLauncher.restricted(act);
         List<AccessibilitySupport.LaunchCandidate> candidates = discoverAccessibilityCandidates(act);
         boolean hasUsableA11y = false;
         boolean hasUsableAppDetails = false;
@@ -671,26 +669,6 @@ public class RustFlowsActivity extends NativeActivity {
                 restrictedDenied,
                 hasUsableA11y,
                 hasUsableAppDetails);
-    }
-
-    private static boolean isRestrictedSettingsDenied(Context ctx) {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
-            return false;
-        }
-        try {
-            AppOpsManager ops = (AppOpsManager) ctx.getSystemService(Context.APP_OPS_SERVICE);
-            if (ops == null) {
-                return false;
-            }
-            int mode =
-                    ops.unsafeCheckOpNoThrow(
-                            "android:access_restricted_settings",
-                            Process.myUid(),
-                            ctx.getPackageName());
-            return mode == AppOpsManager.MODE_ERRORED || mode == AppOpsManager.MODE_IGNORED;
-        } catch (RuntimeException ignored) {
-            return false;
-        }
     }
 
     private static Intent buildAccessibilityIntent(
@@ -772,8 +750,8 @@ public class RustFlowsActivity extends NativeActivity {
             String pkg,
             String cls) {
         try {
-            ActivityInfo info = pm.getActivityInfo(new ComponentName(pkg, cls), 0);
-            if (info != null && info.enabled) {
+            ActivityInfo info = pm.getActivityInfo(new ComponentName(pkg, cls), PackageManager.MATCH_SYSTEM_ONLY);
+            if (AccessibilitySettingsLauncher.isUsable(info)) {
                 out.add(
                         new AccessibilitySupport.LaunchCandidate(
                                 kind, info.packageName, info.name, info.exported));
@@ -791,12 +769,12 @@ public class RustFlowsActivity extends NativeActivity {
             Intent intent) {
         try {
             List<ResolveInfo> resolved =
-                    pm.queryIntentActivities(intent, PackageManager.MATCH_DEFAULT_ONLY);
+                    pm.queryIntentActivities(intent, PackageManager.MATCH_SYSTEM_ONLY | PackageManager.MATCH_DEFAULT_ONLY);
             if (resolved == null) {
                 return;
             }
             for (ResolveInfo ri : resolved) {
-                if (ri != null && ri.activityInfo != null && ri.activityInfo.enabled) {
+                if (ri != null && AccessibilitySettingsLauncher.isUsable(ri.activityInfo)) {
                     out.add(
                             new AccessibilitySupport.LaunchCandidate(
                                     kind,

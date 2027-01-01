@@ -303,8 +303,8 @@ fn unanswered_issue_uses_unused_relay_once_for_both_entry_points() {
         } else {
             a.connect_via_git("desktop", target, &local, None, fallback)
         };
-        assert!(result.is_err());
-        assert_eq!(calls, 1, "single={single}");
+        assert!(matches!(result, Err(LinkError::Busy)));
+        assert_eq!(calls, 1);
         assert_eq!(hub.open_issue_count("alice", REPO), 0);
     }
     let _ = std::fs::remove_dir_all(dir);

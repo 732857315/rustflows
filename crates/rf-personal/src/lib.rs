@@ -1526,15 +1526,9 @@ impl Personal {
                 Err(e) => failures.push(format!("{label}：{e}")),
             }
         }
-        // 若所有 Git 通道均因信令失败/超时而提前返回，且尚未尝试过中继，则独立回退到中继服务器。
-        if let Some(try_relay) = relay_fallback.take() {
-            match try_relay() {
-                Ok(link) => return Ok(link),
-                Err(LinkError::FingerprintMismatch) => {
-                    return Err(LinkError::FingerprintMismatch);
-                }
-                Err(relay_err) => failures.push(format!("密文中继：{relay_err}")),
-            }
+        // 收到 ANSWER 的路径已经取走回调。其余情况下保留独立中继返回的具体错误。
+        if let Some(try_relay) = relay_fallback {
+            return try_relay();
         }
         Err(LinkError::Relay(format!(
             "全部跨网通道均连接失败（{}）",
