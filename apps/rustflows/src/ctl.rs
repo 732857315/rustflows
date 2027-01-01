@@ -1574,6 +1574,28 @@ fn parse_hid_token(tok: &str) -> Option<HidUsage> {
         "down" => 0x51,
         "up" => 0x52,
         "printscreen" | "prtsc" => 0x46,
+        "scrolllock" => 0x47,
+        "pause" => 0x48,
+        "numlock" => 0x53,
+        "kpdivide" => 0x54,
+        "kpmultiply" => 0x55,
+        "kpminus" => 0x56,
+        "kpplus" => 0x57,
+        "kpenter" => 0x58,
+        "kp1" => 0x59,
+        "kp2" => 0x5A,
+        "kp3" => 0x5B,
+        "kp4" => 0x5C,
+        "kp5" => 0x5D,
+        "kp6" => 0x5E,
+        "kp7" => 0x5F,
+        "kp8" => 0x60,
+        "kp9" => 0x61,
+        "kp0" => 0x62,
+        "kpdecimal" => 0x63,
+        "menu" => 0x65,
+        "kpequal" => 0x67,
+        "kpcomma" => 0x85,
         "0" => 0x27,
         s if s.len() == 1 => {
             let b = s.as_bytes()[0];
@@ -1585,10 +1607,10 @@ fn parse_hid_token(tok: &str) -> Option<HidUsage> {
         }
         s if s.starts_with('f') && s.len() <= 3 => {
             let n: u16 = s[1..].parse().ok()?;
-            if (1..=12).contains(&n) {
-                0x3A + (n - 1)
-            } else {
-                return None;
+            match n {
+                1..=12 => 0x3A + (n - 1),
+                13..=24 => 0x68 + (n - 13),
+                _ => return None,
             }
         }
         s if s.starts_with("0x") => u16::from_str_radix(&s[2..], 16).ok()?,
@@ -1641,6 +1663,23 @@ fn ascii_to_hid(ch: char) -> Option<(bool, HidUsage)> {
         _ => return None,
     };
     Some((shift, HidUsage::new(code).ok()?))
+}
+
+#[test]
+fn ctl_keyboard_names_and_printable_ascii_cover_the_full_layout() {
+    for (i, usage) in (1..=24).zip((0x3A..=0x45).chain(0x68..=0x73)) {
+        assert_eq!(parse_hid_token(&format!("F{i}")).unwrap().get(), usage);
+    }
+    for (i, usage) in (1..=9).chain([0]).zip(0x59..=0x62) {
+        assert_eq!(parse_hid_token(&format!("kp{i}")).unwrap().get(), usage);
+    }
+    for token in ["f0", "f25", "kp10", "0xFFFF"] {
+        assert!(parse_hid_token(token).is_none());
+    }
+    let mut layout = HashSet::new();
+    for ch in ' '..='~' {
+        assert!(layout.insert(ascii_to_hid(ch).unwrap()), "{ch}");
+    }
 }
 
 fn cmd_key(args: &[String]) -> Result<(), String> {

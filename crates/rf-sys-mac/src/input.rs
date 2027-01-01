@@ -123,7 +123,7 @@ fn compose_flags(base: u64, usage: Option<u16>, remote_modifiers: u64) -> u64 {
         Some(0x4F..=0x52) => SECONDARY_FN_FLAG | NUMERIC_PAD_FLAG, // 方向键
         // F1..F20、PrintScreen/ScrollLock/Pause、导航键与 Clear。
         Some(0x3A..=0x48 | 0x4A..=0x4E | 0x53 | 0x68..=0x6F) => SECONDARY_FN_FLAG,
-        Some(0x54..=0x63 | 0x67) => NUMERIC_PAD_FLAG, // 小键盘
+        Some(0x54..=0x63 | 0x67 | 0x85) => NUMERIC_PAD_FLAG, // 小键盘
         _ => 0,
     };
     let blocked = ALL_MODIFIER_FLAGS | (KEY_SPECIFIC_FLAGS & !allowed);
@@ -721,6 +721,20 @@ mod tests {
                     0,
                     "HID {usage:#x}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn every_mapped_key_isolated_from_local_modifiers() {
+        for usage in (4..=0xE7).filter(|u| hid_to_mac(*u).is_some()) {
+            for remote in [0, 0x0002_0002, 0x0010_0008, 0x0008_0040, 0x0004_2000] {
+                let flags =
+                    compose_flags(ALL_MODIFIER_FLAGS | KEY_SPECIFIC_FLAGS, Some(usage), remote);
+                assert_eq!(flags & ALL_MODIFIER_FLAGS, remote, "usage {usage:#x}");
+                if !matches!(usage, 0x3A..=0x53 | 0x68..=0x6F) {
+                    assert_eq!(flags & SECONDARY_FN_FLAG, 0, "usage {usage:#x}");
+                }
             }
         }
     }

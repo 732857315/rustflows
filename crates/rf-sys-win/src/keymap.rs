@@ -222,6 +222,7 @@ fn vk_to_hid_fallback(vk: u32) -> Option<u16> {
         0xBF => Some(0x38),
         0x14 => Some(0x39),
         0x70..=0x7B => Some(0x3A + (vk - 0x70) as u16),
+        0x7C..=0x87 => Some(0x68 + (vk - 0x7C) as u16), // F13..F24
         0x2C => Some(0x46),
         0x91 => Some(0x47),
         0x13 => Some(HID_PAUSE),
@@ -236,6 +237,18 @@ fn vk_to_hid_fallback(vk: u32) -> Option<u16> {
         0x28 => Some(0x51),
         0x26 => Some(0x52),
         0x90 => Some(0x53),
+        0x6F => Some(0x54),
+        0x6A => Some(0x55),
+        0x6D => Some(0x56),
+        0x6B => Some(0x57),
+        0x61..=0x69 => Some(0x59 + (vk - 0x61) as u16),
+        0x60 => Some(0x62),
+        0x6E => Some(0x63),
+        0xE2 => Some(0x64), // VK_OEM_102
+        0x5D => Some(0x65), // VK_APPS
+        0x6C => Some(0x85), // VK_SEPARATOR
+        0x1C => Some(0x8A),
+        0x1D => Some(0x8B),
         0xAD => Some(0x7F),
         0xAE => Some(0x81),
         0xAF => Some(0x80),
@@ -261,6 +274,14 @@ pub fn hook_key_to_hid(vk: u32, scan: u32, extended: bool) -> Option<u16> {
         return Some(HID_PAUSE);
     }
     if scan == 0 {
+        if extended {
+            match vk {
+                0x0D => return Some(0x58), // 小键盘 Enter
+                0x11 => return Some(0xE4), // 右 Control
+                0x12 => return Some(0xE6), // 右 Alt
+                _ => {}
+            }
+        }
         return vk_to_hid_fallback(vk);
     }
     if scan > 0xFF || (scan == 0x2A && extended) {
@@ -561,6 +582,41 @@ mod tests {
         assert!(!wd.on_raw_mouse(20_500, 11_495));
         assert!(!wd.on_raw_mouse(20_900, 11_495));
         assert!(wd.on_raw_mouse(21_100, 11_495));
+    }
+
+    #[test]
+    fn raw_and_hook_agree_on_every_scan_and_both_transitions() {
+        for &(usage, scan) in TABLE {
+            let vk = if usage == HID_PAUSE { 0x13 } else { 0 };
+            let expected = if usage == 0x32 { 0x31 } else { usage };
+            assert_eq!(
+                hook_key_to_hid(u32::from(vk), u32::from(scan.code), scan.extended),
+                Some(expected)
+            );
+            let flags = if scan.extended { RI_KEY_E0 } else { 0 };
+            assert_eq!(raw_key_to_hid(scan.code, flags, vk), Some((expected, true)));
+            assert_eq!(
+                raw_key_to_hid(scan.code, flags | RI_KEY_BREAK, vk),
+                Some((expected, false))
+            );
+        }
+    }
+
+    #[test]
+    fn virtual_keyboards_preserve_extended_keys_without_scan_codes() {
+        for (vk, usage) in [(0x0D, 0x58), (0x11, 0xE4), (0x12, 0xE6)] {
+            assert_eq!(raw_key_to_hid(0, RI_KEY_E0, vk), Some((usage, true)));
+        }
+        for (vk, usage) in (0x60..=0x6F)
+            .zip([
+                0x62, 0x59, 0x5A, 0x5B, 0x5C, 0x5D, 0x5E, 0x5F, 0x60, 0x61, 0x55, 0x57, 0x85, 0x56,
+                0x63, 0x54,
+            ])
+            .chain((0x7C..=0x87).zip(0x68..=0x73))
+            .chain([(0x5D, 0x65), (0xE2, 0x64)])
+        {
+            assert_eq!(hook_key_to_hid(vk, 0, false), Some(usage));
+        }
     }
 
     #[test]
