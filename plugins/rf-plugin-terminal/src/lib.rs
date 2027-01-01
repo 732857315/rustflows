@@ -18,10 +18,11 @@ mod ssh_embedded;
 use std::path::PathBuf;
 
 use rf_plugin::{
-    ActionId, AppBus, Badge, Capability, CapabilitySet, FieldId, KeyInput, ListRow, Manifest,
-    Maturity, PageId, PageSpec, Plugin, SHOW_SOFT_KEYBOARD, TabItem, Tone, ToolbarAction, View,
+    ActionId, AppBus, Badge, Capability, CapabilitySet, FieldId, Key, KeyInput, ListRow, Manifest,
+    Maturity, Modifiers, PageId, PageSpec, Plugin, SHOW_SOFT_KEYBOARD, TabItem, Tone, ToolbarAction, View,
     Waker,
 };
+use rf_session::shell_presets::{PRESETS, ShellProfile};
 use rf_ssh::SshEndpoint;
 
 const DESKTOP: bool = cfg!(any(
