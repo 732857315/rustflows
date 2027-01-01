@@ -63,6 +63,8 @@ pub(crate) struct Session {
     output: Receiver<Vec<u8>>,
     /// 跨帧 ANSI 终端查询缓冲（用于及时应答 Windows ConPTY 等发送的 `ESC[6n` 等 DSR/DA 查询）。
     query_tail: Vec<u8>,
+    // 仅在输出、窗口尺寸或历史偏移变化时重建。视图比较和复制屏幕共用同一快照。
+    snapshot: std::sync::OnceLock<Arc<rf_plugin::TerminalView>>,
     pub(crate) term: Terminal,
     pub(crate) state: State,
     /// 向上回看的历史行数（0 表示紧跟实时底部）。
@@ -91,7 +93,18 @@ fn pty_size(cols: u16, rows: u16) -> PtySize {
 }
 
 impl Session {
-    #[cfg(any(target_os = "android", target_os = "ios"))]
+    pub(crate) fn snapshot(&self) -> Arc<rf_plugin::TerminalView> {
+        self.snapshot
+            .get_or_init(|| {
+                Arc::new(super::screen::snapshot_scrolled(
+                    &self.term,
+                    self.scroll_offset,
+                ))
+            })
+            .clone()
+    }
+
+    #[cfg(any(test, target_os = "android", target_os = "ios"))]
     pub(crate) fn from_remote(
         size: TerminalSize,
         cmd_tx: Sender<RemoteCmd>,
@@ -102,6 +115,7 @@ impl Session {
             backend: Backend::Remote { cmd_tx, exit_note },
             output,
             query_tail: Vec::new(),
+            snapshot: Default::default(),
             term: Terminal::new(size),
             state: State::Running,
             scroll_offset: 0,
@@ -173,6 +187,7 @@ impl Session {
             },
             output: rx,
             query_tail: Vec::new(),
+            snapshot: Default::default(),
             term: Terminal::new(size),
             state: State::Running,
             scroll_offset: 0,
@@ -205,7 +220,10 @@ impl Session {
         let send_banner = |tx: &mpsc::SyncSender<Vec<u8>>, msg: &str| {
             let _ = tx.send(msg.as_bytes().to_vec());
         };
-        send_banner(&out_tx, "\x1b[90m正在建立加密连接并请求远端内置 PTY…\x1b[0m\r\n");
+        send_banner(
+            &out_tx,
+            "\x1b[90m正在建立加密连接并请求远端内置 PTY…\x1b[0m\r\n",
+        );
 
         thread::Builder::new()
             .name("rf-terminal-rfsh".to_owned())
@@ -497,6 +515,7 @@ impl Session {
             backend: Backend::Remote { cmd_tx, exit_note },
             output: out_rx,
             query_tail: Vec::new(),
+            snapshot: Default::default(),
             term: Terminal::new(size),
             state: State::Running,
             scroll_offset: 0,
@@ -537,7 +556,11 @@ impl Session {
             }
         }
         // 终端模型产生的事件（标题、未知序列等）目前只需要丢弃，避免积压。
-        let _ = self.term.take_events();
+        if changed {
+            self.snapshot.take();
+            self.scroll_offset = self.scroll_offset.min(self.term.scrollback_len());
+            let _ = self.term.take_events();
+        }
         changed
     }
 
@@ -553,8 +576,18 @@ impl Session {
         ];
         const MAX_QUERY_LEN: usize = 5;
 
-        let mut buf = std::mem::take(&mut self.query_tail);
-        buf.extend_from_slice(incoming);
+        let mut joined;
+        let buf = if self.query_tail.is_empty() {
+            if !incoming.contains(&0x1b) {
+                self.term.feed(incoming);
+                return;
+            }
+            incoming
+        } else {
+            joined = std::mem::take(&mut self.query_tail);
+            joined.extend_from_slice(incoming);
+            &joined[..]
+        };
         let mut start = 0usize;
         let mut i = 0usize;
         while i < buf.len() {
@@ -635,29 +668,29 @@ impl Session {
     /// 写入键盘输入（自动回到底部最新输出）。
     pub(crate) fn write(&mut self, bytes: &[u8]) {
         if self.state == State::Running && !bytes.is_empty() {
-            self.scroll_offset = 0;
+            self.scroll_to_bottom();
             self.write_raw(bytes);
         }
     }
 
     /// 滚动回看历史（正值向上看更早内容，负值向下）。
     pub(crate) fn scroll_by(&mut self, delta_lines: i32) {
-        let max = self.term.scrollback_len();
-        if delta_lines > 0 {
-            self.scroll_offset = self
-                .scroll_offset
-                .saturating_add(delta_lines as usize)
-                .min(max);
-        } else {
-            self.scroll_offset = self
-                .scroll_offset
-                .saturating_sub(delta_lines.unsigned_abs() as usize);
+        let offset = self
+            .scroll_offset
+            .saturating_add_signed(delta_lines as isize)
+            .min(self.term.scrollback_len());
+        if offset != self.scroll_offset {
+            self.scroll_offset = offset;
+            self.snapshot.take();
         }
     }
 
     /// 回到终端实时底部。
     pub(crate) fn scroll_to_bottom(&mut self) {
-        self.scroll_offset = 0;
+        if self.scroll_offset != 0 {
+            self.scroll_offset = 0;
+            self.snapshot.take();
+        }
     }
 
     /// 调整伪终端与终端模型的尺寸。
@@ -678,6 +711,8 @@ impl Session {
             }
         }
         self.term.resize(size);
+        self.scroll_offset = self.scroll_offset.min(self.term.scrollback_len());
+        self.snapshot.take();
     }
 
     /// 结束子进程或关闭远程 PTY 会话。
@@ -699,5 +734,88 @@ impl Session {
 impl Drop for Session {
     fn drop(&mut self) {
         self.kill();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture(cols: u16, rows: u16) -> (Session, Sender<Vec<u8>>, Receiver<RemoteCmd>) {
+        let (input, rx) = mpsc::channel();
+        let (tx, output) = mpsc::channel();
+        let session = Session::from_remote(
+            TerminalSize::new(rows, cols).unwrap(),
+            input,
+            output,
+            Arc::default(),
+        );
+        (session, tx, rx)
+    }
+
+    #[test]
+    fn idle_views_share_snapshot_and_only_changes_invalidate_it() {
+        let (mut s, tx, _rx) = fixture(32, 4);
+        let empty = s.snapshot();
+        assert!(!s.pump());
+        s.resize(32, 4);
+        s.scroll_by(2);
+        assert!(Arc::ptr_eq(&empty, &s.snapshot()));
+        tx.send("one\r\ntwo\r\nthree\r\nfour\r\n五".as_bytes().to_vec())
+            .unwrap();
+        assert!(s.pump());
+        let latest = s.snapshot();
+        assert_eq!(crate::screen::visible_text(&latest), "two\nthree\nfour\n五");
+        assert!(crate::screen::visible_text(&empty).is_empty());
+        s.scroll_by(1);
+        let past = s.snapshot();
+        assert_eq!(crate::screen::visible_text(&past), "one\ntwo\nthree\nfour");
+        assert_eq!(past.cursor, None);
+        s.write(b"x");
+        assert_eq!(latest, s.snapshot());
+        s.resize(42, 7);
+        assert_eq!((s.snapshot().cols, s.snapshot().rows), (42, 7));
+        drop(tx);
+        assert!(s.pump());
+        assert!(!s.pump());
+    }
+
+    #[test]
+    fn split_terminal_query_and_multibyte_output_survive_fast_path() {
+        let (mut s, tx, rx) = fixture(32, 4);
+        for part in [b"abc\x1b[".as_slice(), b"6n\xe4", b"\xb8\xad"] {
+            tx.send(part.to_vec()).unwrap();
+            s.pump();
+        }
+        assert!(matches!(rx.try_recv(), Ok(RemoteCmd::Write(data)) if data == b"\x1b[1;4R"));
+        assert_eq!(crate::screen::visible_text(&s.snapshot()), "abc中");
+    }
+
+    #[test]
+    #[ignore = "manual terminal snapshot benchmark"]
+    fn idle_snapshot_benchmark() {
+        let (mut s, tx, _rx) = fixture(160, 48);
+        tx.send(
+            "RustFlows 你好 \x1b[32mready\x1b[0m\r\n"
+                .repeat(48)
+                .into_bytes(),
+        )
+        .unwrap();
+        s.pump();
+        let base = s.snapshot();
+        let start = Instant::now();
+        for _ in 0..1000 {
+            std::hint::black_box(crate::screen::snapshot_scrolled(&s.term, 0));
+        }
+        let uncached = start.elapsed();
+        let start = Instant::now();
+        for _ in 0..1000 {
+            let snap = std::hint::black_box(s.snapshot());
+            assert!(Arc::ptr_eq(&base, &snap));
+        }
+        eprintln!(
+            "1000 idle snapshots 160x48, rebuild={uncached:?}, shared={:?}",
+            start.elapsed()
+        );
     }
 }

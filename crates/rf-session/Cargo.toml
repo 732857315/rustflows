@@ -18,8 +18,8 @@ rf-route.workspace = true
 rf-transfer.workspace = true
 sha2.workspace = true
 
-# 内置受控远程终端（PTY）仅在桌面与 Linux 无图形服务端编译；移动端不允许派生子进程。
-[target.'cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))'.dependencies]
+# 内置受控远程终端（PTY）由桌面、Linux 无图形服务端和 Android / Quest 共享。
+[target.'cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", target_os = "android"))'.dependencies]
 portable-pty.workspace = true
 
 [lints]

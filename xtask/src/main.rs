@@ -566,6 +566,9 @@ fn build(args: &[String]) -> ExitCode {
         "CARGO_TARGET_{}_LINKER",
         target.to_uppercase().replace('-', "_")
     );
+    if target.contains("android") {
+        android_c_toolchain(&mut cmd, &target);
+    }
     if p.artifact == Artifact::Cdylib && env::var_os(&linker_var).is_none() {
         match android_linker(&target) {
             Some(linker) => {

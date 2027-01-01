@@ -160,8 +160,7 @@ pub(crate) fn snapshot_scrolled(term: &Terminal, scroll_offset: usize) -> Termin
 }
 
 /// 提取当前可见屏幕的纯文本（用于一键复制）。
-pub(crate) fn visible_text(term: &Terminal, scroll_offset: usize) -> String {
-    let snap = snapshot_scrolled(term, scroll_offset);
+pub(crate) fn visible_text(snap: &TerminalView) -> String {
     let mut out: Vec<String> = snap
         .lines
         .iter()

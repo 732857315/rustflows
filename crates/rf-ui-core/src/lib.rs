@@ -852,7 +852,7 @@ pub enum Block {
     },
     /// 终端。界面把可用空间换算成行列数，通过 [`UiHost::terminal_resize`] 告知插件；
     /// 获得焦点时键盘输入通过 [`UiHost::key_input`] 送给插件。每页最多一个。
-    Terminal(TerminalView),
+    Terminal(std::sync::Arc<TerminalView>),
     /// 屏幕排列。每页最多一个。
     Arrange(ArrangeView),
     /// 视频画面（例如远程桌面）。点击后获得键盘焦点，输入通过 [`UiHost::video_input`] 送给插件。
@@ -1319,8 +1319,8 @@ impl View {
 
     /// 追加终端。
     #[must_use]
-    pub fn terminal(mut self, view: TerminalView) -> Self {
-        self.blocks.push(Block::Terminal(view));
+    pub fn terminal(mut self, view: impl Into<std::sync::Arc<TerminalView>>) -> Self {
+        self.blocks.push(Block::Terminal(view.into()));
         self
     }
 

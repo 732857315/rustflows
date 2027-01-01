@@ -1051,7 +1051,7 @@ impl TerminalPlugin {
                     .collect();
                 view = view.toolbar(vec![Badge::new("点击即执行", Tone::Accent)], snip_actions);
             }
-            return view.terminal(screen::snapshot_scrolled(&s.term, s.scroll_offset));
+            return view.terminal(s.snapshot());
         }
 
         // 主机簿 / 新建连接视图。仅在有会话或主机时展示单行紧凑摘要，避免空页堆叠 4 个 0 指标卡。
@@ -1328,7 +1328,7 @@ impl Plugin for TerminalPlugin {
             }
             COPY_SCREEN => {
                 if let Some(a) = self.current_session() {
-                    let text = screen::visible_text(&a.session.term, a.session.scroll_offset);
+                    let text = screen::visible_text(&a.session.snapshot());
                     self.bus.copy_text(&text, "当前终端内容");
                 }
             }

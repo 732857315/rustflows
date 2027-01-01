@@ -3,7 +3,7 @@
 //! 安全边界（默认关闭、最小权限）：
 //! - 仅当被控端显式开启 `Prefs::allow_remote_shell = true` 且连接方为 **同一 Git 账号下的本人设备**
 //!   （`same_account == true`）时，`Agent::decide` 才会授予 `Capability::Terminal`；
-//! - 交互式 PTY 复用 `portable-pty`（Windows ConPTY / macOS & Linux `openpty`）；
+//! - 交互式 PTY 复用 `portable-pty`（Windows ConPTY / macOS / Linux / Android / Quest `openpty`）；
 //! - 单次命令执行（`Exec`）直接管道捕获 stdout/stderr（无 ANSI 转义噪音，Windows 强制 UTF-8 输出）；
 //! - 断开连接或丢弃 `AgentShellHub` 时立即终止所有仍在运行的子进程。
 
@@ -203,7 +203,25 @@ fn send_exit(link: &Link, id: u32, code: i32, error: impl Into<String>) {
     );
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+// Android 限制访问 PTY 时退回管道。普通管道没有终端行规程，需处理回车和跨帧 CRLF。
+#[cfg(any(target_os = "android", test))]
+fn pipe_input(data: &mut Vec<u8>, was_cr: &mut bool) {
+    data.retain_mut(|b| {
+        let skip = *was_cr && *b == b'\n';
+        *was_cr = *b == b'\r';
+        if *was_cr {
+            *b = b'\n';
+        }
+        !skip
+    });
+}
+
+#[cfg(any(
+    target_os = "macos",
+    target_os = "linux",
+    target_os = "windows",
+    target_os = "android"
+))]
 mod host {
     use std::collections::BTreeMap;
     use std::io::{Read, Write};
@@ -225,6 +243,8 @@ mod host {
             done: Arc<AtomicBool>,
         },
         Exec {
+            #[cfg(target_os = "android")]
+            input: Option<(std::process::ChildStdin, bool)>,
             child: Arc<Mutex<Child>>,
             done: Arc<AtomicBool>,
         },
@@ -283,12 +303,22 @@ mod host {
                     shell,
                 } => self.open_pty(id, cols, rows, &shell),
                 ShellMsg::Exec { id, command } => self.exec_once(id, &command),
-                ShellMsg::Stdin { id, data } => {
-                    if let Some(ActiveShell::Pty { writer, .. }) = self.sessions.get_mut(&id) {
+                ShellMsg::Stdin { id, data } => match self.sessions.get_mut(&id) {
+                    Some(ActiveShell::Pty { writer, .. }) => {
                         let _ = writer.write_all(&data);
                         let _ = writer.flush();
                     }
-                }
+                    #[cfg(target_os = "android")]
+                    Some(ActiveShell::Exec {
+                        input: Some((stdin, was_cr)),
+                        ..
+                    }) => {
+                        let mut bytes = data;
+                        super::pipe_input(&mut bytes, was_cr);
+                        let _ = stdin.write_all(&bytes);
+                    }
+                    _ => {}
+                },
                 ShellMsg::Resize { id, cols, rows } => {
                     if let Some(ActiveShell::Pty { master, .. }) = self.sessions.get(&id)
                         && let Some(handle) = master.upgrade()
@@ -326,18 +356,28 @@ mod host {
                 pixel_height: 0,
             }) {
                 Ok(p) => p,
+                #[cfg(target_os = "android")]
+                Err(_) => return self.open_pipe(id, shell_override),
+                #[cfg(not(target_os = "android"))]
                 Err(e) => {
                     send_exit(&self.link, id, -1, format!("无法创建伪终端：{e}"));
                     return;
                 }
             };
             let mut cmd = default_pty_command(shell_override);
-            if let Some(home) = crate::file_browser::user_home_dir() {
+            if let Some(home) = shell_dir() {
+                #[cfg(target_os = "android")]
+                if std::env::var_os("HOME").is_none() {
+                    cmd.env("HOME", &home);
+                }
                 cmd.cwd(home);
             }
             cmd.env("TERM", "xterm-256color");
             let mut child = match pair.slave.spawn_command(cmd) {
                 Ok(c) => c,
+                #[cfg(target_os = "android")]
+                Err(_) => return self.open_pipe(id, shell_override),
+                #[cfg(not(target_os = "android"))]
                 Err(e) => {
                     send_exit(&self.link, id, -1, format!("无法启动 Shell：{e}"));
                     return;
@@ -412,10 +452,26 @@ mod host {
                 old.terminate();
             }
             let mut cmd = build_exec_command(command);
-            cmd.stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped());
-            if let Some(home) = crate::file_browser::user_home_dir() {
+            cmd.stdin(Stdio::null());
+            self.spawn_piped(id, cmd);
+        }
+
+        #[cfg(target_os = "android")]
+        fn open_pipe(&mut self, id: u32, shell: &str) {
+            let mut cmd = Command::new(if shell.trim().is_empty() {
+                SYSTEM_SH
+            } else {
+                shell.trim()
+            });
+            cmd.stdin(Stdio::piped());
+            self.spawn_piped(id, cmd);
+        }
+
+        fn spawn_piped(&mut self, id: u32, mut cmd: Command) {
+            #[cfg(target_os = "android")]
+            cmd.env("TERM", "xterm-256color");
+            cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+            if let Some(home) = shell_dir() {
                 cmd.current_dir(home);
             }
             let mut child = match cmd.spawn() {
@@ -425,6 +481,8 @@ mod host {
                     return;
                 }
             };
+            #[cfg(target_os = "android")]
+            let input = child.stdin.take().map(|stdin| (stdin, false));
             let stdout = child.stdout.take();
             let stderr = child.stderr.take();
             let child_arc = Arc::new(Mutex::new(child));
@@ -436,9 +494,8 @@ mod host {
                 .name(format!("rf-exec-{id}"))
                 .spawn(move || {
                     let link_err = link_bg.clone();
-                    let err_handle = stderr.map(|mut r| {
-                        thread::spawn(move || pipe_stream(&mut r, &link_err, id))
-                    });
+                    let err_handle = stderr
+                        .map(|mut r| thread::spawn(move || pipe_stream(&mut r, &link_err, id)));
                     if let Some(mut r) = stdout {
                         pipe_stream(&mut r, &link_bg, id);
                     }
@@ -458,6 +515,8 @@ mod host {
             self.sessions.insert(
                 id,
                 ActiveShell::Exec {
+                    #[cfg(target_os = "android")]
+                    input,
                     child: child_arc,
                     done,
                 },
@@ -497,6 +556,21 @@ mod host {
         }
     }
 
+    fn shell_dir() -> Option<std::path::PathBuf> {
+        #[cfg(target_os = "android")]
+        {
+            let dir = crate::file_browser::default_browse_dir();
+            dir.is_dir().then_some(dir)
+        }
+        #[cfg(not(target_os = "android"))]
+        crate::file_browser::user_home_dir()
+    }
+
+    #[cfg(target_os = "android")]
+    const SYSTEM_SH: &str = "/system/bin/sh";
+    #[cfg(all(not(target_os = "android"), not(windows)))]
+    const SYSTEM_SH: &str = "/bin/sh";
+
     fn default_pty_command(override_shell: &str) -> CommandBuilder {
         let trimmed = override_shell.trim();
         if !trimmed.is_empty() {
@@ -508,12 +582,16 @@ mod host {
             cmd.arg("-NoLogo");
             cmd
         }
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(target_os = "android")]
+        {
+            CommandBuilder::new(SYSTEM_SH)
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "android")))]
         {
             let shell = std::env::var("SHELL")
                 .ok()
                 .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| "/bin/sh".to_owned());
+                .unwrap_or_else(|| SYSTEM_SH.to_owned());
             CommandBuilder::new(shell)
         }
     }
@@ -534,243 +612,9 @@ mod host {
         }
         #[cfg(not(target_os = "windows"))]
         {
-            let mut cmd = Command::new("/bin/sh");
+            let mut cmd = Command::new(SYSTEM_SH);
             cmd.args(["-c", script]);
             cmd
-        }
-    }
-}
-
-#[cfg(target_os = "android")]
-mod host {
-    use std::collections::BTreeMap;
-    use std::io::{Read, Write};
-    use std::process::{Child, ChildStdin, Command, Stdio};
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, Mutex, PoisonError};
-    use std::thread;
-
-    use rf_link::{ChannelKind, Link};
-
-    use super::{MAX_CONCURRENT_SHELLS, SHELL_CHUNK_BYTES, ShellMsg, encode_shell, send_exit};
-
-    struct ActiveAndroidShell {
-        child: Arc<Mutex<Child>>,
-        stdin: Option<ChildStdin>,
-        done: Arc<AtomicBool>,
-    }
-
-    impl ActiveAndroidShell {
-        fn is_done(&self) -> bool {
-            self.done.load(Ordering::Acquire)
-        }
-
-        fn terminate(&mut self) {
-            self.stdin = None;
-            if let Ok(mut g) = self.child.lock() {
-                let _ = g.kill();
-            }
-        }
-    }
-
-    /// Android / Meta Quest 被控端受控命令行（复用系统 `/system/bin/sh`，支持交互管道与单次 `ctl exec`）。
-    pub(crate) struct AgentShellHub {
-        link: Arc<Link>,
-        sessions: BTreeMap<u32, ActiveAndroidShell>,
-    }
-
-    impl std::fmt::Debug for AgentShellHub {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.debug_struct("AgentShellHub")
-                .field("active", &self.sessions.len())
-                .finish()
-        }
-    }
-
-    impl AgentShellHub {
-        pub(crate) fn new(link: Arc<Link>) -> Self {
-            Self {
-                link,
-                sessions: BTreeMap::new(),
-            }
-        }
-
-        pub(crate) fn on_message(&mut self, msg: ShellMsg) {
-            self.sessions.retain(|_, s| !s.is_done());
-            match msg {
-                ShellMsg::OpenPty { id, shell, .. } => self.open_shell(id, &shell),
-                ShellMsg::Exec { id, command } => self.exec_once(id, &command),
-                ShellMsg::Stdin { id, data } => {
-                    if let Some(s) = self.sessions.get_mut(&id)
-                        && let Some(stdin) = s.stdin.as_mut()
-                    {
-                        let _ = stdin.write_all(&data);
-                        let _ = stdin.flush();
-                    }
-                }
-                ShellMsg::Close { id } => {
-                    if let Some(mut s) = self.sessions.remove(&id) {
-                        s.terminate();
-                    }
-                }
-                ShellMsg::Resize { .. } | ShellMsg::Stdout { .. } | ShellMsg::Exit { .. } => {}
-            }
-        }
-
-        fn spawn_shell_cmd(shell_override: &str) -> Command {
-            let trimmed = shell_override.trim();
-            let bin = if !trimmed.is_empty() {
-                trimmed
-            } else {
-                "/system/bin/sh"
-            };
-            let mut cmd = Command::new(bin);
-            let cwd = crate::file_browser::default_browse_dir();
-            if cwd.is_dir() {
-                cmd.current_dir(cwd);
-            }
-            cmd.env("TERM", "xterm-256color");
-            cmd
-        }
-
-        fn open_shell(&mut self, id: u32, shell_override: &str) {
-            if self.sessions.len() >= MAX_CONCURRENT_SHELLS && !self.sessions.contains_key(&id) {
-                send_exit(&self.link, id, -1, "并发命令行会话数已达上限");
-                return;
-            }
-            if let Some(mut old) = self.sessions.remove(&id) {
-                old.terminate();
-            }
-            let mut cmd = Self::spawn_shell_cmd(shell_override);
-            cmd.stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped());
-            let mut child = match cmd.spawn() {
-                Ok(c) => c,
-                Err(e) => {
-                    send_exit(&self.link, id, -1, format!("无法启动 Android Shell：{e}"));
-                    return;
-                }
-            };
-            let stdin = child.stdin.take();
-            let stdout = child.stdout.take();
-            let stderr = child.stderr.take();
-            let child_arc = Arc::new(Mutex::new(child));
-            let done = Arc::new(AtomicBool::new(false));
-            self.spawn_readers(id, child_arc.clone(), stdout, stderr, done.clone());
-            self.sessions.insert(
-                id,
-                ActiveAndroidShell {
-                    child: child_arc,
-                    stdin,
-                    done,
-                },
-            );
-        }
-
-        fn exec_once(&mut self, id: u32, command: &str) {
-            if self.sessions.len() >= MAX_CONCURRENT_SHELLS && !self.sessions.contains_key(&id) {
-                send_exit(&self.link, id, -1, "并发命令数已达上限");
-                return;
-            }
-            if let Some(mut old) = self.sessions.remove(&id) {
-                old.terminate();
-            }
-            let mut cmd = Self::spawn_shell_cmd("");
-            cmd.args(["-c", command])
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped());
-            let mut child = match cmd.spawn() {
-                Ok(c) => c,
-                Err(e) => {
-                    send_exit(&self.link, id, -1, format!("无法执行 Android 命令：{e}"));
-                    return;
-                }
-            };
-            let stdout = child.stdout.take();
-            let stderr = child.stderr.take();
-            let child_arc = Arc::new(Mutex::new(child));
-            let done = Arc::new(AtomicBool::new(false));
-            self.spawn_readers(id, child_arc.clone(), stdout, stderr, done.clone());
-            self.sessions.insert(
-                id,
-                ActiveAndroidShell {
-                    child: child_arc,
-                    stdin: None,
-                    done,
-                },
-            );
-        }
-
-        fn spawn_readers(
-            &self,
-            id: u32,
-            child_arc: Arc<Mutex<Child>>,
-            stdout: Option<std::process::ChildStdout>,
-            stderr: Option<std::process::ChildStderr>,
-            done: Arc<AtomicBool>,
-        ) {
-            let link_out = self.link.clone();
-            let link_err = self.link.clone();
-            let link_wait = self.link.clone();
-            let err_thread = stderr.map(|mut err| {
-                thread::Builder::new()
-                    .name(format!("rf-and-sh-err-{id}"))
-                    .spawn(move || pump_reader(&link_err, id, &mut err))
-                    .ok()
-            });
-            let _ = thread::Builder::new()
-                .name(format!("rf-and-sh-out-{id}"))
-                .spawn(move || {
-                    if let Some(mut out) = stdout {
-                        pump_reader(&link_out, id, &mut out);
-                    }
-                    if let Some(Some(t)) = err_thread {
-                        let _ = t.join();
-                    }
-                    let code = child_arc
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .wait()
-                        .ok()
-                        .and_then(|s| s.code())
-                        .unwrap_or(0);
-                    done.store(true, Ordering::Release);
-                    send_exit(&link_wait, id, code, "");
-                });
-        }
-    }
-
-    impl Drop for AgentShellHub {
-        fn drop(&mut self) {
-            for (_, mut s) in std::mem::take(&mut self.sessions) {
-                s.terminate();
-            }
-        }
-    }
-
-    fn pump_reader<R: Read>(link: &Link, id: u32, reader: &mut R) {
-        let mut buf = [0u8; SHELL_CHUNK_BYTES];
-        loop {
-            match reader.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => {
-                    if link
-                        .send(
-                            ChannelKind::Terminal,
-                            encode_shell(&ShellMsg::Stdout {
-                                id,
-                                data: buf[..n].to_vec(),
-                            }),
-                        )
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
-                Err(_) => break,
-            }
         }
     }
 }
@@ -813,6 +657,18 @@ pub(crate) use host::AgentShellHub;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn android_pipe_normalizes_enter_once_across_frames() {
+        let mut was_cr = false;
+        let mut out = Vec::new();
+        for part in [b"echo 1\r".as_slice(), b"\necho 2\r\n", b"\r\rexit\n"] {
+            let mut bytes = part.to_vec();
+            super::pipe_input(&mut bytes, &mut was_cr);
+            out.extend(bytes);
+        }
+        assert_eq!(out, b"echo 1\necho 2\n\n\nexit\n");
+    }
+
     use super::*;
 
     #[test]
@@ -857,9 +713,9 @@ mod tests {
 
     #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
     fn run_shell_test(open: ShellMsg, input: Option<&[u8]>, expected: i32) -> Vec<u8> {
+        use rf_link::{Identity, LinkEvent, Listener, connect};
         use std::sync::Arc;
         use std::time::Duration;
-        use rf_link::{Identity, LinkEvent, Listener, connect};
 
         let sid = Identity::generate().unwrap();
         let cid = Identity::generate().unwrap();
@@ -873,8 +729,13 @@ mod tests {
         let mut hub = AgentShellHub::new(server);
         hub.on_message(open);
         let mut pending = input;
-        if !cfg!(windows) && let Some(data) = pending.take() {
-            hub.on_message(ShellMsg::Stdin { id: 7, data: data.to_vec() });
+        if !cfg!(windows)
+            && let Some(data) = pending.take()
+        {
+            hub.on_message(ShellMsg::Stdin {
+                id: 7,
+                data: data.to_vec(),
+            });
         }
         let mut out = Vec::new();
         let mut exit = None;
@@ -903,7 +764,12 @@ mod tests {
                 }
             }
         }
-        assert_eq!(exit, Some(expected), "pty output: {:?}", String::from_utf8_lossy(&out));
+        assert_eq!(
+            exit,
+            Some(expected),
+            "pty output: {:?}",
+            String::from_utf8_lossy(&out)
+        );
         out
     }
 
@@ -911,7 +777,10 @@ mod tests {
     #[test]
     fn exec_once_streams_output_and_exit_code() {
         let out = run_shell_test(
-            ShellMsg::Exec { id: 7, command: "echo rf-shell-ok; exit 13".into() },
+            ShellMsg::Exec {
+                id: 7,
+                command: "echo rf-shell-ok; exit 13".into(),
+            },
             None,
             13,
         );
@@ -927,7 +796,12 @@ mod tests {
             ("/bin/sh", "echo $((814*37)); exit 7\n")
         };
         let out = run_shell_test(
-            ShellMsg::OpenPty { id: 7, cols: 90, rows: 30, shell: shell.into() },
+            ShellMsg::OpenPty {
+                id: 7,
+                cols: 90,
+                rows: 30,
+                shell: shell.into(),
+            },
             Some(command.as_bytes()),
             7,
         );
