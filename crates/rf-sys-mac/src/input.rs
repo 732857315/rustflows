@@ -109,6 +109,8 @@ fn clamp_to_displays(from: CGPoint, to: CGPoint) -> CGPoint {
 
 /// 左右 Ctrl/Shift/Option/Command 的设备位、通用位与 CapsLock。
 const ALL_MODIFIER_FLAGS: u64 = 0x001F_207F;
+const CAPS_LOCK: u16 = 0x39;
+const CAPS_LOCK_FLAG: u64 = 0x0001_0000;
 const NUMERIC_PAD_FLAG: u64 = 0x0020_0000;
 const HELP_FLAG: u64 = 0x0040_0000;
 const SECONDARY_FN_FLAG: u64 = 0x0080_0000;
@@ -139,6 +141,9 @@ pub(crate) struct MacInjector {
     buttons: u8,
     /// 已按住的修饰键（HID usage）。
     modifiers: Vec<u16>,
+    /// 锁定状态只属于当前输入租约，不读取或修改本机键盘的 LED 状态。
+    caps_locked: bool,
+    caps_down: bool,
     last_click: Option<(u8, Instant, CGPoint, i64)>,
     /// 虚拟追踪的注入坐标，避免高频移动/点击读到滞后的系统光标而回跳。
     last_pos: Option<(Instant, CGPoint)>,
@@ -161,6 +166,8 @@ impl Default for MacInjector {
             source,
             buttons: 0,
             modifiers: Vec::new(),
+            caps_locked: false,
+            caps_down: false,
             last_click: None,
             last_pos: None,
         }
@@ -175,10 +182,18 @@ impl MacInjector {
         }
     }
     fn flags(&self) -> u64 {
+        let lock = if self.caps_locked { CAPS_LOCK_FLAG } else { 0 };
         MODIFIERS
             .iter()
             .filter(|(usage, _, _)| self.modifiers.contains(usage))
-            .fold(0, |acc, (_, device, generic)| acc | device | generic)
+            .fold(lock, |acc, (_, device, generic)| acc | device | generic)
+    }
+
+    fn track_caps_lock(&mut self, pressed: bool) {
+        if pressed && !self.caps_down {
+            self.caps_locked = !self.caps_locked;
+        }
+        self.caps_down = pressed;
     }
 
     fn post(&self, event: &ffi::Owned, usage: Option<u16>) {
@@ -287,7 +302,9 @@ impl InputInjector for MacInjector {
             return;
         };
         let is_modifier = MODIFIERS.iter().any(|(u, _, _)| *u == usage);
-        if is_modifier {
+        if usage == CAPS_LOCK {
+            self.track_caps_lock(pressed);
+        } else if is_modifier {
             if pressed {
                 if !self.modifiers.contains(&usage) {
                     self.modifiers.push(usage);
@@ -297,7 +314,7 @@ impl InputInjector for MacInjector {
             }
         }
         if let Some(e) = ffi::keyboard_event(self.source.as_ref(), code, pressed) {
-            if is_modifier {
+            if is_modifier || usage == CAPS_LOCK {
                 // macOS 修饰键必须以 kCGEventFlagsChanged 投递，否则 WindowServer / 输入法可能残留粘连修饰位。
                 ffi::set_type(&e, ffi::FLAGS_CHANGED);
             }
@@ -316,6 +333,10 @@ impl Drop for MacInjector {
         }
         for usage in self.modifiers.clone() {
             self.key(usage, false);
+        }
+        if self.caps_locked {
+            self.caps_locked = false;
+            self.key(CAPS_LOCK, false);
         }
     }
 }
@@ -394,6 +415,10 @@ fn translate(kind: u32, event: CGEventRef) -> Option<CapturedInput> {
         ffi::FLAGS_CHANGED => {
             let code = ffi::event_field(event, ffi::FIELD_KEYCODE) as u16;
             let usage = mac_to_hid(code)?;
+            if usage == CAPS_LOCK {
+                // macOS 每次切换锁定状态只发一次 FlagsChanged。转发为一对 HID 事件。
+                return Some(CapturedInput::Key { usage, pressed: true });
+            }
             let flags = ffi::event_flags(event);
             let pressed = modifier_pressed(usage, flags)?;
             Some(CapturedInput::Key { usage, pressed })
@@ -471,8 +496,16 @@ extern "C" fn tap_callback(
         };
     };
     // panic 不能跨越 FFI 边界展开：冻结态吞掉以防泄漏到本机，非冻结态放行。
-    let verdict = catch_unwind(AssertUnwindSafe(|| (state.handler)(input)))
-        .unwrap_or_else(|_| frozen_fallback_verdict());
+    let verdict = catch_unwind(AssertUnwindSafe(|| {
+        let caps_toggle = kind == ffi::FLAGS_CHANGED
+            && matches!(input, CapturedInput::Key { usage: CAPS_LOCK, .. });
+        let verdict = (state.handler)(input);
+        if caps_toggle {
+            (state.handler)(CapturedInput::Key { usage: CAPS_LOCK, pressed: false });
+        }
+        verdict
+    }))
+    .unwrap_or_else(|_| frozen_fallback_verdict());
     let still_frozen = FROZEN.load(Ordering::Acquire);
     if verdict == CaptureVerdict::Swallow || (was_frozen && still_frozen) {
         if was_frozen && still_frozen && let Some(pos) = event_pos {
@@ -723,6 +756,51 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn captured_caps_lock_sends_a_complete_tap_for_each_toggle() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut tap = TapState {
+            handler: Box::new(move |input| {
+                if let CapturedInput::Key { usage, pressed } = input {
+                    tx.send((usage, pressed)).unwrap();
+                }
+                CaptureVerdict::Swallow
+            }),
+            port: std::ptr::null_mut(),
+        };
+        for flags in [CAPS_LOCK_FLAG, 0] {
+            let event = ffi::keyboard_event(None, 0x39, true).unwrap();
+            ffi::set_flags(&event, flags);
+            let result = tap_callback(
+                std::ptr::null_mut(),
+                ffi::FLAGS_CHANGED,
+                event.as_ptr(),
+                std::ptr::from_mut(&mut tap).cast(),
+            );
+            assert!(result.is_null());
+            assert_eq!(
+                rx.try_iter().collect::<Vec<_>>(),
+                [(CAPS_LOCK, true), (CAPS_LOCK, false)]
+            );
+        }
+    }
+
+    #[test]
+    fn caps_lock_toggles_once_per_press_and_preserves_other_modifiers() {
+        let mut inj = MacInjector::default();
+        inj.modifiers.push(0xE1);
+        for pressed in [true, true, false] {
+            inj.track_caps_lock(pressed);
+            assert_eq!(inj.flags(), CAPS_LOCK_FLAG | 0x0002_0002);
+            let flags = compose_flags(SECONDARY_FN_FLAG, Some(0x08), inj.flags());
+            assert_eq!(flags, CAPS_LOCK_FLAG | 0x0002_0002 | NON_COALESCED_FLAG);
+        }
+        inj.track_caps_lock(true);
+        inj.track_caps_lock(false);
+        assert_eq!(inj.flags(), 0x0002_0002);
+        inj.modifiers.clear();
     }
 
     #[test]
