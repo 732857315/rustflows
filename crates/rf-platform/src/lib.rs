@@ -8,13 +8,13 @@
 //! 平台层是否已经实现，见 [`backend_implemented`]。
 
 pub use rf_platform_api::{
-    AUDIO_CHANNELS, AUDIO_FRAME_SAMPLES, AUDIO_SAMPLE_RATE, AudioCapture, AudioFormat,
-    AudioPlayback, AudioVolume, BackendCapabilities, BackendInfo, CaptureHandler, CaptureVerdict,
-    CapturedInput, DeviceProfile, DisplayDesc, EncodedVideo, FormFactor, InputCapture,
-    InputInjector, LocalKeymapSpec, Permission, PermissionState, PlatformBackend, PlatformError,
-    PlatformImeEvent, PlatformImeKey, PlatformInputEvent, PlatformShortcut, ScreenFrame,
-    ScreenRect, ScreenStream, SpatialPanelEvent, SpatialPanelPropKind, SpatialPanelProps,
-    SystemAction, VideoDecoder, VideoEncoder,
+    AUDIO_CHANNELS, AUDIO_FRAME_SAMPLES, AUDIO_SAMPLE_RATE, AccessibilityOpenResult,
+    AccessibilityStatus, AudioCapture, AudioFormat, AudioPlayback, AudioVolume,
+    BackendCapabilities, BackendInfo, CaptureHandler, CaptureVerdict, CapturedInput, DeviceProfile,
+    DisplayDesc, EncodedVideo, FormFactor, InputCapture, InputInjector, LocalKeymapSpec,
+    Permission, PermissionState, PlatformBackend, PlatformError, PlatformImeEvent, PlatformImeKey,
+    PlatformInputEvent, PlatformShortcut, ScreenFrame, ScreenRect, ScreenStream, SpatialPanelEvent,
+    SpatialPanelPropKind, SpatialPanelProps, SystemAction, VideoDecoder, VideoEncoder,
 };
 use rf_proto::{Capability, CapabilitySet};
 
@@ -434,6 +434,38 @@ pub fn platform_backend() -> impl PlatformBackend {
 #[cfg(target_os = "android")]
 pub fn init_android_app(vm: *mut std::ffi::c_void, activity: *mut std::ffi::c_void) {
     backend::init_android_app(vm, activity);
+}
+
+/// Android `android_main` 开启新 Activity 生命周期代际并绑定 JNI 引用，返回当前代际编号。
+#[cfg(target_os = "android")]
+pub fn begin_android_session(vm: *mut std::ffi::c_void, activity: *mut std::ffi::c_void) -> u64 {
+    backend::begin_android_session(vm, activity)
+}
+
+/// Android `android_main` 退出前解绑旧 Activity 引用并标记该生命周期代际已停止。
+#[cfg(target_os = "android")]
+pub fn end_android_session(session_gen: u64, activity: *mut std::ffi::c_void) {
+    backend::end_android_session(session_gen, activity);
+}
+
+/// 为当前 Android `EventLoop` 注册退出唤醒器：收到 `onDestroy` 时立刻发唤醒事件退出循环，防止 ANR。
+pub fn register_android_exit_waker(waker: std::sync::Arc<dyn Fn() + Send + Sync>) {
+    #[cfg(target_os = "android")]
+    backend::register_android_exit_waker(waker);
+    #[cfg(not(target_os = "android"))]
+    let _ = waker;
+}
+
+/// 当前 Android Activity 是否已触发 `onDestroy` 请求退出事件循环。
+pub fn is_android_destroy_requested() -> bool {
+    #[cfg(target_os = "android")]
+    {
+        backend::is_android_destroy_requested()
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        false
+    }
 }
 
 pub fn permission(permission: Permission) -> PermissionState {

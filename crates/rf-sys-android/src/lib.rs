@@ -18,15 +18,18 @@ mod jni;
 #[cfg(target_os = "android")]
 pub use backend::*;
 #[cfg(target_os = "android")]
-pub use jni::init_android_app;
+pub use host::{is_android_destroy_requested, register_android_exit_waker};
+#[cfg(target_os = "android")]
+pub use jni::{begin_android_session, end_android_session, init_android_app};
 
 #[cfg(target_os = "android")]
 mod backend {
     use rf_platform_api::{
-        AudioCapture, AudioPlayback, AudioVolume, BackendCapabilities, BackendInfo, DeviceProfile,
-        DisplayDesc, InputInjector, Permission, PermissionState, PlatformError,
-        PlatformImeEvent, PlatformInputEvent, ScreenRect, ScreenStream, SpatialPanelEvent,
-        SpatialPanelProps, SystemAction, VideoDecoder, VideoEncoder,
+        AccessibilityOpenResult, AccessibilityStatus, AudioCapture, AudioPlayback, AudioVolume,
+        BackendCapabilities, BackendInfo, DeviceProfile, DisplayDesc, InputInjector, Permission,
+        PermissionState, PlatformError, PlatformImeEvent, PlatformInputEvent, ScreenRect,
+        ScreenStream, SpatialPanelEvent, SpatialPanelProps, SystemAction, VideoDecoder,
+        VideoEncoder,
     };
 
     use crate::{audio, device, host, jni, video};
@@ -78,7 +81,7 @@ mod backend {
         fn permission(&self, permission: Permission) -> PermissionState {
             match permission {
                 Permission::ScreenCapture => granted(host::is_capturing()),
-                Permission::Accessibility => granted(host::is_accessibility_enabled()),
+                Permission::Accessibility => host::accessibility_status().to_permission_state(),
                 _ => PermissionState::Unsupported,
             }
         }
@@ -89,6 +92,22 @@ mod backend {
                 Permission::Accessibility => host::open_accessibility_settings(),
                 _ => false,
             }
+        }
+
+        fn accessibility_status(&self) -> AccessibilityStatus {
+            host::accessibility_status()
+        }
+
+        fn open_accessibility_settings(&self) -> AccessibilityOpenResult {
+            host::open_accessibility_settings_detailed()
+        }
+
+        fn permission_generation(&self) -> u64 {
+            host::permission_generation()
+        }
+
+        fn display_refresh_hz(&self) -> Option<u32> {
+            host::display_refresh_hz()
         }
 
         fn displays(&self) -> Vec<DisplayDesc> {
@@ -291,8 +310,25 @@ mod backend {
             host::update_spatial_panel_meta(slot, title, subtitle, props);
         }
 
-        fn push_spatial_panel_frame(&self, slot: usize, width: u32, height: u32, bgra: &[u8]) {
-            host::push_spatial_panel_frame(slot, width, height, bgra);
+        fn push_spatial_panel_frame(
+            &self,
+            slot: usize,
+            width: u32,
+            height: u32,
+            bgra: &[u8],
+        ) -> bool {
+            host::push_spatial_panel_frame(slot, width, height, bgra)
+        }
+
+        fn push_spatial_panel_frame_rects(
+            &self,
+            slot: usize,
+            width: u32,
+            height: u32,
+            bgra: &[u8],
+            dirty_rects: &[(u32, u32, u32, u32)],
+        ) -> bool {
+            host::push_spatial_panel_frame_rects(slot, width, height, bgra, dirty_rects)
         }
 
         fn drain_spatial_panel_events(&self) -> Vec<SpatialPanelEvent> {

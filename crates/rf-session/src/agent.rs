@@ -31,7 +31,7 @@ use crate::clipboard::{ClipboardSync, is_clipboard_message};
 use crate::close_text;
 use crate::audio::{AudioStream, decode_audio_set};
 use crate::file_browser::{
-    FileBrowserMsg, OP_DELETE_REQ, OP_MKDIR_REQ, OP_RENAME_REQ, OP_SET_UPLOAD_DIR,
+    FileBrowserMsg, OP_DELETE_REQ, OP_DOWNLOAD_REQ, OP_MKDIR_REQ, OP_RENAME_REQ, OP_SET_UPLOAD_DIR,
     decode_file_browser, delete_local, encode_list_resp, encode_op_resp, is_file_browser_message,
     list_local_dir_in, mkdir_local, rename_local,
 };
@@ -301,6 +301,23 @@ impl std::fmt::Debug for AgentConn {
 }
 
 impl AgentConn {
+    fn start_download(&mut self, path: &str) {
+        // 成功时由文件通道回传数据。启动失败时也要立即答复，避免控制端一直等待首块。
+        let error = if !self.granted.contains(Capability::FileOut) {
+            "对方未允许读取文件".to_owned()
+        } else {
+            match self.outbox.send(self.link.clone(), std::path::Path::new(path)) {
+                Ok(()) => return,
+                Err(e) => format!("无法下载文件：{e}"),
+            }
+        };
+        let _ = self.link.send(
+            ChannelKind::Data,
+            encode_op_resp(false, OP_DOWNLOAD_REQ, &error),
+        );
+    }
+
+
     /// 对方的公钥指纹。
     pub fn peer_fingerprint(&self) -> Fingerprint {
         self.link.peer_fingerprint()
@@ -501,6 +518,20 @@ impl Agent {
         let (Some((addr, token, svc)), Some(tx)) = (desired, self.incoming_tx.clone()) else {
             return;
         };
+        if let Ok(standby) = RelayStandby::start(addr, svc, token, identity, tx, waker) {
+            self.relay = Some(standby);
+        }
+    }
+
+    /// 切换网络接口 / 变更局域网 IP 后强制重建中继待命 TCP，避免旧 NAT 映射上的半开连接长时间失效。
+    pub fn force_reconnect_relay(&mut self, identity: Arc<Identity>, waker: Option<Waker>) {
+        let Some((addr, token, svc)) = self.relay_spec.clone() else {
+            return;
+        };
+        let Some(tx) = self.incoming_tx.clone() else {
+            return;
+        };
+        self.relay = None;
         if let Ok(standby) = RelayStandby::start(addr, svc, token, identity, tx, waker) {
             self.relay = Some(standby);
         }
@@ -1157,12 +1188,7 @@ impl Agent {
                                         }
                                     }
                                     FileBrowserMsg::DownloadReq(path) => {
-                                        if conn.granted.contains(Capability::FileOut) {
-                                            let p = std::path::PathBuf::from(path);
-                                            if p.is_file() {
-                                                let _ = conn.outbox.send(conn.link.clone(), &p);
-                                            }
-                                        }
+                                        conn.start_download(&path);
                                     }
                                     FileBrowserMsg::SetUploadDir(path) => {
                                         let resp = if !conn.granted.contains(Capability::FileIn) {
@@ -1651,12 +1677,7 @@ impl Agent {
                                         }
                                     }
                                     FileBrowserMsg::DownloadReq(path) => {
-                                        if conn.granted.contains(Capability::FileOut) {
-                                            let p = std::path::PathBuf::from(path);
-                                            if p.is_file() {
-                                                let _ = conn.outbox.send(conn.link.clone(), &p);
-                                            }
-                                        }
+                                        conn.start_download(&path);
                                     }
                                     FileBrowserMsg::SetUploadDir(path) => {
                                         let resp = if !conn.granted.contains(Capability::FileIn) {
@@ -2539,6 +2560,65 @@ mod tests {
             }
         }
         ctl.is_active()
+    }
+
+    #[test]
+    fn missing_download_gets_an_error_without_waiting_for_file_data() {
+        let dir = std::env::temp_dir().join(format!("rf-agent-download-{}", std::process::id()));
+        let p = MockPlatform::default();
+        let mut agent = Agent::new(AgentOptions {
+            grantable: CapabilitySet::EMPTY.with(Capability::FileOut),
+            required: Capability::FileOut,
+            thread_name: "rf-download-test",
+        })
+        .with_transfers(crate::prefs_path(&dir), dir.join("files"));
+        let id = Identity::generate().unwrap();
+        agent.start(&id, None, 0);
+        let port = agent.listening().unwrap().port();
+        let link = rf_link::connect(
+            &format!("127.0.0.1:{port}"),
+            &Identity::generate().unwrap(),
+            Some(id.fingerprint()),
+            None,
+        )
+        .unwrap();
+        let mut ctl = ControllerSession::new(
+            ControllerConfig {
+                requested: CapabilitySet::EMPTY.with(Capability::FileOut),
+                ..ControllerConfig::default()
+            },
+            0,
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !drive_controller(&mut ctl, &link) && Instant::now() < deadline {
+            agent.tick(&p);
+            if agent.conn.as_ref().is_some_and(|c| c.prompt.is_some()) {
+                agent.decide(true, &p);
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(ctl.is_active());
+        let missing = dir.join("nonexistent.txt");
+        link.send(
+            ChannelKind::Data,
+            crate::file_browser::encode_download_req(&missing.to_string_lossy()),
+        )
+        .unwrap();
+        let mut error = None;
+        while Instant::now() < deadline {
+            agent.tick(&p);
+            if let Some(LinkEvent::Frame { kind: ChannelKind::Data, payload }) =
+                link.recv_timeout(Duration::from_millis(10))
+                && let Some(FileBrowserMsg::OpResp { op: OP_DOWNLOAD_REQ, ok: false, message }) =
+                    decode_file_browser(&payload)
+            {
+                error = Some(message);
+                break;
+            }
+        }
+        link.close();
+        agent.stop();
+        assert!(error.is_some_and(|msg| msg.contains("无法下载文件")));
     }
 
     #[test]

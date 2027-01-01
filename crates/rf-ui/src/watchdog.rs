@@ -7,7 +7,7 @@
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -78,6 +78,8 @@ struct State {
     last_event: AtomicU8,
     seq: AtomicU64,
     stop: AtomicBool,
+    stop_mu: Mutex<bool>,
+    stop_cv: Condvar,
     gpu_info: OnceLock<String>,
 }
 
@@ -216,6 +218,8 @@ impl Watchdog {
             last_event: AtomicU8::new(LastEvent::None as u8),
             seq: AtomicU64::new(0),
             stop: AtomicBool::new(false),
+            stop_mu: Mutex::new(false),
+            stop_cv: Condvar::new(),
             gpu_info: OnceLock::new(),
         });
         let bg = state.clone();
@@ -242,10 +246,19 @@ impl Watchdog {
 impl Drop for Watchdog {
     fn drop(&mut self) {
         self.state.stop.store(true, Ordering::Release);
+        {
+            let mut stopped = self
+                .state
+                .stop_mu
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            *stopped = true;
+            self.state.stop_cv.notify_all();
+        }
         if let Some(t) = self.thread.take() {
             let deadline = Instant::now() + Duration::from_millis(600);
             while !t.is_finished() && Instant::now() < deadline {
-                thread::sleep(Duration::from_millis(10));
+                thread::sleep(Duration::from_millis(2));
             }
             if t.is_finished() {
                 let _ = t.join();
@@ -305,7 +318,15 @@ fn monitor_loop(state: &State, version: &str) {
     #[cfg(target_os = "windows")]
     let mut loop_stall: Option<(u64, usize)> = None;
     while !state.stop.load(Ordering::Acquire) {
-        thread::sleep(POLL_INTERVAL);
+        {
+            let guard = state
+                .stop_mu
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if !*guard {
+                let _ = state.stop_cv.wait_timeout(guard, POLL_INTERVAL);
+            }
+        }
         if state.stop.load(Ordering::Acquire) {
             break;
         }

@@ -41,9 +41,9 @@ pub use clipboard::{
     is_clipboard_message,
 };
 pub use connect::{
-    Connecting, GitConnector, RelayTarget, RoutePlan, SessionRouter, connect_in_background,
-    connect_smart, connect_smart_with_policy, connect_with_relay, format_host_port, normalize_addr,
-    plan_targets,
+    Connecting, GitConnector, RelayTarget, RoutePlan, SessionRouter, clear_target_cooldowns,
+    connect_in_background, connect_smart, connect_smart_with_policy, connect_with_relay,
+    format_host_port, normalize_addr, plan_targets,
 };
 pub use rf_route::{
     AuthStrength, CryptoProfile, MigrationDecision, MigrationError, PathCandidate, PathId,

@@ -33,7 +33,7 @@ final class AccessibilitySettingsLauncher {
     }
 
     @SuppressWarnings("deprecation")
-    private static boolean restricted(Activity activity) {
+    static boolean restricted(Activity activity) {
         if (Build.VERSION.SDK_INT < 33) {
             return false;
         }
@@ -90,14 +90,20 @@ final class AccessibilitySettingsLauncher {
     }
 
     private static void addIfUsable(Set<ComponentName> targets, ActivityInfo info) {
+        if (isUsable(info)) {
+            targets.add(new ComponentName(info.packageName, info.name));
+        }
+    }
+
+    static boolean isUsable(ActivityInfo info) {
         if (info == null || !info.enabled || !info.exported
                 || info.applicationInfo == null || !info.applicationInfo.enabled
                 || (info.applicationInfo.flags & android.content.pm.ApplicationInfo.FLAG_SYSTEM) == 0
                 || info.packageName == null || info.name == null
                 || "com.oculus.vrshell".equals(info.packageName)
                 || info.name.endsWith(".AndroidIntentsRelayActivity")) {
-            return;
+            return false;
         }
-        targets.add(new ComponentName(info.packageName, info.name));
+        return true;
     }
 }

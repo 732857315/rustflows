@@ -79,9 +79,14 @@ fn window_is_fullscreen(window: &Window) -> bool {
     }
 }
 
-/// 插件通过唤醒器发出的事件。
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct Wake;
+/// 插件或平台生命周期通过唤醒器发出的事件。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Wake {
+    /// 插件状态或网络事件更新（允许合并去重）。
+    Host,
+    /// Android `NativeActivity.onDestroy` 立即退出请求（绝不合并丢弃）。
+    Destroy,
+}
 
 struct Gfx {
     window: Arc<Window>,
@@ -560,6 +565,8 @@ pub(crate) struct App {
     next_tick: Instant,
     last_view_sync: Option<Instant>,
     view_dirty: bool,
+    destroy_check: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    host_stopped: bool,
     watchdog: WatchdogHandle,
     pub(crate) error: Option<UiError>,
 }
@@ -635,8 +642,44 @@ impl App {
             next_tick: now + TICK_INTERVAL,
             last_view_sync: None,
             view_dirty: true,
+            destroy_check: None,
+            host_stopped: false,
             watchdog,
             error: None,
+        }
+    }
+
+    pub(crate) fn set_destroy_check(
+        &mut self,
+        check: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    ) {
+        self.destroy_check = check;
+    }
+
+    fn destroy_requested(&self) -> bool {
+        self.destroy_check.as_ref().is_some_and(|f| f())
+    }
+
+    /// 立即释放全部 GPU 表面、焦点状态并停机宿主插件（幂等，可安全重复调用）。
+    pub(crate) fn teardown_host(&mut self) {
+        if let Some(Focus::Video(page)) = self.focus {
+            self.host.video_input(page, VideoInput::FocusLost);
+        }
+        self.video_buttons = 0;
+        self.video_touch = None;
+        self.touch = None;
+        self.pressed = None;
+        self.host.set_soft_keyboard(false);
+        self.overlay_gfx = None;
+        self.overlay = None;
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+        {
+            self.desktop_orb = None;
+        }
+        self.gfx = None;
+        if !self.host_stopped {
+            self.host_stopped = true;
+            self.host.stop();
         }
     }
 
@@ -2419,6 +2462,8 @@ impl App {
             let area = self.video_areas.iter().find(|a| a.page == page).copied();
             if t.phase == TouchPhase::Started && vt.secondary_id.is_none() && t.id != vt.primary_id
             {
+                let already_moved_or_dragged =
+                    vt.dragging || vt.trackpad_moved || vt.two_finger_moved;
                 if vt.dragging {
                     self.host.video_input(
                         page,
@@ -2432,7 +2477,11 @@ impl App {
                 vt.secondary_id = Some(t.id);
                 vt.secondary_start = Some(t.location);
                 vt.secondary_last = Some(t.location);
-                vt.two_finger_moved = false;
+                if already_moved_or_dragged {
+                    // 单指已发生移动/拖动或本手势已发生过双指滚动：整段手势禁止再误发双指右键或补发单击。
+                    vt.two_finger_moved = true;
+                    vt.right_clicked = true;
+                }
                 self.video_touch = Some(vt);
                 return;
             }
@@ -2767,6 +2816,11 @@ impl ApplicationHandler<Wake> for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         self.watchdog.beat(LastEvent::Resumed);
         let _guard = self.watchdog.enter(Phase::Resumed);
+        if self.destroy_requested() {
+            self.teardown_host();
+            event_loop.exit();
+            return;
+        }
         if self.gfx.is_some() {
             if !self.main_visible {
                 self.show_main_window();
@@ -2827,14 +2881,20 @@ impl ApplicationHandler<Wake> for App {
         }
     }
 
-    fn user_event(&mut self, event_loop: &ActiveEventLoop, _event: Wake) {
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: Wake) {
         self.watchdog.beat(LastEvent::UserEvent);
         let _guard = self.watchdog.enter(Phase::UserEvent);
+        if event == Wake::Destroy || self.destroy_requested() {
+            self.teardown_host();
+            event_loop.exit();
+            return;
+        }
         self.wake_pending.store(false, Ordering::Release);
         self.tick_host(false);
         self.sync_overlay(event_loop);
         self.sync_orb(event_loop);
         if self.host.should_exit() {
+            self.teardown_host();
             event_loop.exit();
             return;
         }
@@ -2848,6 +2908,11 @@ impl ApplicationHandler<Wake> for App {
 
     fn new_events(&mut self, event_loop: &ActiveEventLoop, _cause: StartCause) {
         self.watchdog.beat(LastEvent::NewEvents);
+        if self.destroy_requested() {
+            self.teardown_host();
+            event_loop.exit();
+            return;
+        }
         let now = Instant::now();
         self.check_video_long_press();
         let view_due = self.view_dirty
@@ -2904,7 +2969,7 @@ impl ApplicationHandler<Wake> for App {
         event_loop.set_control_flow(ControlFlow::WaitUntil(wake));
     }
 
-    fn suspended(&mut self, _event_loop: &ActiveEventLoop) {
+    fn suspended(&mut self, event_loop: &ActiveEventLoop) {
         if let Some(Focus::Video(page)) = self.focus {
             self.host.video_input(page, VideoInput::FocusLost);
         }
@@ -2920,6 +2985,14 @@ impl ApplicationHandler<Wake> for App {
             self.desktop_orb = None;
         }
         self.gfx = None;
+        if self.destroy_requested() {
+            self.teardown_host();
+            event_loop.exit();
+        }
+    }
+
+    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        self.teardown_host();
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {

@@ -104,6 +104,169 @@ pub enum PermissionState {
     Unsupported,
 }
 
+/// 细粒度无障碍远程输入权限状态（统一供远程桌面、软件 KVM 与系统设置三个入口展示）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AccessibilityStatus {
+    /// 服务已真实连接并就绪（Android `AccessibilityService.onServiceConnected` / macOS AX 已信任）。
+    Connected,
+    /// 系统设置中已勾选启用，但无障碍服务进程尚未绑定/连接（常见于升级重装或系统休眠后需重开关）。
+    EnabledUnbound,
+    /// 系统已拒绝受限设置（Android 13–15 / Horizon OS `ACCESS_RESTRICTED_SETTINGS=deny`），
+    /// 需用户先在应用信息右上角手动点击「允许受限设置」后再开启无障碍。
+    Restricted,
+    /// 当前系统未暴露可用的无障碍设置页（如部分 Horizon OS 仅提供 VrShell 拦截中转页）。
+    Unavailable,
+    /// 尚未开启，但可跳转系统设置由用户手动授权。
+    NotEnabled,
+}
+
+impl AccessibilityStatus {
+    /// 从 Android Java `AccessibilitySupport.STATUS_*` 整数状态码解码。
+    pub const fn from_android_code(code: i32) -> Self {
+        match code {
+            1 => Self::Connected,
+            2 => Self::EnabledUnbound,
+            3 => Self::Restricted,
+            4 => Self::Unavailable,
+            _ => Self::NotEnabled,
+        }
+    }
+
+    /// 服务是否已真实连接可用。
+    pub const fn is_connected(self) -> bool {
+        matches!(self, Self::Connected)
+    }
+
+    /// 映射为粗粒度 [`PermissionState`]。
+    pub const fn to_permission_state(self) -> PermissionState {
+        match self {
+            Self::Connected => PermissionState::Granted,
+            Self::Restricted => PermissionState::Restricted,
+            Self::Unavailable => PermissionState::Unsupported,
+            Self::EnabledUnbound | Self::NotEnabled => PermissionState::Denied,
+        }
+    }
+
+    /// 统一短状态徽章文案。
+    pub const fn badge_label(self, is_headset: bool) -> &'static str {
+        match (is_headset, self) {
+            (true, Self::Connected) => "被控无障碍：已连接",
+            (false, Self::Connected) => "无障碍触控：已连接",
+            (true, Self::EnabledUnbound) => "被控无障碍：已启用未绑定",
+            (false, Self::EnabledUnbound) => "无障碍触控：已启用未绑定",
+            (true, Self::Restricted) => "被控无障碍：受限设置被拒",
+            (false, Self::Restricted) => "无障碍触控：受限设置被拒",
+            (true, Self::Unavailable) => "被控无障碍：系统页不可用",
+            (false, Self::Unavailable) => "无障碍触控：系统页不可用",
+            (true, Self::NotEnabled) => "被控无障碍：未开启",
+            (false, Self::NotEnabled) => "无障碍触控：未开启",
+        }
+    }
+
+    /// 统一按钮文案。
+    pub const fn action_label(self) -> &'static str {
+        match self {
+            Self::Connected => "重新检查无障碍",
+            Self::EnabledUnbound => "打开无障碍重连",
+            Self::Restricted => "打开应用信息允许受限设置",
+            Self::Unavailable => "尝试打开应用信息/设置",
+            Self::NotEnabled => "去开启无障碍",
+        }
+    }
+
+    /// 统一状态说明（严格区分状态，且明确头显主控 PC 无需本机无障碍）。
+    pub const fn guidance_text(self, is_headset: bool) -> &'static str {
+        match (is_headset, self) {
+            (true, Self::Connected) => {
+                "头显无障碍服务已连接，可接收其他设备远程触控；作为主控操控电脑本身无需本机无障碍。"
+            }
+            (false, Self::Connected) => "无障碍远程触控服务已真实连接，可接收远端点击、拖拽与键鼠输入。",
+            (true, Self::EnabledUnbound) => {
+                "系统设置中已启用 RustFlows，但服务当前未绑定；请进入系统无障碍详情关闭再重新打开。注：Quest 控制电脑无需本机无障碍，仅电脑反控头显时需要。"
+            }
+            (false, Self::EnabledUnbound) => {
+                "系统设置中已启用 RustFlows，但无障碍服务尚未绑定；请在无障碍详情中关闭后再重新开启。"
+            }
+            (true, Self::Restricted) => {
+                "Horizon OS / Android 14 当前拒绝了「受限设置」（ACCESS_RESTRICTED_SETTINGS=deny），直接打开无障碍开关会被系统拦截。请先点击下方打开应用信息 → 右上角 ⋮「允许受限设置」→ 再返回开启无障碍。注：Quest 控制电脑完全无需本机无障碍。"
+            }
+            (false, Self::Restricted) => {
+                "系统已拒绝侧载应用的「受限设置」；请先在 应用信息 → 右上角 ⋮「允许受限设置」中手动放行，再前往系统无障碍开启 RustFlows。"
+            }
+            (true, Self::Unavailable) => {
+                "当前 Horizon OS 未暴露可直接打开的非 VrShell 系统无障碍页面，请通过系统设置手动授权（绝不绕过系统限制）。注：Quest 作为主控远程查看和操控电脑完全不依赖本机无障碍。"
+            }
+            (false, Self::Unavailable) => {
+                "当前系统未暴露可直接跳转的无障碍设置页，请手动在系统设置 → 无障碍 → 已下载的应用中启用 RustFlows。"
+            }
+            (true, Self::NotEnabled) => {
+                "头显无障碍尚未开启（仅在电脑反控本机头显时需要；Quest 控制电脑无需本机无障碍）。点击下方可跳转系统无障碍详情页手动开启。"
+            }
+            (false, Self::NotEnabled) => {
+                "请在系统「无障碍 / 已下载的应用」中手动开启 RustFlows 远程触控服务，返回应用后将自动重新检查绑定状态。"
+            }
+        }
+    }
+}
+
+/// 尝试打开系统无障碍或应用信息页的真实结果（绝不把落入 VrShell 拦截页的启动当作成功）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AccessibilityOpenResult {
+    /// 未找到可用的非 VrShell 系统设置页，或启动失败。
+    Unavailable,
+    /// 已打开系统无障碍服务详情页（`AccessibilityDetailsSettingsActivity`）。
+    OpenedServiceDetails,
+    /// 已打开系统无障碍总列表页（`AccessibilitySettingsActivity`）。
+    OpenedSettings,
+    /// 检测到受限设置被拒，已先打开应用信息页（`InstalledAppDetails`）引导用户放行受限设置。
+    OpenedAppDetailsForRestricted,
+    /// 无障碍页不可用，已回退打开应用信息页（`InstalledAppDetails`）。
+    OpenedAppDetailsFallback,
+}
+
+impl AccessibilityOpenResult {
+    /// 从 Android Java `AccessibilitySupport.OPEN_*` 整数结果码解码。
+    pub const fn from_android_code(code: i32) -> Self {
+        match code {
+            1 => Self::OpenedServiceDetails,
+            2 => Self::OpenedSettings,
+            3 => Self::OpenedAppDetailsForRestricted,
+            4 => Self::OpenedAppDetailsFallback,
+            _ => Self::Unavailable,
+        }
+    }
+
+    /// 是否至少成功打开了一个真实的非中转系统设置页。
+    pub const fn opened(self) -> bool {
+        !matches!(self, Self::Unavailable)
+    }
+
+    /// 统一的 Toast 提示文案。
+    pub const fn toast_message(self, is_headset: bool) -> &'static str {
+        match self {
+            Self::OpenedServiceDetails => {
+                "已打开 RustFlows 无障碍详情页，请手动启用后返回应用（返回时自动复查连接）"
+            }
+            Self::OpenedSettings => {
+                "已打开系统无障碍设置，请在已下载的应用中手动启用 RustFlows 后返回"
+            }
+            Self::OpenedAppDetailsForRestricted => {
+                "检测到受限设置被拒绝：请先在应用信息右上角 ⋮ 点击「允许受限设置」，返回后再点开启无障碍"
+            }
+            Self::OpenedAppDetailsFallback => {
+                "系统无障碍直达页不可用，已回退打开应用信息页；请先检查受限设置再从系统设置手动开启无障碍"
+            }
+            Self::Unavailable => {
+                if is_headset {
+                    "无法直接打开系统无障碍设置（Horizon OS 拦截或无可用入口）；Quest 控制电脑无需本机无障碍"
+                } else {
+                    "无法直接打开系统无障碍设置，请手动前往系统设置 → 无障碍启用 RustFlows"
+                }
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct BackendCapabilities {
     pub capture: bool,
@@ -335,6 +498,19 @@ pub trait VideoEncoder: Send {
 pub trait VideoDecoder: Send {
     /// 解码；还没有可显示的画面（例如尚未收到关键帧）时返回 None。
     fn decode(&mut self, annex_b: &[u8]) -> Result<Option<ScreenFrame>, PlatformError>;
+
+    /// 当前解码器是否已处于软件回退模式（供实测遥测区分硬解/软解）。
+    fn is_software(&self) -> bool {
+        false
+    }
+
+    /// 请求原地切换为标准软件解码并保留状态，返回 `true` 表示已成功切到软解且无需丢弃解码器实例。
+    fn prefer_software(&mut self) -> bool {
+        false
+    }
+
+    /// 在不丢失硬/软回退状态的前提下刷新解码器管线，准备接收新的关键帧。
+    fn reset_for_keyframe(&mut self) {}
 }
 
 /// 标准远程音频采样率（48 kHz）。
@@ -646,6 +822,37 @@ pub trait PlatformBackend {
         false
     }
 
+    /// 查询细粒度无障碍服务状态（区分真实连接、已启用未绑定、受限设置拒绝、入口不可用、未开启）。
+    fn accessibility_status(&self) -> AccessibilityStatus {
+        match self.permission(Permission::Accessibility) {
+            PermissionState::Granted => AccessibilityStatus::Connected,
+            PermissionState::Restricted => AccessibilityStatus::Restricted,
+            PermissionState::Unsupported => AccessibilityStatus::Unavailable,
+            PermissionState::Denied | PermissionState::NotDetermined => {
+                AccessibilityStatus::NotEnabled
+            }
+        }
+    }
+
+    /// 尝试打开系统无障碍详情/列表或受限设置应用信息页，返回真实打开结果。
+    fn open_accessibility_settings(&self) -> AccessibilityOpenResult {
+        if self.request_permission(Permission::Accessibility) {
+            AccessibilityOpenResult::OpenedSettings
+        } else {
+            AccessibilityOpenResult::Unavailable
+        }
+    }
+
+    /// 权限/生命周期复查代际计数（Android `onResume`/焦点返回/无障碍绑定变化时递增，驱动 UI 立即复查）。
+    fn permission_generation(&self) -> u64 {
+        0
+    }
+
+    /// 读取本机当前主显示器的真实刷新率（Hz），不可用时返回 `None`。
+    fn display_refresh_hz(&self) -> Option<u32> {
+        None
+    }
+
     /// 运行时识别到的设备。无法识别时返回 None，由上层按编译目标给出默认值。
     fn device_profile(&self) -> Option<DeviceProfile> {
         None
@@ -886,8 +1093,29 @@ pub trait PlatformBackend {
     ) {
     }
 
-    /// 向已打开的独立空间窗口推送一帧 BGRA 画面。
-    fn push_spatial_panel_frame(&self, _slot: usize, _width: u32, _height: u32, _bgra: &[u8]) {}
+    /// 向已打开的独立空间窗口推送一帧 BGRA 画面；仅当窗口真实接纳并写入成功时返回 `true`。
+    fn push_spatial_panel_frame(
+        &self,
+        _slot: usize,
+        _width: u32,
+        _height: u32,
+        _bgra: &[u8],
+    ) -> bool {
+        false
+    }
+
+    /// 向已打开的独立空间窗口按稀疏脏矩形局部推送 BGRA 画面（减少 Quest 整帧转换与上传开销）；
+    /// 未覆写的后端默认回退到 [`Self::push_spatial_panel_frame`]。
+    fn push_spatial_panel_frame_rects(
+        &self,
+        slot: usize,
+        width: u32,
+        height: u32,
+        bgra: &[u8],
+        _dirty_rects: &[(u32, u32, u32, u32)],
+    ) -> bool {
+        self.push_spatial_panel_frame(slot, width, height, bgra)
+    }
 
     /// 取出全部独立空间窗口回传的指针、按键、属性微调与关闭事件。
     fn drain_spatial_panel_events(&self) -> Vec<SpatialPanelEvent> {

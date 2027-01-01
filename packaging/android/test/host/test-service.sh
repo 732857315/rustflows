@@ -117,6 +117,7 @@ public class AccessibilityService {
     public boolean performGlobalAction(int action){return true;}
 }
 JAVA
-"$JAVA_HOME/bin/javac" --release 11 -encoding UTF-8 -d "$tmp" "$tmp"/android/*/*.java \
+echo 'package dev.rustflows; final class RustFlowsActivity {static void notifyAccessibilityStateChanged(){}}' > "$tmp/RustFlowsActivity.java"
+"$JAVA_HOME/bin/javac" "$tmp/RustFlowsActivity.java" --release 11 -encoding UTF-8 -d "$tmp" "$tmp"/android/*/*.java \
     "$tmp"/android/view/accessibility/*.java "$src/RustFlowsAccessibilityService.java" "$src/LiveInputEngine.java" "$(dirname "$0")"/ServiceTest.java
 "$JAVA_HOME/bin/java" -cp "$tmp" dev.rustflows.ServiceTest

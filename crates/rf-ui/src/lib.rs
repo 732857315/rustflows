@@ -81,17 +81,40 @@ fn run_loop(event_loop: EventLoop<app::Wake>, host: Box<dyn UiHost>) -> Result<(
 
 fn run_loop_zoomed(
     event_loop: EventLoop<app::Wake>,
-    mut host: Box<dyn UiHost>,
+    host: Box<dyn UiHost>,
     zoom: f32,
 ) -> Result<(), UiError> {
-    let proxy = std::sync::Mutex::new(event_loop.create_proxy());
-    // 合并高频网络包与键鼠切换唤醒：事件队列中同时最多只排队一条 Wake，避免 Windows 消息队列洪泛卡死 UI。
+    run_loop_with_lifecycle(event_loop, host, zoom, None, None)
+}
+
+type ExitWaker = std::sync::Arc<dyn Fn() + Send + Sync>;
+type RegisterExit = Box<dyn FnOnce(ExitWaker)>;
+type DestroyCheck = std::sync::Arc<dyn Fn() -> bool + Send + Sync>;
+
+fn run_loop_with_lifecycle(
+    event_loop: EventLoop<app::Wake>,
+    mut host: Box<dyn UiHost>,
+    zoom: f32,
+    register_exit: Option<RegisterExit>,
+    destroy_check: Option<DestroyCheck>,
+) -> Result<(), UiError> {
+    let proxy = std::sync::Arc::new(std::sync::Mutex::new(event_loop.create_proxy()));
+    if let Some(register) = register_exit {
+        let exit_proxy = proxy.clone();
+        // 退出唤醒绝不参与 wake_pending 合并，确保 Android onDestroy 无论队列是否繁忙都能立即唤醒退出。
+        register(std::sync::Arc::new(move || {
+            if let Ok(p) = exit_proxy.lock() {
+                let _ = p.send_event(app::Wake::Destroy);
+            }
+        }));
+    }
+    // 合并高频网络包与键鼠切换唤醒：事件队列中同时最多只排队一条 Wake::Host，避免消息队列洪泛卡死 UI。
     let wake_pending = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let pending_tx = wake_pending.clone();
     host.set_waker(std::sync::Arc::new(move || {
         if !pending_tx.swap(true, std::sync::atomic::Ordering::AcqRel)
             && let Ok(p) = proxy.lock()
-            && p.send_event(app::Wake).is_err()
+            && p.send_event(app::Wake::Host).is_err()
         {
             pending_tx.store(false, std::sync::atomic::Ordering::Release);
         }
@@ -99,7 +122,11 @@ fn run_loop_zoomed(
     let _watchdog = watchdog::Watchdog::start(host.version());
     let mut app = app::App::new(host, wake_pending, _watchdog.handle());
     app.set_base_zoom(zoom);
-    event_loop.run_app(&mut app)?;
+    app.set_destroy_check(destroy_check);
+    let res = event_loop.run_app(&mut app);
+    // 无论事件循环因何路径返回，均立刻停止宿主插件与监听端口，避免 Android 重建 Activity 时端口冲突或旧句柄残留。
+    app.teardown_host();
+    res?;
     app.error.map_or(Ok(()), Err)
 }
 
@@ -112,4 +139,26 @@ pub fn run_android(android: AndroidApp, host: Box<dyn UiHost>, zoom: f32) -> Res
         .with_android_app(android)
         .build()?;
     run_loop_zoomed(event_loop, host, zoom)
+}
+
+/// 在 Android 上运行界面并绑定 `onDestroy` 即时退出唤醒与代际检测，彻底消除 Activity 重建 ANR。
+#[cfg(target_os = "android")]
+pub fn run_android_with_lifecycle(
+    android: AndroidApp,
+    host: Box<dyn UiHost>,
+    zoom: f32,
+    register_exit: impl FnOnce(std::sync::Arc<dyn Fn() + Send + Sync>) + 'static,
+    destroy_check: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
+) -> Result<(), UiError> {
+    use winit::platform::android::EventLoopBuilderExtAndroid;
+    let event_loop = EventLoop::<app::Wake>::with_user_event()
+        .with_android_app(android)
+        .build()?;
+    run_loop_with_lifecycle(
+        event_loop,
+        host,
+        zoom,
+        Some(Box::new(register_exit)),
+        Some(destroy_check),
+    )
 }

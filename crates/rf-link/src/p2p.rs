@@ -18,7 +18,9 @@ use crate::link::{ByteStream, SplitStream, StreamControl};
 
 const MAGIC: &[u8; 4] = b"RFP1";
 const HEADER_LEN: usize = 28;
-const MAX_SEG: usize = 1150;
+/// 单片 UDP 有效载荷上限（字节，规避常见 PPPoE/VPN 1280-1500 MTU 分片）。
+pub const P2P_MAX_SEG: usize = 1150;
+const MAX_SEG: usize = P2P_MAX_SEG;
 const MAX_UDP_PACKET: usize = HEADER_LEN + MAX_SEG + 64;
 
 const KIND_PUNCH: u8 = 0x01;
@@ -28,11 +30,15 @@ const KIND_ACK: u8 = 0x11;
 const KIND_FIN: u8 = 0x12;
 const KIND_KEEPALIVE: u8 = 0x13;
 
-const MAX_IN_FLIGHT: usize = 64;
-const MAX_SEND_BUF: usize = 256 * 1024;
-const MAX_RECV_REORDER: usize = 128;
-const INITIAL_RTO: Duration = Duration::from_millis(200);
-const MIN_RTO: Duration = Duration::from_millis(80);
+/// 高 BDP 跨网最大在途分片窗口：512 × 1150 B ≈ 588 KiB，100ms RTT 理论上限 47.1 Mbps（原 64 片仅 5.89 Mbps）。
+pub const P2P_MAX_IN_FLIGHT: usize = 512;
+const MAX_IN_FLIGHT: usize = P2P_MAX_IN_FLIGHT;
+const INITIAL_CWND: usize = 64;
+const MIN_CWND: usize = 16;
+const MAX_SEND_BUF: usize = 2 * 1024 * 1024;
+const MAX_RECV_REORDER: usize = 768;
+const INITIAL_RTO: Duration = Duration::from_millis(160);
+const MIN_RTO: Duration = Duration::from_millis(60);
 const MAX_RTO: Duration = Duration::from_millis(2000);
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(4);
 const PEER_DEAD_TIMEOUT: Duration = Duration::from_secs(25);
@@ -271,6 +277,7 @@ struct SentSeg {
     data: Vec<u8>,
     sent_at: Instant,
     retransmits: u32,
+    fast_retx_pending: bool,
 }
 
 struct State {
@@ -279,6 +286,9 @@ struct State {
     next_seq: u32,
     in_flight: BTreeMap<u32, SentSeg>,
     peer_wnd: usize,
+    cwnd: usize,
+    ssthresh: usize,
+    cwnd_ack_acc: usize,
     rto: Duration,
     srtt_ms: f64,
     fin_sent: Option<u32>,
@@ -308,6 +318,9 @@ impl State {
             next_seq: 0,
             in_flight: BTreeMap::new(),
             peer_wnd: MAX_IN_FLIGHT,
+            cwnd: INITIAL_CWND,
+            ssthresh: MAX_IN_FLIGHT,
+            cwnd_ack_acc: 0,
             rto: INITIAL_RTO,
             srtt_ms: INITIAL_RTO.as_millis() as f64,
             fin_sent: None,
@@ -339,7 +352,36 @@ impl State {
 
     fn recv_window(&self) -> u16 {
         let used = self.recv_reorder.len() + (self.recv_buf.len() / MAX_SEG);
-        MAX_RECV_REORDER.saturating_sub(used).clamp(1, 256) as u16
+        MAX_RECV_REORDER
+            .saturating_sub(used)
+            .clamp(1, MAX_IN_FLIGHT) as u16
+    }
+
+    fn effective_window(&self) -> usize {
+        self.peer_wnd.min(self.cwnd).clamp(MIN_CWND, MAX_IN_FLIGHT)
+    }
+
+    fn on_loss_event(&mut self) {
+        self.ssthresh = (self.cwnd / 2).max(MIN_CWND);
+        self.cwnd = self.ssthresh;
+        self.cwnd_ack_acc = 0;
+    }
+
+    fn on_clean_acks(&mut self, count: usize) {
+        if count == 0 {
+            return;
+        }
+        if self.cwnd < self.ssthresh {
+            // 慢启动：迅速扩展至 BDP 所需窗口。
+            self.cwnd = (self.cwnd + count).min(self.ssthresh).min(MAX_IN_FLIGHT);
+        } else {
+            // 拥塞避免：每完成一个完整 RTT 窗口平滑增加 1 片。
+            self.cwnd_ack_acc = self.cwnd_ack_acc.saturating_add(count);
+            if self.cwnd_ack_acc >= self.cwnd {
+                self.cwnd_ack_acc = 0;
+                self.cwnd = (self.cwnd + 1).min(MAX_IN_FLIGHT);
+            }
+        }
     }
 
     fn update_rtt(&mut self, sample: Duration) {
@@ -402,6 +444,8 @@ impl State {
             self.peer_wnd = usize::from(wnd).min(MAX_IN_FLIGHT);
         }
         let mut acked = Vec::new();
+        let mut fast_retransmit_target: Option<u32> = None;
+        let sack_ahead_count = sack_mask.count_ones();
         for (&seq, seg) in &self.in_flight {
             let diff = ack.wrapping_sub(seq);
             let cumulatively_acked = diff > 0 && diff < (1u32 << 31);
@@ -418,13 +462,27 @@ impl State {
                 } else {
                     acked.push((seq, None));
                 }
+            } else if seq == ack && sack_ahead_count >= 3 {
+                fast_retransmit_target = Some(seq);
             }
         }
+        let acked_clean = acked.len();
         for (seq, rtt) in acked {
             self.in_flight.remove(&seq);
             if let Some(sample) = rtt {
                 self.update_rtt(sample);
             }
+        }
+        if acked_clean > 0 {
+            self.on_clean_acks(acked_clean);
+        }
+        // SACK 显示后续已有 ≥3 包越序到达：立即标记最早未确认分片快速重传，不必傻等完整 RTO。
+        if let Some(seq) = fast_retransmit_target
+            && let Some(seg) = self.in_flight.get_mut(&seq)
+            && !seg.fast_retx_pending
+        {
+            seg.fast_retx_pending = true;
+            self.on_loss_event();
         }
     }
 
@@ -534,17 +592,23 @@ fn tx_loop(shared: Arc<Shared>, socket: UdpSocket) {
             };
             let now = Instant::now();
 
-            // 1. 重传超时的在途包。
+            // 1. 重传超时的在途包与 SACK 快速重传包。
             let rto = s.rto;
             let ack = s.recv_next;
             let sack = s.sack_mask();
             let wnd = s.recv_window();
             let mut piggybacked = false;
+            let mut had_timeout_retx = false;
             for (&seq, seg) in &mut s.in_flight {
                 let backoff = rto.saturating_mul(1u32 << seg.retransmits.min(4));
-                if now.saturating_duration_since(seg.sent_at) >= backoff {
+                let timed_out = now.saturating_duration_since(seg.sent_at) >= backoff;
+                if seg.fast_retx_pending || timed_out {
+                    seg.fast_retx_pending = false;
                     seg.sent_at = now;
                     seg.retransmits = seg.retransmits.saturating_add(1);
+                    if timed_out {
+                        had_timeout_retx = true;
+                    }
                     let pkt = encode_packet(
                         Header {
                             kind: KIND_DATA,
@@ -561,12 +625,15 @@ fn tx_loop(shared: Arc<Shared>, socket: UdpSocket) {
                     piggybacked = true;
                 }
             }
+            if had_timeout_retx {
+                s.on_loss_event();
+            }
             if piggybacked {
                 s.ack_needed = false;
             }
 
-            // 2. 在窗口允许范围内发出新分片。
-            let limit = s.peer_wnd.min(MAX_IN_FLIGHT);
+            // 2. 在动态 BDP 拥塞窗口与对端接收窗口允许范围内发出新分片。
+            let limit = s.effective_window();
             while s.in_flight.len() < limit && !s.send_buf.is_empty() {
                 let take = s.send_buf.len().min(MAX_SEG);
                 let data: Vec<u8> = s.send_buf.drain(..take).collect();
@@ -590,10 +657,14 @@ fn tx_loop(shared: Arc<Shared>, socket: UdpSocket) {
                         data,
                         sent_at: now,
                         retransmits: 0,
+                        fast_retx_pending: false,
                     },
                 );
                 to_send.push(pkt);
                 s.ack_needed = false;
+            }
+            if !s.in_flight.is_empty() || !s.send_buf.is_empty() {
+                wait_dur = Duration::from_millis(5);
             }
 
             // 3. 若本端已关闭且数据发完，发送 FIN。
@@ -1048,5 +1119,59 @@ mod tests {
             io::ErrorKind::PermissionDenied,
             "denied"
         )));
+    }
+
+    #[test]
+    fn p2p_window_scales_beyond_legacy_64_for_high_bdp_and_fast_retransmits() {
+        // 验证窗口上限已从 64 片（100ms RTT 下 5.89 Mbps）提升至 512 片（47.1 Mbps）。
+        const { assert!(P2P_MAX_IN_FLIGHT >= 512) };
+        let bdp_100ms_mbps = (P2P_MAX_IN_FLIGHT * P2P_MAX_SEG * 8) as f64 / 0.1 / 1_000_000.0;
+        assert!(
+            bdp_100ms_mbps > 45.0,
+            "100ms RTT 理论窗口吞吐应远超旧版 5.89 Mbps，实际 {bdp_100ms_mbps:.2} Mbps"
+        );
+
+        let mut s = State::new();
+        assert_eq!(s.effective_window(), INITIAL_CWND);
+        // 慢启动收到无损 ACK 后迅速扩窗超过旧 64 片硬上限。
+        s.on_clean_acks(128);
+        assert!(
+            s.effective_window() >= 192,
+            "无损 ACK 后窗口应快速突破 64，实际 {}",
+            s.effective_window()
+        );
+        // 模拟在途 0..4 且对端 SACK 确认了 1,2,3（3 个后继空洞），触发快速重传并乘性减窗。
+        let sid = *b"fastretx";
+        let now = Instant::now();
+        for seq in 0..4u32 {
+            s.in_flight.insert(
+                seq,
+                SentSeg {
+                    data: vec![seq as u8; 64],
+                    sent_at: now,
+                    retransmits: 0,
+                    fast_retx_pending: false,
+                },
+            );
+        }
+        let ack_pkt = encode_packet(
+            Header {
+                kind: KIND_ACK,
+                flags: 0,
+                session_id: sid,
+                seq: 0,
+                ack: 0,
+                sack_mask: 0b111, // seq 1, 2, 3 已到达，seq 0 丢失
+                wnd: P2P_MAX_IN_FLIGHT as u16,
+            },
+            &[],
+        );
+        let before_cwnd = s.cwnd;
+        assert!(s.ingest_packet(&ack_pkt, sid));
+        assert!(
+            s.in_flight.get(&0).is_some_and(|seg| seg.fast_retx_pending),
+            "3 个 SACK 后继确认应立即标记丢包 seq=0 快速重传"
+        );
+        assert!(s.cwnd < before_cwnd && s.cwnd >= MIN_CWND);
     }
 }

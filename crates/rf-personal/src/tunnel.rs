@@ -1100,7 +1100,7 @@ where
         }
     }
 
-    // 2. 若配置了密文中继，优先于 Git 慢速通道尝试。
+    // 2. 若配置了密文中继，优先于 Git 慢速通道尝试（指纹不匹配绝不降级到 Git）。
     if let Some(try_relay) = relay_fallback.take() {
         match try_relay() {
             Ok(link) => {
@@ -1117,7 +1117,9 @@ where
                 let _ = api.close_issue(&endpoint.owner, &endpoint.repo, &issue.number);
                 return Err(LinkError::FingerprintMismatch);
             }
-            Err(_) => {}
+            Err(_) => {
+                // 中继不可达或对端未在中继待命，继续回退到 Git 密文兜底通道。
+            }
         }
     }
 

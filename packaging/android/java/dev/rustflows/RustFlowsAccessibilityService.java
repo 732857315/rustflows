@@ -255,6 +255,7 @@ public class RustFlowsAccessibilityService extends AccessibilityService {
     protected void onServiceConnected() {
         super.onServiceConnected();
         switchService(null, this);
+        RustFlowsActivity.notifyAccessibilityStateChanged();
     }
 
     @Override
@@ -270,12 +271,14 @@ public class RustFlowsAccessibilityService extends AccessibilityService {
     @Override
     public boolean onUnbind(Intent intent) {
         switchService(this, null);
+        RustFlowsActivity.notifyAccessibilityStateChanged();
         return super.onUnbind(intent);
     }
 
     @Override
     public void onDestroy() {
         switchService(this, null);
+        RustFlowsActivity.notifyAccessibilityStateChanged();
         super.onDestroy();
     }
 

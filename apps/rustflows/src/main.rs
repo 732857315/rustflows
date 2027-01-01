@@ -18,6 +18,7 @@ const USAGE: &str = "\
         [--max-sessions N] [--allow-lan-tunnel] [--relay 地址] [--relay-token 口令]
         [--ssh-forward 127.0.0.1:22] [--allow-fingerprint 指纹] [--unattended]
                启动独立被控端进程（支持多端口并发与人机/AI 多会话）
+               白名单和无人值守仅允许接入。终端、远程设置、重启和关机仍需同账号。
   server [--listen 地址] [--token 口令] [--max-waiting N] [--max-sessions N]
                启动零信任密文中继与会合服务器（默认 0.0.0.0:47800）
   daemon [--listen 127.0.0.1:端口] [--fabric 工作台.toml]

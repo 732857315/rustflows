@@ -14,6 +14,9 @@ extern crate self as rf_platform_api;
 enum PlatformError { Failed(String) }
 mod host {
     pub fn ensure_jni_linked() {}
+    pub fn lifecycle_begin_session() -> u64 { 1 }
+    pub fn clear_session_state() {}
+    pub fn lifecycle_finish_session(_: u64) {}
     pub fn is_window_focused() -> bool { false }
     pub fn clipboard_gen() -> Option<u64> { None }
     pub fn set_soft_keyboard(_: bool) {}

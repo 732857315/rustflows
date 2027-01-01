@@ -108,6 +108,7 @@ const TABLE: &[(u16, u16)] = &[
     (0x67, 0x51),
     // ISO 额外键
     (0x64, 0x0A),
+    (0x65, 0x6E), // ContextualMenu
     // F13..F20
     (0x68, 0x69),
     (0x69, 0x6B),
@@ -121,6 +122,13 @@ const TABLE: &[(u16, u16)] = &[
     (0x7F, 0x4A),
     (0x80, 0x48),
     (0x81, 0x49),
+    // JIS 小键盘逗号、下划线、假名与日元键。PC 的 KanaMode 和 Apple 的 Lang1 共用假名键。
+    (0x85, 0x5F),
+    (0x87, 0x5E),
+    (0x88, 0x68),
+    (0x89, 0x5D),
+    (0x90, 0x68),
+    (0x91, 0x66),
     // 修饰键：左 Ctrl/Shift/Alt/GUI，右 Ctrl/Shift/Alt/GUI
     (0xE0, 0x3B),
     (0xE1, 0x38),
@@ -162,7 +170,7 @@ mod tests {
     fn roundtrip_for_unique_codes() {
         for (h, m) in TABLE {
             assert_eq!(hid_to_mac(*h), Some(*m));
-            if *h != 0x32 && !(0x68..=0x6A).contains(h) {
+            if !matches!(*h, 0x32 | 0x68..=0x6A | 0x90) {
                 assert_eq!(mac_to_hid(*m), Some(*h), "{h:#x}");
             }
         }
