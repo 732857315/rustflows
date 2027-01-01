@@ -381,7 +381,7 @@ fn page_offers_connect_by_ip_without_devices() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// 手动联调用：用真实的屏幕采集作为被控端，在测试代码中直接同意第一个请求，运行 20 秒。
+/// 手动联调用，使用真实屏幕采集，限本机回环地址，运行 20 秒，最多同意一个请求。
 /// `RF_DESKTOP_LIVE_PORT=47812 cargo test -p rf-plugin-desktop live_agent -- --ignored --nocapture`
 #[test]
 #[ignore]
@@ -391,17 +391,17 @@ fn live_agent_with_real_capture() {
         stream::start(link, displays, real_media())
     }));
     let id = Identity::generate().unwrap();
-    agent.start(&id, None, port);
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    agent.start_addrs(&id, None, &[addr]);
+    assert!(agent.listening().is_some_and(|a| a.ip().is_loopback()));
+    let mut accepted = false;
     let p = platform();
     let deadline = Instant::now() + Duration::from_secs(20);
     while Instant::now() < deadline {
         agent.tick(&p);
         if agent.conn.as_ref().is_some_and(|c| c.prompt.is_some()) {
-            println!(
-                "同意请求（测试代码），验证码 {}",
-                agent.conn.as_ref().unwrap().code()
-            );
-            agent.decide(true, &p);
+            agent.decide(!accepted, &p);
+            accepted = true;
         }
         std::thread::sleep(Duration::from_millis(10));
     }
